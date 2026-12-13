@@ -15,7 +15,7 @@ fn clock(seconds: f64) -> String {
     let t = seconds as u64;
     format!("{}:{:02}", t / 60, t % 60)
 }
-pub fn view(player: &Player) -> El {
+pub fn view(player: &Player, label: &rune::LiveText) -> El {
     let p = palette();
     let mut view = col()
         .w_full()
@@ -55,15 +55,18 @@ pub fn view(player: &Player) -> El {
             }),
         )
         .child(button("media/next", "+10s").on_press(|s: &mut RustZone| s.media_seek(10.)));
-    view.child(caption(format!(
+    label.set(timestamp(player));
+    view.child(caption("").live_text(label)).child(controls)
+}
+pub(crate) fn timestamp(player: &Player) -> String {
+    format!(
         "{} / {}",
         clock(player.time()),
         player
             .duration()
             .map(clock)
             .unwrap_or_else(|| "–:––".into())
-    )))
-    .child(controls)
+    )
 }
 impl RustZone {
     fn media_seek(&self, delta: f64) {

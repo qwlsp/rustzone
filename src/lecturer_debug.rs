@@ -74,6 +74,7 @@ pub fn entries() -> Vec<MarkingEntry> {
 fn members() -> Vec<ClassMember> {
     (1..=4)
         .map(|i| ClassMember {
+            search: Default::default(),
             name: format!("Sample learner {i:03}"),
             role: "Learner".into(),
             email: format!("learner{i}@example.invalid"),
@@ -175,6 +176,107 @@ mod tests {
     }
 
     #[test]
+    fn moving_questions_across_pages_preserves_pending_edits() {
+        use crate::author_quiz::{QUESTIONS_PER_PAGE, QuestionEditor, QuestionType, QuizPane};
+        let mut state = app();
+        state.lecturer.questions = (0..50)
+            .map(|i| {
+                let mut editor = QuestionEditor::new(QuestionType::TrueFalse);
+                editor.set("text", format!("Prompt {i}"));
+                editor.build().unwrap()
+            })
+            .collect();
+        state.edit_quiz_question(3);
+        state.lecturer.quiz.editor.as_mut().unwrap().set("text", "");
+        state.move_quiz_question(0, 49);
+        assert_eq!(state.lecturer.questions[49].text, "Prompt 0");
+        assert_eq!(state.lecturer.questions[2].text, "Prompt 3");
+        assert_eq!(
+            state.lecturer.quiz.editor.as_ref().unwrap().editing,
+            Some(2)
+        );
+        assert_eq!(state.lecturer.quiz.question_page, 49 / QUESTIONS_PER_PAGE);
+        state.lecturer.quiz.pane = QuizPane::Questions;
+        state.lecturer.quiz.moving_question = Some(49);
+        let mut rt = rune::Runtime::new(
+            state,
+            |s, _| s.author_quiz_view(1240.0),
+            (1240.0, 1200.0),
+            rune::Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        assert!(rt.find("quiz-builder/destination/49").is_some());
+        assert!(rt.find("quiz-builder/edit/0").is_none());
+        rt.update(|s, _| s.move_quiz_question(49, 0));
+        rt.frame(0.0);
+        assert!(rt.find("quiz-builder/edit/0").is_some());
+        let (x, y) = rt.find("quiz-builder/move/0").unwrap();
+        let (tx, ty) = rt.find("quiz-builder/edit/2").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_move(x, y + 12.0);
+        rt.frame(0.0);
+        rt.pointer_move(tx, ty);
+        rt.frame(0.0);
+        assert_eq!(rt.state.lecturer.quiz.question_drop_target, Some(2));
+        rt.pointer_up(tx, ty);
+        rt.frame(0.0);
+        assert_eq!(rt.state.lecturer.questions[2].text, "Prompt 0");
+        assert_eq!(rt.state.lecturer.quiz.moving_question, None);
+        rt.pointer_down(tx, ty);
+        rt.pointer_move(tx, ty - 12.0);
+        rt.frame(0.0);
+        rt.pointer_move(x, y);
+        rt.frame(0.0);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        assert_eq!(rt.state.lecturer.questions[0].text, "Prompt 0");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        assert!(rt.find("quiz-builder/destination/0").is_some());
+        let editor = rt.state.lecturer.quiz.editor.as_ref().unwrap();
+        assert_eq!(editor.editing, Some(3));
+        assert_eq!(editor.get("text"), "");
+    }
+
+    #[test]
+    fn question_options_keep_answers_in_place() {
+        use crate::author_quiz::{QuestionEditor, QuestionType, QuizPane};
+        for kind in [QuestionType::MultipleChoice, QuestionType::MultiSelect] {
+            let mut state = app();
+            let editor = QuestionEditor::new(kind);
+            let id = editor.ids("answers")[1];
+            state.lecturer.quiz.editor = Some(editor);
+            state.lecturer.quiz.pane = QuizPane::Questions;
+            state.lecturer.quiz.picking = false;
+            let mut rt = rune::Runtime::new(
+                state,
+                |s, _| s.author_quiz_view(1240.0),
+                (1240.0, 1600.0),
+                rune::Env::new(true, 1.0),
+            );
+            let mut positions = Vec::new();
+            for open in [false, true] {
+                rt.update(|s, _| s.lecturer.quiz.show_options = open);
+                rt.frame(0.0);
+                let bounds = |key: &str| {
+                    rt.elements()
+                        .iter()
+                        .find(|e| e.key.as_deref() == Some(key))
+                        .unwrap()
+                        .rect
+                };
+                positions.push(bounds(&format!("quiz-builder/answer/{id}")));
+                if open {
+                    let feedback = bounds(&format!("quiz-builder/field/row/{id}/feedback"));
+                    assert!(feedback[1] > bounds("quiz-builder/options")[1]);
+                }
+            }
+            assert_eq!(positions[0], positions[1]);
+        }
+    }
+
+    #[test]
     fn debug_flag_accepts_preview_and_rejects_live_account_flags() {
         assert!(
             crate::cli::validate_lecturer_ui_flag(&["rustzone".into(), "--lecturer-ui".into()])
@@ -245,7 +347,8 @@ mod tests {
             rune::Env::new(true, 1.0),
         );
         rt.frame(0.0);
-        assert!(rt.find("cmnav/marking").is_some());
+        assert!(rt.find("cmnav/teach").is_some());
+        assert!(rt.find("lecturer/kind-dropdown").is_some());
         rt.update(|s, _| {
             s.lecturer_manage_tab(ManageTab::Items);
             s.load_lecturer_detail(Kind::Module, 1);
@@ -612,10 +715,17 @@ mod tests {
             assert!(feedback[2] > 150.0, "feedback field stays usable");
             assert!(rt.find("lecturer/marking/attach").is_some());
             assert!(files[0] + files[2] <= width && grade[0] + grade[2] <= width);
-            assert!(
-                grade[1] > files[1] + files[3],
-                "grading belongs below the submission"
-            );
+            if width < 860.0 {
+                assert!(
+                    grade[1] > files[1] + files[3],
+                    "grading stacks below the submission on narrow windows"
+                );
+            } else {
+                assert!(
+                    grade[0] >= files[0] + files[2],
+                    "grading sits beside the submission on wide windows"
+                );
+            }
         }
     }
 
@@ -625,15 +735,25 @@ mod tests {
         state.notification_limit = 2;
         state.news_cache.clear();
         state.grades_cache.clear();
-        state.activity_cache.insert(101, (0..5).map(|i| crate::api::ActivityPost {
-            id: i.to_string(), published: None, text: format!("Message {i}"),
-            author: "Tutor".into(), author_image: None, html: String::new(), attachments: vec![],
-        }).collect());
+        state.activity_cache.insert(
+            101,
+            (0..5)
+                .map(|i| crate::api::ActivityPost {
+                    id: i.to_string(),
+                    published: None,
+                    text: format!("Message {i}"),
+                    author: "Tutor".into(),
+                    author_image: None,
+                    html: String::new(),
+                    attachments: vec![],
+                })
+                .collect(),
+        );
         let mut rt = rune::Runtime::new(state, crate::view, (390., 760.), rune::Env::new(true, 1.));
         rt.frame(0.);
         let first = rt.find("notifications/post/101/0/0").unwrap();
         let (x, y) = rt.find("notifications/more").unwrap();
-        assert!((x-195.).abs()<2.);
+        assert!((x - 195.).abs() < 2.);
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
         rt.frame(0.3);
@@ -648,12 +768,24 @@ mod tests {
         let when = "2026-12-11T12:32:00Z";
         let stamp = api::parse_iso_unix(when).unwrap();
         let post = |id: &str, body: &str| api::ActivityPost {
-            id: id.into(), published: Some(when.into()), text: body.into(),
-            author: "Tutor".into(), author_image: None, html: String::new(), attachments: vec![],
+            id: id.into(),
+            published: Some(when.into()),
+            text: body.into(),
+            author: "Tutor".into(),
+            author_image: None,
+            html: String::new(),
+            attachments: vec![],
         };
-        let posts = api::unique_posts(vec![post("a", "Lab update"), post("b", "Lab  update"), post("c", "Lab update tomorrow")]);
+        let posts = api::unique_posts(vec![
+            post("a", "Lab update"),
+            post("b", "Lab  update"),
+            post("c", "Lab update tomorrow"),
+        ]);
         assert_eq!(posts.len(), 2);
-        for (target, key) in [(CourseTab::Activity, "post/101/a"), (CourseTab::Grades, "grade/101/42")] {
+        for (target, key) in [
+            (CourseTab::Activity, "post/101/a"),
+            (CourseTab::Grades, "grade/101/42"),
+        ] {
             let mut state = app();
             state.course_tab = CourseTab::Tools;
             state.activity_cache.insert(101, posts.clone());
@@ -662,16 +794,22 @@ mod tests {
             })).unwrap()]);
             state.notification_limit = 8;
             state.notification_grades = target == CourseTab::Grades;
-            let mut rt = rune::Runtime::new(state, crate::view, (1024., 760.), rune::Env::new(true, 1.));
+            let mut rt =
+                rune::Runtime::new(state, crate::view, (1024., 760.), rune::Env::new(true, 1.));
             rt.frame(0.);
-            let (x,y) = rt.find(&format!("notifications/{key}/{stamp}")).unwrap();
-            rt.pointer_down(x,y);
-            rt.pointer_up(x,y);
+            let (x, y) = rt.find(&format!("notifications/{key}/{stamp}")).unwrap();
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
             rt.frame(0.3);
             assert_eq!(rt.state.notification_limit, 0);
             assert_eq!(rt.state.course_tab, target);
             assert!(rt.state.reader.is_none());
-            assert!(rt.state.state.read_notifications.contains(&format!("{key}/{stamp}")));
+            assert!(
+                rt.state
+                    .state
+                    .read_notifications
+                    .contains(&format!("{key}/{stamp}"))
+            );
         }
     }
 
@@ -680,15 +818,26 @@ mod tests {
         for width in [360., 1024.] {
             let mut state = app();
             state.course_tab = crate::CourseTab::Tools;
-            let mut rt = rune::Runtime::new(state, crate::view, (width, 760.), rune::Env::new(true, 1.));
+            let mut rt =
+                rune::Runtime::new(state, crate::view, (width, 760.), rune::Env::new(true, 1.));
             rt.frame(0.);
-            let bell = rt.elements().iter().find(|e| e.key.as_deref() == Some("header/notifications")).unwrap().rect;
-            let (x,y) = (bell[0]+17.,bell[1]+17.);
-            rt.pointer_down(x,y);
-            rt.pointer_up(x,y);
+            let bell = rt
+                .elements()
+                .iter()
+                .find(|e| e.key.as_deref() == Some("header/notifications"))
+                .unwrap()
+                .rect;
+            let (x, y) = (bell[0] + 17., bell[1] + 17.);
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
             rt.frame(0.3);
-            let card = rt.elements().iter().find(|e| e.key.as_deref() == Some("notifications/card")).unwrap().rect;
-            assert!(card[0] >= 0. && card[0]+card[2] <= width && card[1]+card[3] < 760.);
+            let card = rt
+                .elements()
+                .iter()
+                .find(|e| e.key.as_deref() == Some("notifications/card"))
+                .unwrap()
+                .rect;
+            assert!(card[0] >= 0. && card[0] + card[2] <= width && card[1] + card[3] < 760.);
             rt.pointer_down(card[0] + 20., card[1] + 20.);
             rt.pointer_up(card[0] + 20., card[1] + 20.);
             rt.frame(0.4);
@@ -739,7 +888,11 @@ mod tests {
                     rect[1] + rect[3] < 820. && rect[3] >= 108.,
                     "{width} {key} {rect:?}"
                 );
-                assert!(tiles.iter().all(|r| rect[0] >= r[0]+r[2] || rect[1] >= r[1]+r[3]));
+                assert!(
+                    tiles
+                        .iter()
+                        .all(|r| rect[0] >= r[0] + r[2] || rect[1] >= r[1] + r[3])
+                );
                 tiles.push(rect);
             }
         }
@@ -775,29 +928,67 @@ mod tests {
                 );
             }
             for key in [
-                "cmnav/activity",
-                "cmnav/content",
-                "cmnav/tools",
                 "cmnav/create",
+                "cmnav/manage",
                 "cmnav/marking",
                 "cmnav/classlist",
+                "cmnav/teach",
             ] {
                 let tab = bounds(key);
                 assert!(
-                    tab[0] >= bar[0] && tab[0] + tab[2] <= bar[0] + bar[2] + 0.1,
+                    tab[0] >= bar[0] - 0.1 && tab[0] + tab[2] <= bar[0] + bar[2] + 0.1,
                     "{width}: {key} overflows horizontally"
                 );
                 assert!(
-                    tab[1] >= bar[1] && tab[1] + tab[3] <= bar[1] + bar[3] + 0.1,
+                    tab[1] >= bar[1] - 0.1 && tab[1] + tab[3] <= bar[1] + bar[3] + 0.1,
                     "{width}: {key} overflows vertically"
                 );
             }
-            let footer = bounds("lecturer/footer");
-            assert!(
-                footer[1] + footer[3] <= bar[1] + 1.0,
-                "{width}: action bar overlaps navigation"
-            );
+            if width < 680.0 {
+                let footer = bounds("lecturer/footer");
+                assert!(
+                    footer[1] + footer[3] <= bar[1] + 1.0,
+                    "{width}: action bar overlaps navigation"
+                );
+            } else {
+                let publish = bounds("lecturer/publish");
+                assert!(
+                    publish[1] + publish[3] <= bar[1] + 1.0,
+                    "{width}: header actions stay clear of navigation"
+                );
+            }
             assert!(rt.find("modal/lecturer").is_none());
+            rt.update(|s, _| s.set_course_tab(crate::CourseTab::Activity));
+            rt.frame(1.0);
+            let course_bar = rt
+                .elements()
+                .iter()
+                .find(|e| e.key.as_deref() == Some("app/mobile-course-nav"))
+                .unwrap()
+                .rect;
+            for key in [
+                "cmnav/activity",
+                "cmnav/content",
+                "cmnav/files",
+                "cmnav/quizzes",
+                "cmnav/grades",
+                "cmnav/tools",
+                "cmnav/teach",
+            ] {
+                let item = rt
+                    .elements()
+                    .iter()
+                    .find(|e| e.key.as_deref() == Some(key))
+                    .unwrap()
+                    .rect;
+                assert!(
+                    item[0] >= course_bar[0] - 0.1
+                        && item[0] + item[2] <= course_bar[0] + course_bar[2] + 0.1
+                        && item[1] >= course_bar[1] - 0.1
+                        && item[1] + item[3] <= course_bar[1] + course_bar[3] + 0.1,
+                    "{width}: {key} overflows course nav"
+                );
+            }
         }
     }
 }

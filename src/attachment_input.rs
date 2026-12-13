@@ -107,7 +107,9 @@ impl RustZone {
                         );
                         return 0;
                     }
-                    self.lecturer.content_files.clear();
+                    for file in self.lecturer.content_files.drain(..) {
+                        crate::lecturer_files::discard(file.path);
+                    }
                     self.lecturer.content_upload_hidden = true;
                 }
                 self.lecturer.content_upload_module = Some(module);
@@ -138,14 +140,42 @@ impl RustZone {
         if self.attachment_target().is_none() {
             return 0;
         }
-        let mut paths = Vec::new();
-        for handle in handles {
-            match crate::lecturer_files::materialize_file(handle) {
-                Ok(path) => paths.push(path),
-                Err(error) => self.push_toast(format!("Cannot read attachment: {error}")),
-            }
+        if let Some(paths) = handles
+            .iter()
+            .map(|h| h.path().map(std::path::Path::to_owned))
+            .collect::<Option<Vec<_>>>()
+        {
+            return self.add_lecturer_attachment_paths(&paths);
         }
-        self.add_lecturer_attachment_paths(&paths)
+        let count = handles.len();
+        let handles = handles.to_vec();
+        let target = self.attachment_target();
+        let course = self.lecturer.course_id;
+        self.bulk_result(
+            move || {
+                handles
+                    .iter()
+                    .map(crate::lecturer_files::materialize_file)
+                    .collect::<Vec<_>>()
+            },
+            move |s, files| {
+                if s.lecturer.course_id != course || s.attachment_target() != target {
+                    for path in files.into_iter().flatten() {
+                        crate::lecturer_files::discard(path);
+                    }
+                    return;
+                }
+                let mut paths = Vec::new();
+                for file in files {
+                    match file {
+                        Ok(path) => paths.push(path),
+                        Err(e) => s.push_toast(format!("Cannot read attachment: {e}")),
+                    }
+                }
+                s.add_lecturer_attachment_paths(&paths);
+            },
+        );
+        count
     }
 
     pub fn choose_lecturer_attachments(&mut self, tx: &mut rune::Tx) {
@@ -179,6 +209,13 @@ impl RustZone {
         if self.attachment_target().is_none() {
             return false;
         }
-        self.accept_lecturer_attachment_paste(&crate::platform::paste_files_from_clipboard())
+        let target = self.attachment_target();
+        let course = self.lecturer.course_id;
+        self.clipboard_paths(move |s, paths| {
+            if s.lecturer.course_id == course && s.attachment_target() == target {
+                s.accept_lecturer_attachment_paste(&paths);
+            }
+        });
+        true
     }
 }

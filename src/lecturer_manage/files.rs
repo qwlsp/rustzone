@@ -9,7 +9,7 @@ impl RustZone {
         let course = self.lecturer.course_id;
         let id = folder.id;
         let entries = m.entries.clone();
-        self.spawn_bg(move |tx, waker| {
+        self.spawn_bulk(move |tx, waker| {
             let result = client.save_submissions(course, id, &entries);
             let _ = tx.send_blocking(crate::AppMsg::Toast(
                 result.unwrap_or_else(|e| format!("Download failed: {e}")),
@@ -121,10 +121,27 @@ impl RustZone {
                     m.error = Some("Choose a single replacement file.".into());
                     return;
                 }
-                match crate::lecturer_files::materialize_file(&handles[0]) {
-                    Ok(path) => m.replacement = Some(path),
-                    Err(e) => m.error = Some(e.to_string()),
-                }
+                s.bulk_result(
+                    move || crate::lecturer_files::materialize_file(&handles[0]),
+                    move |s, result| {
+                        let m = &mut s.lecturer.manage;
+                        if s.lecturer.course_id != course
+                            || m.selected
+                                .as_ref()
+                                .is_none_or(|i| i.id != id || i.kind != Kind::Lesson)
+                        {
+                            return;
+                        }
+                        match result {
+                            Ok(path) => {
+                                if let Some(old) = m.replacement.replace(path) {
+                                    crate::lecturer_files::discard(old);
+                                }
+                            }
+                            Err(e) => m.error = Some(e.to_string()),
+                        }
+                    },
+                );
             },
         );
     }
@@ -150,7 +167,7 @@ impl RustZone {
             std::io::copy(&mut &file,&mut body)?;
             body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
             client.author_request(course,"PUT",&format!("/d2l/api/le/{}/{course}/content/topics/{id}/file",client.le),&format!("multipart/form-data; boundary={boundary}"),body)?;
-            Ok(ManageData::ContentAction("Lesson file replaced.".into()))
+            crate::lecturer_files::discard(path);Ok(ManageData::ContentAction("Lesson file replaced.".into()))
         });
     }
 }

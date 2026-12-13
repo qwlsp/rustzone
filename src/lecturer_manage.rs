@@ -75,6 +75,7 @@ impl ManagedItem {
 
 #[derive(Clone, Debug)]
 pub struct ClassMember {
+    pub search: std::sync::OnceLock<String>,
     pub name: String,
     pub role: String,
     pub email: String,
@@ -117,6 +118,7 @@ pub struct Management {
     pub folder: Option<ManagedItem>,
     pub entries: Vec<MarkingEntry>,
     pub selected_entry: Option<usize>,
+    pub role_filter: Option<String>,
     pub score: TextEdit,
     pub feedback: TextEdit,
     pub members: Vec<ClassMember>,
@@ -128,7 +130,9 @@ pub struct Management {
 impl Management {
     pub fn select_detail(&mut self, item: ManagedItem) {
         self.conditions = Default::default();
-        self.replacement = None;
+        if let Some(path) = self.replacement.take() {
+            crate::lecturer_files::discard(path);
+        }
         self.title = TextEdit::new(&item.title);
         self.body = TextEdit::new(item.body());
         self.start = TextEdit::new(item.setting("StartDate"));
@@ -778,6 +782,7 @@ impl Client {
         Ok(values
             .into_iter()
             .map(|v| ClassMember {
+                search: Default::default(),
                 name: v["DisplayName"].as_str().unwrap_or("Name withheld").into(),
                 role: v["ClasslistRoleDisplayName"]
                     .as_str()
@@ -896,6 +901,9 @@ impl RustZone {
                     .publish_content_file(course, module, &path, hidden)
                     .map_err(|e| format!("{e:#}"));
                 let failed = result.is_err();
+                if !failed {
+                    crate::lecturer_files::discard(path.clone());
+                }
                 uploaded.push((path, result));
                 if failed {
                     break;
@@ -1122,7 +1130,9 @@ impl RustZone {
             m.select_detail(item);
         }
         if let Some(index) = m.selected_entry {
-            m.feedback_files.clear();
+            for p in m.feedback_files.drain(..) {
+                crate::lecturer_files::discard(p);
+            }
             m.selected_entry = None;
             m.select_entry(index);
         }
@@ -1182,7 +1192,9 @@ impl RustZone {
                                 apply(&mut module.modules, kind, id, hidden);
                             }
                         }
-                        if let Some(toc) = self.toc.as_mut() {
+                        if self.course.as_ref().map(|c| c.id) == Some(course_id)
+                            && let Some(toc) = self.toc.as_mut()
+                        {
                             apply(
                                 &mut std::sync::Arc::make_mut(toc).modules,
                                 item.kind,
@@ -1258,6 +1270,7 @@ impl RustZone {
             }
         }
         if mutation {
+            self.rebuild_rows();
             self.content_cache.remove(&course_id);
             self.news_cache.remove(&course_id);
             self.deadlines_cache.remove(&course_id);

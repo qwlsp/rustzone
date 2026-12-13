@@ -35,6 +35,8 @@ class WebLoginActivity : Activity() {
     private lateinit var webView: WebView
     private lateinit var progressBar: ProgressBar
     private var completed: Boolean = false
+    private lateinit var lzHost: String
+    private lateinit var origin: String
     private var savedCreds: CredentialStore.Credentials? = null
     private var initialCookie: String? = null
     private var clickedLzSso: Boolean = false
@@ -72,9 +74,12 @@ class WebLoginActivity : Activity() {
         }
 
         val startUrl = intent.getStringExtra(EXTRA_URL) ?: DEFAULT_URL
-        savedCreds = CredentialStore.loadParsed(applicationContext)
-        initialCookie = WebAuthAutomation.readLearningZoneCookie()
-        WebAuthAutomation.clearStaleLearningZoneSessionCookies()
+        lzHost = requireNotNull(Uri.parse(startUrl).host).lowercase()
+        origin = "https://$lzHost"
+        initialCookie = WebAuthAutomation.readLearningZoneCookie(origin)
+        if (Build.VERSION.SDK_INT >= 33) {
+            onBackInvokedDispatcher.registerOnBackInvokedCallback(android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT) { handleBack() }
+        }
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             layoutParams = ViewGroup.LayoutParams(
@@ -175,8 +180,18 @@ class WebLoginActivity : Activity() {
         root.addView(webView)
         setContentView(root)
 
-        mainHandler.postDelayed(autofillPoller, 600L)
-        webView.loadUrl(startUrl)
+        val useSaved = intent.getBooleanExtra("useSaved", false)
+        RustZoneBridge.io.execute {
+            val creds = if (useSaved) CredentialStore.loadParsed(applicationContext) else null
+            mainHandler.post {
+                if (!isDestroyed && !isFinishing) {
+                    savedCreds = creds
+                    WebAuthAutomation.clearStaleLearningZoneSessionCookies(origin) {
+                        if (!isDestroyed && !isFinishing) webView.loadUrl(startUrl)
+                    }
+                }
+            }
+        }
     }
 
     private fun runPageAutomation(url: String) {
@@ -186,9 +201,10 @@ class WebLoginActivity : Activity() {
         } catch (_: Throwable) {
             null
         }
-        val host = uri?.host?.lowercase().orEmpty()
+        if (uri?.scheme != "https" || uri.port !in listOf(-1, 443) || webView.url != url) return
+        val host = uri.host?.lowercase().orEmpty()
         val path = uri?.path?.lowercase().orEmpty()
-        if (host == "learningzone.dmu.ac.uk" && path.contains("/d2l/login") && !clickedLzSso) {
+        if (host == lzHost && path.contains("/d2l/login") && !clickedLzSso) {
             webView.evaluateJavascript(WebAuthAutomation.LZ_LOGIN_SSO_JS) { res ->
                 if (!completed && WebAuthAutomation.decodeEvalResult(res) == "clicked") {
                     clickedLzSso = true
@@ -227,25 +243,20 @@ class WebLoginActivity : Activity() {
 
     private fun checkCookiesForUrl(url: String) {
         if (completed) return
-        val lower = url.lowercase()
-        if (!lower.contains("learningzone.dmu.ac.uk")) return
-        if (lower.contains("/d2l/login") || lower.contains("shibboleth") || lower.contains("saml")) {
-            return
-        }
-
+        if (!WebAuthAutomation.isLearningZoneAuthenticatedUrl(url, lzHost)) return
         tryFinishWithCurrentCookies(showErrorIfMissing = false)
     }
 
     private fun tryFinishWithCurrentCookies(showErrorIfMissing: Boolean) {
         if (completed) return
         val cookieManager = CookieManager.getInstance()
-        cookieManager.flush()
-        val raw = cookieManager.getCookie(LEARNINGZONE_ORIGIN).orEmpty().trim()
+        val raw = cookieManager.getCookie(origin).orEmpty().trim()
         if (raw.contains("d2lSessionVal=") && raw.contains("d2lSecureSessionVal=") &&
             (showErrorIfMissing || raw != initialCookie)
         ) {
             completed = true
             val result = Intent().apply {
+                RustZoneBridge.io.execute { cookieManager.flush() }
                 putExtra(EXTRA_COOKIE, raw)
             }
             setResult(RESULT_OK, result)
@@ -271,7 +282,19 @@ class WebLoginActivity : Activity() {
 
     @Suppress("DEPRECATION")
     @Deprecated("Deprecated in Android 13; used to keep WebLoginActivity free of AndroidX dependencies.")
-    override fun onBackPressed() {
+    override fun onBackPressed() = handleBack()
+
+    override fun onPause() {
+        mainHandler.removeCallbacks(autofillPoller)
+        super.onPause()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        mainHandler.postDelayed(autofillPoller, 600L)
+    }
+
+    private fun handleBack() {
         if (this::webView.isInitialized && webView.canGoBack()) {
             webView.goBack()
         } else {
@@ -283,6 +306,7 @@ class WebLoginActivity : Activity() {
         mainHandler.removeCallbacks(autofillPoller)
         if (this::webView.isInitialized) {
             webView.stopLoading()
+            (webView.parent as? ViewGroup)?.removeView(webView)
             webView.destroy()
         }
         super.onDestroy()

@@ -67,12 +67,8 @@ impl RustZone {
             && self.reader.is_none()
             && !self.palette_open
         {
-            let added = self.paste_assignment_files();
-            if added > 0 {
-                return true;
-            }
             if !tx.text_focused() {
-                self.push_toast("No file on clipboard to attach");
+                self.paste_assignment_files();
                 return true;
             }
         }
@@ -150,6 +146,19 @@ impl RustZone {
 
         // Escape dismisses topmost overlay / modal / viewer
         if event.key == Key::Escape {
+            if self.lecturer.teach_menu_open
+                || self.lecturer.show_drafts
+                || self.lecturer.show_modules
+                || self.lecturer.active_dropdown.is_some()
+                || self.lecturer.quiz.settings_open.is_some()
+            {
+                self.lecturer.teach_menu_open = false;
+                self.lecturer.show_drafts = false;
+                self.lecturer.show_modules = false;
+                self.lecturer.active_dropdown = None;
+                self.lecturer.quiz.settings_open = None;
+                return true;
+            }
             if self.lightbox_image.is_some() {
                 self.lightbox_image = None;
                 return true;
@@ -208,7 +217,7 @@ impl RustZone {
                 return true;
             }
             if self.onboarding_open {
-                self.onboarding_open = false;
+                self.finish_onboarding();
                 return true;
             }
             if self.view == View::Course {
@@ -248,6 +257,45 @@ impl RustZone {
                     return true;
                 }
                 _ => return false,
+            }
+        }
+
+        // Enter submits credential forms in Onboarding and Settings → Account
+        if event.key == Key::Enter && !self.auth_in_progress && instance::dmu() {
+            if self.onboarding_open && self.onboarding_step == 1 {
+                let signed_in =
+                    self.onboarding_signed_in || (!self.offline && self.client.is_some());
+                if signed_in {
+                    self.onboarding_step = 2;
+                    return true;
+                }
+                if !self.cred_username_edit.text.trim().is_empty()
+                    && self.cred_password_edit.text.is_empty()
+                {
+                    tx.focus("onboard/password", false);
+                    return true;
+                }
+                if !self.cred_username_edit.text.trim().is_empty()
+                    && !self.cred_password_edit.text.is_empty()
+                {
+                    tx.blur();
+                    self.submit_onboarding_login();
+                    return true;
+                }
+            } else if self.settings_modal && self.settings_tab == 1 {
+                if !self.cred_username_edit.text.trim().is_empty()
+                    && self.cred_password_edit.text.is_empty()
+                {
+                    tx.focus("settings/password", false);
+                    return true;
+                }
+                if !self.cred_username_edit.text.trim().is_empty()
+                    && !self.cred_password_edit.text.is_empty()
+                {
+                    tx.blur();
+                    self.save_dmu_credentials();
+                    return true;
+                }
             }
         }
 

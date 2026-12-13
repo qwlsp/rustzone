@@ -79,23 +79,27 @@ impl RustZone {
         });
     }
     pub fn conditions_view(&self) -> El {
+        let p = crate::theme::palette();
         let state = &self.lecturer.manage.conditions;
-        let mut view = col().w_full().gap(10.);
+        let mut view = col().w_full().gap(10.0);
         let Some(data) = &state.data else {
             return view.child(
-                row().child(
-                    button_icon("conditions/open", "lock", "Release conditions")
-                        .on_press(|s: &mut RustZone| s.conditions_action(false)),
-                ),
+                button_icon("conditions/open", "lock", "Load release conditions")
+                    .w_full()
+                    .center()
+                    .h(36.0)
+                    .on_press(|s: &mut RustZone| s.conditions_action(false)),
             );
         };
         let params = &data["Expression"]["ExpressionParams"];
         let mode = params["Operator"].as_str().unwrap_or("Unknown");
         view = view.child(
             row()
+                .w_full()
                 .items_center()
-                .gap(12.)
-                .child(caption(format!("Release conditions · {mode}")))
+                .justify_between()
+                .gap(12.0)
+                .child(crate::ui::pill(format!("Match: {mode}"), p.accent))
                 .child(
                     crate::ui::icon_button("conditions/reload", "refresh", "Reload conditions")
                         .on_press(|s: &mut RustZone| s.conditions_action(false)),
@@ -113,13 +117,19 @@ impl RustZone {
             }
             let asking = state.remove == Some(i);
             let mut line = row()
+                .w_full()
                 .items_center()
-                .gap(8.)
-                .child(caption(label).wrap().grow(1.).min_w(0.))
+                .gap(8.0)
+                .px(12.0)
+                .py(9.0)
+                .radius(crate::ui::r_sm())
+                .fill(crate::ui::rgb(p.raised))
+                .border(1.0, crate::ui::divider_subtle())
+                .child(caption(label).wrap().grow(1.0).min_w(0.0))
                 .child(
                     button(
                         format!("conditions/remove/{i}"),
-                        if asking { "Confirm removal" } else { "Remove" },
+                        if asking { "Confirm" } else { "Remove" },
                     )
                     .on_press(move |s: &mut RustZone| {
                         if asking {
@@ -141,17 +151,18 @@ impl RustZone {
             view = view
                 .child(crate::views::lecturer::input_field(
                     "conditions/topic",
-                    "Completed topic",
+                    "Require completed topic",
                     &state.topic,
                     "Topic ID",
                     false,
                     |s| &mut s.lecturer.manage.conditions.topic,
                 ))
                 .child(
-                    row().child(
-                        button_icon("conditions/add", "plus", "Add condition")
-                            .on_press(|s: &mut RustZone| s.conditions_action(true)),
-                    ),
+                    button_icon("conditions/add", "plus", "Add condition")
+                        .w_full()
+                        .center()
+                        .h(36.0)
+                        .on_press(|s: &mut RustZone| s.conditions_action(true)),
                 );
         }
         view

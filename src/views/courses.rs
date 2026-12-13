@@ -24,7 +24,7 @@ use crate::{
     },
 };
 use rune::{Color, Cursor, El, SurfaceFit, col, el, row, spacer, text};
-use std::{collections::HashMap, sync::Arc};
+use std::sync::Arc;
 
 fn is_leap_year(y: i32) -> bool {
     (y % 4 == 0 && y % 100 != 0) || y % 400 == 0
@@ -86,7 +86,7 @@ fn collect_all_topics(modules: &[Module], out: &mut Vec<Topic>) {
 }
 
 impl RustZone {
-    fn course_avg_grade(&self, course_id: u64) -> Option<f64> {
+    pub(super) fn course_avg_grade(&self, course_id: u64) -> Option<f64> {
         let mut sum = 0.0f64;
         let mut cnt = 0usize;
         if let Some(grades) = self.grades_cache.get(&course_id) {
@@ -118,9 +118,12 @@ impl RustZone {
         let p = palette();
         let id = course.id;
         let pinned = self.state.is_course_pinned(id);
-        let toc = self.content_cache.get(&id);
-        let (done, total) = toc.map_or((0, 0), |t| t.completion(&self.state.completed_topics));
-        let avg = self.course_avg_grade(id);
+        let ((done, total), avg) = self
+            .feed_index()
+            .course_stats
+            .get(&id)
+            .copied()
+            .unwrap_or_default();
         let unread_news = self.news_cache.get(&id).map_or(0, |ns| {
             ns.iter()
                 .filter(|n| self.new_announcements.contains(&n.id))
@@ -628,28 +631,13 @@ impl RustZone {
             }
         };
 
-        // Map day -> list of (course_id, course_name, deadline, color) for the displayed month
-        let mut day_events: HashMap<u32, Vec<(u64, String, Deadline, u32)>> = HashMap::new();
-        let mut month_deadlines: Vec<(u64, String, Deadline)> = Vec::new();
         let index = self.feed_index();
-        for &(day, cid, ix) in index.calendar.get(&month_prefix).into_iter().flatten() {
-            let Some(course) = self
-                .courses
-                .iter()
-                .find(|c| c.id == cid && c.year().is_some())
-            else {
-                continue;
-            };
-            let d = &self.deadlines_cache[&cid][ix];
-            day_events.entry(day).or_default().push((
-                cid,
-                course.name.clone(),
-                d.clone(),
-                deadline_color(d),
-            ));
-            month_deadlines.push((cid, course.name.clone(), d.clone()));
-        }
-
+        let empty = super::feeds::CalendarMonth::default();
+        let grouped = index.calendar.get(&month_prefix).unwrap_or(&empty);
+        let day_events = &grouped.days;
+        let month_deadlines = &grouped.all;
+        let color =
+            |&(cid, _, ix): &(u64, usize, usize)| deadline_color(&self.deadlines_cache[&cid][ix]);
         let selected_day_in_month = self
             .cal_selected_day
             .and_then(|(sy, sm, sd)| (sy == year && sm == month).then_some(sd));
@@ -683,10 +671,10 @@ impl RustZone {
 
                     let primary_color = evs.and_then(|list| {
                         list.iter()
-                            .map(|e| e.3)
+                            .map(color)
                             .find(|&c| c == p.red)
-                            .or_else(|| list.iter().map(|e| e.3).find(|&c| c == p.yellow))
-                            .or_else(|| list.first().map(|e| e.3))
+                            .or_else(|| list.iter().map(color).find(|&c| c == p.yellow))
+                            .or_else(|| list.first().map(color))
                     });
 
                     let cell_fill = if is_selected {
@@ -724,11 +712,11 @@ impl RustZone {
 
                     let mut dots_row = row().h(4.0).items_center().justify_center().gap(2.5);
                     if let Some(list) = evs {
-                        for (_, _, _, c) in list.iter().take(3) {
+                        for event in list.iter().take(3) {
                             let dot_c = if is_selected {
                                 contrast_text(p.accent)
                             } else {
-                                rgb(*c)
+                                rgb(color(event))
                             };
                             dots_row = dots_row.child(el().size(4.0, 4.0).radius(2.0).fill(dot_c));
                         }
@@ -736,7 +724,7 @@ impl RustZone {
 
                     let tip = if let Some(list) = evs {
                         list.iter()
-                            .map(|(_, _, d, _)| d.title.as_str())
+                            .map(|&(cid, _, ix)| self.deadlines_cache[&cid][ix].title.as_str())
                             .collect::<Vec<_>>()
                             .join("\n")
                     } else {
@@ -945,38 +933,12 @@ impl RustZone {
                 );
             list_col = list_col.child(sel_hdr);
 
-            let selected_items: Vec<(u64, String, Deadline)> = if sy == year && sm == month {
-                day_events
-                    .get(&sd)
-                    .map(|v| {
-                        v.iter()
-                            .map(|(cid, cname, d, _)| (*cid, cname.clone(), d.clone()))
-                            .collect()
-                    })
-                    .unwrap_or_default()
-            } else {
-                let prefix = format!("{sy:04}-{sm:02}-{sd:02}");
-                let mut found = Vec::new();
-                for (cid, list) in &self.deadlines_cache {
-                    let Some(course) = self.courses.iter().find(|c| c.id == *cid) else {
-                        continue;
-                    };
-                    if course.year().is_none() {
-                        continue;
-                    }
-                    for d in list {
-                        if d.due_date
-                            .as_deref()
-                            .is_some_and(|iso| format_iso_short(iso).starts_with(&prefix))
-                        {
-                            found.push((*cid, course.name.clone(), d.clone()));
-                        }
-                    }
-                }
-                found.sort_by(|a, b| a.2.due_date.cmp(&b.2.due_date));
-                found
-            };
-
+            let selected_items = index
+                .calendar
+                .get(&format!("{sy:04}-{sm:02}-"))
+                .and_then(|m| m.days.get(&sd))
+                .map(Vec::as_slice)
+                .unwrap_or_default();
             if selected_items.is_empty() {
                 list_col = list_col.child(
                     row()
@@ -989,7 +951,9 @@ impl RustZone {
                         .child(caption(format!("Nothing due on {day_label}"))),
                 );
             } else {
-                for (ix, (cid, cname, d)) in selected_items.iter().enumerate() {
+                for (ix, (cid, pos, di)) in selected_items.iter().enumerate() {
+                    let cname = &self.courses[*pos].name;
+                    let d = &self.deadlines_cache[cid][*di];
                     list_col = list_col.child(make_dl_row(
                         format!("dash/cal-sel/{sy}-{sm}-{sd}/{ix}"),
                         *cid,
@@ -1016,7 +980,9 @@ impl RustZone {
                         ))),
                 );
             } else {
-                for (ix, (cid, cname, d)) in month_deadlines.iter().take(6).enumerate() {
+                for (ix, (cid, pos, di)) in month_deadlines.iter().take(6).enumerate() {
+                    let cname = &self.courses[*pos].name;
+                    let d = &self.deadlines_cache[cid][*di];
                     list_col = list_col.child(make_dl_row(
                         format!("dash/cal-mo/{year}-{month}/{ix}"),
                         *cid,
@@ -1188,7 +1154,7 @@ impl RustZone {
         let p = palette();
         let now = now_unix_secs();
         let is_wide = viewport_w >= 1120.0;
-        let is_narrow = cfg!(target_os = "android") || (viewport_w > 0.0 && viewport_w < 720.0);
+        let is_narrow = viewport_w > 0.0 && viewport_w < 720.0;
         let card_cols: usize = if is_narrow { 1 } else { 2 };
 
         let active_courses: Vec<&Course> =
@@ -1588,12 +1554,23 @@ impl RustZone {
                         "Loading courses…",
                     ))
             } else {
-                let err_text = self
-                    .error
-                    .clone()
-                    .unwrap_or_else(|| "Sign in to DMU LearningZone to load your courses.".into());
+                let is_dmu = crate::instance::dmu();
+                let err_text = self.error.clone().unwrap_or_else(|| {
+                    if is_dmu {
+                        "Sign in to DMU LearningZone to load your courses.".into()
+                    } else {
+                        format!(
+                            "Sign in to {} to load your courses.",
+                            crate::instance::host()
+                        )
+                    }
+                });
                 let sign_in_label = if cfg!(target_os = "android") {
-                    "Sign in with DMU SSO"
+                    if is_dmu {
+                        "Sign in with DMU SSO"
+                    } else {
+                        "Sign in with SSO"
+                    }
                 } else {
                     "Sign in with Browser"
                 };
@@ -1645,27 +1622,40 @@ impl RustZone {
             }
         } else {
             let list_el = match self.state.course_view_mode {
-                CourseViewMode::Grid => {
-                    let mut rows_col = col().w_full().gap(if is_narrow { 10.0 } else { 16.0 });
-                    for chunk in self.visible_courses_cache.chunks(card_cols) {
-                        let mut r = row().w_full().gap(16.0);
-                        for c in chunk {
-                            r = r.child(self.course_card(c, is_narrow));
+                CourseViewMode::Grid => self.windowed_rows(
+                    col().w_full().gap(if is_narrow { 10. } else { 16. }),
+                    "dashboard/course-grid".into(),
+                    (0..self.visible_courses_cache.len())
+                        .step_by(card_cols)
+                        .collect(),
+                    240.,
+                    |_, i, _| format!("dashboard/grid/{i}"),
+                    move |s, _, &start| {
+                        let mut r = row().w_full().gap(16.);
+                        let Some(chunk) = s.visible_courses_cache.get(start..) else {
+                            return el();
+                        };
+                        for c in chunk.iter().take(card_cols) {
+                            r = r.child(s.course_card(c, is_narrow));
                         }
                         if card_cols == 2 && chunk.len() == 1 {
-                            r = r.child(el().grow(1.0).min_w(0.0));
+                            r = r.child(el().grow(1.).min_w(0.));
                         }
-                        rows_col = rows_col.child(r);
-                    }
-                    rows_col
-                }
-                CourseViewMode::List => {
-                    let mut stack = col().w_full().gap(8.0);
-                    for c in &self.visible_courses_cache {
-                        stack = stack.child(self.course_list_row(c));
-                    }
-                    stack
-                }
+                        r
+                    },
+                ),
+                CourseViewMode::List => self.windowed_rows(
+                    col().w_full().gap(8.),
+                    "dashboard/course-list".into(),
+                    (0..self.visible_courses_cache.len()).collect(),
+                    84.,
+                    |_, i, _| format!("dashboard/list/{i}"),
+                    |s, i, _| {
+                        s.visible_courses_cache
+                            .get(i)
+                            .map_or_else(el, |c| s.course_list_row(c))
+                    },
+                ),
             };
             col()
                 .w_full()
@@ -2157,7 +2147,7 @@ impl RustZone {
         } else {
             24.0
         };
-        let pad_y = if is_narrow { 18.0 } else { 24.0 };
+        let pad_y = if is_narrow { 6.0 } else { 24.0 };
 
         let content = if is_wide {
             row()

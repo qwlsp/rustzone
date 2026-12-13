@@ -22,14 +22,15 @@ class RustZoneFileProvider : ContentProvider() {
 
     private fun resolveSafeFile(uri: Uri): File? {
         val ctx = context ?: return null
-        val rawPath = uri.getQueryParameter(PARAM_PATH) ?: return null
+        if (uri.authority != AUTHORITY || uri.scheme != "content") return null
+        val rawPath = uri.path ?: return null
         val target = try {
             File(rawPath).canonicalFile
         } catch (_: Throwable) {
             return null
         }
         val allowedRoots = listOfNotNull(
-            ctx.filesDir,
+            File(ctx.filesDir, "downloads"),
             ctx.cacheDir,
             ctx.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS),
         ).mapNotNull {
@@ -46,6 +47,7 @@ class RustZoneFileProvider : ContentProvider() {
     }
 
     override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor {
+        if (mode != "r") throw FileNotFoundException("Read only")
         val file = resolveSafeFile(uri) ?: throw FileNotFoundException("File not found: $uri")
         return ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
     }
@@ -92,14 +94,13 @@ class RustZoneFileProvider : ContentProvider() {
 
     companion object {
         const val AUTHORITY = "io.github.qwlp.rustzone.files"
-        private const val PARAM_PATH = "path"
+
 
         fun uriForFile(file: File): Uri {
             return Uri.Builder()
                 .scheme("content")
                 .authority(AUTHORITY)
-                .appendPath(file.name)
-                .appendQueryParameter(PARAM_PATH, file.absolutePath)
+                .path(file.canonicalPath)
                 .build()
         }
     }

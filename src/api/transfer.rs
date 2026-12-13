@@ -44,6 +44,7 @@ fn parallel(
             let queue = &queue;
             workers.push(scope.spawn(move || -> Result<()> {
                 let mut out = fs::OpenOptions::new().write(true).open(temp)?;
+                let mut buf = vec![0; 256 * 1024];
                 let mut first = Some(chunks - worker);
                 loop {
                     let next = first.take().or_else(|| queue.lock().unwrap().next_back());
@@ -66,7 +67,7 @@ fn parallel(
                             bail!("Unexpected file range");
                         }
                         let mut body = part.body_mut().as_reader();
-                        let result = copy_exact(&mut body, &mut out, end - start, |n| {
+                        let result = copy_exact(&mut body, &mut out, end - start, &mut buf, |n| {
                             start += n;
                             let _ = tx.send(n);
                         });
@@ -88,10 +89,11 @@ fn parallel(
         }
         drop(tx);
         let mut done = 0;
+        let mut buf = vec![0; 256 * 1024];
         let mut i = 0;
         loop {
             let end = size * (i + 1) / chunks;
-            copy_exact(&mut *reader, file, end - prefix, |n| {
+            copy_exact(&mut *reader, file, end - prefix, &mut buf, |n| {
                 prefix += n;
                 done += n + rx.try_iter().sum::<u64>();
                 update(done);
@@ -139,9 +141,9 @@ fn copy_exact(
     mut reader: impl Read,
     file: &mut fs::File,
     mut left: u64,
+    buf: &mut [u8],
     mut report: impl FnMut(u64),
 ) -> Result<()> {
-    let mut buf = vec![0; 256 * 1024];
     while left > 0 {
         let n = left.min(buf.len() as u64) as usize;
         reader.read_exact(&mut buf[..n])?;
@@ -190,10 +192,18 @@ pub(super) fn save(
         downloaded = parallel(&mut reader, file, temp, size, tag, &fetch, &mut update)?;
     }
     if let Some(size) = total {
-        copy_exact(reader, file, size - downloaded, |n| {
-            downloaded += n;
-            update(downloaded);
-        })?;
+        if downloaded < size {
+            copy_exact(
+                reader,
+                file,
+                size - downloaded,
+                &mut vec![0; 256 * 1024],
+                |n| {
+                    downloaded += n;
+                    update(downloaded);
+                },
+            )?;
+        }
     } else {
         let mut buf = vec![0; 256 * 1024];
         loop {

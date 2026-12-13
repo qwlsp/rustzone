@@ -8,16 +8,16 @@ use crate::{
 use rune::{Cursor, El, col, el, row, text};
 use std::hash::{DefaultHasher, Hash, Hasher};
 
-struct Notice<'a> {
+pub(crate) struct Notice {
     key: String,
-    course: &'a str,
+    course: String,
     title: String,
     kind: &'static str,
     glyph: &'static str,
     score: Option<String>,
     time: i64,
-    html: &'a str,
-    plain: &'a str,
+    html: String,
+    plain: String,
     cid: u64,
     news: Option<u64>,
     target: Option<(CourseTab, String)>,
@@ -80,7 +80,13 @@ impl RustZone {
             self.state.save()
         }
     }
-    fn notices(&self) -> Vec<Notice<'_>> {
+    fn notices(&self) -> std::cell::Ref<'_, Vec<Notice>> {
+        if self.notice_cache.borrow().0 != self.data_rev {
+            *self.notice_cache.borrow_mut() = (self.data_rev, self.build_notices());
+        }
+        std::cell::Ref::map(self.notice_cache.borrow(), |cache| &cache.1)
+    }
+    fn build_notices(&self) -> Vec<Notice> {
         let mut out = Vec::new();
         for course in &self.courses {
             let cid = course.id;
@@ -91,14 +97,10 @@ impl RustZone {
                     .as_deref()
                     .and_then(api::parse_iso_unix)
                     .unwrap_or_default();
-                let title = if a.text.trim().is_empty() {
-                    api::strip_html_plain(&a.html)
-                } else {
-                    a.text.clone()
-                };
+                let title = a.text.clone();
                 out.push(Notice {
                     key: format!("post/{cid}/{}/{time}", a.id),
-                    course,
+                    course: course.to_owned(),
                     cid,
                     title: if title.trim().is_empty() {
                         a.author.clone()
@@ -110,8 +112,8 @@ impl RustZone {
                     score: None,
                     time,
                     target: Some((CourseTab::Activity, format!("activity/{}", a.id))),
-                    html: "",
-                    plain: "",
+                    html: String::new(),
+                    plain: String::new(),
                     news: None,
                 });
             }
@@ -124,7 +126,7 @@ impl RustZone {
             {
                 out.push(Notice {
                     key: format!("news/{cid}/{}", n.id),
-                    course,
+                    course: course.to_owned(),
                     cid,
                     title: n.title.clone(),
                     kind: "Announcement",
@@ -135,8 +137,8 @@ impl RustZone {
                         .as_deref()
                         .and_then(api::parse_iso_unix)
                         .unwrap_or_default(),
-                    html: &n.body.html,
-                    plain: &n.body.text,
+                    html: n.body.html.clone(),
+                    plain: n.body.text.clone(),
                     news: Some(n.id),
                     target: None,
                 });
@@ -154,7 +156,7 @@ impl RustZone {
                 };
                 out.push(Notice {
                     key: format!("grade/{key}/{time}"),
-                    course,
+                    course: course.to_owned(),
                     cid,
                     title: g.grade_object_name.clone(),
                     score: Some(g.display_score().replace(" %", "%")).filter(|s| s != "—"),
@@ -162,8 +164,8 @@ impl RustZone {
                     glyph: "award",
                     target: Some((CourseTab::Grades, format!("cgrade/{cid}/{ix}"))),
                     time,
-                    html: "",
-                    plain: "",
+                    html: String::new(),
+                    plain: String::new(),
                     news: None,
                 });
             }
@@ -233,7 +235,8 @@ impl RustZone {
     }
     pub(crate) fn notification_panel(&self, width: f32, height: f32, top: f32, right: f32) -> El {
         let p = palette();
-        let mut items = self.notices();
+        let notices = self.notices();
+        let mut items: Vec<_> = notices.iter().collect();
         if self.notification_grades {
             items.retain(|n| matches!(n.target, Some((CourseTab::Grades, _))));
         }
@@ -490,11 +493,11 @@ impl RustZone {
                                 if s.notification_grades {
                                     let keys = s
                                         .notices()
-                                        .into_iter()
+                                        .iter()
                                         .filter(|n| {
                                             matches!(n.target, Some((CourseTab::Grades, _)))
                                         })
-                                        .map(|n| n.key)
+                                        .map(|n| n.key.clone())
                                         .collect::<Vec<_>>();
                                     s.state.read_notifications.extend(keys);
                                     s.state.save();

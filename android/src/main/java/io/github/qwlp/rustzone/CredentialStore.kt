@@ -30,7 +30,14 @@ object CredentialStore {
     data class Credentials(val username: String, val password: String)
 
     @Synchronized
-    fun saveJson(context: Context, jsonPayload: String): Boolean {
+    fun saveJson(context: Context, jsonPayload: String): Boolean = save(context, jsonPayload, true)
+
+    private fun resetInvalidKey(context: Context) {
+        KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null); deleteEntry(KEY_ALIAS) }
+        clear(context)
+    }
+
+    private fun save(context: Context, jsonPayload: String, retry: Boolean): Boolean {
         return try {
             val secretKey = getOrCreateKey()
             val cipher = Cipher.getInstance(TRANSFORMATION)
@@ -42,8 +49,11 @@ object CredentialStore {
             prefs.edit()
                 .putString(KEY_IV, Base64.encodeToString(iv, Base64.NO_WRAP))
                 .putString(KEY_CT, Base64.encodeToString(ciphertext, Base64.NO_WRAP))
-                .apply()
-            true
+                .commit()
+        } catch (e: java.security.GeneralSecurityException) {
+            if (retry && (e is android.security.keystore.KeyPermanentlyInvalidatedException || e is java.security.UnrecoverableKeyException)) {
+                runCatching { resetInvalidKey(context); save(context, jsonPayload, false) }.getOrDefault(false)
+            } else false
         } catch (_: Throwable) {
             false
         }
@@ -63,6 +73,11 @@ object CredentialStore {
             cipher.init(Cipher.DECRYPT_MODE, secretKey, GCMParameterSpec(GCM_TAG_BITS, iv))
             val plain = cipher.doFinal(ct)
             String(plain, StandardCharsets.UTF_8)
+        } catch (e: java.security.GeneralSecurityException) {
+            if (e is android.security.keystore.KeyPermanentlyInvalidatedException || e is java.security.UnrecoverableKeyException) {
+                runCatching { resetInvalidKey(context) }
+            }
+            null
         } catch (_: Throwable) {
             null
         }
@@ -88,8 +103,7 @@ object CredentialStore {
     fun clear(context: Context): Boolean {
         return try {
             val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            prefs.edit().remove(KEY_IV).remove(KEY_CT).apply()
-            true
+            prefs.edit().remove(KEY_IV).remove(KEY_CT).commit()
         } catch (_: Throwable) {
             false
         }

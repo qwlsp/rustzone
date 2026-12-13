@@ -84,7 +84,10 @@ if session and url.startswith(origin + "/d2l/"):
 
 def start(manager=None, result=None, *_):
     if manager:
-        manager.add_cookie_finish(result)
+        try:
+            manager.add_cookie_finish(result)
+        except GLib.Error:
+            pass
     if pending:
         cookies.add_cookie(pending.pop(), None, start, None)
     else:

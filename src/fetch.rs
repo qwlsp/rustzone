@@ -54,7 +54,9 @@ impl Pool {
             let rx = rx.clone();
             std::thread::spawn(move || {
                 while let Ok(task) = rx.recv_blocking() {
-                    task();
+                    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(task)).is_err() {
+                        eprintln!("Background task panicked");
+                    }
                 }
             });
         }
@@ -167,6 +169,12 @@ impl Queue {
     fn start(&mut self) -> Option<Job> {
         // Reserve a separate lane for the feed when background transfers are busy.
         let index = self.pending.iter().position(|(_, kind)| {
+            if *kind == Deadlines
+                && self.calendar.as_ref().is_some_and(|b| !b.ready())
+                && self.active.iter().any(|j| j.1 == Deadlines)
+            {
+                return false;
+            }
             if *kind == Activity {
                 self.active.iter().filter(|j| j.1 == Activity).count() < 2
             } else {
@@ -248,8 +256,8 @@ impl RustZone {
         if self.client.is_some() && !self.offline {
             for c in &self.courses {
                 if c.year().is_some() || self.course.as_ref().is_some_and(|v| v.id == c.id) {
-                    self.fetches.enqueue((c.id, Activity), false);
-                    self.fetches.enqueue((c.id, Grades), false);
+                    self.fetches.enqueue((c.id, Activity), true);
+                    self.fetches.enqueue((c.id, Grades), true);
                 }
             }
             self.run_fetches();
@@ -260,7 +268,7 @@ impl RustZone {
         if self.client.is_none() {
             return;
         }
-        for c in self.courses.iter().rev() {
+        for c in self.courses.iter().rev().filter(|c| c.year().is_some()) {
             self.fetches.enqueue((c.id, Grades), true);
         }
         self.fetches.prioritize(&self.visible_courses_cache);
@@ -289,7 +297,14 @@ impl RustZone {
             }
             static POOL: std::sync::OnceLock<Pool> = std::sync::OnceLock::new();
             POOL.get_or_init(|| Pool::new(5)).submit(move || {
-                let result = kind.fetch(&client, &course, batch.as_deref());
+                if tx.is_closed() {
+                    return;
+                }
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    kind.fetch(&client, &course, batch.as_deref())
+                }))
+                .ok()
+                .flatten();
                 let success = result.is_some();
                 if let Some(msg) = result {
                     let _ = tx.send_blocking(msg);
@@ -395,5 +410,19 @@ mod tests {
         assert_eq!(queue.start(), Some((2, News)));
         assert_eq!(queue.start(), Some((1, News)));
         assert!(queue.pending.is_empty());
+    }
+
+    #[test]
+    fn pool_recovers_after_task_panic() {
+        let pool = Pool::new(1);
+        let (tx, rx) = std::sync::mpsc::channel();
+        pool.submit(|| panic!("simulated worker panic"));
+        pool.submit(move || {
+            let _ = tx.send(42);
+        });
+        assert_eq!(
+            rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap(),
+            42
+        );
     }
 }

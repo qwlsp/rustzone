@@ -107,7 +107,7 @@ impl Default for Theme {
 }
 
 #[cfg(target_os = "macos")]
-fn macos_monospace_font() -> String {
+pub(crate) fn macos_monospace_font() -> String {
     if Path::new(
         "/System/Applications/Utilities/Terminal.app/Contents/Resources/Fonts/SFMono-Regular.otf",
     )
@@ -359,7 +359,9 @@ fn query_font(generic: &str, fallback: &str) -> String {
 /// Ghostty, or Kitty configs, falling back to 16.0px (12pt).
 #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
 pub fn detect_omarchy_font_size() -> f32 {
-    let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
     let config = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .filter(|p| !p.as_os_str().is_empty())
@@ -401,13 +403,21 @@ pub fn theme_source_path() -> PathBuf {
 
 #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
 pub fn theme_source_path() -> PathBuf {
-    let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
-    home.join(".local/state/omarchy/current/theme/colors.toml")
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    std::env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| home.join(".local/state"))
+        .join("omarchy/current/theme/colors.toml")
 }
 
 #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
 fn find_theme_colors_path(name: &str) -> Option<PathBuf> {
-    let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
     let config = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .filter(|p| !p.as_os_str().is_empty())
@@ -621,46 +631,42 @@ pub fn available_fonts() -> Vec<String> {
 
     #[cfg(target_os = "windows")]
     {
-        let mut set = std::collections::BTreeSet::new();
-        for base in [
-            "Segoe UI",
-            "Segoe UI Variable",
-            "Cascadia Mono",
-            "Cascadia Code",
-            "Consolas",
-            "Calibri",
-            "Arial",
-            "Inter",
-            "JetBrains Mono",
-        ] {
-            set.insert(base.to_owned());
-        }
-        let mut dirs = Vec::new();
-        if let Some(windir) = std::env::var_os("WINDIR") {
-            dirs.push(PathBuf::from(windir).join("Fonts"));
-        }
-        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-            dirs.push(
-                PathBuf::from(local)
-                    .join("Microsoft")
-                    .join("Windows")
-                    .join("Fonts"),
-            );
-        }
-        for dir in dirs {
-            if let Ok(rd) = std::fs::read_dir(dir) {
-                for entry in rd.flatten() {
-                    let path = entry.path();
-                    if let Some(ext) = path.extension().and_then(|e| e.to_str())
-                        && matches!(ext.to_ascii_lowercase().as_str(), "ttf" | "otf" | "ttc")
-                        && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+        let mut set =
+            std::collections::BTreeSet::from(["Segoe UI".to_owned(), "Consolas".to_owned()]);
+        use windows_sys::Win32::System::Registry::*;
+        let path = "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Fonts\0"
+            .encode_utf16()
+            .collect::<Vec<_>>();
+        for root in [HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER] {
+            unsafe {
+                let mut key = std::ptr::null_mut();
+                if RegOpenKeyExW(root, path.as_ptr(), 0, KEY_QUERY_VALUE, &mut key) != 0 {
+                    continue;
+                }
+                for index in 0..100000 {
+                    let mut name = [0u16; 1024];
+                    let mut len = name.len() as u32;
+                    if RegEnumValueW(
+                        key,
+                        index,
+                        name.as_mut_ptr(),
+                        &mut len,
+                        std::ptr::null(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                    ) != 0
                     {
-                        let clean = stem.split('-').next().unwrap_or(stem).trim();
-                        if !clean.is_empty() && !clean.starts_with('.') {
-                            set.insert(clean.to_owned());
+                        break;
+                    }
+                    let display = String::from_utf16_lossy(&name[..len as usize]);
+                    for family in display.split(" (").next().unwrap_or_default().split(" & ") {
+                        if !family.is_empty() {
+                            set.insert(family.to_owned());
                         }
                     }
                 }
+                RegCloseKey(key);
             }
         }
         set.into_iter().collect()
@@ -682,7 +688,9 @@ pub fn available_fonts() -> Vec<String> {
         ] {
             set.insert(base.to_owned());
         }
-        let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
         for dir in [PathBuf::from("/Library/Fonts"), home.join("Library/Fonts")] {
             if let Ok(rd) = std::fs::read_dir(dir) {
                 for entry in rd.flatten() {
@@ -790,7 +798,9 @@ pub fn available_themes() -> Vec<ThemeEntry> {
         not(target_os = "windows")
     ))]
     {
-        let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
         let config = std::env::var_os("XDG_CONFIG_HOME")
             .map(PathBuf::from)
             .filter(|p| !p.as_os_str().is_empty())
@@ -1061,4 +1071,11 @@ mod tests {
         assert_eq!(parsed.get("foreground"), Some(&0xc0caf5));
         assert_eq!(parsed.get("color2"), Some(&0x9ece6a));
     }
+}
+
+#[cfg(windows)]
+pub(crate) fn has_cascadia() -> bool {
+    static HAS: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| available_fonts().iter().any(|s| s == "Cascadia Mono"));
+    *HAS
 }

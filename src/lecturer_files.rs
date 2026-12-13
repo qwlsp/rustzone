@@ -57,7 +57,18 @@ pub fn materialize_file(handle: &rune::FileHandle) -> Result<PathBuf> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    std::io::copy(&mut handle.reader()?, &mut options.open(&path)?)?;
+    let copied = (|| -> Result<()> {
+        let mut reader = handle.reader()?.take(128 * 1024 * 1024 + 1);
+        let size = std::io::copy(&mut reader, &mut options.open(&path)?)?;
+        ensure!(size <= 128 * 1024 * 1024, "Attachment exceeds 128 MiB");
+        Ok(())
+    })();
+    if let Err(e) = copied {
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir(directory);
+        return Err(e);
+    }
+    crate::cache::touch_download(&crate::cache::cache_dir(), &path);
     Ok(path)
 }
 
@@ -118,6 +129,9 @@ impl Client {
             .build()
             .send(ureq::SendBody::from_reader(&mut body))
             .context("Upload connection failed. Check LearningZone before selecting this file again; it may already have uploaded.")?;
+        if matches!(response.status().as_u16(), 401 | 403) {
+            self.invalidate_oauth_token(&token);
+        }
         self.check_session_status(response.status().as_u16(), &csrf);
         ensure!(
             response.status().is_success(),
@@ -164,4 +178,33 @@ mod tests {
                 .contains("teaching role")
         );
     }
+}
+
+// Only remove copies created in our timestamp-named staging directories.
+// A file handle with an existing path still belongs to the user.
+pub(crate) fn discard(path: PathBuf) {
+    let Some(dir) = path.parent() else {
+        return;
+    };
+    if dir.parent()
+        != Some(
+            crate::cache::cache_dir()
+                .join("lecturer-attachments")
+                .as_path(),
+        )
+        || !dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|s| s.parse::<u128>().is_ok())
+    {
+        return;
+    }
+    crate::cache::queue_write(path.clone(), move || {
+        if let Some(dir) = path.parent()
+            && dir.symlink_metadata().is_ok_and(|m| m.is_dir())
+        {
+            let _ = std::fs::remove_file(&path);
+            let _ = std::fs::remove_dir(dir);
+        }
+    });
 }

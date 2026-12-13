@@ -43,23 +43,30 @@ class RustZoneActivity : RuneActivity() {
         configureCutoutAndSystemBars()
         configureHighRefreshRate()
         runeView.holder.addCallback(frameRateSurfaceCallback)
+        if (Build.VERSION.SDK_INT >= 33 && savedInstanceState == null &&
+            checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED &&
+            !getPreferences(MODE_PRIVATE).getBoolean("notificationAsked", false)) {
+            getPreferences(MODE_PRIVATE).edit().putBoolean("notificationAsked", true).apply()
+            requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 701)
+        }
     }
 
     override fun onResume() {
         super.onResume()
+        RustZoneBridge.resumeInstaller(this)
         configureCutoutAndSystemBars()
         configureHighRefreshRate()
     }
 
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
-        if (level >= 10) RustZoneBridge.nativeTrimMemory()
+        if (level >= 10) RustZoneBridge.trim()
     }
 
     @Suppress("DEPRECATION")
     override fun onLowMemory() {
         super.onLowMemory()
-        RustZoneBridge.nativeTrimMemory()
+        RustZoneBridge.trim()
     }
 
     override fun onDestroy() {
@@ -140,8 +147,9 @@ class RustZoneActivity : RuneActivity() {
             window.isNavigationBarContrastEnforced = false
         }
         if (Build.VERSION.SDK_INT >= 30) {
+            val light = resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK != android.content.res.Configuration.UI_MODE_NIGHT_YES
             window.insetsController?.setSystemBarsAppearance(
-                0,
+                if (light) WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS else 0,
                 WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
                     WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS,
             )
@@ -168,9 +176,12 @@ class RustZoneActivity : RuneActivity() {
     }
 
     @Suppress("DEPRECATION")
-    fun startWebLogin(startUrl: String) {
+    fun cancelWebLogin() { finishActivity(REQUEST_CODE_WEB_LOGIN) }
+
+    fun startWebLogin(startUrl: String, useSaved: Boolean) {
         val intent = Intent(this, WebLoginActivity::class.java).apply {
             putExtra(WebLoginActivity.EXTRA_URL, startUrl)
+            putExtra("useSaved", useSaved)
         }
         startActivityForResult(intent, REQUEST_CODE_WEB_LOGIN)
     }

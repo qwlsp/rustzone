@@ -47,6 +47,7 @@ class RustZoneBridge private constructor(private val appContext: Context) {
                         ).apply {
                             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                         }
+                        pendingApk = target
                         context.startActivity(settingsIntent)
                         return true
                     }
@@ -80,11 +81,11 @@ class RustZoneBridge private constructor(private val appContext: Context) {
     }
 
     /** Launches [WebLoginActivity] on the UI thread to sign into DMU LearningZone SSO. */
-    fun launchWebLogin(startUrl: String): Boolean {
+    fun launchWebLogin(startUrl: String, useSaved: Boolean): Boolean {
         val activity = activityRef.get() ?: return false
         activity.runOnUiThread {
             try {
-                activity.startWebLogin(startUrl)
+                activity.startWebLogin(startUrl, useSaved)
             } catch (e: Throwable) {
                 deliverWebLoginResult("", e.message ?: "Could not open sign-in screen.")
             }
@@ -93,9 +94,9 @@ class RustZoneBridge private constructor(private val appContext: Context) {
     }
 
     /** Launches silent offscreen WebView re-authentication using persisted cookies and/or Keystore credentials. */
-    fun launchSilentWebLogin(startUrl: String): Boolean {
+    fun launchSilentWebLogin(startUrl: String, useSaved: Boolean): Boolean {
         return try {
-            WebAuthAutomation.runSilentLogin(appContext, startUrl) { status, cookie ->
+            WebAuthAutomation.runSilentLogin(appContext, startUrl, useSaved) { status, cookie ->
                 deliverSilentLoginResult(status, cookie)
             }
             true
@@ -105,10 +106,10 @@ class RustZoneBridge private constructor(private val appContext: Context) {
     }
 
     /** Returns true if Android WebView has persisted session cookies (e.g. Microsoft KMSI). */
-    fun hasWebViewProfile(): Boolean {
+    fun hasWebViewProfile(origin: String): Boolean {
         return try {
             val cm = CookieManager.getInstance()
-            val lz = cm.getCookie("https://learningzone.dmu.ac.uk").orEmpty()
+            val lz = cm.getCookie(origin).orEmpty()
             val ms = cm.getCookie("https://login.microsoftonline.com").orEmpty()
             lz.isNotBlank() || ms.isNotBlank()
         } catch (_: Throwable) {
@@ -158,6 +159,9 @@ class RustZoneBridge private constructor(private val appContext: Context) {
                 Notification.Builder(appContext)
             }
             val notif = builder
+                .setContentIntent(android.app.PendingIntent.getActivity(appContext, 0,
+                    Intent(appContext, RustZoneActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP),
+                    android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_IMMUTABLE))
                 .setContentTitle(title)
                 .setContentText(body)
                 .setSmallIcon(android.R.drawable.stat_notify_sync)
@@ -171,9 +175,45 @@ class RustZoneBridge private constructor(private val appContext: Context) {
         }
     }
 
-    fun closePdf() = PdfRendererHelper.close()
+    fun closePdfIfPath(path: String) {
+        io.execute { PdfRendererHelper.closeIfPath(path) }
+    }
+
+    fun cancelLogin() {
+        activityRef.get()?.runOnUiThread {
+            WebAuthAutomation.cancelSilent()
+            activityRef.get()?.cancelWebLogin()
+        }
+    }
+
+    fun clearWebViewProfile(): Boolean {
+        val done = java.util.concurrent.CountDownLatch(1)
+        android.os.Handler(android.os.Looper.getMainLooper()).post {
+            WebAuthAutomation.cancelSilent()
+            android.webkit.WebStorage.getInstance().deleteAllData()
+            val manager = CookieManager.getInstance()
+            manager.removeAllCookies { io.execute { try { manager.flush() } finally { done.countDown() } } }
+        }
+        return done.await(10, java.util.concurrent.TimeUnit.SECONDS)
+    }
+
+    fun waitingForInstallPermission() = pendingApk != null
 
     companion object {
+        val io = java.util.concurrent.Executors.newSingleThreadExecutor()
+        @Volatile private var pendingApk: String? = null
+
+        fun resumeInstaller(activity: RustZoneActivity) {
+            val path = pendingApk ?: return
+            pendingApk = null
+            if (activity.packageManager.canRequestPackageInstalls()) instance?.openTarget(path)
+        }
+
+        fun trim() {
+            io.execute { PdfRendererHelper.close() }
+            nativeTrimMemory()
+        }
+
         @JvmStatic external fun nativeTrimMemory()
         private const val NOTIFICATION_CHANNEL_ID = "rustzone_updates"
         private val nextNotificationId = AtomicInteger(1000)

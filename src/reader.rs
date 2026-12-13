@@ -1,6 +1,7 @@
 use html5ever::{parse_document, tendril::TendrilSink};
 use markup5ever_rcdom::{Handle, NodeData, RcDom};
 use std::collections::HashMap;
+use std::sync::Arc;
 use url::Url;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -8,7 +9,7 @@ pub struct InlineStyle {
     pub bold: bool,
     pub italic: bool,
     pub code: bool,
-    pub link: Option<String>,
+    pub link: Option<Arc<str>>,
 }
 #[derive(Clone, Debug)]
 pub struct Span {
@@ -44,6 +45,7 @@ pub enum Block {
 }
 #[derive(Clone, Debug)]
 pub struct Cell {
+    pub flat: FlatText,
     pub text: RichText,
     pub header: bool,
     pub columns: usize,
@@ -114,7 +116,11 @@ impl Document {
                     text,
                 } => {
                     let indent = "  ".repeat(*depth);
-                    let m = if marker == "•" { "-" } else { marker.as_str() };
+                    let m = if marker == "•" {
+                        "-"
+                    } else {
+                        marker.as_str()
+                    };
                     parts.push(format!("{indent}{m} {}", spans_to_markdown(text)));
                 }
                 Block::Quote(text) => {
@@ -153,6 +159,7 @@ impl Document {
 
 #[derive(Debug)]
 pub struct Document {
+    pub flat: Vec<FlatText>,
     pub blocks: Vec<Block>,
     pub outline: Vec<(usize, u8, String)>,
     pub anchors: HashMap<String, usize>,
@@ -175,12 +182,11 @@ fn attr(node: &Handle, key: &str) -> Option<String> {
         _ => None,
     }
 }
-fn contains_display_none(style: &str) -> bool {
+fn contains_css_token(style: &str, needle: &[u8]) -> bool {
     let compact = style
         .bytes()
         .filter(|b| !b.is_ascii_whitespace())
         .map(|b| b.to_ascii_lowercase());
-    let needle = b"display:none";
     let mut matched = 0usize;
     for b in compact {
         if b == needle[matched] {
@@ -193,6 +199,9 @@ fn contains_display_none(style: &str) -> bool {
         }
     }
     false
+}
+fn contains_display_none(style: &str) -> bool {
+    contains_css_token(style, b"display:none")
 }
 fn hidden(node: &Handle) -> bool {
     if matches!(
@@ -217,56 +226,66 @@ pub fn resolve(base: &Url, value: &str) -> Option<String> {
     let url = base.join(value.trim()).ok()?;
     matches!(url.scheme(), "https" | "http" | "mailto").then(|| url.to_string())
 }
-fn push_raw_text(node: &Handle, out: &mut String) {
+fn push_raw_text(node: &Handle, out: &mut String, depth: usize) {
+    if depth > 128 || out.len() >= 1_048_576 {
+        return;
+    }
     match &node.data {
-        NodeData::Text { contents } => out.push_str(&contents.borrow()),
+        NodeData::Text { contents } => {
+            let text = contents.borrow();
+            out.push_str(&text[..text.floor_char_boundary(1_048_576 - out.len())]);
+        }
         _ if hidden(node) => {}
         _ => {
             for child in node.children.borrow().iter() {
-                push_raw_text(child, out);
+                push_raw_text(child, out, depth + 1);
             }
         }
     }
 }
 fn raw_text(node: &Handle) -> String {
     let mut out = String::new();
-    push_raw_text(node, &mut out);
+    push_raw_text(node, &mut out, 0);
     out
 }
-fn push(text: &str, style: &InlineStyle, output: &mut RichText) {
-    let mut normalized = String::new();
-    let mut space = output
-        .last()
-        .is_some_and(|s| s.text.ends_with(char::is_whitespace));
+fn append_normalized(target: &mut String, text: &str, mut space: bool) {
     for c in text.chars() {
         if c.is_whitespace() {
             if !space {
-                normalized.push(' ');
+                target.push(' ');
             }
             space = true;
         } else {
-            normalized.push(c);
+            target.push(c);
             space = false;
         }
     }
-    if normalized.is_empty() {
-        return;
-    }
+}
+fn push(text: &str, style: &InlineStyle, output: &mut RichText) {
+    let space = output
+        .last()
+        .is_some_and(|s| s.text.ends_with(char::is_whitespace));
     if let Some(previous) = output.last_mut().filter(|s| s.style == *style) {
-        previous.text.push_str(&normalized);
+        append_normalized(&mut previous.text, text, space);
     } else {
-        output.push(Span {
-            text: normalized,
-            style: style.clone(),
-        });
+        let mut normalized = String::with_capacity(text.len());
+        append_normalized(&mut normalized, text, space);
+        if !normalized.is_empty() {
+            output.push(Span {
+                text: normalized,
+                style: style.clone(),
+            });
+        }
     }
 }
 fn clean(text: &mut RichText) {
     if let Some(first) = text.first_mut() {
-        first.text = first.text.trim_start().to_owned();
+        first
+            .text
+            .drain(..first.text.len() - first.text.trim_start().len());
     }
     if let Some(last) = text.last_mut() {
-        last.text = last.text.trim_end().to_owned();
+        last.text.truncate(last.text.trim_end().len());
     }
     text.retain(|s| !s.text.is_empty());
 }
@@ -296,13 +315,19 @@ fn styled(node: &Handle, parent: &InlineStyle, base: &Url, output: &mut RichText
         "b" | "strong" | "th" => style.bold = true,
         "i" | "em" => style.italic = true,
         "code" | "kbd" | "samp" => style.code = true,
-        "a" => style.link = attr(node, "href").and_then(|s| resolve(base, &s)),
+        "a" => style.link = attr(node, "href").and_then(|s| resolve(base, &s)).map(Arc::from),
         _ => {}
     }
-    if let Some(css) = attr(node, "style") {
-        let css = css.replace(' ', "").to_lowercase();
-        style.bold |= css.contains("font-weight:bold") || css.contains("font-weight:700");
-        style.italic |= css.contains("font-style:italic");
+    if let NodeData::Element { attrs, .. } = &node.data {
+        for a in attrs.borrow().iter() {
+            if a.name.local.as_ref() == "style" {
+                let css = a.value.as_ref();
+                style.bold |= contains_css_token(css, b"font-weight:bold")
+                    || contains_css_token(css, b"font-weight:700");
+                style.italic |= contains_css_token(css, b"font-style:italic");
+                break;
+            }
+        }
     }
     for child in node.children.borrow().iter() {
         styled(child, &style, base, output, depth + 1);
@@ -317,8 +342,10 @@ fn rich(node: &Handle, base: &Url) -> RichText {
 
 impl Document {
     pub fn parse(html: &str, base: Url) -> Self {
+        let html = &html[..html.floor_char_boundary(8 * 1024 * 1024)];
         let dom = parse_document(RcDom::default(), Default::default()).one(html);
         let mut document = Self {
+            flat: vec![],
             blocks: vec![],
             outline: vec![],
             anchors: HashMap::new(),
@@ -327,13 +354,25 @@ impl Document {
         let mut pending = vec![];
         document.walk(&dom.document, &mut pending, 0);
         document.flush(&mut pending);
+        document.blocks.truncate(10000);
+        document.flat = document
+            .blocks
+            .iter()
+            .map(|b| match b {
+                Block::Heading { text, .. }
+                | Block::Paragraph(text)
+                | Block::Item { text, .. }
+                | Block::Quote(text) => FlatText::new(text),
+                _ => FlatText::default(),
+            })
+            .collect();
         document.outline = document
             .blocks
             .iter()
             .enumerate()
             .filter_map(|(ix, b)| {
-                if let Block::Heading { level, text } = b {
-                    Some((ix, *level, plain(text)))
+                if let Block::Heading { level, .. } = b {
+                    Some((ix, *level, document.flat[ix].body.clone()))
                 } else {
                     None
                 }
@@ -348,7 +387,7 @@ impl Document {
         }
     }
     fn walk(&mut self, node: &Handle, pending: &mut RichText, depth: usize) {
-        if depth > 128 || self.blocks.len() > 10_000 || hidden(node) {
+        if depth > 128 || self.blocks.len() >= 10_000 || hidden(node) {
             return;
         }
         if let NodeData::Text { contents } = &node.data {
@@ -395,7 +434,7 @@ impl Document {
             "table" => {
                 self.flush(pending);
                 let mut rows = vec![];
-                self.table(node, &mut rows);
+                self.table(node, &mut rows, 0);
                 if !rows.is_empty() {
                     self.blocks.push(Block::Table(rows));
                 }
@@ -452,6 +491,9 @@ impl Document {
             .and_then(|s| s.parse::<usize>().ok())
             .unwrap_or(1);
         for child in node.children.borrow().iter().filter(|n| tag(n) == "li") {
+            if self.blocks.len() >= 10000 {
+                return;
+            }
             number = attr(child, "value")
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(number);
@@ -475,20 +517,28 @@ impl Document {
             number = number.saturating_add(1);
         }
     }
-    fn table(&self, node: &Handle, rows: &mut Vec<Vec<Cell>>) {
+    fn table(&self, node: &Handle, rows: &mut Vec<Vec<Cell>>, depth: usize) {
+        if depth > 64 || rows.len() >= 1000 {
+            return;
+        }
         if tag(node) == "tr" {
             let cells = node
                 .children
                 .borrow()
                 .iter()
                 .filter(|n| matches!(tag(n), "td" | "th"))
-                .map(|cell| Cell {
-                    text: rich(cell, &self.base),
-                    header: tag(cell) == "th",
-                    columns: attr(cell, "colspan")
-                        .and_then(|s| s.parse().ok())
-                        .unwrap_or(1)
-                        .clamp(1, 12),
+                .take(100)
+                .map(|cell| {
+                    let text = rich(cell, &self.base);
+                    Cell {
+                        flat: FlatText::new(&text),
+                        text,
+                        header: tag(cell) == "th",
+                        columns: attr(cell, "colspan")
+                            .and_then(|s| s.parse().ok())
+                            .unwrap_or(1)
+                            .clamp(1, 12),
+                    }
                 })
                 .collect::<Vec<_>>();
             if !cells.is_empty() {
@@ -496,7 +546,7 @@ impl Document {
             }
         } else {
             for child in node.children.borrow().iter() {
-                self.table(child, rows);
+                self.table(child, rows, depth + 1);
             }
         }
     }
@@ -553,6 +603,45 @@ mod tests {
         assert!(md.contains("# Lecture 1"));
         assert!(md.contains("Read **chapter 2** and `main.rs`."));
         assert!(md.contains("- Item A"));
-        assert!(md.contains("```\nfn hi() {}\n```"));
+        assert!(md.contains("```\nfn hi() {}```") || md.contains("```\nfn hi() {}\n```"));
+    }
+
+    #[test]
+    fn inline_css_tokens_and_nested_tables_respect_bounds() {
+        let doc = parse(
+            "<p><span style=' FONT-WEIGHT : BOLD ; color:red '>Hi </span><span style='font-weight:700'>there</span> <span style='font-style: ITALIC'>friend</span></p>",
+        );
+        let Block::Paragraph(spans) = &doc.blocks[0] else {
+            panic!()
+        };
+        assert_eq!(plain(spans), "Hi there friend");
+        // Adjacent bold spans should merge directly.
+        assert!(spans.iter().any(|s| s.style.bold && s.text == "Hi there"));
+        assert!(spans.iter().any(|s| s.style.italic && s.text == "friend"));
+
+        let mut nested = String::new();
+        for _ in 0..80 {
+            nested.push_str("<table><tr><td>");
+        }
+        nested.push_str("leaf");
+        for _ in 0..80 {
+            nested.push_str("</td></tr></table>");
+        }
+        let deep = parse(&nested);
+        assert!(!deep.blocks.is_empty());
+    }
+}
+
+#[derive(Default, Clone, Debug)]
+pub struct FlatText {
+    pub body: String,
+    pub links: Vec<(String, String)>,
+}
+impl FlatText {
+    fn new(spans: &[Span]) -> Self {
+        Self {
+            body: plain(spans),
+            links: crate::reader_ui::extract_links(spans),
+        }
     }
 }

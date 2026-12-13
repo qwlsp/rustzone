@@ -166,7 +166,14 @@ pub struct QuizSnapshot {
     pub shuffle: bool,
 }
 
+pub const QUESTIONS_PER_PAGE: usize = 7;
+
 pub struct QuizWorkspace {
+    pub question_page: usize,
+    pub question_search: TextEdit,
+    pub question_drop_target: Option<usize>,
+    pub moving_question: Option<usize>,
+    pub destination: TextEdit,
     pub pane: QuizPane,
     pub group: QuestionGroup,
     pub editor: Option<QuestionEditor>,
@@ -201,6 +208,11 @@ impl QuizWorkspace {
     }
     pub fn from_snapshot(snapshot: &QuizSnapshot) -> Self {
         Self {
+            question_page: 0,
+            question_search: TextEdit::default(),
+            question_drop_target: None,
+            moving_question: None,
+            destination: TextEdit::default(),
             pane: QuizPane::Details,
             group: QuestionGroup::default(),
             editor: snapshot.editor.as_ref().map(QuestionEditor::from_snapshot),
@@ -702,8 +714,317 @@ impl QuestionEditor {
         e
     }
 }
+fn html_escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn base64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+fn image_data(path: &std::path::Path) -> Result<String> {
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let mime = match ext.as_str() {
+        "jpg" | "jpeg" => "jpeg",
+        "png" | "gif" | "webp" => ext.as_str(),
+        _ => anyhow::bail!("Choose a PNG, JPG, GIF, or WebP image"),
+    };
+    ensure!(
+        path.metadata()?.len() <= 8 * 1024 * 1024,
+        "Image exceeds 8 MiB"
+    );
+    Ok(format!(
+        "data:image/{mime};base64,{}",
+        base64_encode(&std::fs::read(path)?)
+    ))
+}
+
+pub fn has_rich_markup(text: &str) -> bool {
+    text.contains("```")
+        || text.contains("**")
+        || text.contains('`')
+        || text.contains("![")
+        || text.contains("](")
+        || text.lines().any(|line| {
+            let t = line.trim_start();
+            t.starts_with("# ")
+                || t.starts_with("## ")
+                || t.starts_with("### ")
+                || t.starts_with("- ")
+                || t.starts_with("* ")
+                || (t.len() > 2
+                    && t.as_bytes()[0].is_ascii_digit()
+                    && t.contains(". ")
+                    && t.split_once(". ").is_some_and(|(n, _)| {
+                        !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())
+                    }))
+        })
+        || (text.contains('*') && {
+            let mut count = 0usize;
+            for ch in text.chars() {
+                if ch == '*' {
+                    count += 1;
+                }
+            }
+            count >= 2 && !text.contains(" * ")
+        })
+}
+
+fn render_inline_md(input: &str, inline_local_images: bool) -> String {
+    let mut out = String::with_capacity(input.len() + 16);
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        // Inline code: `...`
+        if bytes[i] == b'`'
+            && let Some(end) = input[i + 1..].find('`')
+        {
+            out.push_str("<code>");
+            out.push_str(&html_escape(&input[i + 1..i + 1 + end]));
+            out.push_str("</code>");
+            i += end + 2;
+            continue;
+        }
+        // Image: ![alt](url)
+        if bytes[i] == b'!'
+            && bytes.get(i + 1) == Some(&b'[')
+            && let Some(close_bracket) = input[i + 2..].find("](")
+        {
+            let url_start = i + 2 + close_bracket + 2;
+            if let Some(close_paren) = input[url_start..].find(')') {
+                let alt = &input[i + 2..i + 2 + close_bracket];
+                let raw_src = input[url_start..url_start + close_paren].trim();
+                let src = raw_src;
+                out.push_str("<img src=\"");
+                out.push_str(&html_escape(&src));
+                out.push_str("\" alt=\"");
+                out.push_str(&html_escape(alt));
+                out.push_str("\" style=\"max-width:100%;height:auto;\">");
+                i = url_start + close_paren + 1;
+                continue;
+            }
+        }
+        // Link: [label](url)
+        if bytes[i] == b'['
+            && let Some(close_bracket) = input[i + 1..].find("](")
+        {
+            let url_start = i + 1 + close_bracket + 2;
+            if let Some(close_paren) = input[url_start..].find(')') {
+                let label = &input[i + 1..i + 1 + close_bracket];
+                let href = input[url_start..url_start + close_paren].trim();
+                if href.starts_with("https://")
+                    || href.starts_with("http://")
+                    || href.starts_with("mailto:")
+                {
+                    out.push_str("<a href=\"");
+                    out.push_str(&html_escape(href));
+                    out.push_str("\">");
+                    out.push_str(&html_escape(label));
+                    out.push_str("</a>");
+                    i = url_start + close_paren + 1;
+                    continue;
+                }
+            }
+        }
+        // Bold: **...**
+        if input[i..].starts_with("**")
+            && let Some(end) = input[i + 2..].find("**")
+            && end > 0
+        {
+            out.push_str("<strong>");
+            out.push_str(&render_inline_md(
+                &input[i + 2..i + 2 + end],
+                inline_local_images,
+            ));
+            out.push_str("</strong>");
+            i += end + 4;
+            continue;
+        }
+        // Italic: *...*
+        if bytes[i] == b'*'
+            && !input[i..].starts_with("**")
+            && bytes.get(i + 1).is_some_and(|b| !b.is_ascii_whitespace())
+            && let Some(end) = input[i + 1..].find('*')
+            && end > 0
+        {
+            out.push_str("<em>");
+            out.push_str(&render_inline_md(
+                &input[i + 1..i + 1 + end],
+                inline_local_images,
+            ));
+            out.push_str("</em>");
+            i += end + 2;
+            continue;
+        }
+        let ch = input[i..].chars().next().unwrap();
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            _ => out.push(ch),
+        }
+        i += ch.len_utf8();
+    }
+    out
+}
+
+pub fn markdown_to_html(text: &str, inline_local_images: bool) -> String {
+    let mut out = String::with_capacity(text.len() + 32);
+    let lines: Vec<&str> = text.lines().collect();
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i];
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            i += 1;
+            continue;
+        }
+        // Fenced code block
+        if let Some(lang) = trimmed.strip_prefix("```") {
+            let lang = lang.trim();
+            i += 1;
+            let mut code_lines = Vec::new();
+            while i < lines.len() && !lines[i].trim().starts_with("```") {
+                code_lines.push(lines[i]);
+                i += 1;
+            }
+            if i < lines.len() {
+                i += 1;
+            }
+            if lang.is_empty() {
+                out.push_str("<pre><code>");
+            } else {
+                out.push_str("<pre><code class=\"language-");
+                out.push_str(&html_escape(lang));
+                out.push_str("\">");
+            }
+            out.push_str(&html_escape(&code_lines.join("\n")));
+            out.push_str("</code></pre>");
+            continue;
+        }
+        // Headings
+        if let Some(rest) = trimmed.strip_prefix("### ") {
+            out.push_str("<h4>");
+            out.push_str(&render_inline_md(rest, inline_local_images));
+            out.push_str("</h4>");
+            i += 1;
+            continue;
+        }
+        if let Some(rest) = trimmed
+            .strip_prefix("## ")
+            .or_else(|| trimmed.strip_prefix("# "))
+        {
+            out.push_str("<h3>");
+            out.push_str(&render_inline_md(rest, inline_local_images));
+            out.push_str("</h3>");
+            i += 1;
+            continue;
+        }
+        // Unordered list
+        if trimmed.starts_with("- ") || trimmed.starts_with("* ") {
+            out.push_str("<ul>");
+            while i < lines.len() {
+                let t = lines[i].trim();
+                let Some(item) = t.strip_prefix("- ").or_else(|| t.strip_prefix("* ")) else {
+                    break;
+                };
+                out.push_str("<li>");
+                out.push_str(&render_inline_md(item, inline_local_images));
+                out.push_str("</li>");
+                i += 1;
+            }
+            out.push_str("</ul>");
+            continue;
+        }
+        // Ordered list
+        if trimmed
+            .split_once(". ")
+            .is_some_and(|(n, _)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        {
+            out.push_str("<ol>");
+            while i < lines.len() {
+                let t = lines[i].trim();
+                let Some((_, item)) = t
+                    .split_once(". ")
+                    .filter(|(n, _)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+                else {
+                    break;
+                };
+                out.push_str("<li>");
+                out.push_str(&render_inline_md(item, inline_local_images));
+                out.push_str("</li>");
+                i += 1;
+            }
+            out.push_str("</ol>");
+            continue;
+        }
+        // Paragraph (collect consecutive plain lines)
+        let mut para = Vec::new();
+        while i < lines.len() {
+            let t = lines[i].trim();
+            if t.is_empty()
+                || t.starts_with("```")
+                || t.starts_with("# ")
+                || t.starts_with("## ")
+                || t.starts_with("### ")
+                || t.starts_with("- ")
+                || t.starts_with("* ")
+                || t.split_once(". ")
+                    .is_some_and(|(n, _)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+            {
+                break;
+            }
+            para.push(render_inline_md(lines[i], inline_local_images));
+            i += 1;
+        }
+        out.push_str("<p>");
+        out.push_str(&para.join("<br>"));
+        out.push_str("</p>");
+    }
+    out
+}
+
 fn rich(text: &str) -> Value {
-    json!({"Content":text,"Type":"Text"})
+    if has_rich_markup(text) {
+        json!({"Content": markdown_to_html(text, true), "Type": "Html"})
+    } else {
+        json!({"Content": text, "Type": "Text"})
+    }
 }
 fn optional_rich(text: &str) -> Value {
     if text.trim().is_empty() {
@@ -788,6 +1109,10 @@ impl RustZone {
             self.lecturer.questions[index] = q;
         } else {
             self.lecturer.questions.push(q);
+            self.lecturer.quiz.question_page =
+                (self.lecturer.questions.len() - 1) / QUESTIONS_PER_PAGE;
+            self.lecturer.quiz.question_search = TextEdit::default();
+            self.lecturer.quiz.moving_question = None;
         }
         self.lecturer.quiz.editor = None;
         self.lecturer.error = None;
@@ -807,16 +1132,33 @@ impl RustZone {
             self.lecturer.error = None;
         }
     }
-    pub fn move_quiz_question(&mut self, index: usize, delta: isize) {
-        if self.commit_quiz_question().is_err() {
+    pub fn move_quiz_question(&mut self, from: usize, to: usize) {
+        let questions = &mut self.lecturer.questions;
+        if from >= questions.len() || to >= questions.len() {
             return;
         }
-        let next = index.checked_add_signed(delta);
-        if let Some(next) = next.filter(|i| *i < self.lecturer.questions.len()) {
-            self.lecturer.questions.swap(index, next);
+        let quiz = &mut self.lecturer.quiz;
+        let question = questions.remove(from);
+        questions.insert(to, question);
+        if let Some(index) = quiz.editor.as_mut().and_then(|e| e.editing.as_mut()) {
+            if *index == from {
+                *index = to;
+            } else if from < *index && *index <= to {
+                *index -= 1;
+            } else if to <= *index && *index < from {
+                *index += 1;
+            }
         }
+        quiz.moving_question = None;
+        quiz.question_search = TextEdit::default();
+        quiz.question_page = to / QUESTIONS_PER_PAGE;
+        quiz.preview_fields
+            .retain(|key, _| !key.starts_with("saved/"));
+        quiz.preview_checked
+            .retain(|key| !key.starts_with("saved/"));
     }
     pub fn delete_quiz_question(&mut self, index: usize) {
+        self.lecturer.quiz.moving_question = None;
         if let Some(e) = &mut self.lecturer.quiz.editor {
             if e.editing == Some(index) {
                 self.lecturer.quiz.editor = None;
@@ -827,6 +1169,80 @@ impl RustZone {
         if index < self.lecturer.questions.len() {
             self.lecturer.questions.remove(index);
         }
+    }
+
+    pub fn insert_question_markup(
+        &mut self,
+        prefix: &str,
+        placeholder: &str,
+        suffix: &str,
+        block: bool,
+    ) {
+        let Some(e) = &mut self.lecturer.quiz.editor else {
+            return;
+        };
+        let entry = e.fields.entry("text".into()).or_default();
+        let mut s = entry.text.clone();
+        if block && !s.is_empty() && !s.ends_with('\n') {
+            s.push('\n');
+        }
+        if block && !s.is_empty() && !s.ends_with("\n\n") {
+            s.push('\n');
+        }
+        if !block && !s.is_empty() && !s.ends_with(|c: char| c.is_whitespace()) {
+            s.push(' ');
+        }
+        s.push_str(prefix);
+        s.push_str(placeholder);
+        s.push_str(suffix);
+        if block {
+            s.push('\n');
+        }
+        *entry = TextEdit::new(s);
+    }
+
+    pub fn choose_quiz_question_image(&mut self, tx: &mut rune::Tx) {
+        if self.lecturer.quiz.editor.is_none() {
+            return;
+        }
+        tx.pick_files(
+            rune::FileDialogOptions::default(),
+            |s: &mut RustZone, result, _| {
+                let Ok(Some(handles)) = result else {
+                    return;
+                };
+                let course = s.lecturer.course_id;
+                let editing = s.lecturer.quiz.editor.as_ref().map(|e| e.editing);
+                s.bulk_result(
+                    move || {
+                        handles
+                            .iter()
+                            .map(|handle| {
+                                let path = crate::lecturer_files::materialize_file(handle)?;
+                                let data = image_data(&path);
+                                if handle.path().is_none() {
+                                    let _ = std::fs::remove_file(path);
+                                }
+                                data
+                            })
+                            .collect::<Vec<_>>()
+                    },
+                    move |s, images| {
+                        if s.lecturer.course_id != course
+                            || s.lecturer.quiz.editor.as_ref().map(|e| e.editing) != editing
+                        {
+                            return;
+                        }
+                        for result in images {
+                            match result {
+                                Ok(data) => s.insert_question_markup("![Image](", &data, ")", true),
+                                Err(e) => s.push_toast(format!("Cannot read image: {e}")),
+                            }
+                        }
+                    },
+                );
+            },
+        );
     }
     pub fn apply_author_due(&mut self) -> Result<()> {
         let q = &self.lecturer.quiz;
@@ -1086,6 +1502,20 @@ mod tests {
             "Half written prompt"
         );
         assert!(restored.editor.as_ref().unwrap().build().is_err());
+    }
+
+    #[test]
+    fn rich_markdown_and_code_blocks_convert_to_brightspace_html_while_plain_text_stays_text() {
+        assert_eq!(rich("Simple question")["Type"], "Text");
+        let md = "Consider the following:\n\n```rust\nfn main() { println!(\"hi <3\"); }\n```\n\nWhat does `main` print for **bold** and *italic*?";
+        let out = rich(md);
+        assert_eq!(out["Type"], "Html");
+        let html = out["Content"].as_str().unwrap();
+        assert!(html.contains("<pre><code class=\"language-rust\">"));
+        assert!(html.contains("&lt;3"));
+        assert!(html.contains("<code>main</code>"));
+        assert!(html.contains("<strong>bold</strong>"));
+        assert!(html.contains("<em>italic</em>"));
     }
 
     #[test]

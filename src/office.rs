@@ -1,14 +1,20 @@
 use anyhow::{Context, Result, bail};
 use calamine::{Data, Reader, open_workbook_auto};
-use std::path::Path;
+use std::{
+    path::Path,
+    sync::{Arc, Mutex},
+};
+type ReaderHandle = Arc<Mutex<calamine::Sheets<std::io::BufReader<std::fs::File>>>>;
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Sheet {
     pub name: String,
-    pub rows: Vec<Vec<String>>,
+    pub rows: Arc<Vec<Vec<String>>>,
+    pub loaded: bool,
+    reader: ReaderHandle,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub enum NativeOfficeDoc {
     Workbook(Vec<Sheet>),
 }
@@ -33,40 +39,106 @@ pub fn parse_office_file(
 }
 
 fn parse_workbook_file(source: &Path) -> Result<Vec<Sheet>> {
-    let mut wb = open_workbook_auto(source).context("Could not open spreadsheet")?;
+    let wb = open_workbook_auto(source).context("Could not open spreadsheet")?;
     let names = wb.sheet_names().to_vec();
-    let mut sheets = Vec::new();
-    for name in names {
-        if let Ok(range) = wb.worksheet_range(&name) {
-            let mut rows = Vec::new();
-            for r in range.rows().take(500) {
-                let cells: Vec<String> = r
-                    .iter()
-                    .take(50)
-                    .map(|c| match c {
-                        Data::Empty => String::new(),
-                        Data::String(s) => s.clone(),
-                        Data::Float(f) => {
-                            if f.fract().abs() < 1e-9 {
-                                format!("{}", *f as i64)
-                            } else {
-                                format!("{f:.2}")
-                            }
-                        }
-                        Data::Int(i) => i.to_string(),
-                        Data::Bool(b) => b.to_string(),
-                        other => other.to_string(),
-                    })
-                    .collect();
-                if cells.iter().any(|c| !c.is_empty()) {
-                    rows.push(cells);
-                }
-            }
-            sheets.push(Sheet { name, rows });
-        }
-    }
-    if sheets.is_empty() {
-        bail!("Spreadsheet contains no readable worksheets.");
-    }
+    let reader = Arc::new(Mutex::new(wb));
+    let mut sheets: Vec<_> = names
+        .into_iter()
+        .map(|name| Sheet {
+            name,
+            rows: Default::default(),
+            loaded: false,
+            reader: reader.clone(),
+        })
+        .collect();
+    let first = sheets
+        .first_mut()
+        .context("Spreadsheet contains no worksheets")?;
+    first.load()?;
     Ok(sheets)
+}
+impl Sheet {
+    pub fn load(&mut self) -> Result<()> {
+        if self.loaded {
+            return Ok(());
+        }
+        let range = self
+            .reader
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .worksheet_range(&self.name)
+            .context("Unable to read worksheet")?;
+        let mut rows = Vec::new();
+        for r in range.rows().take(500) {
+            let cells: Vec<String> = r
+                .iter()
+                .take(50)
+                .map(|c| match c {
+                    Data::Empty => String::new(),
+                    Data::String(s) => s.clone(),
+                    Data::Float(f) => {
+                        if f.fract().abs() < 1e-9 {
+                            format!("{}", *f as i64)
+                        } else {
+                            format!("{f:.2}")
+                        }
+                    }
+                    Data::Int(i) => i.to_string(),
+                    Data::Bool(b) => b.to_string(),
+                    other => other.to_string(),
+                })
+                .collect();
+            if cells.iter().any(|c| !c.is_empty()) {
+                rows.push(cells);
+            }
+        }
+
+        self.rows = Arc::new(rows);
+        self.loaded = true;
+        Ok(())
+    }
+}
+impl crate::RustZone {
+    pub(crate) fn select_sheet(&mut self, ix: usize) {
+        let Some(pr) = self.doc_preview.as_mut() else {
+            return;
+        };
+        let Some(NativeOfficeDoc::Workbook(sheets)) = &pr.office else {
+            return;
+        };
+        let Some(mut sheet) = sheets.get(ix).cloned() else {
+            return;
+        };
+        pr.active_sheet = ix;
+        if sheet.loaded {
+            return;
+        }
+        let nav = self.navigation;
+        self.bulk_result(
+            move || sheet.load().map(|_| sheet),
+            move |s, result| {
+                if nav != s.navigation {
+                    return;
+                }
+                match result {
+                    Ok(sheet) => {
+                        if let Some(NativeOfficeDoc::Workbook(sheets)) =
+                            s.doc_preview.as_mut().and_then(|p| p.office.as_mut())
+                            && let Some(slot) = sheets.get_mut(ix)
+                        {
+                            *slot = sheet;
+                        }
+                    }
+                    Err(e) => {
+                        if let Some(p) = s.doc_preview.as_mut()
+                            && p.active_sheet == ix
+                        {
+                            p.active_sheet = 0;
+                        }
+                        s.push_toast(e.to_string());
+                    }
+                }
+            },
+        );
+    }
 }

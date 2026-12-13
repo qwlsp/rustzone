@@ -151,6 +151,15 @@ impl Tool {
                     client.json(p)
                 })
                 .unwrap_or_default();
+            let names_by_id: std::collections::HashMap<_, _> = people
+                .iter()
+                .filter_map(|p| {
+                    Some((
+                        p["Identifier"].to_string().trim_matches('"').to_owned(),
+                        p["DisplayName"].as_str()?,
+                    ))
+                })
+                .collect();
             for group in &mut rows {
                 group["CanJoin"] =
                     json!(
@@ -167,13 +176,9 @@ impl Tool {
                     .into_iter()
                     .flatten()
                     .map(|id| {
-                        people
-                            .iter()
-                            .find(|p| {
-                                p["Identifier"] == *id
-                                    || p["Identifier"].as_str() == Some(&id.to_string())
-                            })
-                            .and_then(|p| p["DisplayName"].as_str())
+                        names_by_id
+                            .get(id.to_string().trim_matches('"'))
+                            .copied()
                             .map(str::to_owned)
                             .unwrap_or_else(|| format!("Member {id}"))
                     })

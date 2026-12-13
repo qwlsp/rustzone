@@ -108,7 +108,11 @@ cat > "$APP/Contents/Info.plist" <<EOF
 </plist>
 EOF
 
-SIGN_ID="${APPLE_SIGNING_IDENTITY:--}"
+SIGN_ID="${APPLE_SIGNING_IDENTITY:-}"
+if [[ -z "$SIGN_ID" ]]; then
+  SIGN_ID="$(security find-identity -v -p codesigning | awk -F'"' '/Developer ID Application:/ && !found {print $2; found=1}')"
+  SIGN_ID="${SIGN_ID:--}"
+fi
 SIGN_OPTIONS=(--force --deep)
 if [[ "$SIGN_ID" != "-" ]]; then
   SIGN_OPTIONS+=(--options runtime --timestamp)
@@ -148,8 +152,8 @@ if [[ "$MAKE_DMG" -eq 1 ]]; then
 
   hdiutil create -volname "$VOL_NAME" -srcfolder "$STAGING" -ov -format UDRW -fs HFS+ "$RW_DMG"
 
-  MOUNT_POINT="/Volumes/$VOL_NAME"
-  ATTACH_OUT="$(hdiutil attach -readwrite -noverify -noautoopen "$RW_DMG" 2>&1 || true)"
+  MOUNT_POINT="$TMP_DIR/dmg-mount"
+  ATTACH_OUT="$(hdiutil attach -mountpoint "$MOUNT_POINT" -readwrite -noverify -noautoopen "$RW_DMG" 2>&1 || true)"
   if [[ -d "$MOUNT_POINT" ]]; then
     if command -v SetFile >/dev/null 2>&1 && [[ -f "$MOUNT_POINT/.VolumeIcon.icns" ]]; then
       SetFile -a C "$MOUNT_POINT" || true

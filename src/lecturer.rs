@@ -121,11 +121,15 @@ pub struct Studio {
     pub content_mode: ContentMode,
     pub content_add_open: bool,
     pub content_add_selected: usize,
+    pub teach_menu_open: bool,
+    pub teach_menu_selected: usize,
+    pub active_dropdown: Option<&'static str>,
     pub content_files: Vec<crate::lecturer_files::ContentFile>,
     pub content_upload_module: Option<u64>,
     pub content_upload_back: ContentMode,
     pub content_upload_hidden: bool,
     pub course_id: u64,
+    pub loading_drafts: bool,
     pub drafts: Vec<Draft>,
     pub selected: Option<usize>,
     pub kind: Kind,
@@ -209,7 +213,7 @@ impl Studio {
             self.points = TextEdit::new(&d.points);
             self.questions = d.questions.clone();
             self.quiz = crate::author_quiz::QuizWorkspace::from_snapshot(&d.quiz);
-            if self.quiz.get("due_date").is_empty() && d.due.len() >= 16 {
+            if self.quiz.get("due_date").is_empty() && d.due.is_ascii() && d.due.len() >= 16 {
                 self.quiz
                     .fields
                     .insert("due_date".into(), TextEdit::new(&d.due[..10]));
@@ -313,9 +317,16 @@ impl RustZone {
         }
         self.lecturer.publishing = true;
         let course_id = self.lecturer.course_id;
-        self.spawn_bg(move |tx, waker| {
-            let result = client
-                .publish_teaching_item(course_id, &draft)
+        self.spawn_bulk(move |tx, waker| {
+            cache::flush_writes();
+            let result = cache::read_json::<Vec<Draft>>(&path(course_id))
+                .filter(|saved| {
+                    saved
+                        .iter()
+                        .any(|d| serde_json::to_value(d).ok() == serde_json::to_value(&draft).ok())
+                })
+                .ok_or_else(|| anyhow::anyhow!("Save the draft successfully before publishing."))
+                .and_then(|_| client.publish_teaching_item(course_id, &draft))
                 .map_err(|e| format!("{e:#}"));
             let _ = tx.send_blocking(crate::AppMsg::LecturerPublished { course_id, result });
             if let Some(w) = waker {
@@ -336,6 +347,10 @@ impl RustZone {
         match result {
             Ok(receipt) => {
                 let message = receipt.message.clone();
+                if receipt.complete {
+                    let staging = cache::cache_dir().join("lecturer-attachments");
+                    self.lecturer.resources.retain(|p| !p.starts_with(&staging));
+                }
                 self.lecturer.receipt = Some(receipt);
                 self.save_lecturer_draft();
                 self.push_toast(message);
@@ -384,27 +399,39 @@ impl RustZone {
             self.push_toast("Save or discard the open lecturer edits before switching courses");
             return;
         }
-        if !self.lecturer.loaded || self.lecturer.course_id != course_id {
-            let mut studio = Studio {
+        if (!self.lecturer.loaded && !self.lecturer.loading_drafts)
+            || self.lecturer.course_id != course_id
+        {
+            self.lecturer = Studio {
+                loading_drafts: true,
                 course_id,
                 ..Default::default()
             };
-            match std::fs::read(path(course_id)) {
-                Ok(bytes) => match serde_json::from_slice(&bytes) {
-                    Ok(drafts) => {
-                        studio.drafts = drafts;
-                        studio.loaded = true;
-                    }
-                    Err(e) => {
-                        studio.error = Some(format!(
-                            "Cannot read drafts: {e}. Your saved file has been preserved."
-                        ))
+            self.bulk_result(
+                move || {
+                    cache::flush_writes();
+                    match std::fs::read(path(course_id)) {
+                        Ok(bytes) => serde_json::from_slice::<Vec<Draft>>(&bytes).map_err(|e| {
+                            format!("Cannot read drafts: {e}. Your saved file has been preserved.")
+                        }),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(vec![]),
+                        Err(e) => Err(format!("Cannot load drafts: {e}")),
                     }
                 },
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => studio.loaded = true,
-                Err(e) => studio.error = Some(format!("Cannot load drafts: {e}")),
-            }
-            self.lecturer = studio;
+                move |s, result| {
+                    let studio = &mut s.lecturer;
+                    if studio.course_id == course_id && !studio.loaded {
+                        studio.loading_drafts = false;
+                        match result {
+                            Ok(drafts) => {
+                                studio.drafts = drafts;
+                                studio.loaded = true;
+                            }
+                            Err(e) => studio.error = Some(e),
+                        }
+                    }
+                },
+            );
         }
         self.lecturer.manage.tab = crate::lecturer_manage::ManageTab::Create;
         self.course_tab = crate::CourseTab::Teaching(crate::lecturer_manage::ManageTab::Create);
@@ -448,21 +475,50 @@ impl RustZone {
             return;
         }
         let mut drafts = studio.drafts.clone();
+        let mut removed = Vec::new();
         let index = studio.selected.unwrap_or(drafts.len());
         if index < drafts.len() {
+            removed = drafts[index]
+                .resources
+                .iter()
+                .filter(|p| {
+                    !draft.resources.contains(p)
+                        && !drafts
+                            .iter()
+                            .enumerate()
+                            .any(|(i, d)| i != index && d.resources.contains(p))
+                })
+                .cloned()
+                .collect();
             drafts[index] = draft;
         } else {
             drafts.push(draft);
         }
-        match cache::write_json_atomic(&path(studio.course_id), &drafts) {
-            Ok(()) => {
-                studio.drafts = drafts;
-                studio.selected = Some(index);
-                studio.error = None;
-                self.push_toast("Draft saved on this device");
+        let course = studio.course_id;
+        studio.drafts = drafts.clone();
+        studio.selected = Some(index);
+        studio.error = None;
+        let tx = self.tx_msg.clone();
+        let w = self.waker.clone();
+        cache::queue_write(path(course), move || {
+            let result = cache::write_json_atomic(&path(course), &drafts);
+            if result.is_ok() {
+                for p in removed {
+                    crate::lecturer_files::discard(p);
+                }
             }
-            Err(e) => studio.error = Some(format!("Could not save draft: {e}")),
-        }
+            let _ = tx.try_send(crate::AppMsg::Ui(Box::new(move |s| {
+                if s.lecturer.course_id == course {
+                    match result {
+                        Ok(()) => s.push_toast("Draft saved on this device"),
+                        Err(e) => s.lecturer.error = Some(format!("Could not save draft: {e}")),
+                    }
+                }
+            })));
+            if let Some(w) = w {
+                w();
+            }
+        });
     }
 }
 
@@ -577,7 +633,7 @@ mod tests {
             s.client = Some(crate::api::Client::test_with_teaching_courses(&[101]));
         });
         rt.frame(2.0);
-        assert!(rt.find("cmnav/create").is_some());
+        assert!(rt.find("cmnav/teach").is_some());
         rt.update(|s, _| s.open_lecturer_studio(101));
         rt.frame(3.0);
         assert!(rt.find("lecturer/publish").is_some());

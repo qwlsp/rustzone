@@ -50,7 +50,9 @@ impl Slides {
         };
         let image = render_slide(&self.deck, self.visible[page], &opts);
         ensure!(image.width > 0 && image.height > 0, "Empty slide image");
-        Ok(pdf_pixels(image.width, image.height, image.to_straight()))
+        let (w, h, rgba) = (image.width, image.height, image.to_straight());
+        drop(image);
+        Ok(pdf_pixels(w, h, rgba))
     }
 
     pub(super) fn layout(&self, page: usize) -> PdfPageLayout {
@@ -202,8 +204,8 @@ mod tests {
             std::env::temp_dir().join(format!("rustzone-preview-{}.pptx", std::process::id()));
         let bytes = deckcraft_pptx::export(&Presentation::default()).unwrap();
         std::fs::write(&path, bytes).unwrap();
-        let result =
-            crate::preview::prepare_pages(&path, 0, "", "PPTX", 0).and_then(|source| source.open());
+        let result = crate::preview::prepare_pages(&path, 0, "", "PPTX", 0, || true)
+            .and_then(|source| source.open());
         let _ = std::fs::remove_file(path);
         assert!(matches!(result.unwrap(), PageDocument::Slides(_)));
     }

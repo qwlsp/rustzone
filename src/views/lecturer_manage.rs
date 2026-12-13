@@ -1,214 +1,366 @@
-use super::lecturer::{input_field, kind_icon};
+use super::lecturer::{
+    banner_error, banner_info, breadcrumb_link, compact_dropdown_trigger, dropdown_trigger,
+    field_label, header_badge, input_field, kind_icon, list_row_card, section_card, surface_card,
+    title_dropdown,
+};
 use crate::{
-    RustZone,
+    CourseTab, RustZone,
     lecturer::Kind,
     lecturer_manage::ManageTab,
     theme::palette,
     ui::{
-        button_icon, button_icon_accent, caption, divider_color, font_ui, icon, icon_button, r_md,
-        rgb, tint,
+        button_icon, button_icon_accent, caption, divider_color, divider_subtle, font_ui, icon,
+        icon_button, loading_state, pill, r_lg, r_md, r_sm, rgb, tint,
     },
 };
 use rune::{El, col, el, row, text, text_input};
 
+fn category_label(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Module | Kind::Lesson => "Content",
+        Kind::Assignment => "Assignments",
+        Kind::Quiz => "Quizzes",
+        Kind::Announcement => "News",
+    }
+}
+
 impl RustZone {
     pub fn lecturer_management_page(&self, viewport_w: f32) -> El {
-        let p = palette();
         let m = &self.lecturer.manage;
         let mut content = col().w_full().gap(16.0);
         if let Some(error) = &m.error {
-            content = content.child(
-                text(error)
-                    .font(font_ui(13.0, 400.0))
-                    .color(rgb(p.red))
-                    .wrap(),
-            );
+            content = content.child(banner_error(error));
         }
         if let Some(message) = &m.message {
-            content = content.child(caption(message).wrap());
+            content = content.child(banner_info(message));
         }
-        let (title, name) = match m.tab {
-            ManageTab::Items => (
-                if self.course_tab == crate::CourseTab::Content {
-                    if m.selected.is_some() {
-                        "Edit item"
-                    } else {
-                        "Course tools"
-                    }
+        let compact_actions = viewport_w < 720.0;
+        let mut mobile_footer = None;
+
+        let header = match m.tab {
+            ManageTab::Items => self.manage_header(viewport_w, compact_actions, &mut mobile_footer),
+            ManageTab::Marking => {
+                if m.selected_entry.is_some() {
+                    self.marking_student_toolbar(viewport_w, compact_actions, &mut mobile_footer)
                 } else {
-                    "Manage"
-                },
-                "settings",
-            ),
-            ManageTab::Marking => ("Marking", "check"),
-            ManageTab::Classlist => ("Classlist", "cap"),
-            ManageTab::Create => ("Create", "plus"),
+                    self.marking_list_toolbar(viewport_w)
+                }
+            }
+            ManageTab::Classlist => self.classlist_header(viewport_w),
+            ManageTab::Create => self.simple_header("Create", "plus", None, viewport_w),
         };
-        let mut footer = None;
+
         if m.loading {
-            content = content.child(caption(if m.pending_mutation {
-                "Saving…"
-            } else {
-                "Loading…"
-            }));
+            content = content.child(loading_state(
+                "lecturer/manage/loading",
+                if m.pending_mutation {
+                    "Saving changes…"
+                } else {
+                    "Loading…"
+                },
+            ));
         } else {
             content = content.child(match m.tab {
-                ManageTab::Items => self.lecturer_items_panel(),
+                ManageTab::Items => self.lecturer_items_panel(viewport_w),
                 ManageTab::Marking => self.lecturer_marking_panel(viewport_w),
-                ManageTab::Classlist => self.lecturer_classlist_panel(),
+                ManageTab::Classlist => self.lecturer_classlist_panel(viewport_w),
                 ManageTab::Create => col(),
             });
-            if m.tab == ManageTab::Items && m.selected.is_some() {
-                footer = Some(
-                    row()
-                        .w_full()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            button_icon("lecturer/manage/discard", "close", "Discard")
-                                .on_press(|s: &mut RustZone| s.discard_lecturer_changes()),
-                        )
-                        .child(
-                            button_icon_accent("lecturer/manage/save", "save", "Save changes")
-                                .on_press(|s: &mut RustZone| s.save_lecturer_changes()),
-                        ),
-                );
-            }
-            if m.tab == ManageTab::Marking
-                && let Some(entry) = m.selected_entry.and_then(|i| m.entries.get(i))
-            {
-                let published = entry.feedback["IsGraded"].as_bool() == Some(true);
-                let mut actions = row().gap(8.0);
-                if !published {
-                    actions = actions.child(
-                        button_icon("lecturer/marking/save-draft", "save", "Save draft")
-                            .on_press(|s: &mut RustZone| s.save_lecturer_feedback(false)),
-                    );
-                }
-                footer = Some(
-                    row()
-                        .w_full()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            icon_button("lecturer/marking/discard", "close", "Discard feedback")
-                                .on_press(|s: &mut RustZone| s.discard_lecturer_changes()),
-                        )
-                        .child(
-                            actions.child(
-                                button_icon_accent(
-                                    "lecturer/marking/publish",
-                                    "check",
-                                    if published { "Update" } else { "Publish" },
-                                )
-                                .on_press(|s: &mut RustZone| s.save_lecturer_feedback(true)),
-                            ),
-                        ),
-                );
-            }
         }
-        self.lecturer_page_frame(title, name, content, footer, viewport_w)
+
+        self.lecturer_shell(header, content, mobile_footer, viewport_w)
     }
 
-    fn lecturer_items_panel(&self) -> El {
+    fn manage_header(
+        &self,
+        _viewport_w: f32,
+        compact_actions: bool,
+        mobile_footer: &mut Option<El>,
+    ) -> El {
         let p = palette();
         let m = &self.lecturer.manage;
-        let mut filters = row().w_full().gap(6.0).wrap();
-        for (kind, label) in [
-            (Kind::Module, "Content"),
-            (Kind::Assignment, "Assignments"),
-            (Kind::Quiz, "Quizzes"),
-            (Kind::Announcement, "News"),
-        ] {
-            if self.course_tab == crate::CourseTab::Content && kind == Kind::Module {
-                continue;
-            }
-            filters = filters.child(
-                button_icon(
-                    format!("lecturer/manage/list/{kind:?}"),
-                    kind_icon(kind),
-                    label,
-                )
-                .fill(if m.list_kind == kind {
-                    tint(p.accent, 0x28)
-                } else {
-                    rgb(p.panel)
-                })
-                .on_press(move |s: &mut RustZone| s.load_lecturer_items(kind)),
-            );
-        }
-        let mut root = col().w_full().gap(16.0);
-        if self.course_tab != crate::CourseTab::Content || m.selected.is_none() {
-            root = root.child(filters);
-        }
+        let in_content = self.course_tab == CourseTab::Content;
+
         if let Some(item) = &m.selected {
             let kind = item.kind;
             let id = item.id;
             let list_kind = m.list_kind;
-            root = root
+            let mut left = row()
+                .items_center()
+                .gap(6.0)
+                .grow(1.0)
+                .min_w(0.0)
                 .child(
-                    row()
-                        .w_full()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            button_icon(
-                                "lecturer/manage/back",
-                                "back",
-                                if self.course_tab == crate::CourseTab::Content {
-                                    "Content"
-                                } else {
-                                    "All items"
-                                },
+                    breadcrumb_link(
+                        "lecturer/manage/back",
+                        if in_content { "Content" } else { "Manage" },
+                    )
+                    .on_press(move |s: &mut RustZone| {
+                        if s.course_tab == CourseTab::Content {
+                            s.return_to_content();
+                        } else {
+                            s.load_lecturer_items(list_kind);
+                        }
+                    }),
+                )
+                .child(icon("chevron", 12.0, rgb(p.muted)))
+                .child(
+                    text(&item.title)
+                        .font(font_ui(17.0, 600.0))
+                        .color(rgb(p.foreground))
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .truncate(),
+                )
+                .child(pill(kind.label(), p.accent).shrink_by(0.0));
+
+            let mut right = row().items_center().gap(8.0).shrink_by(0.0).child(
+                icon_button("lecturer/manage/reload", "refresh", "Reload item").on_press(
+                    move |s: &mut RustZone| {
+                        s.discard_lecturer_changes();
+                        s.load_lecturer_detail(kind, id);
+                    },
+                ),
+            );
+
+            if !m.loading {
+                if compact_actions {
+                    *mobile_footer = Some(
+                        row()
+                            .w_full()
+                            .items_center()
+                            .gap(8.0)
+                            .child(
+                                button_icon("lecturer/manage/discard", "close", "Discard")
+                                    .grow(1.0)
+                                    .center()
+                                    .h(38.0)
+                                    .on_press(|s: &mut RustZone| s.discard_lecturer_changes()),
                             )
-                            .on_press(move |s: &mut RustZone| {
-                                if s.course_tab == crate::CourseTab::Content {
-                                    s.return_to_content();
-                                } else {
-                                    s.load_lecturer_items(list_kind);
-                                }
-                            }),
+                            .child(
+                                button_icon_accent("lecturer/manage/save", "save", "Save changes")
+                                    .grow(1.0)
+                                    .center()
+                                    .h(38.0)
+                                    .on_press(|s: &mut RustZone| s.save_lecturer_changes()),
+                            ),
+                    );
+                } else {
+                    right = right
+                        .child(
+                            button_icon("lecturer/manage/discard", "close", "Discard")
+                                .h(36.0)
+                                .on_press(|s: &mut RustZone| s.discard_lecturer_changes()),
                         )
                         .child(
-                            icon_button("lecturer/manage/reload", "refresh", "Reload item")
-                                .on_press(move |s: &mut RustZone| {
-                                    s.discard_lecturer_changes();
-                                    s.load_lecturer_detail(kind, id);
-                                }),
+                            button_icon_accent("lecturer/manage/save", "save", "Save changes")
+                                .h(36.0)
+                                .on_press(|s: &mut RustZone| s.save_lecturer_changes()),
+                        );
+                }
+            }
+            left = left.min_w(0.0);
+            return row()
+                .key("lecturer/heading")
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap(10.0)
+                .child(left)
+                .child(right);
+        }
+
+        let mut left = row().items_center().gap(6.0).grow(1.0).min_w(0.0);
+        if in_content {
+            left = left
+                .child(
+                    breadcrumb_link("content/editor/back", "Content")
+                        .on_press(|s: &mut RustZone| s.return_to_content()),
+                )
+                .child(icon("chevron", 12.0, rgb(p.muted)));
+        }
+        left = left.child(
+            title_dropdown(
+                "lecturer/manage/category",
+                kind_icon(m.list_kind),
+                category_label(m.list_kind),
+                self.lecturer.active_dropdown == Some("manage/category"),
+            )
+            .on_press(|s: &mut RustZone| {
+                s.lecturer.active_dropdown =
+                    if s.lecturer.active_dropdown == Some("manage/category") {
+                        None
+                    } else {
+                        Some("manage/category")
+                    };
+            }),
+        );
+
+        let list_kind = m.list_kind;
+        row()
+            .key("lecturer/heading")
+            .w_full()
+            .items_center()
+            .justify_between()
+            .gap(10.0)
+            .child(left)
+            .child(
+                row()
+                    .items_center()
+                    .gap(8.0)
+                    .shrink_by(0.0)
+                    .child(pill(
+                        format!(
+                            "{} {}",
+                            m.items.len(),
+                            if m.items.len() == 1 { "item" } else { "items" }
+                        ),
+                        p.muted,
+                    ))
+                    .child(
+                        icon_button("lecturer/manage/reload-list", "refresh", "Reload items")
+                            .on_press(move |s: &mut RustZone| s.load_lecturer_items(list_kind)),
+                    ),
+            )
+    }
+
+    fn lecturer_items_panel(&self, viewport_w: f32) -> El {
+        let p = palette();
+        let m = &self.lecturer.manage;
+        let wide = viewport_w >= 860.0;
+        let mut root = col().w_full().gap(16.0);
+
+        if let Some(item) = &m.selected {
+            let kind = item.kind;
+            let id = item.id;
+
+            let main_card = surface_card(
+                "lecturer/manage/details-card",
+                col()
+                    .w_full()
+                    .gap(14.0)
+                    .child(input_field(
+                        "lecturer/manage/title",
+                        "Title",
+                        &m.title,
+                        "Title",
+                        false,
+                        |s| &mut s.lecturer.manage.title,
+                    ))
+                    .child(input_field(
+                        "lecturer/manage/body",
+                        match kind {
+                            Kind::Quiz | Kind::Assignment => "Instructions",
+                            Kind::Announcement => "Announcement",
+                            _ => "Description",
+                        },
+                        &m.body,
+                        "Write here…",
+                        true,
+                        |s| &mut s.lecturer.manage.body,
+                    )),
+            );
+
+            let mut main_col = col().grow(1.0).min_w(0.0).gap(16.0).child(main_card);
+
+            if kind == Kind::Lesson
+                && m.selected
+                    .as_ref()
+                    .is_some_and(|item| item.raw["TopicType"] == 1)
+            {
+                let file_body = if let Some(path) = &m.replacement {
+                    col()
+                        .w_full()
+                        .gap(12.0)
+                        .child(
+                            caption(format!("Replace the lesson file with {}?", path.display()))
+                                .wrap(),
+                        )
+                        .child(
+                            row()
+                                .w_full()
+                                .gap(8.0)
+                                .child(
+                                    button_icon_accent(
+                                        "manage/replace-confirm",
+                                        "upload",
+                                        "Replace file",
+                                    )
+                                    .grow(1.0)
+                                    .center()
+                                    .on_press(|s: &mut RustZone| s.replace_lesson()),
+                                )
+                                .child(
+                                    button_icon("manage/replace-cancel", "close", "Cancel")
+                                        .on_press(|s: &mut RustZone| {
+                                            if let Some(path) = s.lecturer.manage.replacement.take()
+                                            {
+                                                crate::lecturer_files::discard(path);
+                                            }
+                                        }),
+                                ),
+                        )
+                } else {
+                    button_icon("manage/replace", "upload", "Choose replacement file")
+                        .w_full()
+                        .center()
+                        .h(36.0)
+                        .on_press_tx(|s: &mut RustZone, tx: &mut rune::Tx| s.choose_replacement(tx))
+                };
+                main_col = main_col.child(section_card(
+                    "lecturer/manage/file-card",
+                    "Lesson file",
+                    "file",
+                    file_body,
+                ));
+            }
+
+            main_col = main_col.child(section_card(
+                "lecturer/manage/conditions-card",
+                "Release conditions",
+                "lock",
+                self.conditions_view(),
+            ));
+
+            let mut settings_fields = col()
+                .w_full()
+                .gap(12.0)
+                .child(
+                    col()
+                        .w_full()
+                        .gap(6.0)
+                        .child(field_label("Visibility"))
+                        .child(
+                            dropdown_trigger(
+                                "lecturer/manage/visibility",
+                                if m.hidden { "eye-off" } else { "eye" },
+                                if m.hidden {
+                                    "Hidden from students"
+                                } else {
+                                    "Visible to students"
+                                },
+                                self.lecturer.active_dropdown == Some("manage/visibility"),
+                                !m.hidden,
+                            )
+                            .on_press(|s: &mut RustZone| {
+                                s.lecturer.active_dropdown =
+                                    if s.lecturer.active_dropdown == Some("manage/visibility") {
+                                        None
+                                    } else {
+                                        Some("manage/visibility")
+                                    };
+                            }),
                         ),
                 )
                 .child(input_field(
-                    "lecturer/manage/title",
-                    "Title",
-                    &m.title,
-                    "Title",
-                    false,
-                    |s| &mut s.lecturer.manage.title,
-                ))
-                .child(input_field(
-                    "lecturer/manage/body",
-                    match kind {
-                        Kind::Quiz | Kind::Assignment => "Instructions",
-                        Kind::Announcement => "Announcement",
-                        _ => "Description",
-                    },
-                    &m.body,
-                    "Write here…",
-                    true,
-                    |s| &mut s.lecturer.manage.body,
-                ));
-            {
-                root = root.child(input_field(
                     "lecturer/manage/start",
                     "Available from (UTC)",
                     &m.start,
                     "2026-12-01T09:00:00Z",
                     false,
                     |s| &mut s.lecturer.manage.start,
-                ));
-            }
-            {
-                root = root.child(input_field(
+                ))
+                .child(input_field(
                     "lecturer/manage/end",
                     "Available until (UTC)",
                     &m.end,
@@ -216,19 +368,9 @@ impl RustZone {
                     false,
                     |s| &mut s.lecturer.manage.end,
                 ));
-            }
-            if matches!(kind, Kind::Assignment | Kind::Quiz) {
-                root = root.child(input_field(
-                    "lecturer/manage/grade_item",
-                    "Gradebook item ID",
-                    &m.grade_item,
-                    "Unlinked",
-                    false,
-                    |s| &mut s.lecturer.manage.grade_item,
-                ));
-            }
+
             if kind != Kind::Announcement {
-                root = root.child(input_field(
+                settings_fields = settings_fields.child(input_field(
                     "lecturer/manage/due",
                     "Due date (UTC)",
                     &m.due,
@@ -237,108 +379,105 @@ impl RustZone {
                     |s| &mut s.lecturer.manage.due,
                 ));
             }
-            root = root.child(
-                button_icon(
-                    "lecturer/manage/visibility",
-                    if m.hidden { "eye-off" } else { "eye" },
-                    if m.hidden {
-                        "Hidden from students"
-                    } else {
-                        "Visible to students"
-                    },
-                )
-                .on_press(|s: &mut RustZone| s.lecturer.manage.hidden = !s.lecturer.manage.hidden),
-            );
+            if matches!(kind, Kind::Assignment | Kind::Quiz) {
+                settings_fields = settings_fields.child(input_field(
+                    "lecturer/manage/grade_item",
+                    "Gradebook item ID",
+                    &m.grade_item,
+                    "Unlinked",
+                    false,
+                    |s| &mut s.lecturer.manage.grade_item,
+                ));
+            }
+
+            let mut side_col = col().w_full().gap(16.0).child(section_card(
+                "lecturer/manage/settings-card",
+                "Availability & visibility",
+                "calendar",
+                settings_fields,
+            ));
+
             if kind == Kind::Assignment {
                 let name = item.title.clone();
-                root = root.child(button_icon("lecturer/manage/brief", "paperclip", "Attach brief in Brightspace")
-                    .on_press(move |s: &mut RustZone| {
-                        if s.lecturer.manage.dirty() {
-                            s.lecturer.manage.error = Some("Save or discard your changes first.".into());
-                        } else {
-                            s.brief_window(id, &name);
-                        }
-                    }));
-                root = root.child(
-                    button_icon(
-                        "lecturer/manage/mark",
-                        "clipboard-check",
-                        "Review submissions",
-                    )
-                    .on_press(move |s: &mut RustZone| {
-                        if s.lecturer.manage.dirty() {
-                            s.lecturer.manage.error =
-                                Some("Save or discard your changes first.".into());
-                            return;
-                        }
-                        s.course_tab = crate::CourseTab::Teaching(ManageTab::Marking);
-                        s.lecturer.manage.tab = ManageTab::Marking;
-                        s.load_marking_submissions(id);
-                    }),
-                );
-            }
-            if matches!(kind, Kind::Module | Kind::Lesson) {
-                root = root.child(
-                    row()
-                        .gap(8.)
-                        .flex_wrap()
-                        .child(
-                            button_icon("manage/first", "sort", "Move to start")
-                                .on_press(|s: &mut RustZone| s.move_content(true)),
+                let actions_body = col()
+                    .w_full()
+                    .gap(8.0)
+                    .child(
+                        button_icon_accent(
+                            "lecturer/manage/mark",
+                            "clipboard-check",
+                            "Review submissions",
                         )
-                        .child(
-                            button_icon("manage/last", "sort", "Move to end")
-                                .on_press(|s: &mut RustZone| s.move_content(false)),
-                        ),
-                );
-                if kind == Kind::Lesson
-                    && m.selected
-                        .as_ref()
-                        .is_some_and(|item| item.raw["TopicType"] == 1)
-                {
-                    if let Some(path) = &m.replacement {
-                        root = root
-                            .child(
-                                caption(format!(
-                                    "Replace the lesson file with {}?",
-                                    path.display()
-                                ))
-                                .wrap(),
-                            )
-                            .child(
-                                row()
-                                    .gap(8.)
-                                    .flex_wrap()
-                                    .child(
-                                        button_icon_accent(
-                                            "manage/replace-confirm",
-                                            "upload",
-                                            "Replace file",
-                                        )
-                                        .on_press(|s: &mut RustZone| s.replace_lesson()),
-                                    )
-                                    .child(
-                                        button_icon("manage/replace-cancel", "close", "Cancel")
-                                            .on_press(|s: &mut RustZone| {
-                                                s.lecturer.manage.replacement = None
-                                            }),
-                                    ),
-                            );
-                    } else {
-                        root = root.child(
-                            row().child(
-                                button_icon("manage/replace", "upload", "Choose replacement file")
-                                    .on_press_tx(|s: &mut RustZone, tx: &mut rune::Tx| {
-                                        s.choose_replacement(tx)
-                                    }),
-                            ),
-                        );
-                    }
-                }
+                        .w_full()
+                        .center()
+                        .h(36.0)
+                        .on_press(move |s: &mut RustZone| {
+                            if s.lecturer.manage.dirty() {
+                                s.lecturer.manage.error =
+                                    Some("Save or discard your changes first.".into());
+                                return;
+                            }
+                            s.course_tab = CourseTab::Teaching(ManageTab::Marking);
+                            s.lecturer.manage.tab = ManageTab::Marking;
+                            s.load_marking_submissions(id);
+                        }),
+                    )
+                    .child(
+                        button_icon(
+                            "lecturer/manage/brief",
+                            "paperclip",
+                            "Attach brief in Brightspace",
+                        )
+                        .w_full()
+                        .center()
+                        .h(36.0)
+                        .on_press(move |s: &mut RustZone| {
+                            if s.lecturer.manage.dirty() {
+                                s.lecturer.manage.error =
+                                    Some("Save or discard your changes first.".into());
+                            } else {
+                                s.brief_window(id, &name);
+                            }
+                        }),
+                    );
+                side_col = side_col.child(section_card(
+                    "lecturer/manage/actions-card",
+                    "Quick actions",
+                    "external",
+                    actions_body,
+                ));
             }
-            root = root.child(self.conditions_view());
-            if m.confirm_delete {
-                root = root
+
+            if matches!(kind, Kind::Module | Kind::Lesson) {
+                let order_body = row()
+                    .w_full()
+                    .gap(8.0)
+                    .child(
+                        button_icon("manage/first", "sort", "Move to start")
+                            .grow(1.0)
+                            .center()
+                            .h(36.0)
+                            .on_press(|s: &mut RustZone| s.move_content(true)),
+                    )
+                    .child(
+                        button_icon("manage/last", "sort", "Move to end")
+                            .grow(1.0)
+                            .center()
+                            .h(36.0)
+                            .on_press(|s: &mut RustZone| s.move_content(false)),
+                    );
+                side_col = side_col.child(section_card(
+                    "lecturer/manage/order-card",
+                    "Order in course",
+                    "sort",
+                    order_body,
+                ));
+            }
+
+            let danger_body = if m.confirm_delete {
+                col()
+                    .w_full()
+                    .gap(10.0)
                     .child(
                         caption(format!(
                             "Delete “{}”? {}",
@@ -355,40 +494,112 @@ impl RustZone {
                     )
                     .child(
                         row()
+                            .w_full()
                             .gap(8.0)
                             .child(
-                                button_icon("lecturer/manage/confirm-delete", "trash", "Delete")
-                                    .on_press(|s: &mut RustZone| s.delete_lecturer_item()),
+                                button_icon(
+                                    "lecturer/manage/confirm-delete",
+                                    "trash",
+                                    "Confirm delete",
+                                )
+                                .grow(1.0)
+                                .center()
+                                .h(36.0)
+                                .fill(tint(p.red, 0x24))
+                                .border(1.0, tint(p.red, 0x66))
+                                .on_press(|s: &mut RustZone| s.delete_lecturer_item()),
                             )
                             .child(
                                 button_icon("lecturer/manage/cancel-delete", "close", "Cancel")
+                                    .h(36.0)
                                     .on_press(|s: &mut RustZone| {
                                         s.lecturer.manage.confirm_delete = false
                                     }),
                             ),
-                    );
+                    )
             } else {
+                button_icon("lecturer/manage/delete", "trash", "Delete item…")
+                    .w_full()
+                    .center()
+                    .h(36.0)
+                    .fill(tint(p.red, 0x14))
+                    .border(1.0, tint(p.red, 0x44))
+                    .on_press(|s: &mut RustZone| s.lecturer.manage.confirm_delete = true)
+            };
+            side_col = side_col.child(
+                col()
+                    .key("lecturer/manage/danger-card")
+                    .w_full()
+                    .padding(16.0)
+                    .gap(10.0)
+                    .radius(r_lg())
+                    .continuous_corners()
+                    .fill(tint(p.red, 0x0a))
+                    .border(1.0, tint(p.red, 0x33))
+                    .child(
+                        text("Danger zone")
+                            .font(font_ui(13.0, 600.0))
+                            .color(rgb(p.red)),
+                    )
+                    .child(danger_body),
+            );
+
+            if wide {
                 root = root.child(
-                    button_icon("lecturer/manage/delete", "trash", "Delete…")
-                        .on_press(|s: &mut RustZone| s.lecturer.manage.confirm_delete = true),
+                    row()
+                        .w_full()
+                        .gap(16.0)
+                        .items_start()
+                        .child(main_col)
+                        .child(side_col.w(336.0).shrink_by(0.0)),
                 );
+            } else {
+                root = root.child(main_col).child(side_col);
             }
             return root;
         }
+
         if m.items.is_empty() {
-            root = root.child(caption("No items"));
-        }
-        for item in &m.items {
-            let kind = item.kind;
-            let id = item.id;
-            root = root.child(
-                button_icon(
-                    format!("lecturer/manage/item/{kind:?}/{id}"),
-                    kind_icon(kind),
-                    &item.title,
-                )
-                .on_press(move |s: &mut RustZone| s.load_lecturer_detail(kind, id)),
-            );
+            root = root.child(surface_card(
+                "lecturer/manage/empty",
+                col()
+                    .w_full()
+                    .items_center()
+                    .py(28.0)
+                    .gap(8.0)
+                    .child(icon(kind_icon(m.list_kind), 24.0, rgb(p.muted)))
+                    .child(caption("No items in this category")),
+            ));
+        } else {
+            let mut list = col().w_full().gap(8.0);
+            for item in &m.items {
+                let kind = item.kind;
+                let id = item.id;
+                let hidden = item.hidden();
+                let due = item.due();
+                let subtitle = if !due.is_empty() {
+                    Some(format!("Due {}", crate::api::format_iso_short(&due)))
+                } else {
+                    Some(kind.label().to_owned())
+                };
+                let status_pill = if hidden {
+                    pill("Hidden", p.muted)
+                } else {
+                    pill("Visible", p.green)
+                };
+                list = list.child(
+                    list_row_card(
+                        format!("lecturer/manage/item/{kind:?}/{id}"),
+                        kind_icon(kind),
+                        if hidden { p.muted } else { p.accent },
+                        &item.title,
+                        subtitle,
+                        Some(status_pill),
+                    )
+                    .on_press(move |s: &mut RustZone| s.load_lecturer_detail(kind, id)),
+                );
+            }
+            root = root.child(list);
         }
         root
     }
@@ -397,82 +608,162 @@ impl RustZone {
         let p = palette();
         let m = &self.lecturer.manage;
         let course_id = self.lecturer.course_id;
-        let mut root = col().w_full().gap(16.0);
+        let wide = viewport_w >= 860.0;
+        let mut root = col().w_full().gap(14.0);
         let Some(folder) = &m.folder else {
-            for folder in &m.folders {
-                let id = folder.id;
-                root = root.child(
-                    button_icon(
-                        format!("lecturer/marking/folder/{id}"),
-                        "file_text",
-                        &folder.title,
-                    )
-                    .on_press(move |s: &mut RustZone| s.load_marking_submissions(id)),
-                );
-            }
             if m.folders.is_empty() {
-                root = root.child(caption("No assignments"));
+                root = root.child(surface_card(
+                    "lecturer/marking/empty-folders",
+                    col()
+                        .w_full()
+                        .items_center()
+                        .py(28.0)
+                        .gap(8.0)
+                        .child(icon("clipboard-check", 24.0, rgb(p.muted)))
+                        .child(caption("No assignments available for marking")),
+                ));
+            } else {
+                let mut list = col().w_full().gap(8.0);
+                for folder in &m.folders {
+                    let id = folder.id;
+                    let due = folder.due();
+                    let subtitle = if !due.is_empty() {
+                        Some(format!("Due {}", crate::api::format_iso_short(&due)))
+                    } else {
+                        None
+                    };
+                    let pts_badge = folder.raw["Assessment"]["ScoreDenominator"]
+                        .as_f64()
+                        .map(|n| pill(format!("{n} pts"), p.muted));
+                    list = list.child(
+                        list_row_card(
+                            format!("lecturer/marking/folder/{id}"),
+                            "file_text",
+                            p.accent,
+                            &folder.title,
+                            subtitle,
+                            pts_badge,
+                        )
+                        .on_press(move |s: &mut RustZone| s.load_marking_submissions(id)),
+                    );
+                }
+                root = root.child(list);
             }
             return root;
         };
+
         let folder_id = folder.id;
         let selected = m.selected_entry.and_then(|i| m.entries.get(i));
         if selected.is_some() {
             root = root.child(
-                caption(&folder.title)
-                    .key("lecturer/marking/assignment-title")
-                    .wrap(),
+                row()
+                    .w_full()
+                    .items_center()
+                    .gap(8.0)
+                    .child(icon("file_text", 13.5, rgb(p.muted)))
+                    .child(
+                        caption(&folder.title)
+                            .key("lecturer/marking/assignment-title")
+                            .truncate(),
+                    ),
             );
         }
         let Some(entry) = selected else {
             if m.entries.is_empty() {
-                root = root.child(caption("No submissions yet"));
+                root = root.child(surface_card(
+                    "lecturer/marking/empty-entries",
+                    col()
+                        .w_full()
+                        .items_center()
+                        .py(28.0)
+                        .gap(8.0)
+                        .child(icon("file", 24.0, rgb(p.muted)))
+                        .child(caption("No submissions yet")),
+                ));
+                return root;
             }
-            if !m.entries.is_empty() {
-                root = root.child(
-                    button_icon(
-                        "marking/download-all",
-                        "download",
-                        "Download all submissions",
-                    )
-                    .on_press(|s: &mut RustZone| s.download_all_submissions()),
-                );
-            }
-            for (index, entry) in m.entries.iter().enumerate() {
-                let published = entry.feedback["IsGraded"].as_bool() == Some(true);
-                root = root.child(
-                    button_icon(
+            let list = self.windowed_rows(
+                col().w_full().gap(8.),
+                "marking/rows".into(),
+                (0..m.entries.len()).collect(),
+                72.,
+                |_, i, _| format!("marking/{i}"),
+                |s, index, _| {
+                    let p = palette();
+                    let Some(entry) = s.lecturer.manage.entries.get(index) else {
+                        return el();
+                    };
+                    let published = entry.feedback["IsGraded"].as_bool() == Some(true);
+                    let file_count: usize = entry.submissions.iter().map(|s| s.files.len()).sum();
+                    let latest_date = entry
+                        .submissions
+                        .iter()
+                        .filter_map(|s| s.submission_date.as_deref())
+                        .next()
+                        .map(crate::api::format_iso_short);
+                    let mut badges = row().items_center().gap(6.0);
+                    if file_count > 0 {
+                        badges = badges.child(pill(
+                            format!(
+                                "{file_count} {}",
+                                if file_count == 1 { "file" } else { "files" }
+                            ),
+                            p.muted,
+                        ));
+                    }
+                    if published {
+                        if let Some(score) = entry.feedback["Score"].as_f64() {
+                            badges = badges.child(pill(format!("{score}"), p.accent));
+                        }
+                        badges = badges.child(pill("Marked", p.green));
+                    } else {
+                        badges = badges.child(pill("Needs review", p.muted));
+                    }
+                    list_row_card(
                         format!("lecturer/marking/entry/{index}"),
                         if published { "check" } else { "file" },
+                        if published { p.green } else { p.accent },
                         &entry.name,
+                        latest_date,
+                        Some(badges),
                     )
-                    .child(rune::el().grow(1.0))
-                    .child(crate::ui::pill(
-                        if published { "Marked" } else { "Needs review" },
-                        if published { p.green } else { p.muted },
-                    ))
-                    .on_press(move |s: &mut RustZone| s.lecturer.manage.select_entry(index)),
-                );
-            }
-            return root;
-        };
-        let mut files = col()
-            .key("lecturer/marking/files")
-            .w_full()
-            .gap(14.0)
-            .child(
-                row()
-                    .items_center()
-                    .gap(8.0)
-                    .child(icon("folder", 17.0, rgb(p.accent)))
-                    .child(caption("Submission")),
+                    .on_press(move |s: &mut RustZone| s.lecturer.manage.select_entry(index))
+                },
             );
+            return root.child(list);
+        };
+
+        let mut files = col().key("lecturer/marking/files").w_full().gap(12.0);
+        if entry.submissions.is_empty() {
+            files = files.child(caption("No files submitted"));
+        }
         for submission in &entry.submissions {
             if let Some(date) = &submission.submission_date {
-                files = files.child(caption(crate::api::format_iso_short(date)));
+                files = files.child(
+                    row()
+                        .items_center()
+                        .gap(6.0)
+                        .child(icon("clock", 13.0, rgb(p.muted)))
+                        .child(caption(format!(
+                            "Submitted {}",
+                            crate::api::format_iso_short(date)
+                        ))),
+                );
             }
             if !submission.comment_text.is_empty() {
-                files = files.child(caption(&submission.comment_text).wrap());
+                files = files.child(
+                    el().w_full()
+                        .padding(12.0)
+                        .radius(r_sm())
+                        .fill(rgb(p.raised))
+                        .border(1.0, divider_subtle())
+                        .child(
+                            text(&submission.comment_text)
+                                .font(font_ui(13.0, 400.0))
+                                .color(rgb(p.foreground))
+                                .wrap(),
+                        ),
+                );
             }
             for file in &submission.files {
                 let submission_id = submission.id;
@@ -483,12 +774,22 @@ impl RustZone {
                     row()
                         .w_full()
                         .items_center()
-                        .gap(8.0)
-                        .padding(12.0)
+                        .gap(10.0)
+                        .px(12.0)
+                        .py(10.0)
                         .radius(r_md())
+                        .continuous_corners()
+                        .fill(rgb(p.raised))
                         .border(1.0, divider_color())
-                        .child(icon("file", 18.0, rgb(p.muted)))
-                        .child(caption(&name).grow(1.0).min_w(0.0).wrap())
+                        .child(icon("file", 16.0, rgb(p.accent)))
+                        .child(
+                            text(&name)
+                                .font(font_ui(13.0, 500.0))
+                                .color(rgb(p.foreground))
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .wrap(),
+                        )
                         .child(
                             icon_button(
                                 format!("lecturer/marking/open/{submission_id}/{file_id}"),
@@ -534,30 +835,27 @@ impl RustZone {
         let score = col()
             .key("lecturer/marking/score-group")
             .w_full()
-            .gap(16.0)
-            .child(
-                row()
-                    .items_center()
-                    .gap(8.0)
-                    .child(icon("award", 17.0, rgb(p.accent)))
-                    .child(caption(if entry.feedback["GradedSymbol"].is_string() {
-                        "Grade symbol"
-                    } else {
-                        "Score"
-                    })),
-            )
+            .gap(8.0)
+            .child(field_label(if entry.feedback["GradedSymbol"].is_string() {
+                "Grade symbol"
+            } else {
+                "Score"
+            }))
             .child(
                 row()
                     .w_full()
                     .items_center()
-                    .gap(12.0)
+                    .gap(10.0)
                     .child(
                         el().w(120.0)
-                            .padding(12.0)
-                            .radius(12.0)
+                            .px(12.0)
+                            .py(10.0)
+                            .radius(r_md())
+                            .continuous_corners()
                             .fill(rgb(p.raised))
+                            .border(1.0, divider_color())
                             .child(
-                                text_input(&m.score, font_ui(30.0, 500.0).lh(40.0))
+                                text_input(&m.score, font_ui(24.0, 600.0).lh(32.0))
                                     .key("lecturer/marking/score")
                                     .label("Score")
                                     .single_line()
@@ -569,54 +867,41 @@ impl RustZone {
                     )
                     .child(
                         text(denominator)
-                            .font(font_ui(20.0, 400.0))
+                            .font(font_ui(18.0, 500.0))
                             .color(rgb(p.muted)),
                     ),
             );
         let feedback = col()
             .w_full()
-            .gap(14.0)
-            .child(
-                row()
-                    .items_center()
-                    .gap(8.0)
-                    .child(icon("file_text", 17.0, rgb(p.accent)))
-                    .child(caption("Feedback")),
-            )
+            .gap(8.0)
+            .child(field_label("Feedback"))
             .child(
                 el().w_full()
-                    .padding(12.0)
-                    .radius(12.0)
+                    .px(12.0)
+                    .py(10.0)
+                    .radius(r_md())
+                    .continuous_corners()
                     .fill(rgb(p.raised))
+                    .border(1.0, divider_color())
                     .child(
-                        text_input(&m.feedback, font_ui(14.0, 400.0).lh(22.0))
+                        text_input(&m.feedback, font_ui(13.5, 400.0).lh(21.0))
                             .key("lecturer/marking/feedback")
                             .label("Feedback")
                             .w_full()
-                            .min_h(90.0)
+                            .min_h(120.0)
                             .color(rgb(p.foreground))
-                            .placeholder("Add feedback…", rgb(p.muted))
+                            .placeholder("Write feedback for the student…", rgb(p.muted))
                             .on_edit(|s: &mut RustZone| &mut s.lecturer.manage.feedback),
                     ),
             );
-        let wide = viewport_w >= 800.0;
-        let mut grading = if wide { row() } else { col() };
-        grading = grading
+        let grading = col()
             .key("lecturer/marking/grading")
             .w_full()
-            .gap(24.0)
-            .child(
-                score
-                    .w(if wide { 210.0 } else { viewport_w - 92.0 })
-                    .min_w(0.0),
-            )
-            .child(
-                feedback
-                    .w(if wide { 0.0 } else { viewport_w - 92.0 })
-                    .grow(1.0)
-                    .min_w(0.0),
-            );
-        let mut attachments = col().w_full().gap(8.0);
+            .gap(16.0)
+            .child(score)
+            .child(feedback);
+
+        let mut attachments = col().w_full().gap(8.0).child(field_label("Feedback files"));
         attachments = attachments.child(self.attachment_drop_zone("lecturer/marking/attach"));
         if let Some(files) = entry.feedback["Files"].as_array() {
             for file in files {
@@ -625,6 +910,10 @@ impl RustZone {
                         .w_full()
                         .items_center()
                         .gap(8.0)
+                        .px(10.0)
+                        .py(8.0)
+                        .radius(r_sm())
+                        .fill(rgb(p.raised))
                         .child(icon("paperclip", 14.0, rgb(p.green)))
                         .child(
                             caption(file["FileName"].as_str().unwrap_or("Attachment"))
@@ -642,6 +931,11 @@ impl RustZone {
                     .w_full()
                     .items_center()
                     .gap(8.0)
+                    .px(10.0)
+                    .py(8.0)
+                    .radius(r_sm())
+                    .fill(rgb(p.raised))
+                    .border(1.0, divider_subtle())
                     .child(icon("upload", 14.0, rgb(p.accent)))
                     .child(
                         caption(file.file_name().unwrap_or_default().to_string_lossy())
@@ -655,77 +949,117 @@ impl RustZone {
                             "close",
                             "Remove pending attachment",
                         )
+                        .size(28.0, 28.0)
                         .on_press(move |s: &mut RustZone| {
                             if !s.lecturer.manage.loading
                                 && index < s.lecturer.manage.feedback_files.len()
                             {
-                                s.lecturer.manage.feedback_files.remove(index);
+                                crate::lecturer_files::discard(
+                                    s.lecturer.manage.feedback_files.remove(index),
+                                );
                             }
                         }),
                     ),
             );
         }
-        let card = |key: &str, content: El| {
-            el().key(key)
-                .w_full()
-                .padding(18.0)
-                .radius(r_md())
-                .fill(rgb(p.panel))
-                .border(1.0, divider_color())
-                .child(content)
-        };
-        let mut criteria = col().w_full().gap(10.);
+
+        let mut criteria = col().w_full().gap(10.0);
         if !m.criteria.is_empty() {
             criteria = criteria
-                .child(caption("Rubric overrides · Review the overall score before saving").wrap());
+                .child(field_label("Rubric overrides"))
+                .child(caption("Review the overall score before saving").wrap());
             for (i, c) in m.criteria.iter().enumerate() {
-                criteria = criteria
-                    .child(caption(&c.label))
-                    .child(
-                        text_input(&c.score, font_ui(14., 500.))
-                            .key(format!("criterion/{i}/score"))
-                            .label("Criterion score")
-                            .single_line()
-                            .w_full()
-                            .color(rgb(p.foreground))
-                            .placeholder("Criterion score", rgb(p.muted))
-                            .on_edit(move |s: &mut RustZone| {
-                                &mut s.lecturer.manage.criteria[i].score
-                            }),
-                    )
-                    .child(
-                        text_input(&c.comment, font_ui(14., 400.))
-                            .key(format!("criterion/{i}/comment"))
-                            .label("Criterion feedback")
-                            .w_full()
-                            .color(rgb(p.foreground))
-                            .placeholder("Criterion feedback", rgb(p.muted))
-                            .on_edit(move |s: &mut RustZone| {
-                                &mut s.lecturer.manage.criteria[i].comment
-                            }),
-                    );
+                criteria = criteria.child(
+                    col()
+                        .w_full()
+                        .padding(12.0)
+                        .gap(8.0)
+                        .radius(r_sm())
+                        .fill(rgb(p.raised))
+                        .border(1.0, divider_subtle())
+                        .child(
+                            text(&c.label)
+                                .font(font_ui(12.5, 600.0))
+                                .color(rgb(p.foreground)),
+                        )
+                        .child(
+                            el().w_full()
+                                .px(10.0)
+                                .py(8.0)
+                                .radius(r_sm())
+                                .fill(rgb(p.panel))
+                                .border(1.0, divider_color())
+                                .child(
+                                    text_input(&c.score, font_ui(13.5, 500.0))
+                                        .key(format!("criterion/{i}/score"))
+                                        .label("Criterion score")
+                                        .single_line()
+                                        .w_full()
+                                        .color(rgb(p.foreground))
+                                        .placeholder("Score", rgb(p.muted))
+                                        .on_edit(move |s: &mut RustZone| {
+                                            &mut s.lecturer.manage.criteria[i].score
+                                        }),
+                                ),
+                        )
+                        .child(
+                            el().w_full()
+                                .px(10.0)
+                                .py(8.0)
+                                .radius(r_sm())
+                                .fill(rgb(p.panel))
+                                .border(1.0, divider_color())
+                                .child(
+                                    text_input(&c.comment, font_ui(13.0, 400.0))
+                                        .key(format!("criterion/{i}/comment"))
+                                        .label("Criterion feedback")
+                                        .w_full()
+                                        .color(rgb(p.foreground))
+                                        .placeholder("Criterion feedback", rgb(p.muted))
+                                        .on_edit(move |s: &mut RustZone| {
+                                            &mut s.lecturer.manage.criteria[i].comment
+                                        }),
+                                ),
+                        ),
+                );
             }
         }
-        let workspace = col();
-        root.child(
-            workspace
+
+        let submission_card = section_card(
+            "lecturer/marking/submission-card",
+            "Submission",
+            "folder",
+            files,
+        );
+        let grading_card = section_card(
+            "lecturer/marking/grading-card",
+            "Assessment & feedback",
+            "award",
+            col()
+                .w_full()
+                .gap(16.0)
+                .child(grading)
+                .child(criteria)
+                .child(attachments),
+        );
+
+        let workspace = if wide {
+            row()
                 .key("lecturer/marking/workspace")
                 .w_full()
                 .gap(16.0)
-                .child(card("lecturer/marking/submission-card", files).min_w(0.0))
-                .child(
-                    card(
-                        "lecturer/marking/grading-card",
-                        col()
-                            .w_full()
-                            .gap(14.0)
-                            .child(grading)
-                            .child(criteria)
-                            .child(attachments),
-                    )
-                    .min_w(0.0),
-                ),
-        )
+                .items_start()
+                .child(submission_card.grow(1.0).min_w(0.0))
+                .child(grading_card.grow(1.2).min_w(0.0))
+        } else {
+            col()
+                .key("lecturer/marking/workspace")
+                .w_full()
+                .gap(16.0)
+                .child(submission_card.min_w(0.0))
+                .child(grading_card.min_w(0.0))
+        };
+        root.child(workspace)
     }
 
     pub(super) fn marking_list_toolbar(&self, viewport_w: f32) -> El {
@@ -738,29 +1072,50 @@ impl RustZone {
             .gap(10.0);
         if let Some(folder) = &m.folder {
             let id = folder.id;
-            header = header.child(
-                icon_button("lecturer/marking/back", "back", "Back to assignments").on_press(
-                    |s: &mut RustZone| {
-                        if s.lecturer.manage.loading {
-                            return;
-                        }
-                        if s.lecturer.manage.marking_dirty() {
-                            s.lecturer.manage.error =
-                                Some("Save or discard your feedback first.".into());
-                            return;
-                        }
-                        s.lecturer.manage.folder = None;
-                    },
-                ),
-            );
-            if viewport_w >= 720.0 {
-                header =
-                    header
-                        .child(caption("Marking"))
-                        .child(icon("chevron", 12.0, rgb(p.muted)));
-            }
+            let marked_count = m
+                .entries
+                .iter()
+                .filter(|e| e.feedback["IsGraded"].as_bool() == Some(true))
+                .count();
             header = header
                 .child(
+                    breadcrumb_link("lecturer/marking/back", "Marking").on_press(
+                        |s: &mut RustZone| {
+                            if s.lecturer.manage.loading {
+                                return;
+                            }
+                            if s.lecturer.manage.marking_dirty() {
+                                s.lecturer.manage.error =
+                                    Some("Save or discard your feedback first.".into());
+                                return;
+                            }
+                            s.lecturer.manage.folder = None;
+                            s.lecturer.active_dropdown = None;
+                        },
+                    ),
+                )
+                .child(icon("chevron", 12.0, rgb(p.muted)));
+            if m.folders.len() > 1 {
+                header = header.child(
+                    compact_dropdown_trigger(
+                        "lecturer/marking/folder-picker",
+                        "file_text",
+                        &folder.title,
+                        self.lecturer.active_dropdown == Some("marking/folder"),
+                    )
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .on_press(|s: &mut RustZone| {
+                        s.lecturer.active_dropdown =
+                            if s.lecturer.active_dropdown == Some("marking/folder") {
+                                None
+                            } else {
+                                Some("marking/folder")
+                            };
+                    }),
+                );
+            } else {
+                header = header.child(
                     text(&folder.title)
                         .font(font_ui(16.0, 600.0))
                         .color(rgb(p.foreground))
@@ -768,18 +1123,48 @@ impl RustZone {
                         .min_w(0.0)
                         .truncate()
                         .help(&folder.title),
-                )
-                .child(caption(m.entries.len().to_string()).help("Submissions"))
-                .child(
-                    icon_button("lecturer/marking/reload", "refresh", "Reload submissions")
-                        .on_press(move |s: &mut RustZone| s.load_marking_submissions(id)),
                 );
+            }
+            header = header.child(
+                pill(
+                    format!("{marked_count}/{} marked", m.entries.len()),
+                    if !m.entries.is_empty() && marked_count == m.entries.len() {
+                        p.green
+                    } else {
+                        p.muted
+                    },
+                )
+                .shrink_by(0.0),
+            );
+            if !m.entries.is_empty() {
+                if viewport_w >= 640.0 {
+                    header = header.child(
+                        button_icon("marking/download-all", "download", "Download all")
+                            .h(36.0)
+                            .shrink_by(0.0)
+                            .on_press(|s: &mut RustZone| s.download_all_submissions()),
+                    );
+                } else {
+                    header = header.child(
+                        icon_button(
+                            "marking/download-all",
+                            "download",
+                            "Download all submissions",
+                        )
+                        .on_press(|s: &mut RustZone| s.download_all_submissions()),
+                    );
+                }
+            }
+            header = header.child(
+                icon_button("lecturer/marking/reload", "refresh", "Reload submissions")
+                    .on_press(move |s: &mut RustZone| s.load_marking_submissions(id)),
+            );
         } else {
             header = header
-                .child(icon("clipboard-check", 19.0, rgb(p.accent)))
+                .child(header_badge("clipboard-check"))
                 .child(
                     text("Marking")
-                        .font(font_ui(20.0, 600.0))
+                        .font(font_ui(18.0, 600.0))
                         .color(rgb(p.foreground))
                         .grow(1.0)
                         .min_w(0.0),
@@ -796,7 +1181,12 @@ impl RustZone {
         header
     }
 
-    pub(super) fn marking_student_toolbar(&self, viewport_w: f32) -> El {
+    pub(super) fn marking_student_toolbar(
+        &self,
+        viewport_w: f32,
+        compact_actions: bool,
+        mobile_footer: &mut Option<El>,
+    ) -> El {
         let p = palette();
         let m = &self.lecturer.manage;
         let index = m.selected_entry.unwrap_or(0);
@@ -808,9 +1198,9 @@ impl RustZone {
             .key("lecturer/heading")
             .w_full()
             .items_center()
-            .gap(10.0)
+            .gap(8.0)
             .child(
-                icon_button("lecturer/marking/back", "back", "Back to submissions").on_press(
+                breadcrumb_link("lecturer/marking/back", "Submissions").on_press(
                     |s: &mut RustZone| {
                         if s.lecturer.manage.loading {
                             return;
@@ -820,48 +1210,123 @@ impl RustZone {
                                 Some("Save or discard your feedback first.".into());
                         } else {
                             s.lecturer.manage.selected_entry = None;
+                            s.lecturer.active_dropdown = None;
                         }
                     },
                 ),
             )
+            .child(icon("chevron", 12.0, rgb(p.muted)))
             .child(
-                text(&entry.name)
-                    .font(font_ui(if viewport_w < 720.0 { 15.0 } else { 18.0 }, 600.0))
-                    .color(rgb(p.foreground))
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .truncate(),
-            )
-            .child(
-                icon(
-                    if marked { "check" } else { "clipboard-check" },
-                    17.0,
-                    rgb(if marked { p.green } else { p.muted }),
+                compact_dropdown_trigger(
+                    "lecturer/marking/student-picker",
+                    if marked { "check" } else { "file" },
+                    &entry.name,
+                    self.lecturer.active_dropdown == Some("marking/student"),
                 )
-                .help(if marked { "Marked" } else { "Needs marking" }),
-            )
-            .child(
-                icon_button(
-                    "lecturer/marking/previous",
-                    "chevron-left",
-                    "Previous student",
-                )
-                .on_press(move |s: &mut RustZone| {
-                    if index > 0 {
-                        s.lecturer.manage.select_entry(index - 1);
-                    }
+                .grow(1.0)
+                .min_w(0.0)
+                .on_press(|s: &mut RustZone| {
+                    s.lecturer.active_dropdown =
+                        if s.lecturer.active_dropdown == Some("marking/student") {
+                            None
+                        } else {
+                            Some("marking/student")
+                        };
                 }),
             )
-            .child(caption(format!("{}/{}", index + 1, m.entries.len())))
             .child(
-                icon_button("lecturer/marking/next", "chevron", "Next student").on_press(
-                    move |s: &mut RustZone| {
-                        if index + 1 < s.lecturer.manage.entries.len() {
-                            s.lecturer.manage.select_entry(index + 1);
-                        }
-                    },
-                ),
+                row()
+                    .items_center()
+                    .gap(2.0)
+                    .px(4.0)
+                    .h(36.0)
+                    .radius(r_md())
+                    .fill(rgb(p.panel))
+                    .border(1.0, divider_subtle())
+                    .shrink_by(0.0)
+                    .child(
+                        icon_button(
+                            "lecturer/marking/previous",
+                            "chevron-left",
+                            "Previous student",
+                        )
+                        .size(28.0, 28.0)
+                        .on_press(move |s: &mut RustZone| {
+                            if index > 0 {
+                                s.lecturer.manage.select_entry(index - 1);
+                            }
+                        }),
+                    )
+                    .child(
+                        text(format!("{}/{}", index + 1, m.entries.len()))
+                            .font(font_ui(12.0, 500.0))
+                            .color(rgb(p.muted))
+                            .px(4.0),
+                    )
+                    .child(
+                        icon_button("lecturer/marking/next", "chevron", "Next student")
+                            .size(28.0, 28.0)
+                            .on_press(move |s: &mut RustZone| {
+                                if index + 1 < s.lecturer.manage.entries.len() {
+                                    s.lecturer.manage.select_entry(index + 1);
+                                }
+                            }),
+                    ),
             );
+
+        if !m.loading {
+            if compact_actions || viewport_w < 860.0 {
+                let mut actions = row().w_full().items_center().gap(8.0).child(
+                    icon_button("lecturer/marking/discard", "close", "Discard feedback")
+                        .on_press(|s: &mut RustZone| s.discard_lecturer_changes()),
+                );
+                if !marked {
+                    actions = actions.child(
+                        button_icon("lecturer/marking/save-draft", "save", "Save draft")
+                            .grow(1.0)
+                            .center()
+                            .h(38.0)
+                            .on_press(|s: &mut RustZone| s.save_lecturer_feedback(false)),
+                    );
+                }
+                actions = actions.child(
+                    button_icon_accent(
+                        "lecturer/marking/publish",
+                        "check",
+                        if marked { "Update" } else { "Publish" },
+                    )
+                    .grow(1.0)
+                    .center()
+                    .h(38.0)
+                    .on_press(|s: &mut RustZone| s.save_lecturer_feedback(true)),
+                );
+                *mobile_footer = Some(actions);
+            } else {
+                header = header.child(
+                    icon_button("lecturer/marking/discard", "close", "Discard feedback")
+                        .on_press(|s: &mut RustZone| s.discard_lecturer_changes()),
+                );
+                if !marked {
+                    header = header.child(
+                        button_icon("lecturer/marking/save-draft", "save", "Save draft")
+                            .h(36.0)
+                            .shrink_by(0.0)
+                            .on_press(|s: &mut RustZone| s.save_lecturer_feedback(false)),
+                    );
+                }
+                header = header.child(
+                    button_icon_accent(
+                        "lecturer/marking/publish",
+                        "check",
+                        if marked { "Update" } else { "Publish" },
+                    )
+                    .h(36.0)
+                    .shrink_by(0.0)
+                    .on_press(|s: &mut RustZone| s.save_lecturer_feedback(true)),
+                );
+            }
+        }
+
         if let Some(folder) = &m.folder {
             let id = folder.id;
             header = header.child(
@@ -872,73 +1337,224 @@ impl RustZone {
         header
     }
 
-    fn lecturer_classlist_panel(&self) -> El {
+    fn classlist_header(&self, viewport_w: f32) -> El {
+        let p = palette();
+        let m = &self.lecturer.manage;
+        let role_label = m.role_filter.as_deref().unwrap_or("All roles");
+
+        let mut header = row()
+            .key("lecturer/heading")
+            .w_full()
+            .items_center()
+            .gap(10.0)
+            .child(header_badge("cap"))
+            .child(
+                text("Classlist")
+                    .font(font_ui(18.0, 600.0))
+                    .color(rgb(p.foreground)),
+            )
+            .child(pill(format!("{}", m.members.len()), p.muted).shrink_by(0.0));
+
+        if viewport_w >= 720.0 {
+            header = header
+                .child(el().grow(1.0).min_w(8.0))
+                .child(self.classlist_search_input().w(240.0).shrink_by(0.0))
+                .child(
+                    compact_dropdown_trigger(
+                        "lecturer/classlist/role-filter",
+                        "cap",
+                        role_label,
+                        self.lecturer.active_dropdown == Some("classlist/role"),
+                    )
+                    .shrink_by(0.0)
+                    .on_press(|s: &mut RustZone| {
+                        s.lecturer.active_dropdown =
+                            if s.lecturer.active_dropdown == Some("classlist/role") {
+                                None
+                            } else {
+                                Some("classlist/role")
+                            };
+                    }),
+                );
+        } else {
+            header = header.child(el().grow(1.0));
+        }
+
+        header.child(
+            icon_button("lecturer/classlist/reload", "refresh", "Reload classlist")
+                .on_press(|s: &mut RustZone| s.lecturer_manage_tab(ManageTab::Classlist)),
+        )
+    }
+
+    fn classlist_search_input(&self) -> El {
+        let p = palette();
+        let m = &self.lecturer.manage;
+        el().h(36.0)
+            .px(12.0)
+            .radius(r_md())
+            .continuous_corners()
+            .fill(rgb(p.panel))
+            .border(1.0, divider_color())
+            .child(
+                row()
+                    .w_full()
+                    .h_full()
+                    .items_center()
+                    .gap(8.0)
+                    .child(icon("search", 14.0, rgb(p.muted)))
+                    .child(
+                        text_input(&m.search, font_ui(13.0, 400.0))
+                            .key("lecturer/classlist/search")
+                            .label("Search classlist")
+                            .single_line()
+                            .w_full()
+                            .color(rgb(p.foreground))
+                            .placeholder("Search name, email or ID…", rgb(p.muted))
+                            .on_edit(|s: &mut RustZone| &mut s.lecturer.manage.search),
+                    ),
+            )
+    }
+
+    fn lecturer_classlist_panel(&self, viewport_w: f32) -> El {
         let p = palette();
         let m = &self.lecturer.manage;
         let query = m.search.text.trim().to_lowercase();
-        let mut root = col().w_full().gap(16.0).child(
-            row()
-                .w_full()
-                .items_center()
-                .gap(12.0)
-                .child(
-                    input_field(
-                        "lecturer/classlist/search",
-                        "Search",
-                        &m.search,
-                        "Name, email or student ID",
-                        false,
-                        |s| &mut s.lecturer.manage.search,
-                    )
-                    .grow(1.0)
-                    .min_w(0.0),
-                )
-                .child(
-                    icon_button("lecturer/classlist/reload", "refresh", "Reload classlist")
-                        .on_press(|s: &mut RustZone| s.lecturer_manage_tab(ManageTab::Classlist)),
-                ),
-        );
-        let members: Vec<_> = m
-            .members
-            .iter()
-            .filter(|v| {
-                query.is_empty()
-                    || [&v.name, &v.role, &v.email, &v.student_id]
-                        .iter()
-                        .any(|s| s.to_lowercase().contains(&query))
-            })
-            .collect();
-        root = root.child(caption(format!("{} members", members.len())));
-        for member in members {
+        let role_label = m.role_filter.as_deref().unwrap_or("All roles");
+
+        let mut root = col().w_full().gap(12.0);
+        if viewport_w < 720.0 {
             root = root.child(
                 row()
                     .w_full()
                     .items_center()
-                    .gap(12.0)
-                    .py(12.0)
-                    .border_sides([0.0, 0.0, 1.0, 0.0], divider_color())
-                    .child(icon("cap", 20.0, rgb(p.muted)))
+                    .gap(8.0)
+                    .child(self.classlist_search_input().grow(1.0).min_w(0.0))
                     .child(
-                        col()
-                            .grow(1.0)
-                            .min_w(0.0)
-                            .gap(4.0)
-                            .child(
-                                text(&member.name)
-                                    .font(font_ui(14.0, 500.0))
-                                    .color(rgb(p.foreground)),
-                            )
-                            .child(
-                                caption(if member.email.is_empty() {
-                                    &member.student_id
+                        compact_dropdown_trigger(
+                            "lecturer/classlist/role-filter",
+                            "cap",
+                            role_label,
+                            self.lecturer.active_dropdown == Some("classlist/role"),
+                        )
+                        .shrink_by(0.0)
+                        .on_press(|s: &mut RustZone| {
+                            s.lecturer.active_dropdown =
+                                if s.lecturer.active_dropdown == Some("classlist/role") {
+                                    None
                                 } else {
-                                    &member.email
-                                })
-                                .wrap(),
-                            ),
-                    )
-                    .child(crate::ui::pill(&member.role, p.muted)),
+                                    Some("classlist/role")
+                                };
+                        }),
+                    ),
             );
+        }
+
+        let members: Vec<_> = m
+            .members
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| {
+                let role_ok = m
+                    .role_filter
+                    .as_deref()
+                    .is_none_or(|r| v.role.eq_ignore_ascii_case(r));
+                let query_ok = query.is_empty()
+                    || v.search
+                        .get_or_init(|| {
+                            format!("{}\n{}\n{}\n{}", v.name, v.role, v.email, v.student_id)
+                                .to_lowercase()
+                        })
+                        .contains(&query);
+                role_ok && query_ok
+            })
+            .map(|(i, _)| i)
+            .collect();
+
+        if members.is_empty() {
+            root = root.child(surface_card(
+                "lecturer/classlist/empty",
+                col()
+                    .w_full()
+                    .items_center()
+                    .py(28.0)
+                    .gap(8.0)
+                    .child(icon("cap", 24.0, rgb(p.muted)))
+                    .child(caption("No matching members")),
+            ));
+        } else {
+            let mut list = col()
+                .key("lecturer/classlist/card")
+                .w_full()
+                .radius(r_lg())
+                .continuous_corners()
+                .fill(rgb(p.panel))
+                .border(1.0, divider_subtle());
+            list = self.windowed_rows(
+                list,
+                "lecturer/classlist/card".into(),
+                members,
+                60.,
+                |_, _, idx| format!("classlist/{idx}"),
+                |s, ix, &idx| {
+                    let p = palette();
+                    let Some(member) = s.lecturer.manage.members.get(idx) else {
+                        return el();
+                    };
+                    let is_staff = crate::lecturer::is_teaching_role(&member.role);
+                    let mut badges = row().items_center().gap(6.0).shrink_by(0.0);
+                    if !member.student_id.is_empty() && !member.email.is_empty() {
+                        badges = badges.child(pill(&member.student_id, p.muted));
+                    }
+                    badges = badges.child(pill(
+                        &member.role,
+                        if is_staff { p.accent } else { p.muted },
+                    ));
+                    let mut r = row()
+                        .w_full()
+                        .items_center()
+                        .gap(12.0)
+                        .px(16.0)
+                        .py(12.0)
+                        .child(
+                            el().size(34.0, 34.0)
+                                .center()
+                                .radius(17.0)
+                                .fill(tint(if is_staff { p.accent } else { p.foreground }, 0x16))
+                                .shrink_by(0.0)
+                                .child(icon(
+                                    "cap",
+                                    15.0,
+                                    rgb(if is_staff { p.accent } else { p.muted }),
+                                )),
+                        )
+                        .child(
+                            col()
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .gap(2.0)
+                                .child(
+                                    text(&member.name)
+                                        .font(font_ui(13.5, 500.0))
+                                        .color(rgb(p.foreground))
+                                        .truncate(),
+                                )
+                                .child(
+                                    caption(if member.email.is_empty() {
+                                        &member.student_id
+                                    } else {
+                                        &member.email
+                                    })
+                                    .truncate(),
+                                ),
+                        )
+                        .child(badges);
+                    if ix > 0 {
+                        r = r.border_sides([1.0, 0.0, 0.0, 0.0], divider_subtle());
+                    }
+                    r.key(format!("lecturer/member/{idx}"))
+                },
+            );
+            root = root.child(list);
         }
         root
     }

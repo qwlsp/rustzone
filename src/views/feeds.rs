@@ -124,14 +124,39 @@ pub(crate) struct FeedIndex {
     scores: HashMap<u64, HashMap<String, String>>,
     news: Vec<(u64, usize)>,
     pub(super) deadlines: Vec<(u64, usize)>,
-    pub calendar: std::collections::HashMap<String, Vec<(u32, u64, usize)>>,
+    pub calendar: HashMap<String, CalendarMonth>,
+    pub course_stats: HashMap<u64, ((usize, usize), Option<f64>)>,
     pub grades: std::collections::HashMap<u64, Vec<GradeInfo>>,
+}
+#[derive(Default)]
+pub(crate) struct CalendarMonth {
+    pub days: HashMap<u32, Vec<(u64, usize, usize)>>,
+    pub all: Vec<(u64, usize, usize)>,
 }
 struct CourseLabel {
     title: Arc<str>,
     search: String,
     academic: bool,
 }
+fn normalize_assessment_key(s: &str) -> String {
+    s.chars()
+        .flat_map(char::to_lowercase)
+        .filter(|c| c.is_alphanumeric())
+        .collect()
+}
+
+fn titles_match(a: &str, b: &str) -> bool {
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    if a.contains(b) || b.contains(a) {
+        return true;
+    }
+    let na = normalize_assessment_key(a);
+    let nb = normalize_assessment_key(b);
+    !na.is_empty() && !nb.is_empty() && (na.contains(&nb) || nb.contains(&na))
+}
+
 struct DeadlineInfo {
     title: String,
     due: Option<i64>,
@@ -176,7 +201,21 @@ impl RustZone {
             revision: self.data_rev,
             ..Default::default()
         };
+        let positions: HashMap<_, _> = self
+            .courses
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.year().is_some())
+            .map(|(i, c)| (c.id, i))
+            .collect();
         for course in &self.courses {
+            let completed = self
+                .content_cache
+                .get(&course.id)
+                .map_or((0, 0), |t| t.completion(&self.state.completed_topics));
+            index
+                .course_stats
+                .insert(course.id, (completed, self.course_avg_grade(course.id)));
             index.courses.insert(
                 course.id,
                 CourseLabel {
@@ -228,11 +267,11 @@ impl RustZone {
                 if let (Some(month), Some(day)) =
                     (date.get(..8), date.get(8..10).and_then(|d| d.parse().ok()))
                 {
-                    index
-                        .calendar
-                        .entry(month.to_owned())
-                        .or_default()
-                        .push((day, cid, ix));
+                    if let Some(&pos) = positions.get(&cid) {
+                        let grouped = index.calendar.entry(month.to_owned()).or_default();
+                        grouped.days.entry(day).or_default().push((cid, pos, ix));
+                        grouped.all.push((cid, pos, ix));
+                    }
                 }
             }
         }
@@ -265,11 +304,7 @@ impl RustZone {
                         let name = g.grade_object_name.trim().to_lowercase();
                         let assignment = assignments
                             .iter()
-                            .find(|(_, t)| {
-                                !name.is_empty()
-                                    && !t.is_empty()
-                                    && (t.contains(&name) || name.contains(t.as_str()))
-                            })
+                            .find(|(_, t)| titles_match(&name, t))
                             .map(|x| x.0);
                         GradeInfo {
                             name,
@@ -287,9 +322,7 @@ impl RustZone {
                     }
                     if let Some((g, _)) =
                         grades.iter().zip(&index.grades[&cid]).find(|(g, grade)| {
-                            !grade.name.is_empty()
-                                && (grade.name.contains(&info.title)
-                                    || info.title.contains(&grade.name))
+                            titles_match(&grade.name, &info.title)
                                 && (g.points_numerator.is_some()
                                     || g.displayed_grade
                                         .as_deref()
@@ -308,7 +341,11 @@ impl RustZone {
     }
 
     /// Returns `(submitted, score_label)` using real Brightspace submission status and grades.
-    fn deadline_status(&self, course_id: u64, d: &Deadline) -> (Option<bool>, Option<String>) {
+    pub(super) fn deadline_status(
+        &self,
+        course_id: u64,
+        d: &Deadline,
+    ) -> (Option<bool>, Option<String>) {
         if d.kind == DeadlineKind::Event {
             return (None, None);
         }
@@ -2424,5 +2461,15 @@ mod deadline_layout_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn grade_and_assignment_titles_match_across_punctuation() {
+        assert!(titles_match(
+            "assessment 2 - guioo specification module selector",
+            "assessment 2 - gui/oo specification, module selector"
+        ));
+        assert!(titles_match("portfolio", "assessment 1 - portfolio"));
+        assert!(!titles_match("sap", "assessment 1 - portfolio"));
     }
 }

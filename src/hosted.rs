@@ -110,7 +110,7 @@ impl RustZone {
 #[cfg(target_os = "linux")]
 fn webkit(url: &str, title: &str, target: &str, session: Option<&str>) -> bool {
     use std::process::{Command, Stdio};
-    let Ok(mut child) = Command::new("/usr/bin/python3")
+    let Ok(mut child) = Command::new("python3")
         .args(["-I", "-c", include_str!("hosted.py")])
         .stdin(Stdio::piped())
         .spawn()

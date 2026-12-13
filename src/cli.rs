@@ -118,6 +118,9 @@ Keep the cookie file private. Refresh rereads it when your session changes."#
             crate::auth::LoginOutcome::NeedsInteractive(reason) => {
                 anyhow::bail!("Sign-in did not complete ({reason}).");
             }
+            crate::auth::LoginOutcome::Cancelled => {
+                anyhow::bail!("Sign-in was cancelled.");
+            }
         }
         return Ok(CliAction::Exit);
     }
@@ -287,8 +290,28 @@ fn read_password_line(buf: &mut String) -> std::io::Result<usize> {
             && !handle.is_null()
             && unsafe { GetConsoleMode(handle, &mut old_mode) } != 0
             && unsafe { SetConsoleMode(handle, old_mode & !ENABLE_ECHO_INPUT) } != 0;
+        static MODE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        unsafe extern "system" fn restore(_: u32) -> i32 {
+            unsafe {
+                SetConsoleMode(
+                    GetStdHandle(STD_INPUT_HANDLE),
+                    MODE.load(std::sync::atomic::Ordering::Relaxed),
+                );
+            }
+            0
+        }
+        use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
+        if changed {
+            MODE.store(old_mode, std::sync::atomic::Ordering::Relaxed);
+            unsafe {
+                SetConsoleCtrlHandler(Some(restore), 1);
+            }
+        }
         let res = std::io::stdin().read_line(buf);
         if changed {
+            unsafe {
+                SetConsoleCtrlHandler(Some(restore), 0);
+            }
             unsafe {
                 SetConsoleMode(handle, old_mode);
             }

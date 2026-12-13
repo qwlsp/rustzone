@@ -25,12 +25,21 @@ impl RustZone {
                     .items_center()
                     .justify_between()
                     .gap(8.0)
-                    .child(button_icon_accent("content/add", "plus", "Add").on_press(
-                        |s: &mut RustZone| {
-                            s.lecturer.content_add_open = !s.lecturer.content_add_open;
-                            s.lecturer.content_add_selected = 0;
-                        },
-                    ))
+                    .child(
+                        button_icon_accent("content/add", "plus", "Add")
+                            .child(
+                                icon("chevron", 11.5, crate::ui::contrast_text(p.accent))
+                                    .icon_rotation(if self.lecturer.content_add_open {
+                                        -std::f32::consts::FRAC_PI_2
+                                    } else {
+                                        std::f32::consts::FRAC_PI_2
+                                    }),
+                            )
+                            .on_press(|s: &mut RustZone| {
+                                s.lecturer.content_add_open = !s.lecturer.content_add_open;
+                                s.lecturer.content_add_selected = 0;
+                            }),
+                    )
                     .child(
                         icon_button(
                             "content/other-items",
@@ -285,7 +294,12 @@ impl RustZone {
             let mut item = col()
                 .key(format!("content/upload/file/{index}"))
                 .w_full()
+                .px(12.0)
+                .py(10.0)
                 .gap(6.0)
+                .radius(crate::ui::r_md())
+                .fill(rgb(p.panel))
+                .border(1.0, divider_color())
                 .child(
                     row()
                         .w_full()
@@ -299,14 +313,21 @@ impl RustZone {
                             } else {
                                 "file"
                             },
-                            18.0,
+                            17.0,
                             rgb(if file.published.is_some() {
                                 p.green
                             } else {
                                 p.accent
                             }),
                         ))
-                        .child(caption(name).grow(1.0).min_w(0.0).wrap())
+                        .child(
+                            text(name)
+                                .font(font_ui(13.0, 500.0))
+                                .color(rgb(p.foreground))
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .wrap(),
+                        )
                         .child(
                             icon_button(
                                 format!("content/upload/remove/{index}"),
@@ -317,7 +338,9 @@ impl RustZone {
                                 if !s.lecturer.manage.loading
                                     && index < s.lecturer.content_files.len()
                                 {
-                                    s.lecturer.content_files.remove(index);
+                                    crate::lecturer_files::discard(
+                                        s.lecturer.content_files.remove(index).path,
+                                    );
                                 }
                             }),
                         ),

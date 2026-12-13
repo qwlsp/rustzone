@@ -1,10 +1,7 @@
 //! Course detail shell: animated tabs (Content, Activity, Files, Grades), offline sync, and Files/Activity/Grades tabs.
 use crate::{
     CourseTab, RustZone,
-    api::{
-        DeadlineKind, DeadlineUrgency, format_iso_short, now_unix_secs, strip_html_plain,
-        today_local_ymd,
-    },
+    api::{DeadlineKind, DeadlineUrgency, format_iso_short, now_unix_secs, today_local_ymd},
     cache::ResourceViewMode,
     motion,
     theme::palette,
@@ -19,6 +16,15 @@ use crate::{
 };
 use rune::{Cursor, El, SurfaceFit, col, el, row, text};
 use std::sync::Arc;
+
+fn file_stripe(ix: usize) -> rune::Color {
+    let p = palette();
+    if ix % 2 == 0 {
+        rgb(p.panel)
+    } else {
+        tint(p.foreground, 0x09)
+    }
+}
 
 fn activity_key(post: &crate::api::ActivityPost, ix: usize) -> String {
     if post.id.is_empty() {
@@ -455,6 +461,146 @@ impl RustZone {
                 .child(action_controls)
         };
 
+        let desktop_row = move |state: &RustZone, ix: usize, row_ix: usize, compact: bool| {
+            let Some(r) = state.rows.get(row_ix) else {
+                return el();
+            };
+            let p = palette();
+            let (ic, color) = topic_icon_and_color(&r.topic, &r.kind);
+            let topic_open = Arc::clone(&r.topic);
+            let topic_dl = Arc::clone(&r.topic);
+            let tid = r.topic.topic_id;
+            let title_note = r.title.clone();
+            let is_dl = state.downloading.contains(&tid);
+            let is_cached = r.is_cached;
+            let is_pinned = state.state.is_topic_pinned(course_id, tid);
+            let topic_copy = Arc::clone(&r.topic);
+            let is_file = r.topic.file();
+            let pin_btn = icon_control(
+                format!("file-pin/{tid}"),
+                if is_pinned {
+                    "Unpin"
+                } else {
+                    "Pin to dashboard"
+                },
+                icon(
+                    if is_pinned { "star_filled" } else { "star" },
+                    14.5,
+                    if is_pinned {
+                        rgb(p.yellow)
+                    } else {
+                        rgb(p.muted)
+                    },
+                ),
+            )
+            .on_press(move |s: &mut RustZone| s.toggle_pin_topic_ui(course_id, tid));
+            let note_btn = icon_button(format!("file-note/{tid}"), "file_text", "Notes").on_press(
+                move |s: &mut RustZone| {
+                    s.open_note_editor(course_id, tid, title_note.clone());
+                },
+            );
+            let copy_btn = if is_file {
+                icon_button(
+                    format!("file-copy/{tid}"),
+                    "copy",
+                    "Copy file to clipboard (y)",
+                )
+                .on_press(move |s: &mut RustZone| {
+                    s.yank_topic_file(Arc::clone(&topic_copy));
+                })
+            } else {
+                el().size(34.0, 34.0)
+            };
+            let dl_btn = icon_button(
+                format!("file-dl/{tid}"),
+                if is_cached { "folder_open" } else { "download" },
+                if is_cached {
+                    "Show in folder"
+                } else {
+                    "Download"
+                },
+            )
+            .on_press(move |s: &mut RustZone| {
+                s.resource(Arc::clone(&topic_dl), false, is_cached);
+            });
+
+            let mut item = row()
+                .key(format!("file-row/{tid}"))
+                .on_secondary_press_local(crate::context_menu::topic_handler(
+                    course_id,
+                    Arc::clone(&r.topic),
+                ))
+                .has_popup(rune::HasPopup::Menu)
+                .w_full()
+                .px(14.0)
+                .h(if compact { 46.0 } else { 52.0 })
+                .items_center()
+                .gap(10.0)
+                .fill(file_stripe(ix))
+                .hover_fill(rgb(p.raised))
+                .cursor(Cursor::Pointer)
+                .on_press(move |s: &mut RustZone| s.open_topic(Arc::clone(&topic_open)))
+                .child(
+                    el().size(28.0, 28.0)
+                        .radius(r_sm())
+                        .continuous_corners()
+                        .fill(tint(color, 0x1e))
+                        .center()
+                        .shrink_by(0.0)
+                        .child(icon(ic, 14.0, rgb(color))),
+                )
+                .child(
+                    text(display_title(r))
+                        .font(font_ui(13.0, 500.0))
+                        .color(rgb(p.foreground))
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .truncate(),
+                );
+            if compact {
+                let folder = r.folder.rsplit('/').next().unwrap_or_default().trim();
+                item = item.child(
+                    text(folder)
+                        .w((viewport_w * 0.16).clamp(100.0, 200.0))
+                        .shrink_by(0.0)
+                        .font(font_ui(11.5, 400.0))
+                        .color(rgb(p.muted))
+                        .truncate(),
+                );
+            }
+            let status = if is_dl {
+                icon("download", 14.0, rgb(p.yellow)).help("Downloading…")
+            } else if is_cached {
+                el().size(20.0, 20.0)
+                    .radius(10.0)
+                    .fill(tint(p.green, 0x22))
+                    .center()
+                    .help("Cached offline")
+                    .child(icon("check", 11.0, rgb(p.green)))
+            } else {
+                el()
+            };
+            let kind = if !is_file {
+                pill(kind_label(&r.kind), color)
+            } else {
+                el()
+            };
+            motion::interactive(
+                item.child(row().w(92.0).shrink_by(0.0).items_center().child(kind))
+                    .child(el().size(20.0, 20.0).shrink_by(0.0).center().child(status))
+                    .child(
+                        row()
+                            .items_center()
+                            .gap(6.0)
+                            .shrink_by(0.0)
+                            .child(pin_btn)
+                            .child(note_btn)
+                            .child(copy_btn)
+                            .child(dl_btn),
+                    ),
+            )
+        };
+
         let mut body = col().w_full().gap(if is_mobile { 14.0 } else { 6.0 });
         if self.rows.is_empty() {
             body = body.child(
@@ -497,7 +643,6 @@ impl RustZone {
                     .radius(r_lg())
                     .continuous_corners()
                     .fill(rgb(p.panel))
-                    .border(1.0, divider_subtle())
                     .clip_rounded(r_lg());
                 card = self.windowed_rows(
                     card,
@@ -542,6 +687,7 @@ impl RustZone {
                             .w_full()
                             .px(12.0)
                             .py(11.0)
+                            .fill(file_stripe(ix))
                             .items_center()
                             .justify_between()
                             .gap(10.0)
@@ -599,192 +745,57 @@ impl RustZone {
                 body = body.child(col().w_full().gap(6.0).child(hdr).child(card));
             }
         } else if self.state.resource_view_mode == ResourceViewMode::Grid {
-            let cols = 4usize;
-            let mut grid = col().w_full().gap(12.0);
-            grid = self.windowed_rows(
-                grid,
-                format!("files/grid/{course_id}"),
+            let cols = ((viewport_w - 48.0) / 154.0).floor().max(1.0) as usize;
+            let grid = self.windowed_rows(
+                col().w_full().gap(8.0),
+                format!("files/grid/{course_id}/{cols}"),
                 (0..self.rows.len()).step_by(cols).collect(),
-                152.0,
+                136.0,
                 |_, _, start| format!("file-grid-row/{start}"),
                 move |state, _, &start| {
                     let p = palette();
-                    let Some(chunk) = state.rows.get(start..state.rows.len().min(start + cols))
-                    else {
-                        return el();
-                    };
-                    let mut r_row = row().w_full().gap(12.0);
-                    for r in chunk {
-                        let (ic, color) = topic_icon_and_color(&r.topic, &r.kind);
-                        let topic_open = Arc::clone(&r.topic);
-                        let topic_dl = Arc::clone(&r.topic);
-                        let tid = r.topic.topic_id;
-                        let title_note = r.title.clone();
-                        let is_dl = state.downloading.contains(&tid);
-                        let is_cached = r.is_cached;
-                        let is_pinned = state.state.is_topic_pinned(course_id, tid);
-                        let folder_short = r
-                            .folder
-                            .rsplit('/')
-                            .next()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or("Course files")
-                            .to_owned();
-
-                        let topic_copy = Arc::clone(&r.topic);
-                        let is_file = r.topic.file();
-                        let pin_btn = icon_control(
-                            format!("file-pin/{tid}"),
-                            if is_pinned {
-                                "Unpin"
-                            } else {
-                                "Pin to dashboard"
-                            },
-                            icon(
-                                if is_pinned { "star_filled" } else { "star" },
-                                15.0,
-                                if is_pinned {
-                                    rgb(p.yellow)
-                                } else {
-                                    rgb(p.muted)
-                                },
-                            ),
-                        )
-                        .on_press(move |s: &mut RustZone| s.toggle_pin_topic_ui(course_id, tid));
-                        let note_btn =
-                            icon_button(format!("file-note/{tid}"), "file_text", "Notes").on_press(
-                                move |s: &mut RustZone| {
-                                    s.open_note_editor(course_id, tid, title_note.clone());
-                                },
-                            );
-                        let copy_btn = if is_file {
-                            icon_button(
-                                format!("file-copy/{tid}"),
-                                "copy",
-                                "Copy file to clipboard (y)",
-                            )
-                            .on_press(move |s: &mut RustZone| {
-                                s.yank_topic_file(Arc::clone(&topic_copy));
-                            })
-                        } else {
-                            el()
+                    let mut line = row().w_full().gap(8.0);
+                    for ix in start..start + cols {
+                        let cell = col().w(0.0).grow(1.0).min_w(0.0).h(128.0);
+                        let Some(r) = state.rows.get(ix) else {
+                            line = line.child(cell);
+                            continue;
                         };
-                        let dl_btn = icon_button(
-                            format!("file-dl/{tid}"),
-                            if is_cached { "folder_open" } else { "download" },
-                            if is_cached {
-                                "Show in folder"
-                            } else {
-                                "Download"
-                            },
-                        )
-                        .on_press(move |s: &mut RustZone| {
-                            s.resource(Arc::clone(&topic_dl), false, is_cached);
-                        });
-
-                        let card = motion::interactive(
-                            col()
-                                .key(format!("file-grid/{tid}"))
-                                .on_secondary_press_local(crate::context_menu::topic_handler(
-                                    course_id,
-                                    Arc::clone(&r.topic),
-                                ))
-                                .has_popup(rune::HasPopup::Menu)
-                                .grow(1.0)
-                                .min_w(0.0)
-                                .padding(14.0)
-                                .gap(10.0)
-                                .radius(r_lg())
-                                .continuous_corners()
-                                .fill(rgb(p.panel))
-                                .border(1.0, divider_subtle())
-                                .hover_fill(rgb(p.raised))
-                                .hover_border(tint(color, 0x55))
-                                .cursor(Cursor::Pointer)
-                                .on_press(move |s: &mut RustZone| {
-                                    s.open_topic(Arc::clone(&topic_open))
-                                })
-                                .child(
-                                    row()
-                                        .w_full()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap(8.0)
-                                        .child(
-                                            el().size(36.0, 36.0)
-                                                .radius(r_md())
-                                                .continuous_corners()
-                                                .fill(tint(color, 0x1e))
-                                                .border(1.0, tint(color, 0x38))
-                                                .center()
-                                                .shrink_by(0.0)
-                                                .child(icon(ic, 17.0, rgb(color))),
-                                        )
-                                        .child(
-                                            row()
-                                                .items_center()
-                                                .gap(5.0)
-                                                .child(if !is_file {
-                                                    pill(kind_label(&r.kind), color)
-                                                } else {
-                                                    el()
-                                                })
-                                                .child(if is_dl {
-                                                    pill("…", p.yellow)
-                                                } else if is_cached {
-                                                    el().size(20.0, 20.0)
-                                                        .radius(10.0)
-                                                        .fill(tint(p.green, 0x22))
-                                                        .center()
-                                                        .help("Cached offline")
-                                                        .child(icon("check", 11.0, rgb(p.green)))
-                                                } else {
-                                                    el()
-                                                }),
-                                        ),
-                                )
-                                .child(
-                                    col()
-                                        .w_full()
-                                        .grow(1.0)
-                                        .gap(3.0)
-                                        .child(
-                                            text(display_title(r))
-                                                .w_full()
-                                                .font(font_ui(13.0, 600.0).lh(18.5))
-                                                .color(rgb(p.foreground))
-                                                .wrap()
-                                                .max_lines(2),
-                                        )
-                                        .child(
-                                            text(folder_short)
-                                                .w_full()
-                                                .font(font_ui(11.5, 400.0))
-                                                .color(rgb(p.muted))
-                                                .truncate(),
-                                        ),
-                                )
-                                .child(
-                                    row()
-                                        .w_full()
-                                        .pt(6.0)
-                                        .items_center()
-                                        .justify_end()
-                                        .gap(4.0)
-                                        .border_sides([1.0, 0.0, 0.0, 0.0], divider_subtle())
-                                        .child(pin_btn)
-                                        .child(note_btn)
-                                        .child(copy_btn)
-                                        .child(dl_btn),
-                                ),
-                        );
-                        r_row = r_row.child(card);
+                        let (ic, color) = topic_icon_and_color(&r.topic, &r.kind);
+                        let topic = Arc::clone(&r.topic);
+                        let title = display_title(r);
+                        let tile = cell
+                            .key(format!("file-grid/{}", topic.topic_id))
+                            .on_secondary_press_local(crate::context_menu::topic_handler(
+                                course_id,
+                                Arc::clone(&topic),
+                            ))
+                            .has_popup(rune::HasPopup::Menu)
+                            .help(title.clone())
+                            .label(title.clone())
+                            .cursor(Cursor::Pointer)
+                            .radius(r_md())
+                            .continuous_corners()
+                            .hover_fill(rgb(p.raised))
+                            .press_fill(tint(p.accent, 0x24))
+                            .on_press(move |s: &mut RustZone| s.open_topic(Arc::clone(&topic)))
+                            .items_center()
+                            .pt(10.0)
+                            .px(6.0)
+                            .gap(9.0)
+                            .child(icon(ic, 48.0, rgb(color)))
+                            .child(
+                                text(crate::ui::breakable_name(&title))
+                                    .w_full()
+                                    .font(font_ui(12.0, 500.0))
+                                    .color(rgb(p.foreground))
+                                    .align(rune::Align::Center)
+                                    .wrap()
+                                    .max_lines(3),
+                            );
+                        line = line.child(motion::interactive(tile));
                     }
-                    for _ in chunk.len()..cols {
-                        r_row = r_row.child(el().grow(1.0).min_w(0.0));
-                    }
-                    r_row
+                    line
                 },
             );
             body = body.child(grid);
@@ -794,7 +805,6 @@ impl RustZone {
                 .radius(r_lg())
                 .continuous_corners()
                 .fill(rgb(p.panel))
-                .border(1.0, divider_subtle())
                 .clip_rounded(r_lg());
             card = self.windowed_rows(
                 card,
@@ -808,159 +818,7 @@ impl RustZone {
                         .map(|r| format!("file-row/{}", r.topic.topic_id))
                         .unwrap_or_else(|| format!("missing/{ix}"))
                 },
-                move |state, ix, &row_ix| {
-                    let Some(r) = state.rows.get(row_ix) else {
-                        return el();
-                    };
-                    let p = palette();
-                    let (ic, color) = topic_icon_and_color(&r.topic, &r.kind);
-                    let topic_open = Arc::clone(&r.topic);
-                    let topic_dl = Arc::clone(&r.topic);
-                    let tid = r.topic.topic_id;
-                    let title_note = r.title.clone();
-                    let is_dl = state.downloading.contains(&tid);
-                    let is_cached = r.is_cached;
-                    let is_pinned = state.state.is_topic_pinned(course_id, tid);
-                    let folder_short = r
-                        .folder
-                        .rsplit('/')
-                        .next()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or("")
-                        .to_owned();
-
-                    let topic_copy = Arc::clone(&r.topic);
-                    let is_file = r.topic.file();
-                    let pin_btn = icon_control(
-                        format!("file-pin/{tid}"),
-                        if is_pinned {
-                            "Unpin"
-                        } else {
-                            "Pin to dashboard"
-                        },
-                        icon(
-                            if is_pinned { "star_filled" } else { "star" },
-                            14.5,
-                            if is_pinned {
-                                rgb(p.yellow)
-                            } else {
-                                rgb(p.muted)
-                            },
-                        ),
-                    )
-                    .on_press(move |s: &mut RustZone| s.toggle_pin_topic_ui(course_id, tid));
-                    let note_btn = icon_button(format!("file-note/{tid}"), "file_text", "Notes")
-                        .on_press(move |s: &mut RustZone| {
-                            s.open_note_editor(course_id, tid, title_note.clone());
-                        });
-                    let copy_btn = if is_file {
-                        icon_button(
-                            format!("file-copy/{tid}"),
-                            "copy",
-                            "Copy file to clipboard (y)",
-                        )
-                        .on_press(move |s: &mut RustZone| {
-                            s.yank_topic_file(Arc::clone(&topic_copy));
-                        })
-                    } else {
-                        el()
-                    };
-                    let dl_btn = icon_button(
-                        format!("file-dl/{tid}"),
-                        if is_cached { "folder_open" } else { "download" },
-                        if is_cached {
-                            "Show in folder"
-                        } else {
-                            "Download"
-                        },
-                    )
-                    .on_press(move |s: &mut RustZone| {
-                        s.resource(Arc::clone(&topic_dl), false, is_cached);
-                    });
-
-                    let mut item_row = row()
-                        .key(format!("file-row/{tid}"))
-                        .on_secondary_press_local(crate::context_menu::topic_handler(
-                            course_id,
-                            Arc::clone(&r.topic),
-                        ))
-                        .has_popup(rune::HasPopup::Menu)
-                        .w_full()
-                        .px(14.0)
-                        .py(8.5)
-                        .items_center()
-                        .justify_between()
-                        .gap(12.0)
-                        .hover_fill(rgb(p.raised))
-                        .cursor(Cursor::Pointer)
-                        .on_press(move |s: &mut RustZone| s.open_topic(Arc::clone(&topic_open)))
-                        .child(
-                            row()
-                                .items_center()
-                                .gap(10.0)
-                                .grow(1.0)
-                                .min_w(0.0)
-                                .child(
-                                    el().size(26.0, 26.0)
-                                        .radius(r_sm())
-                                        .continuous_corners()
-                                        .fill(tint(color, 0x1e))
-                                        .center()
-                                        .shrink_by(0.0)
-                                        .child(icon(ic, 13.5, rgb(color))),
-                                )
-                                .child(
-                                    text(display_title(r))
-                                        .font(font_ui(13.0, 500.0))
-                                        .color(rgb(p.foreground))
-                                        .grow(1.0)
-                                        .min_w(0.0)
-                                        .truncate(),
-                                ),
-                        )
-                        .child(
-                            row()
-                                .items_center()
-                                .gap(8.0)
-                                .shrink_by(0.0)
-                                .child(if !folder_short.is_empty() {
-                                    el().max_w(200.0).child(
-                                        text(folder_short)
-                                            .font(font_ui(11.5, 400.0))
-                                            .color(rgb(p.muted))
-                                            .truncate(),
-                                    )
-                                } else {
-                                    el()
-                                })
-                                .child(if !is_file {
-                                    pill(kind_label(&r.kind), color)
-                                } else {
-                                    el()
-                                })
-                                .child(if is_dl {
-                                    pill("Downloading…", p.yellow)
-                                } else if is_cached {
-                                    el().size(20.0, 20.0)
-                                        .radius(10.0)
-                                        .fill(tint(p.green, 0x22))
-                                        .center()
-                                        .help("Cached offline")
-                                        .child(icon("check", 11.0, rgb(p.green)))
-                                } else {
-                                    el()
-                                })
-                                .child(pin_btn)
-                                .child(note_btn)
-                                .child(copy_btn)
-                                .child(dl_btn),
-                        );
-                    if ix > 0 {
-                        item_row = item_row.border_sides([1.0, 0.0, 0.0, 0.0], divider_subtle());
-                    }
-                    motion::interactive(item_row)
-                },
+                move |state, ix, &row_ix| desktop_row(state, ix, row_ix, true),
             );
             body = body.child(card);
         } else {
@@ -1026,13 +884,12 @@ impl RustZone {
                     .radius(r_lg())
                     .continuous_corners()
                     .fill(rgb(p.panel))
-                    .border(1.0, divider_subtle())
                     .clip_rounded(r_lg());
                 card = self.windowed_rows(
                     card,
                     format!("files/desktop/{course_id}/{group}"),
                     group_rows,
-                    60.0,
+                    52.0,
                     |state, ix, &row_ix| {
                         state
                             .rows
@@ -1040,145 +897,7 @@ impl RustZone {
                             .map(|r| format!("file-row/{}", r.topic.topic_id))
                             .unwrap_or_else(|| format!("missing/{ix}"))
                     },
-                    move |state, ix, &row_ix| {
-                        let Some(r) = state.rows.get(row_ix) else {
-                            return el();
-                        };
-                        let p = palette();
-                        let (ic, color) = topic_icon_and_color(&r.topic, &r.kind);
-                        let topic_open = Arc::clone(&r.topic);
-                        let topic_dl = Arc::clone(&r.topic);
-                        let tid = r.topic.topic_id;
-                        let title_note = r.title.clone();
-                        let is_dl = state.downloading.contains(&tid);
-                        let is_cached = r.is_cached;
-                        let is_pinned = state.state.is_topic_pinned(course_id, tid);
-
-                        let topic_copy = Arc::clone(&r.topic);
-                        let is_file = r.topic.file();
-                        let pin_btn = icon_control(
-                            format!("file-pin/{tid}"),
-                            if is_pinned {
-                                "Unpin"
-                            } else {
-                                "Pin to dashboard"
-                            },
-                            icon(
-                                if is_pinned { "star_filled" } else { "star" },
-                                14.5,
-                                if is_pinned {
-                                    rgb(p.yellow)
-                                } else {
-                                    rgb(p.muted)
-                                },
-                            ),
-                        )
-                        .on_press(move |s: &mut RustZone| s.toggle_pin_topic_ui(course_id, tid));
-                        let note_btn =
-                            icon_button(format!("file-note/{tid}"), "file_text", "Notes").on_press(
-                                move |s: &mut RustZone| {
-                                    s.open_note_editor(course_id, tid, title_note.clone());
-                                },
-                            );
-                        let copy_btn = if is_file {
-                            icon_button(
-                                format!("file-copy/{tid}"),
-                                "copy",
-                                "Copy file to clipboard (y)",
-                            )
-                            .on_press(move |s: &mut RustZone| {
-                                s.yank_topic_file(Arc::clone(&topic_copy));
-                            })
-                        } else {
-                            el()
-                        };
-                        let dl_btn = icon_button(
-                            format!("file-dl/{tid}"),
-                            if is_cached { "folder_open" } else { "download" },
-                            if is_cached {
-                                "Show in folder"
-                            } else {
-                                "Download"
-                            },
-                        )
-                        .on_press(move |s: &mut RustZone| {
-                            s.resource(Arc::clone(&topic_dl), false, is_cached);
-                        });
-
-                        let mut item_row = row()
-                            .key(format!("file-row/{tid}"))
-                            .on_secondary_press_local(crate::context_menu::topic_handler(
-                                course_id,
-                                Arc::clone(&r.topic),
-                            ))
-                            .has_popup(rune::HasPopup::Menu)
-                            .w_full()
-                            .px(14.0)
-                            .py(9.0)
-                            .items_center()
-                            .justify_between()
-                            .gap(12.0)
-                            .hover_fill(rgb(p.raised))
-                            .cursor(Cursor::Pointer)
-                            .on_press(move |s: &mut RustZone| s.open_topic(Arc::clone(&topic_open)))
-                            .child(
-                                row()
-                                    .items_center()
-                                    .gap(11.0)
-                                    .grow(1.0)
-                                    .min_w(0.0)
-                                    .child(
-                                        el().size(28.0, 28.0)
-                                            .radius(r_sm())
-                                            .continuous_corners()
-                                            .fill(tint(color, 0x1e))
-                                            .border(1.0, tint(color, 0x32))
-                                            .center()
-                                            .shrink_by(0.0)
-                                            .child(icon(ic, 14.0, rgb(color))),
-                                    )
-                                    .child(
-                                        text(display_title(r))
-                                            .font(font_ui(13.5, 500.0))
-                                            .color(rgb(p.foreground))
-                                            .grow(1.0)
-                                            .min_w(0.0)
-                                            .truncate(),
-                                    ),
-                            )
-                            .child(
-                                row()
-                                    .items_center()
-                                    .gap(6.0)
-                                    .shrink_by(0.0)
-                                    .child(if !is_file {
-                                        pill(kind_label(&r.kind), color)
-                                    } else {
-                                        el()
-                                    })
-                                    .child(if is_dl {
-                                        pill("Downloading…", p.yellow)
-                                    } else if is_cached {
-                                        el().size(20.0, 20.0)
-                                            .radius(10.0)
-                                            .fill(tint(p.green, 0x22))
-                                            .center()
-                                            .help("Cached offline")
-                                            .child(icon("check", 11.0, rgb(p.green)))
-                                    } else {
-                                        el()
-                                    })
-                                    .child(pin_btn)
-                                    .child(note_btn)
-                                    .child(copy_btn)
-                                    .child(dl_btn),
-                            );
-                        if ix > 0 {
-                            item_row =
-                                item_row.border_sides([1.0, 0.0, 0.0, 0.0], divider_subtle());
-                        }
-                        motion::interactive(item_row)
-                    },
+                    move |state, ix, &row_ix| desktop_row(state, ix, row_ix, false),
                 );
                 groups_col = groups_col.child(col().w_full().gap(6.0).child(hdr).child(card));
             }
@@ -1298,12 +1017,7 @@ impl RustZone {
         let read_title = format!("{} — {}", post.author, date);
         let read_html = post.html.clone();
         let read_url = format!("/d2l/home/{course_id}");
-        let body_text = if !post.text.is_empty() || post.html.trim().is_empty() {
-            post.text.clone()
-        } else {
-            strip_html_plain(&post.html)
-        };
-
+        let body_text = post.text.clone();
         let comment = icon_button(
             format!("activity/comment/{ix}"),
             "discussion",
@@ -1539,11 +1253,6 @@ impl RustZone {
             .get(&course_id)
             .map(Vec::as_slice)
             .unwrap_or_default();
-        let deadlines = self
-            .deadlines_cache
-            .get(&course_id)
-            .map(Vec::as_slice)
-            .unwrap_or_default();
         let news: Vec<_> = self
             .news_cache
             .get(&course_id)
@@ -1551,24 +1260,6 @@ impl RustZone {
             .flatten()
             .filter(|n| !n.is_hidden)
             .collect();
-        let now = now_unix_secs();
-
-        // Partition deadlines into upcoming vs past/done
-        let mut active_dls = Vec::new();
-        let mut done_dls = Vec::new();
-        let index = self.feed_index();
-        for &(_, ix) in index.deadlines.iter().filter(|(cid, _)| *cid == course_id) {
-            let dl = &deadlines[ix];
-            let is_done = dl.submitted == Some(true) || dl.score.is_some();
-            let is_past = dl.urgency(now) == DeadlineUrgency::Overdue;
-            if is_done || is_past {
-                done_dls.push(dl);
-            } else {
-                active_dls.push(dl);
-            }
-        }
-        done_dls.reverse();
-
         let (today_y, today_m, today_d) = today_local_ymd();
         let today_iso = format!("{today_y:04}-{today_m:02}-{today_d:02}");
 
@@ -1579,9 +1270,30 @@ impl RustZone {
             col().grow(1.0).min_w(0.0).gap(14.0)
         };
         if self.has_teaching_access(course_id) {
+            let mut title_row = row()
+                .items_center()
+                .gap(8.0)
+                .child(icon("bell", 15.0, rgb(p.accent)))
+                .child(
+                    text("Activity")
+                        .font(font_ui(15.0, 600.0))
+                        .color(rgb(p.foreground)),
+                );
+            if !posts.is_empty() {
+                title_row = title_row.child(pill(format!("{}", posts.len()), p.muted));
+            }
             feed = feed.child(
-                button_icon("activity/create", "plus", "Post")
-                    .on_press(move |s: &mut RustZone| s.activity_window(course_id, None)),
+                row()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap(12.0)
+                    .child(title_row)
+                    .child(
+                        crate::ui::button_icon_accent("activity/create", "plus", "New post")
+                            .h(34.0)
+                            .on_press(move |s: &mut RustZone| s.activity_window(course_id, None)),
+                    ),
             );
         }
         if posts.is_empty() {
@@ -1634,231 +1346,16 @@ impl RustZone {
         }
 
         // Right rail: Carded Deadlines + Carded Announcements
-        let has_side = !active_dls.is_empty() || !done_dls.is_empty() || !news.is_empty();
+        let deadlines = self.course_deadlines_card(course_id, true);
+        let has_side = deadlines.is_some() || !news.is_empty();
         let mut sidebar = if is_mobile {
             col().w_full().gap(16.0)
         } else {
             col().w(340.0).shrink_by(0.0).gap(16.0)
         };
 
-        if !active_dls.is_empty() || !done_dls.is_empty() {
-            let render_dl_item =
-                |key_prefix: &str, ix: usize, dl: &crate::api::Deadline, top_border: bool| {
-                    let is_event = dl.kind == DeadlineKind::Event;
-                    let is_assignment = dl.kind == DeadlineKind::Assignment;
-                    let is_sub = dl.submitted == Some(true) || dl.score.is_some();
-                    let urgency = dl.urgency(now);
-                    let due = dl
-                        .due_date
-                        .as_deref()
-                        .map(crate::views::feeds::format_compact_due)
-                        .unwrap_or_else(|| "Undated".into());
-                    let cd = dl
-                        .due_date
-                        .as_deref()
-                        .and_then(|iso| crate::views::feeds::format_relative_countdown(iso, now));
-                    let dl_id = dl.id;
-
-                    let status_el = if let Some(sc) = &dl.score {
-                        let short_sc = sc.split(" (").next().unwrap_or(sc).to_owned();
-                        row()
-                            .px(7.0)
-                            .py(2.0)
-                            .items_center()
-                            .gap(4.0)
-                            .radius(r_pill())
-                            .fill(tint(p.green, 0x22))
-                            .help(sc.clone())
-                            .child(icon("award", 11.0, rgb(p.green)))
-                            .child(
-                                text(short_sc)
-                                    .font(font_ui(11.0, 600.0))
-                                    .color(rgb(p.green)),
-                            )
-                    } else if is_sub {
-                        el().size(22.0, 22.0)
-                            .center()
-                            .radius(r_pill())
-                            .fill(tint(p.green, 0x20))
-                            .help("Submitted")
-                            .child(icon("upload", 11.5, rgb(p.green)))
-                    } else if urgency == DeadlineUrgency::Overdue {
-                        if dl.submitted == Some(false) {
-                            el().size(22.0, 22.0)
-                                .center()
-                                .radius(r_pill())
-                                .fill(tint(p.red, 0x20))
-                                .help("Not submitted")
-                                .child(icon("close", 11.5, rgb(p.red)))
-                        } else {
-                            icon("clock", 12.5, rgb(p.muted))
-                        }
-                    } else if let Some(cd) = cd {
-                        let c = if urgency == DeadlineUrgency::DueSoon {
-                            p.yellow
-                        } else {
-                            p.blue
-                        };
-                        pill(cd, c)
-                    } else {
-                        el()
-                    };
-
-                    let mut r = row()
-                        .key(format!("course-dl/{key_prefix}/{ix}"))
-                        .w_full()
-                        .px(14.0)
-                        .py(11.0)
-                        .items_center()
-                        .justify_between()
-                        .gap(10.0)
-                        .hover_fill(rgb(p.raised))
-                        .cursor(Cursor::Pointer)
-                        .on_press(move |s: &mut RustZone| {
-                            if is_event {
-                                s.open_url(&format!("/d2l/le/calendar/{course_id}"));
-                            } else if is_assignment {
-                                s.open_assignment(course_id, dl_id, None);
-                            } else {
-                                s.open_quiz(course_id, dl_id);
-                            }
-                        })
-                        .child(
-                            row()
-                                .items_center()
-                                .gap(10.0)
-                                .grow(1.0)
-                                .min_w(0.0)
-                                .child(icon(
-                                    if is_event {
-                                        "calendar"
-                                    } else if is_assignment {
-                                        "file_text"
-                                    } else {
-                                        "clipboard-check"
-                                    },
-                                    14.0,
-                                    rgb(p.muted),
-                                ))
-                                .child(
-                                    col()
-                                        .grow(1.0)
-                                        .min_w(0.0)
-                                        .gap(2.0)
-                                        .child(
-                                            text(dl.title.as_str())
-                                                .font(font_ui(12.5, 500.0))
-                                                .color(if is_sub {
-                                                    tint(p.foreground, 0xc8)
-                                                } else {
-                                                    rgb(p.foreground)
-                                                })
-                                                .truncate(),
-                                        )
-                                        .child(
-                                            text(due)
-                                                .font(font_ui(11.0, 400.0))
-                                                .color(rgb(p.muted))
-                                                .truncate(),
-                                        ),
-                                ),
-                        )
-                        .child(status_el.shrink_by(0.0));
-                    if top_border {
-                        r = r.border_sides([1.0, 0.0, 0.0, 0.0], divider_subtle());
-                    }
-                    motion::interactive(r)
-                };
-
-            let mut dl_card = col()
-                .w_full()
-                .radius(r_lg())
-                .continuous_corners()
-                .fill(rgb(p.panel))
-                .border(1.0, divider_subtle())
-                .clip_rounded(r_lg())
-                .child(
-                    row()
-                        .w_full()
-                        .px(14.0)
-                        .py(12.0)
-                        .items_center()
-                        .justify_between()
-                        .border_sides([0.0, 0.0, 1.0, 0.0], divider_subtle())
-                        .child(
-                            row()
-                                .items_center()
-                                .gap(8.0)
-                                .child(icon("calendar", 14.0, rgb(p.accent)))
-                                .child(
-                                    text("Deadlines")
-                                        .font(font_ui(13.5, 700.0))
-                                        .color(rgb(p.foreground)),
-                                ),
-                        )
-                        .child(if !active_dls.is_empty() {
-                            pill(format!("{}", active_dls.len()), p.accent)
-                        } else {
-                            el()
-                        }),
-                );
-
-            if active_dls.is_empty() {
-                dl_card = dl_card.child(
-                    row()
-                        .w_full()
-                        .px(14.0)
-                        .py(12.0)
-                        .items_center()
-                        .gap(8.0)
-                        .child(icon("check", 13.5, rgb(p.green)))
-                        .child(caption("No upcoming deadlines")),
-                );
-            } else {
-                for (ix, dl) in active_dls.iter().enumerate() {
-                    dl_card = dl_card.child(render_dl_item("active", ix, dl, ix > 0));
-                }
-            }
-
-            if !done_dls.is_empty() {
-                let open = self.show_course_done_deadlines;
-                dl_card = dl_card.child(motion::interactive(
-                    row()
-                        .key("course-dl/toggle-done")
-                        .w_full()
-                        .px(14.0)
-                        .py(10.0)
-                        .items_center()
-                        .gap(7.0)
-                        .border_sides([1.0, 0.0, 0.0, 0.0], divider_subtle())
-                        .hover_fill(rgb(p.raised))
-                        .cursor(Cursor::Pointer)
-                        .on_press(|s: &mut RustZone| {
-                            s.show_course_done_deadlines = !s.show_course_done_deadlines;
-                        })
-                        .child(
-                            icon("chevron", 12.5, rgb(p.muted))
-                                .icon_rotation(if open {
-                                    std::f32::consts::FRAC_PI_2
-                                } else {
-                                    0.0
-                                })
-                                .motion(motion::SNAPPY),
-                        )
-                        .child(
-                            text(format!("Past ({})", done_dls.len()))
-                                .font(font_ui(12.0, 600.0))
-                                .color(rgb(p.muted)),
-                        ),
-                ));
-                if open {
-                    for (ix, dl) in done_dls.iter().enumerate() {
-                        dl_card = dl_card.child(render_dl_item("done", ix, dl, true));
-                    }
-                }
-            }
-
-            sidebar = sidebar.child(dl_card);
+        if let Some(card) = deadlines {
+            sidebar = sidebar.child(card);
         }
 
         if !news.is_empty() {
@@ -1969,6 +1466,268 @@ impl RustZone {
         )
     }
 
+    fn course_deadlines_card(&self, course_id: u64, link_to_grades: bool) -> Option<El> {
+        let p = palette();
+        let deadlines = self
+            .deadlines_cache
+            .get(&course_id)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let now = now_unix_secs();
+
+        // Partition deadlines into upcoming vs past/done
+        let mut active_dls = Vec::new();
+        let mut done_dls = Vec::new();
+        let index = self.feed_index();
+        for &(_, ix) in index.deadlines.iter().filter(|(cid, _)| *cid == course_id) {
+            let dl = &deadlines[ix];
+            let (submitted, score) = self.deadline_status(course_id, dl);
+            let is_done = submitted == Some(true) || score.is_some();
+            let is_past = dl.urgency(now) == DeadlineUrgency::Overdue;
+            if is_done || is_past {
+                done_dls.push(dl);
+            } else {
+                active_dls.push(dl);
+            }
+        }
+        done_dls.reverse();
+
+        if active_dls.is_empty() && done_dls.is_empty() && link_to_grades {
+            return None;
+        }
+        let render_dl_item =
+            |key_prefix: &str, ix: usize, dl: &crate::api::Deadline, top_border: bool| {
+                let is_event = dl.kind == DeadlineKind::Event;
+                let is_assignment = dl.kind == DeadlineKind::Assignment;
+                let (submitted, score) = self.deadline_status(course_id, dl);
+                let is_sub = submitted == Some(true) || score.is_some();
+                let urgency = dl.urgency(now);
+                let due = dl
+                    .due_date
+                    .as_deref()
+                    .map(crate::views::feeds::format_compact_due)
+                    .unwrap_or_else(|| "Undated".into());
+                let cd = dl
+                    .due_date
+                    .as_deref()
+                    .and_then(|iso| crate::views::feeds::format_relative_countdown(iso, now));
+                let dl_id = dl.id;
+
+                let status_el = if let Some(sc) = &score {
+                    let short_sc = sc.split(" (").next().unwrap_or(sc).to_owned();
+                    row()
+                        .px(7.0)
+                        .py(2.0)
+                        .items_center()
+                        .gap(4.0)
+                        .radius(r_pill())
+                        .fill(tint(p.green, 0x22))
+                        .help(sc.clone())
+                        .child(icon("award", 11.0, rgb(p.green)))
+                        .child(
+                            text(short_sc)
+                                .font(font_ui(11.0, 600.0))
+                                .color(rgb(p.green)),
+                        )
+                } else if is_sub {
+                    el().size(22.0, 22.0)
+                        .center()
+                        .radius(r_pill())
+                        .fill(tint(p.green, 0x20))
+                        .help("Submitted")
+                        .child(icon("upload", 11.5, rgb(p.green)))
+                } else if urgency == DeadlineUrgency::Overdue {
+                    if submitted == Some(false) {
+                        el().size(22.0, 22.0)
+                            .center()
+                            .radius(r_pill())
+                            .fill(tint(p.red, 0x20))
+                            .help("Not submitted")
+                            .child(icon("close", 11.5, rgb(p.red)))
+                    } else {
+                        icon("clock", 12.5, rgb(p.muted))
+                    }
+                } else if let Some(cd) = cd {
+                    let c = if urgency == DeadlineUrgency::DueSoon {
+                        p.yellow
+                    } else {
+                        p.blue
+                    };
+                    pill(cd, c)
+                } else {
+                    el()
+                };
+
+                let mut r = row()
+                    .key(format!("course-dl/{key_prefix}/{ix}"))
+                    .w_full()
+                    .px(14.0)
+                    .py(11.0)
+                    .items_center()
+                    .justify_between()
+                    .gap(10.0)
+                    .hover_fill(rgb(p.raised))
+                    .cursor(Cursor::Pointer)
+                    .on_press(move |s: &mut RustZone| {
+                        if is_event {
+                            s.open_url(&format!("/d2l/le/calendar/{course_id}"));
+                        } else if is_assignment {
+                            s.open_assignment(course_id, dl_id, None);
+                        } else {
+                            s.open_quiz(course_id, dl_id);
+                        }
+                    })
+                    .child(
+                        row()
+                            .items_center()
+                            .gap(10.0)
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .child(icon(
+                                if is_event {
+                                    "calendar"
+                                } else if is_assignment {
+                                    "file_text"
+                                } else {
+                                    "clipboard-check"
+                                },
+                                14.0,
+                                rgb(p.muted),
+                            ))
+                            .child(
+                                col()
+                                    .grow(1.0)
+                                    .min_w(0.0)
+                                    .gap(2.0)
+                                    .child(
+                                        text(dl.title.as_str())
+                                            .font(font_ui(12.5, 500.0))
+                                            .color(if is_sub {
+                                                tint(p.foreground, 0xc8)
+                                            } else {
+                                                rgb(p.foreground)
+                                            })
+                                            .wrap(),
+                                    )
+                                    .child(
+                                        text(due)
+                                            .font(font_ui(11.0, 400.0))
+                                            .color(rgb(p.muted))
+                                            .truncate(),
+                                    ),
+                            ),
+                    )
+                    .child(status_el.shrink_by(0.0));
+                if top_border {
+                    r = r.border_sides([1.0, 0.0, 0.0, 0.0], divider_subtle());
+                }
+                motion::interactive(r)
+            };
+
+        let mut dl_card = col()
+            .w_full()
+            .radius(r_lg())
+            .continuous_corners()
+            .fill(rgb(p.panel))
+            .border(1.0, divider_subtle())
+            .clip_rounded(r_lg())
+            .child({
+                let heading = row()
+                    .w_full()
+                    .px(14.0)
+                    .py(12.0)
+                    .items_center()
+                    .justify_between()
+                    .border_sides([0.0, 0.0, 1.0, 0.0], divider_subtle())
+                    .child(
+                        row()
+                            .items_center()
+                            .gap(8.0)
+                            .child(icon("calendar", 14.0, rgb(p.accent)))
+                            .child(
+                                text("Deadlines")
+                                    .font(font_ui(13.5, 700.0))
+                                    .color(rgb(p.foreground)),
+                            ),
+                    )
+                    .child(if !active_dls.is_empty() {
+                        pill(format!("{}", active_dls.len()), p.accent)
+                    } else {
+                        el()
+                    });
+                if link_to_grades {
+                    heading
+                        .key("activity/open-deadlines")
+                        .cursor(Cursor::Pointer)
+                        .hover_fill(rgb(p.raised))
+                        .help("View deadlines in Grades")
+                        .on_press_tx(|s: &mut RustZone, tx: &mut rune::Tx| {
+                            s.set_course_tab(CourseTab::Grades);
+                            tx.scroll_into_view("grades/deadlines");
+                        })
+                } else {
+                    heading.key("grades/deadlines")
+                }
+            });
+
+        if active_dls.is_empty() {
+            dl_card = dl_card.child(
+                row()
+                    .w_full()
+                    .px(14.0)
+                    .py(12.0)
+                    .items_center()
+                    .gap(8.0)
+                    .child(icon("check", 13.5, rgb(p.green)))
+                    .child(caption("No upcoming deadlines")),
+            );
+        } else {
+            for (ix, dl) in active_dls.iter().enumerate() {
+                dl_card = dl_card.child(render_dl_item("active", ix, dl, ix > 0));
+            }
+        }
+
+        if !done_dls.is_empty() {
+            let open = self.show_course_done_deadlines;
+            dl_card = dl_card.child(motion::interactive(
+                row()
+                    .key("course-dl/toggle-done")
+                    .w_full()
+                    .px(14.0)
+                    .py(10.0)
+                    .items_center()
+                    .gap(7.0)
+                    .border_sides([1.0, 0.0, 0.0, 0.0], divider_subtle())
+                    .hover_fill(rgb(p.raised))
+                    .cursor(Cursor::Pointer)
+                    .on_press(|s: &mut RustZone| {
+                        s.show_course_done_deadlines = !s.show_course_done_deadlines;
+                    })
+                    .child(
+                        icon("chevron", 12.5, rgb(p.muted))
+                            .icon_rotation(if open {
+                                std::f32::consts::FRAC_PI_2
+                            } else {
+                                0.0
+                            })
+                            .motion(motion::SNAPPY),
+                    )
+                    .child(
+                        text(format!("Past ({})", done_dls.len()))
+                            .font(font_ui(12.0, 600.0))
+                            .color(rgb(p.muted)),
+                    ),
+            ));
+            if open {
+                for (ix, dl) in done_dls.iter().enumerate() {
+                    dl_card = dl_card.child(render_dl_item("done", ix, dl, true));
+                }
+            }
+        }
+
+        Some(dl_card)
+    }
+
     fn course_grades_list(&self, course_id: u64, is_mobile: bool) -> El {
         let mut list = col().w_full().gap(8.0);
         match self.grades_cache.get(&course_id) {
@@ -1978,7 +1737,7 @@ impl RustZone {
                     list,
                     format!("course/grades/{course_id}"),
                     (0..grades.len()).collect(),
-                    64.0,
+                    96.0,
                     move |_, ix, _| format!("cgrade/{course_id}/{ix}"),
                     move |s, ix, _| {
                         let Some(g) = s.grades_cache.get(&course_id).and_then(|v| v.get(ix)) else {
@@ -2017,15 +1776,26 @@ impl RustZone {
                                             .color(rgb(p.foreground))
                                             .grow(1.0)
                                             .min_w(0.0)
-                                            .truncate(),
+                                            .wrap(),
                                     )
                                     .child(pill(score, color)),
                             );
+                        if let Some(date) =
+                            g.released_date.as_deref().filter(|date| !date.is_empty())
+                        {
+                            card = card
+                                .child(caption(format!("Released {}", format_compact_due(date))));
+                        }
                         if let Some(c) = info.comment.clone() {
+                            card = card.child(crate::ui::h_divider()).child(
+                                text("Feedback")
+                                    .font(font_ui(11.5, 600.0))
+                                    .color(rgb(p.muted)),
+                            );
                             card = card.child(
                                 text(c)
                                     .font(font_ui(12.5, 400.0))
-                                    .color(rgb(p.muted))
+                                    .color(rgb(p.foreground))
                                     .wrap(),
                             );
                         }
@@ -2046,6 +1816,43 @@ impl RustZone {
             }
         }
 
+        let p = palette();
+        let count = self.grades_cache.get(&course_id).map_or(0, Vec::len);
+        let grades = if is_mobile {
+            col().w_full()
+        } else {
+            col().grow(1.0).min_w(0.0)
+        }
+        .gap(12.0)
+        .child(
+            row()
+                .items_center()
+                .gap(8.0)
+                .child(icon("award", 16.0, rgb(p.accent)))
+                .child(
+                    text("Grades")
+                        .font(font_ui(16.0, 700.0))
+                        .color(rgb(p.foreground)),
+                )
+                .child(pill(count.to_string(), p.accent)),
+        )
+        .child(list);
+        let mut layout = if is_mobile {
+            col()
+        } else {
+            row().items_start()
+        }
+        .w_full()
+        .gap(20.0)
+        .child(grades);
+        if let Some(card) = self.course_deadlines_card(course_id, false) {
+            layout = layout.child(if is_mobile {
+                card
+            } else {
+                col().w(380.0).shrink_by(0.0).child(card)
+            });
+        }
+
         self.attach_pull_to_refresh(
             col()
                 .key("scroll/course-grades")
@@ -2059,7 +1866,7 @@ impl RustZone {
                         .px(if is_mobile { 14.0 } else { 24.0 })
                         .pt(if is_mobile { 16.0 } else { 20.0 })
                         .pb(104.0)
-                        .child(list),
+                        .child(layout),
                 ),
         )
     }

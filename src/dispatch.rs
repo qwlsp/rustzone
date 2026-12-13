@@ -20,11 +20,16 @@ impl RustZone {
             benchmark.get_mut().tick(target, tx);
             changed = true;
         }
-        if let Some(player) = self.doc_preview.as_ref().and_then(|p| p.player.as_ref())
-            && player.is_playing()
+        if let Some(prev) = &mut self.doc_preview
+            && let Some(player) = &prev.player
         {
-            tx.wake_after(std::time::Duration::from_millis(250));
-            changed = true;
+            let playing = player.is_playing();
+            if playing {
+                tx.wake_after(Duration::from_millis(250));
+            }
+            prev.page_label.set(preview::media::timestamp(player));
+            changed |= prev.media_playing != playing;
+            prev.media_playing = playing;
         }
 
         // A resize or monitor-density change can require sharper pages without
@@ -105,6 +110,7 @@ impl RustZone {
         while let Ok(msg) = self.rx_msg.try_recv() {
             changed = true;
             match msg {
+                AppMsg::Ui(apply) => apply(self),
                 AppMsg::AssignmentFiles(nav, paths, failed) => {
                     if nav == self.navigation
                         && let Some(a) = &mut self.assignment
@@ -230,6 +236,15 @@ impl RustZone {
                     self.run_fetches();
                 }
                 AppMsg::CoursesLoaded(client, courses, user) => {
+                    if user.is_some()
+                        && self.state.read_user.is_some()
+                        && user != self.state.read_user
+                    {
+                        self.reset_session();
+                        self.onboarding_open = false;
+                        self.onboarding_signed_in = true;
+                        self.state.onboarded = true;
+                    }
                     if user.is_none() || self.state.read_user != user {
                         self.fetches.startup = false;
                         self.fetches.fresh.clear();
@@ -249,6 +264,7 @@ impl RustZone {
                     }
                     self.client = Some(client);
                     self.courses = courses;
+                    self.bump_data_rev();
                     self.loading = false;
                     self.offline = false;
                     self.flush_reads();
@@ -316,56 +332,152 @@ impl RustZone {
                     self.deadlines_cache.insert(id, deadlines);
                     self.bump_data_rev();
                 }
-                AppMsg::AuthFinished { silent, result } => {
+                AppMsg::AuthFinished {
+                    silent,
+                    from_credentials_form,
+                    saved_username,
+                    result,
+                } => {
                     self.auth_in_progress = false;
+                    self.auth_cancel = None;
                     self.status_message = None;
                     match result {
-                        Ok(auth::LoginOutcome::SignedIn) => {
-                            self.cookie_modal = false;
-                            self.cookie_modal_error = None;
-                            self.error = None;
-                            self.onboarding_signed_in = true;
-                            if self.onboarding_open && self.onboarding_step == 1 {
-                                self.onboarding_step = 2;
-                            }
-                            self.push_toast("Signed in to LearningZone");
-                            self.refresh();
-                        }
-                        Ok(auth::LoginOutcome::InvalidCredentials) => {
-                            let msg = "Saved DMU credentials were rejected. Update them in Settings or sign in via browser.".to_owned();
-                            self.error = Some(msg.clone());
-                            self.cookie_modal = true;
-                            self.cookie_modal_error = Some(msg);
-                        }
-                        Ok(auth::LoginOutcome::MfaRequired) => {
-                            if silent {
-                                self.start_browser_login(false);
-                                self.status_message =
-                                    Some("MFA approval needed — complete in browser…".into());
-                            } else {
-                                self.cookie_modal_error =
-                                    Some("MFA approval did not complete.".into());
-                            }
-                        }
-                        Ok(auth::LoginOutcome::NeedsInteractive(reason)) => {
-                            if silent {
-                                if self.has_saved_credentials {
-                                    self.start_browser_login(false);
-                                    self.status_message =
-                                        Some(format!("Auto sign-in needs browser ({reason})…"));
-                                } else {
-                                    self.error = Some(
-                                        "Your DMU session needs sign-in. Click Sign in to continue."
-                                            .into(),
-                                    );
+                        Ok(report) => match report.outcome {
+                            auth::LoginOutcome::SignedIn => {
+                                self.cookie_modal = false;
+                                self.cookie_modal_error = None;
+                                self.onboarding_error = None;
+                                self.settings_account_error = None;
+                                self.error = None;
+                                self.pending_login_creds = None;
+                                self.silent_reauth_tried = false;
+                                self.onboarding_signed_in = true;
+                                if from_credentials_form {
+                                    self.cred_password_edit.clear();
                                 }
-                            } else {
-                                self.cookie_modal_error =
-                                    Some(format!("Browser sign-in did not complete ({reason})."));
+                                if report.credentials_saved {
+                                    self.has_saved_credentials = true;
+                                    if let Some(u) = saved_username {
+                                        self.saved_username = Some(u);
+                                    }
+                                }
+                                if self.onboarding_open && self.onboarding_step == 1 {
+                                    self.onboarding_step = 2;
+                                }
+                                if let Some(warn) = report.keyring_warning {
+                                    self.push_toast(format!(
+                                        "Signed in (could not save to keyring: {warn})"
+                                    ));
+                                } else if report.credentials_saved {
+                                    self.push_toast("Signed in and saved");
+                                } else {
+                                    self.push_toast("Signed in to LearningZone");
+                                }
+                                self.refresh();
                             }
-                        }
+                            auth::LoginOutcome::InvalidCredentials => {
+                                self.pending_login_creds = None;
+                                self.cred_password_edit.clear();
+                                let msg = if from_credentials_form {
+                                    "Username or password was rejected. Check your credentials and try again.".to_owned()
+                                } else {
+                                    "Saved DMU credentials were rejected. Update your password or sign in via browser.".to_owned()
+                                };
+                                self.error = Some(msg.clone());
+                                if self.onboarding_open {
+                                    self.onboarding_error = Some(msg);
+                                } else if instance::dmu() {
+                                    self.settings_modal = true;
+                                    self.settings_tab = 1;
+                                    self.settings_account_error = Some(msg);
+                                } else {
+                                    self.cookie_modal = true;
+                                    self.cookie_modal_error = Some(msg);
+                                }
+                            }
+                            auth::LoginOutcome::MfaRequired => {
+                                if silent {
+                                    if let Some((creds, persist)) = self.pending_login_creds.clone()
+                                    {
+                                        let options = auth::LoginOptions {
+                                            silent: false,
+                                            credentials_override: Some(creds),
+                                            use_saved_credentials: false,
+                                            persist_override: persist,
+                                            cancel: None,
+                                        };
+                                        self.start_browser_login_with_options(
+                                            options,
+                                            from_credentials_form,
+                                        );
+                                    } else {
+                                        self.start_browser_login(false);
+                                    }
+                                    self.status_message = Some("Approve MFA in browser…".into());
+                                } else {
+                                    self.pending_login_creds = None;
+                                    let msg = "MFA approval did not complete.".to_owned();
+                                    if self.onboarding_open {
+                                        self.onboarding_error = Some(msg);
+                                    } else if self.settings_modal {
+                                        self.settings_account_error = Some(msg);
+                                    } else {
+                                        self.cookie_modal_error = Some(msg);
+                                    }
+                                }
+                            }
+                            auth::LoginOutcome::NeedsInteractive(reason) => {
+                                if silent {
+                                    if let Some((creds, persist)) = self.pending_login_creds.clone()
+                                    {
+                                        let options = auth::LoginOptions {
+                                            silent: false,
+                                            credentials_override: Some(creds),
+                                            use_saved_credentials: false,
+                                            persist_override: persist,
+                                            cancel: None,
+                                        };
+                                        self.start_browser_login_with_options(
+                                            options,
+                                            from_credentials_form,
+                                        );
+                                        self.status_message =
+                                            Some(format!("Auto sign-in needs browser ({reason})…"));
+                                    } else if self.has_saved_credentials {
+                                        self.start_browser_login(false);
+                                        self.status_message =
+                                            Some(format!("Auto sign-in needs browser ({reason})…"));
+                                    } else {
+                                        self.error = Some(
+                                            "Your session needs sign-in. Click Sign in to continue."
+                                                .into(),
+                                        );
+                                    }
+                                } else {
+                                    self.pending_login_creds = None;
+                                    let msg =
+                                        format!("Browser sign-in did not complete ({reason}).");
+                                    if self.onboarding_open {
+                                        self.onboarding_error = Some(msg);
+                                    } else if self.settings_modal {
+                                        self.settings_account_error = Some(msg);
+                                    } else {
+                                        self.cookie_modal_error = Some(msg);
+                                    }
+                                }
+                            }
+                            auth::LoginOutcome::Cancelled => {
+                                self.pending_login_creds = None;
+                                self.push_toast("Sign-in cancelled");
+                            }
+                        },
                         Err(e) => {
-                            if !silent {
+                            self.pending_login_creds = None;
+                            if self.onboarding_open {
+                                self.onboarding_error = Some(e.clone());
+                            } else if self.settings_modal {
+                                self.settings_account_error = Some(e.clone());
+                            } else if !silent {
                                 self.cookie_modal_error = Some(e.clone());
                             }
                             self.error = Some(e);
@@ -652,24 +764,39 @@ impl RustZone {
                 AppMsg::InspectorVisibilityChanged => {
                     self.ensure_content_preview_for_selected();
                 }
+                AppMsg::ContentPreviewWindow {
+                    topic_id,
+                    generation,
+                    window,
+                } => {
+                    if generation == self.content_preview_gen.load(Ordering::Relaxed) {
+                        self.change_inline_pages(topic_id, window);
+                    }
+                }
                 AppMsg::ContentPreviewMorePages {
                     topic_id,
                     generation,
-                    first,
                     pages,
                 } => {
                     if generation == self.content_preview_gen.load(Ordering::Relaxed)
                         && let Some(ContentPreview::Pages {
                             pages: existing,
+                            aspects,
+                            window,
                             loading_more,
-                            first: offset,
                             ..
                         }) = self.content_previews.get_mut(&topic_id)
                     {
-                        *existing = pages;
-                        *offset = first;
+                        for (ix, px, aspect) in pages {
+                            if let Some(slot) = aspects.get_mut(ix) {
+                                *slot = aspect;
+                            }
+                            existing.insert(ix, Some(px));
+                        }
+                        for ix in window.clone() {
+                            existing.entry(ix).or_insert(None);
+                        }
                         *loading_more = false;
-                        tx.scroll_into_view(format!("inline-pdf/{topic_id}/{first}"));
                     }
                 }
                 AppMsg::AssessmentLoadProgress { nav, progress } => {
@@ -838,28 +965,32 @@ impl RustZone {
                         }
                     }
                 }
+                AppMsg::CredentialsCleared(result) => self.credentials_cleared(result),
                 AppMsg::QuizSaved {
                     nav,
                     revision,
+                    question_ix,
                     result,
                 } => {
                     if nav == self.navigation
-                        && revision == self.quiz_save_revision
                         && let Some(qs) = &mut self.quiz
                     {
-                        qs.saving = false;
-                        match result {
-                            Ok(()) => {
-                                if let Some(data) = &mut qs.page_data {
-                                    for q in &mut data.questions {
-                                        if q.is_answered() {
-                                            q.saved = true;
-                                        }
-                                    }
-                                }
+                        self.quiz_pending.retain(|&ix, rev| {
+                            if *rev != revision || question_ix.is_some_and(|i| i != ix) {
+                                return true;
                             }
-                            Err(e) => self.push_toast(format!("Auto-save error: {e}")),
-                        }
+                            if result.is_ok()
+                                && let Some(q) =
+                                    qs.page_data.as_mut().and_then(|d| d.questions.get_mut(ix))
+                            {
+                                q.saved = true;
+                            }
+                            false
+                        });
+                        qs.saving = !self.quiz_pending.is_empty();
+                    }
+                    if let Err(e) = result {
+                        self.push_toast(format!("Auto-save error: {e}"));
                     }
                 }
                 AppMsg::QuizSubmitted { nav, result } => {
@@ -954,12 +1085,28 @@ impl RustZone {
                         Err(e) => self.push_toast(format!("Download failed: {e}")),
                     }
                 }
-                AppMsg::FileCacheCleared(result, stats) => {
+                AppMsg::NoteLoaded(key, value) => {
+                    if let Some(slot @ None) = self.note_previews.get_mut(&key) {
+                        *slot = Some(value);
+                    }
+                }
+                AppMsg::NoteSaved(result) => self.push_toast(match result {
+                    Ok(()) => "Note saved".into(),
+                    Err(e) => format!("Could not save note: {e}"),
+                }),
+                AppMsg::FileCacheCleared(result, stats, missing) => {
                     self.clearing_file_cache = false;
                     self.cache_stats = stats;
-                    self.downloads
-                        .entries
-                        .retain(|_, entry| entry.path.is_file());
+                    for (id, path) in missing {
+                        if self
+                            .downloads
+                            .entries
+                            .get(&id)
+                            .is_some_and(|e| e.path == path)
+                        {
+                            self.downloads.entries.remove(&id);
+                        }
+                    }
                     self.downloads.save();
                     self.rebuild_rows();
                     match result {
@@ -970,7 +1117,10 @@ impl RustZone {
                         Err(e) => self.push_toast(format!("Could not clear cache: {e}")),
                     }
                 }
-                AppMsg::BatchDownloadDone { saved, failed } => {
+                AppMsg::BatchDownloadDone { ids, saved, failed } => {
+                    for id in ids {
+                        self.downloading.remove(&id);
+                    }
                     let count = saved.len();
                     for (id, path, revision) in saved {
                         if path.is_file() {
@@ -997,15 +1147,18 @@ impl RustZone {
                     if let Some(sync) = &mut self.course_sync
                         && sync.course_id == course_id
                     {
-                        sync.completed = completed;
+                        sync.completed = sync.completed.max(completed);
                         sync.total = total;
                     }
                 }
                 AppMsg::SyncDone {
-                    course_id: _,
+                    course_id,
                     completed,
                     cancelled,
                 } => {
+                    if self.course_sync.as_ref().map(|s| s.course_id) != Some(course_id) {
+                        continue;
+                    }
                     self.downloads.save();
                     self.course_sync = None;
                     self.rebuild_rows();
@@ -1073,7 +1226,10 @@ impl RustZone {
                             self.push_toast(msg);
                             std::thread::spawn(|| {
                                 std::thread::sleep(Duration::from_millis(350));
-                                std::process::exit(0);
+                                {
+                                    cache::flush_writes();
+                                    std::process::exit(0)
+                                };
                             });
                         }
                         Ok(updater::InstallOutcome::ManualAction(msg)) => {
@@ -1091,6 +1247,7 @@ impl RustZone {
                     fonts,
                     cache_stats,
                     has_saved_credentials,
+                    saved_username,
                 } => {
                     self.available_themes = themes;
                     if let Some(f) = fonts {
@@ -1098,6 +1255,12 @@ impl RustZone {
                     }
                     self.cache_stats = cache_stats;
                     self.has_saved_credentials = has_saved_credentials;
+                    if let Some(u) = saved_username {
+                        if self.cred_username_edit.text.trim().is_empty() {
+                            self.cred_username_edit = rune::TextEdit::new(&u);
+                        }
+                        self.saved_username = Some(u);
+                    }
                 }
                 AppMsg::PullRefresh => {
                     if !self.loading && !self.auth_in_progress {
@@ -1173,6 +1336,9 @@ impl RustZone {
         }
         if changed {
             self.resume_pending_preview();
+        }
+        if let Some((_, at)) = &self.toast {
+            tx.wake_after(Duration::from_secs(4).saturating_sub(at.elapsed()));
         }
         changed
     }

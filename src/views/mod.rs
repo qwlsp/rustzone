@@ -1,6 +1,6 @@
 mod assignment;
 mod author_quiz;
-mod content;
+pub(crate) mod content;
 mod content_author;
 mod course;
 mod courses;

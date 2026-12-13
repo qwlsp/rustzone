@@ -391,7 +391,15 @@ impl PageDocument {
             Self::Slides(s) => (0..s.len())
                 .map(|i| {
                     anyhow::ensure!(active(), "Preview closed");
-                    Ok(s.layout(i))
+                    Ok(if i < 100 {
+                        s.layout(i)
+                    } else {
+                        PdfPageLayout {
+                            aspect: s.aspect,
+                            words: vec![],
+                            links: vec![],
+                        }
+                    })
                 })
                 .collect(),
         }
@@ -421,29 +429,39 @@ impl PageDocument {
     }
 }
 
-fn convert_document_to_pdf_bytes(bytes: &[u8], kind: &str) -> Result<Vec<u8>> {
+fn convert_document_to_pdf_bytes(
+    bytes: Vec<u8>,
+    kind: &str,
+    active: &impl Fn() -> bool,
+) -> Result<Vec<u8>> {
     let options = wordcraft_pdf::PdfOptions {
         tagged: false,
         ..Default::default()
     };
     match kind {
         "DOCX" => {
-            let doc = wordcraft_docx::read(bytes)
+            let doc = wordcraft_docx::read(&bytes)
                 .map_err(|e| anyhow::anyhow!("Could not read DOCX document: {e}"))?;
+            drop(bytes);
+            anyhow::ensure!(active(), "Preview closed");
             wordcraft_pdf::export(&doc, &options)
                 .map_err(|e| anyhow::anyhow!("Could not export DOCX to PDF: {e}"))
         }
         "DOC" => {
-            let doc = wordcraft_docbin::read(bytes)
+            let doc = wordcraft_docbin::read(&bytes)
                 .map_err(|e| anyhow::anyhow!("Could not read legacy DOC document: {e}"))?;
+            drop(bytes);
+            anyhow::ensure!(active(), "Preview closed");
             wordcraft_pdf::export(&doc, &options)
                 .map_err(|e| anyhow::anyhow!("Could not export DOC to PDF: {e}"))
         }
         "ODT" | "RTF" => {
             let ext = kind.to_ascii_lowercase();
-            let doc = wordcraft_formats::import(&ext, bytes)
+            let doc = wordcraft_formats::import(&ext, &bytes)
                 .context(format!("Unsupported document format: {kind}"))?
                 .map_err(|e| anyhow::anyhow!("Could not read {kind} document: {e}"))?;
+            drop(bytes);
+            anyhow::ensure!(active(), "Preview closed");
             wordcraft_pdf::export(&doc, &options)
                 .map_err(|e| anyhow::anyhow!("Could not export {kind} to PDF: {e}"))
         }
@@ -459,7 +477,15 @@ pub fn prepare_pages(
     revision: &str,
     kind: &str,
     cache_limit_mb: u64,
+    active: impl Fn() -> bool,
 ) -> Result<PageSource> {
+    anyhow::ensure!(active(), "Preview closed");
+    if kind != "PDF" {
+        anyhow::ensure!(
+            fs::metadata(source)?.len() <= 256 * 1024 * 1024,
+            "Preview input exceeds 256 MiB"
+        );
+    }
     match kind {
         "PDF" => return Ok(PageSource::Pdf(source.into())),
         "PPTX" => return Ok(PageSource::Pptx(source.into())),
@@ -495,14 +521,16 @@ pub fn prepare_pages(
         return Ok(PageSource::Pdf(converted_pdf));
     }
 
+    anyhow::ensure!(active(), "Preview closed");
     let pdf_bytes = if listing::supports(kind) {
         listing::render(source, kind)?
     } else {
         let bytes =
             fs::read(source).with_context(|| format!("Could not read {}", source.display()))?;
-        convert_document_to_pdf_bytes(&bytes, kind)?
+        convert_document_to_pdf_bytes(bytes, kind, &active)?
     };
 
+    anyhow::ensure!(active(), "Preview closed");
     let tmp_pdf = cache::unique_temp_path(&converted_pdf);
     if let Err(err) = fs::write(&tmp_pdf, &pdf_bytes)
         .and_then(|()| cache::rename_replacing(&tmp_pdf, &converted_pdf))
@@ -511,8 +539,8 @@ pub fn prepare_pages(
         return Err(err).context("Could not cache converted PDF");
     }
 
-    if cache_limit_mb > 0 {
-        let _ = cache::enforce_preview_cache_limit(cache_limit_mb * 1024 * 1024);
+    if active() && cache_limit_mb > 0 {
+        let _ = cache::maintain_previews(&target_dir, cache_limit_mb);
     }
     Ok(PageSource::Pdf(converted_pdf))
 }
@@ -532,26 +560,26 @@ fn init_pdf_worker() -> Result<()> {
 /// Fast aspect-ratio-only inspection for inline thumbnails/previews (skips word/link extraction).
 #[cfg(not(target_os = "android"))]
 pub fn inspect_pdf_aspects(pdf_path: &Path) -> Result<(usize, Vec<f32>)> {
-    init_pdf_worker()?;
-    let doc = open_pdf(pdf_path).map_err(|e| anyhow::anyhow!("MuPDF could not open PDF: {e}"))?;
-    let total = doc
-        .page_count()
-        .map_err(|e| anyhow::anyhow!("MuPDF page_count failed: {e}"))?
-        .max(0) as usize;
-    // Large documents receive exact bounds from background layout and
-    // completed rasters. Only sample cover and body before first paint.
-    let mut aspects = Vec::with_capacity(total);
-    for ix in 0..if total > 6 { 2 } else { total } {
-        let aspect = doc
-            .load_page(ix as i32)
-            .ok()
-            .and_then(|p| p.bounds().ok())
-            .map(|b| ((b.y1 - b.y0).max(1.0) / (b.x1 - b.x0).max(1.0)).clamp(0.35, 2.5))
-            .unwrap_or(1.414);
-        aspects.push(aspect);
-    }
-    aspects.resize(total, aspects.last().copied().unwrap_or(1.414));
-    Ok((total, aspects))
+    with_pdf(pdf_path, |doc| {
+        let total = doc
+            .page_count()
+            .map_err(|e| anyhow::anyhow!("MuPDF page_count failed: {e}"))?
+            .max(0) as usize;
+        // Large documents receive exact bounds from background layout and
+        // completed rasters. Only sample cover and body before first paint.
+        let mut aspects = Vec::with_capacity(total);
+        for ix in 0..if total > 6 { 2 } else { total } {
+            let aspect = doc
+                .load_page(ix as i32)
+                .ok()
+                .and_then(|p| p.bounds().ok())
+                .map(|b| ((b.y1 - b.y0).max(1.0) / (b.x1 - b.x0).max(1.0)).clamp(0.35, 2.5))
+                .unwrap_or(1.414);
+            aspects.push(aspect);
+        }
+        aspects.resize(total, aspects.last().copied().unwrap_or(1.414));
+        Ok((total, aspects))
+    })
 }
 
 #[cfg(target_os = "android")]
@@ -573,75 +601,75 @@ fn inspect_pdf_layouts(
     active: impl Fn() -> bool,
 ) -> Result<(usize, Vec<PdfPageLayout>)> {
     const MAX_EAGER_TEXT_PAGES: usize = 100;
-    init_pdf_worker()?;
-    let doc = open_pdf(pdf_path).map_err(|e| anyhow::anyhow!("MuPDF could not open PDF: {e}"))?;
-    let total = doc
-        .page_count()
-        .map_err(|e| anyhow::anyhow!("MuPDF page_count failed: {e}"))?
-        .max(0) as usize;
-    let mut layouts = Vec::with_capacity(total);
-    for ix in 0..total {
-        anyhow::ensure!(active(), "Preview closed");
-        let Ok(page) = doc.load_page(ix as i32) else {
-            layouts.push(PdfPageLayout {
-                aspect: 1.414,
-                ..Default::default()
+    with_pdf(pdf_path, |doc| {
+        let total = doc
+            .page_count()
+            .map_err(|e| anyhow::anyhow!("MuPDF page_count failed: {e}"))?
+            .max(0) as usize;
+        let mut layouts = Vec::with_capacity(total);
+        for ix in 0..total {
+            anyhow::ensure!(active(), "Preview closed");
+            let Ok(page) = doc.load_page(ix as i32) else {
+                layouts.push(PdfPageLayout {
+                    aspect: 1.414,
+                    ..Default::default()
+                });
+                continue;
+            };
+            let bounds = page.bounds().unwrap_or(mupdf::Rect {
+                x0: 0.0,
+                y0: 0.0,
+                x1: 595.0,
+                y1: 842.0,
             });
-            continue;
-        };
-        let bounds = page.bounds().unwrap_or(mupdf::Rect {
-            x0: 0.0,
-            y0: 0.0,
-            x1: 595.0,
-            y1: 842.0,
-        });
-        let w = (bounds.x1 - bounds.x0).max(1.0);
-        let h = (bounds.y1 - bounds.y0).max(1.0);
-        let aspect = (h / w).clamp(0.35, 2.5);
+            let w = (bounds.x1 - bounds.x0).max(1.0);
+            let h = (bounds.y1 - bounds.y0).max(1.0);
+            let aspect = (h / w).clamp(0.35, 2.5);
 
-        let words = if ix < MAX_EAGER_TEXT_PAGES {
-            page.words(TextExtractOptions::default())
-                .unwrap_or_default()
-                .into_iter()
-                .filter_map(|tw| {
-                    let text = tw.text.trim().to_owned();
-                    if text.is_empty() {
-                        return None;
-                    }
-                    Some(PdfWord {
-                        x0: ((tw.bounds.x0 - bounds.x0) / w).clamp(0.0, 1.0),
-                        y0: ((tw.bounds.y0 - bounds.y0) / h).clamp(0.0, 1.0),
-                        x1: ((tw.bounds.x1 - bounds.x0) / w).clamp(0.0, 1.0),
-                        y1: ((tw.bounds.y1 - bounds.y0) / h).clamp(0.0, 1.0),
-                        text,
+            let words = if ix < MAX_EAGER_TEXT_PAGES {
+                page.words(TextExtractOptions::default())
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter_map(|tw| {
+                        let text = tw.text.trim().to_owned();
+                        if text.is_empty() {
+                            return None;
+                        }
+                        Some(PdfWord {
+                            x0: ((tw.bounds.x0 - bounds.x0) / w).clamp(0.0, 1.0),
+                            y0: ((tw.bounds.y0 - bounds.y0) / h).clamp(0.0, 1.0),
+                            x1: ((tw.bounds.x1 - bounds.x0) / w).clamp(0.0, 1.0),
+                            y1: ((tw.bounds.y1 - bounds.y0) / h).clamp(0.0, 1.0),
+                            text,
+                        })
                     })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+
+            let links = page
+                .links()
+                .into_iter()
+                .flatten()
+                .map(|l| PdfLink {
+                    x0: ((l.bounds.x0 - bounds.x0) / w).clamp(0.0, 1.0),
+                    y0: ((l.bounds.y0 - bounds.y0) / h).clamp(0.0, 1.0),
+                    x1: ((l.bounds.x1 - bounds.x0) / w).clamp(0.0, 1.0),
+                    y1: ((l.bounds.y1 - bounds.y0) / h).clamp(0.0, 1.0),
+                    uri: l.uri,
+                    dest_page: l.dest.map(|d| d.loc.page_number as usize),
                 })
-                .collect()
-        } else {
-            Vec::new()
-        };
+                .collect();
 
-        let links = page
-            .links()
-            .into_iter()
-            .flatten()
-            .map(|l| PdfLink {
-                x0: ((l.bounds.x0 - bounds.x0) / w).clamp(0.0, 1.0),
-                y0: ((l.bounds.y0 - bounds.y0) / h).clamp(0.0, 1.0),
-                x1: ((l.bounds.x1 - bounds.x0) / w).clamp(0.0, 1.0),
-                y1: ((l.bounds.y1 - bounds.y0) / h).clamp(0.0, 1.0),
-                uri: l.uri,
-                dest_page: l.dest.map(|d| d.loc.page_number as usize),
-            })
-            .collect();
-
-        layouts.push(PdfPageLayout {
-            aspect,
-            words,
-            links,
-        });
-    }
-    Ok((total, layouts))
+            layouts.push(PdfPageLayout {
+                aspect,
+                words,
+                links,
+            });
+        }
+        Ok((total, layouts))
+    })
 }
 
 /// Renders a single PDF page directly in-memory via MuPDF into a Rune `Pixels` buffer
@@ -693,19 +721,7 @@ pub fn stream_pdf_page_indices(
     if page_indices.is_empty() || !should_continue() {
         return Ok(());
     }
-    // Initialize the context first so the thread-local document drops before it.
-    init_pdf_worker()?;
-    thread_local! {
-        static OPEN: std::cell::RefCell<Option<(PathBuf,MuDocument)>>=const {std::cell::RefCell::new(None)};
-    }
-    OPEN.with(|slot| {
-        let mut slot = slot.borrow_mut();
-        if slot.as_ref().is_none_or(|(path, _)| path != pdf_path) {
-            let doc =
-                open_pdf(pdf_path).map_err(|e| anyhow::anyhow!("MuPDF could not open PDF: {e}"))?;
-            *slot = Some((pdf_path.to_owned(), doc));
-        }
-        let (_, doc) = slot.as_ref().unwrap();
+    with_pdf(pdf_path, |doc| {
         let total = doc
             .page_count()
             .map_err(|e| anyhow::anyhow!("MuPDF page_count failed: {e}"))?
@@ -845,9 +861,12 @@ mod tests {
     #[cfg(not(target_os = "android"))]
     #[test]
     fn pdf_raster_honors_high_resolution_beyond_the_old_point_scale_cap() {
-        let pdf =
-            convert_document_to_pdf_bytes(br"{\rtf1\ansi Sharp small text at high DPI}", "RTF")
-                .unwrap();
+        let pdf = convert_document_to_pdf_bytes(
+            br"{\rtf1\ansi Sharp small text at high DPI}".to_vec(),
+            "RTF",
+            &|| true,
+        )
+        .unwrap();
         let path =
             std::env::temp_dir().join(format!("rustzone-dpi-test-{}.pdf", std::process::id()));
         fs::write(&path, pdf).unwrap();
@@ -916,7 +935,7 @@ mod tests {
     #[test]
     fn converts_rtf_in_process_to_readable_pdf() {
         let rtf = br"{\rtf1\ansi Hello RustZone Preview}";
-        let pdf_bytes = convert_document_to_pdf_bytes(rtf, "RTF").unwrap();
+        let pdf_bytes = convert_document_to_pdf_bytes(rtf.to_vec(), "RTF", &|| true).unwrap();
         assert!(pdf_bytes.starts_with(b"%PDF-"));
 
         let tmp =
@@ -984,4 +1003,23 @@ mod tests {
         assert_eq!(des_s, 23);
         assert_eq!(des_e, 28);
     }
+}
+
+#[cfg(not(target_os = "android"))]
+fn with_pdf<T>(pdf_path: &Path, read: impl FnOnce(&MuDocument) -> Result<T>) -> Result<T> {
+    // Initialize the context first so the thread-local document drops before it.
+    init_pdf_worker()?;
+    thread_local! {
+        static OPEN: std::cell::RefCell<Option<(PathBuf,MuDocument)>>=const {std::cell::RefCell::new(None)};
+    }
+    OPEN.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if slot.as_ref().is_none_or(|(path, _)| path != pdf_path) {
+            let doc =
+                open_pdf(pdf_path).map_err(|e| anyhow::anyhow!("MuPDF could not open PDF: {e}"))?;
+            *slot = Some((pdf_path.to_owned(), doc));
+        }
+        let (_, doc) = slot.as_ref().unwrap();
+        read(doc)
+    })
 }

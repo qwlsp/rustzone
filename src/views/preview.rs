@@ -393,7 +393,7 @@ impl RustZone {
         } else if let Some(listing) = &prev.zip {
             self.archive_view(listing, is_mobile)
         } else if let Some(player) = &prev.player {
-            crate::preview::media::view(player)
+            crate::preview::media::view(player, &prev.page_label)
         } else if let Some(office::NativeOfficeDoc::Workbook(sheets)) = &prev.office {
             self.render_native_workbook(sheets, prev.active_sheet)
         } else if prev.text_mode {
@@ -833,81 +833,75 @@ impl RustZone {
                 let pill_top = (body_vp[1] - pill_h - bottom_margin).max(8.0);
 
                 let floating_pill = if is_mobile {
-                    crate::ui::adaptive_backdrop_blur(
-                        el().key("preview/page-pill")
-                            .absolute(pill_left, pill_top)
-                            .size(pill_w, pill_h)
-                            .center()
-                            .radius(pill_h * 0.5)
-                            .continuous_corners(),
-                        24.0,
-                    )
-                    .fill(if cfg!(target_os = "android") {
-                        tint(p.panel, 0xE8)
-                    } else {
-                        glass_fill
-                    })
-                    .border(1.0, glass_rim)
-                    .shadow(8.0, 24.0, glass_shadow)
-                    .child(
-                        text(wide_sample)
-                            .font(font_mono(12.0, 600.0))
-                            .color(rgb(p.foreground))
-                            .align(rune::Align::Center)
-                            .live_text(&prev.page_label),
-                    )
-                } else {
-                    crate::ui::adaptive_backdrop_blur(
-                        row()
-                            .key("preview/page-pill")
-                            .absolute(pill_left, pill_top)
-                            .size(pill_w, pill_h)
-                            .px(6.0)
-                            .items_center()
-                            .justify_between()
-                            .radius(pill_h * 0.5)
-                            .continuous_corners(),
-                        22.0,
-                    )
-                    .fill(glass_fill)
-                    .border(1.0, glass_rim)
-                    .shadow(8.0, 24.0, glass_shadow)
-                    .child(motion::interactive(
-                        el().key("preview/prev-page")
-                            .size(26.0, 26.0)
-                            .center()
-                            .radius(13.0)
-                            .hover_fill(tint(p.foreground, 0x16))
-                            .cursor(Cursor::Pointer)
-                            .help("Previous page")
-                            .on_press_tx(|s: &mut RustZone, tx: &mut Tx| {
-                                s.step_preview_page(-1, tx);
-                            })
-                            .child(icon("chevron-left", 14.0, rgb(p.foreground))),
-                    ))
-                    .child(
-                        el().grow(1.0).min_w(0.0).center().child(
+                    el().key("preview/page-pill")
+                        .absolute(pill_left, pill_top)
+                        .size(pill_w, pill_h)
+                        .center()
+                        .radius(pill_h * 0.5)
+                        .continuous_corners()
+                        .fill(if cfg!(target_os = "android") {
+                            tint(p.panel, 0xE8)
+                        } else {
+                            glass_fill
+                        })
+                        .border(1.0, glass_rim)
+                        .shadow(8.0, 24.0, glass_shadow)
+                        .child(
                             text(wide_sample)
-                                .w_full()
-                                .font(font_mono(12.5, 600.0))
+                                .font(font_mono(12.0, 600.0))
                                 .color(rgb(p.foreground))
                                 .align(rune::Align::Center)
                                 .live_text(&prev.page_label),
-                        ),
-                    )
-                    .child(motion::interactive(
-                        el().key("preview/next-page")
-                            .size(26.0, 26.0)
-                            .center()
-                            .radius(13.0)
-                            .hover_fill(tint(p.foreground, 0x16))
-                            .cursor(Cursor::Pointer)
-                            .help("Next page")
-                            .on_press_tx(|s: &mut RustZone, tx: &mut Tx| {
-                                s.step_preview_page(1, tx);
-                            })
-                            .child(icon("chevron", 14.0, rgb(p.foreground))),
-                    ))
+                        )
+                } else {
+                    row()
+                        .key("preview/page-pill")
+                        .absolute(pill_left, pill_top)
+                        .size(pill_w, pill_h)
+                        .px(6.0)
+                        .items_center()
+                        .justify_between()
+                        .radius(pill_h * 0.5)
+                        .continuous_corners()
+                        .fill(glass_fill)
+                        .border(1.0, glass_rim)
+                        .shadow(8.0, 24.0, glass_shadow)
+                        .child(motion::interactive(
+                            el().key("preview/prev-page")
+                                .size(26.0, 26.0)
+                                .center()
+                                .radius(13.0)
+                                .hover_fill(tint(p.foreground, 0x16))
+                                .cursor(Cursor::Pointer)
+                                .help("Previous page")
+                                .on_press_tx(|s: &mut RustZone, tx: &mut Tx| {
+                                    s.step_preview_page(-1, tx);
+                                })
+                                .child(icon("chevron-left", 14.0, rgb(p.foreground))),
+                        ))
+                        .child(
+                            el().grow(1.0).min_w(0.0).center().child(
+                                text(wide_sample)
+                                    .w_full()
+                                    .font(font_mono(12.5, 600.0))
+                                    .color(rgb(p.foreground))
+                                    .align(rune::Align::Center)
+                                    .live_text(&prev.page_label),
+                            ),
+                        )
+                        .child(motion::interactive(
+                            el().key("preview/next-page")
+                                .size(26.0, 26.0)
+                                .center()
+                                .radius(13.0)
+                                .hover_fill(tint(p.foreground, 0x16))
+                                .cursor(Cursor::Pointer)
+                                .help("Next page")
+                                .on_press_tx(|s: &mut RustZone, tx: &mut Tx| {
+                                    s.step_preview_page(1, tx);
+                                })
+                                .child(icon("chevron", 14.0, rgb(p.foreground))),
+                        ))
                 };
 
                 el().w_full()
@@ -1110,9 +1104,7 @@ impl RustZone {
                     .motion(motion::SNAPPY)
                     .cursor(Cursor::Pointer)
                     .on_press(move |s: &mut RustZone| {
-                        if let Some(pr) = &mut s.doc_preview {
-                            pr.active_sheet = ix;
-                        }
+                        s.select_sheet(ix);
                     })
                     .child(
                         text(sheet.name.as_str())
@@ -1127,6 +1119,12 @@ impl RustZone {
         }
 
         let mut table = col().w_full().px(20.0).py(12.0).gap(2.0);
+        if sheets.get(active_sheet).is_some_and(|s| !s.loaded) {
+            return col()
+                .w_full()
+                .child(tabs)
+                .child(caption("Loading worksheet…"));
+        }
         if let Some(sheet) = sheets.get(active_sheet) {
             table = table
                 .key(format!("workbook/rows/{active_sheet}"))
@@ -1208,6 +1206,12 @@ pub(super) fn source_view(
         .plain()
         .label(title.to_owned())
         .language_opt(lang.map(str::to_owned))
+        .highlight_key((
+            kind,
+            p.foreground,
+            p.background,
+            source.wrap.unwrap_or(is_mobile),
+        ))
         .style(style)
         .padding(if is_mobile { 8.0 } else { 16.0 }, 16.0)
         .wrap_anywhere(source.wrap.unwrap_or(is_mobile))

@@ -206,6 +206,9 @@ impl Client {
             .header("Origin", crate::instance::origin()).header("Referer", &format!("{BASE}/d2l/home/{course}"))
             .header("Content-Type", content_type).send(body.as_slice())
             .context("Publishing connection failed. Check LearningZone before retrying; the server may have created the item.")?;
+        if matches!(response.status().as_u16(), 401 | 403) {
+            self.invalidate_oauth_token(&token);
+        }
         self.check_session_status(response.status().as_u16(), &csrf);
         if response.status().is_success() && path.contains("/quizzes") {
             self.invalidate_quizzes(course);

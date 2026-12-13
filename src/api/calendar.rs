@@ -8,6 +8,9 @@ pub(crate) struct CalendarBatch {
 }
 
 impl CalendarBatch {
+    pub fn ready(&self) -> bool {
+        self.events.get().is_some() || self.ids.len() < 2
+    }
     pub fn new(ids: Vec<u64>) -> Self {
         Self {
             ids,
@@ -51,7 +54,7 @@ fn group_events(ids: &[u64], rows: Vec<Value>) -> Option<HashMap<u64, Vec<Value>
         }
         drop(owners);
         if !ids.contains(&id) {
-            return None;
+            continue;
         }
         groups.entry(id).or_insert_with(Vec::new).push(row);
     }
@@ -131,7 +134,11 @@ fn batch_requires_unambiguous_course_ids() {
         .is_none()
     );
     assert!(group_events(&[2, 3], vec![json!({})]).is_none());
-    assert!(group_events(&[2, 3], vec![json!({"OrgUnitId":4})]).is_none());
+    assert!(
+        group_events(&[2, 3], vec![json!({"OrgUnitId":4})])
+            .unwrap()
+            .is_empty()
+    );
 }
 
 fn merge_series(items: &mut Vec<Deadline>, course: u64, series: &Value) {

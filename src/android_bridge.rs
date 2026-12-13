@@ -21,20 +21,58 @@ pub extern "system" fn Java_io_github_qwlp_rustzone_RustZoneBridge_nativeTrimMem
     _: JNIEnv<'_>,
     _: JClass<'_>,
 ) {
-    if let Some((tx, wake)) = TRIM.lock().unwrap_or_else(|e| e.into_inner()).clone() {
-        let _ = tx.try_send(crate::AppMsg::TrimMemory);
-        wake();
-    }
-    std::thread::spawn(close_pdf);
+    let _ = std::panic::catch_unwind(|| {
+        if let Some((tx, wake)) = TRIM.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+            let _ = tx.try_send(crate::AppMsg::TrimMemory);
+            wake();
+        }
+    });
 }
 
-pub fn close_pdf() {
+pub fn close_pdf(path: &Path) {
     let _ = with_bridge(|env, bridge| {
-        env.call_method(bridge, "closePdf", "()V", &[])?;
+        let path = env.new_string(path.to_string_lossy())?;
+        env.call_method(
+            bridge,
+            "closePdfIfPath",
+            "(Ljava/lang/String;)V",
+            &[JValue::Object(&path)],
+        )?;
         Ok(())
     });
 }
 
+fn java_text(env: &mut JNIEnv<'_>, value: &JString<'_>) -> String {
+    if value.is_null() {
+        return String::new();
+    }
+    match env.get_string(value).map(String::from) {
+        Ok(text) => text,
+        Err(_) => {
+            let _ = env.exception_clear();
+            String::new()
+        }
+    }
+}
+pub fn clear_profile() -> Result<()> {
+    with_bridge(|env, obj| {
+        if !env
+            .call_method(obj, "clearWebViewProfile", "()Z", &[])?
+            .z()?
+        {
+            bail!("WebView profile clear timed out");
+        }
+        Ok(())
+    })
+}
+pub fn waiting_for_permission() -> bool {
+    with_bridge(|env, obj| {
+        Ok(env
+            .call_method(obj, "waitingForInstallPermission", "()Z", &[])?
+            .z()?)
+    })
+    .unwrap_or(false)
+}
 struct BridgeState {
     vm: JavaVM,
     bridge_obj: GlobalRef,
@@ -84,19 +122,12 @@ pub extern "system" fn Java_io_github_qwlp_rustzone_RustZoneBridge_nativeInit<'l
     let Ok(bridge_obj) = env.new_global_ref(bridge_instance) else {
         return;
     };
-    let files: String = env
-        .get_string(&files_dir)
-        .map(Into::into)
-        .unwrap_or_else(|_| "/data/local/tmp/rustzone/files".into());
-    let cache: String = env
-        .get_string(&cache_dir)
-        .map(Into::into)
-        .unwrap_or_else(|_| "/data/local/tmp/rustzone/cache".into());
-    let downloads: String = env
-        .get_string(&downloads_dir)
-        .map(Into::into)
-        .unwrap_or_else(|_| format!("{files}/downloads"));
-
+    let files = java_text(&mut env, &files_dir);
+    let cache = java_text(&mut env, &cache_dir);
+    let downloads = java_text(&mut env, &downloads_dir);
+    if files.is_empty() || cache.is_empty() || downloads.is_empty() {
+        return;
+    }
     if let Ok(mut guard) = bridge_slot().lock() {
         *guard = Some(BridgeState {
             vm,
@@ -118,20 +149,8 @@ pub extern "system" fn Java_io_github_qwlp_rustzone_RustZoneBridge_nativeOnWebLo
     cookie_header: JString<'local>,
     error_message: JString<'local>,
 ) {
-    let cookie: String = if cookie_header.is_null() {
-        String::new()
-    } else {
-        env.get_string(&cookie_header)
-            .map(Into::into)
-            .unwrap_or_default()
-    };
-    let error: String = if error_message.is_null() {
-        String::new()
-    } else {
-        env.get_string(&error_message)
-            .map(Into::into)
-            .unwrap_or_default()
-    };
+    let cookie = java_text(&mut env, &cookie_header);
+    let error = java_text(&mut env, &error_message);
 
     let tx = login_waiter_slot().lock().ok().and_then(|mut g| g.take());
     if let Some(tx) = tx {
@@ -158,18 +177,8 @@ pub extern "system" fn Java_io_github_qwlp_rustzone_RustZoneBridge_nativeOnSilen
     status: JString<'local>,
     cookie_header: JString<'local>,
 ) {
-    let status_str: String = if status.is_null() {
-        String::new()
-    } else {
-        env.get_string(&status).map(Into::into).unwrap_or_default()
-    };
-    let cookie: String = if cookie_header.is_null() {
-        String::new()
-    } else {
-        env.get_string(&cookie_header)
-            .map(Into::into)
-            .unwrap_or_default()
-    };
+    let status_str = java_text(&mut env, &status);
+    let cookie = java_text(&mut env, &cookie_header);
 
     let outcome = match status_str.as_str() {
         "ok" if !cookie.trim().is_empty() => SilentLoginOutcome::Cookie(cookie),
@@ -223,9 +232,9 @@ fn with_bridge<T>(f: impl FnOnce(&mut JNIEnv<'_>, &JObject<'_>) -> Result<T>) ->
     // SAFETY: `vm_ptr` comes from the live process-wide `JavaVM` stored in `BRIDGE`.
     let vm = unsafe { JavaVM::from_raw(vm_ptr) }.context("Failed to acquire JavaVM handle")?;
     let mut env = vm
-        .attach_current_thread()
+        .attach_current_thread_permanently()
         .context("Failed to attach thread to Android JVM")?;
-    let result = f(&mut env, bridge_ref.as_obj());
+    let result = env.with_local_frame(32, |env| f(env, bridge_ref.as_obj()));
     if env.exception_check().unwrap_or(false) {
         let _ = env.exception_clear();
     }
@@ -265,12 +274,40 @@ pub fn send_notification(title: &str, body: &str) {
 }
 
 /// Launches `WebLoginActivity` for DMU LearningZone SSO + MFA and waits for the captured cookies.
-pub fn webview_login(start_url: &str, timeout: Duration) -> Result<String> {
+fn wait_login<T>(
+    rx: mpsc::Receiver<T>,
+    timeout: Duration,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<T, mpsc::RecvTimeoutError> {
+    let deadline = std::time::Instant::now() + timeout;
+    while std::time::Instant::now() < deadline
+        && !cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+    {
+        match rx.recv_timeout(Duration::from_millis(150)) {
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            other => return other,
+        }
+    }
+    let _ = with_bridge(|env, obj| {
+        env.call_method(obj, "cancelLogin", "()V", &[])?;
+        Ok(())
+    });
+    Err(mpsc::RecvTimeoutError::Timeout)
+}
+pub fn webview_login(
+    start_url: &str,
+    timeout: Duration,
+    use_saved: bool,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<String> {
     let (tx, rx) = mpsc::channel();
     {
         let mut guard = login_waiter_slot()
             .lock()
             .map_err(|_| anyhow!("Login waiter mutex poisoned"))?;
+        if guard.is_some() {
+            bail!("Login already active");
+        }
         *guard = Some(tx);
     }
 
@@ -280,8 +317,8 @@ pub fn webview_login(start_url: &str, timeout: Duration) -> Result<String> {
             .call_method(
                 bridge,
                 "launchWebLogin",
-                "(Ljava/lang/String;)Z",
-                &[JValue::Object(&jurl)],
+                "(Ljava/lang/String;Z)Z",
+                &[JValue::Object(&jurl), JValue::Bool(use_saved as u8)],
             )?
             .z()?;
         if !ok {
@@ -297,7 +334,7 @@ pub fn webview_login(start_url: &str, timeout: Duration) -> Result<String> {
         return Err(err);
     }
 
-    match rx.recv_timeout(timeout) {
+    match wait_login(rx, timeout, cancel) {
         Ok(Ok(cookie)) => Ok(cookie),
         Ok(Err(msg)) => bail!("{msg}"),
         Err(_) => {
@@ -310,12 +347,20 @@ pub fn webview_login(start_url: &str, timeout: Duration) -> Result<String> {
 }
 
 /// Runs offscreen WebView auto-sign-in using persisted Microsoft KMSI cookies and/or Android Keystore credentials.
-pub fn silent_webview_login(start_url: &str, timeout: Duration) -> Result<SilentLoginOutcome> {
+pub fn silent_webview_login(
+    start_url: &str,
+    timeout: Duration,
+    use_saved: bool,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<SilentLoginOutcome> {
     let (tx, rx) = mpsc::channel();
     {
         let mut guard = silent_login_waiter_slot()
             .lock()
             .map_err(|_| anyhow!("Silent login waiter mutex poisoned"))?;
+        if guard.is_some() {
+            bail!("Login already active");
+        }
         *guard = Some(tx);
     }
 
@@ -325,8 +370,8 @@ pub fn silent_webview_login(start_url: &str, timeout: Duration) -> Result<Silent
             .call_method(
                 bridge,
                 "launchSilentWebLogin",
-                "(Ljava/lang/String;)Z",
-                &[JValue::Object(&jurl)],
+                "(Ljava/lang/String;Z)Z",
+                &[JValue::Object(&jurl), JValue::Bool(use_saved as u8)],
             )?
             .z()?;
         if !ok {
@@ -342,7 +387,7 @@ pub fn silent_webview_login(start_url: &str, timeout: Duration) -> Result<Silent
         return Err(err);
     }
 
-    match rx.recv_timeout(timeout) {
+    match wait_login(rx, timeout, cancel) {
         Ok(outcome) => Ok(outcome),
         Err(_) => {
             if let Ok(mut g) = silent_login_waiter_slot().lock() {
@@ -355,8 +400,14 @@ pub fn silent_webview_login(start_url: &str, timeout: Duration) -> Result<Silent
 
 pub fn has_webview_profile() -> bool {
     with_bridge(|env, bridge| {
+        let origin = env.new_string(crate::instance::origin())?;
         let ok = env
-            .call_method(bridge, "hasWebViewProfile", "()Z", &[])?
+            .call_method(
+                bridge,
+                "hasWebViewProfile",
+                "(Ljava/lang/String;)Z",
+                &[JValue::Object(&origin)],
+            )?
             .z()?;
         Ok(ok)
     })

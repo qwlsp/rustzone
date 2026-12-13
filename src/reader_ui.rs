@@ -3,7 +3,7 @@ use crate::{
     AppMsg, RustZone,
     api::{BASE, Topic},
     cache, motion, office, preview,
-    reader::{Block, Document, Span, plain},
+    reader::{Block, Document, Span},
     theme::palette,
     ui::{
         button, button_icon, caption, divider_color, divider_subtle, font_mono, font_prose,
@@ -27,6 +27,8 @@ pub struct Reader {
 
 impl RustZone {
     pub fn close_reader(&mut self) {
+        self.reader_gen
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.reader = None;
         self.lightbox_image = None;
     }
@@ -159,7 +161,6 @@ impl RustZone {
                 title: topic.title.clone(),
                 kind: topic.kind(),
             });
-            self.state.save();
             self.new_topics.remove(&topic.topic_id);
         }
         let key = format!(
@@ -236,7 +237,12 @@ impl RustZone {
             .into_iter()
             .filter(|url| seen.insert(url.clone()))
             .collect::<Vec<_>>();
+        let generation = self
+            .reader_gen
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
         for group in 0..urls.len().min(3) {
+            let gen_counter = self.reader_gen.clone();
             let client = client.clone();
             let batch = urls
                 .iter()
@@ -244,8 +250,13 @@ impl RustZone {
                 .step_by(3)
                 .cloned()
                 .collect::<Vec<_>>();
-            self.spawn_bg(move |tx, waker| {
+            self.spawn_bulk(move |tx, waker| {
                 for url in batch {
+                    if gen_counter.load(std::sync::atomic::Ordering::Relaxed) != generation
+                        || tx.is_closed()
+                    {
+                        return;
+                    }
                     if let Ok(path) = client.page_image(&url) {
                         let _ = tx.send_blocking(AppMsg::ReaderImageLoaded { url, path });
                         if let Some(w) = &waker {
@@ -262,7 +273,7 @@ impl RustZone {
         let mut stack = col().w_full().gap(14.0);
         for (ix, block) in doc.blocks.iter().enumerate() {
             match block {
-                Block::Heading { level, text: spans } => {
+                Block::Heading { level, .. } => {
                     let sz = match level {
                         1 => prose_size + 9.0,
                         2 => prose_size + 5.5,
@@ -270,7 +281,7 @@ impl RustZone {
                         _ => prose_size + 1.0,
                     };
                     stack = stack.child(
-                        text(plain(spans))
+                        text(doc.flat[ix].body.as_str())
                             .key(format!("reader/block/{ix}"))
                             .font(font_ui(sz, 700.0))
                             .color(rgb(p.foreground))
@@ -279,10 +290,10 @@ impl RustZone {
                     );
                 }
                 Block::Paragraph(spans) => {
-                    let links = extract_links(spans);
+                    let links = &doc.flat[ix].links;
                     if !links.is_empty() && is_links_only(spans) {
                         let mut list = col().w_full().gap(6.0);
-                        for (l_ix, (lbl, href)) in links.into_iter().enumerate() {
+                        for (l_ix, (lbl, href)) in links.iter().enumerate() {
                             list = list.child(reader_link_card(
                                 format!("reader/link/{ix}/{l_ix}"),
                                 &lbl,
@@ -291,7 +302,7 @@ impl RustZone {
                         }
                         stack = stack.child(list);
                     } else {
-                        let body = plain(spans);
+                        let body = doc.flat[ix].body.as_str();
                         if !body.trim().is_empty() {
                             stack = stack.child(
                                 text(body)
@@ -305,7 +316,7 @@ impl RustZone {
                         }
                         if !links.is_empty() {
                             let mut list = col().w_full().gap(6.0);
-                            for (l_ix, (lbl, href)) in links.into_iter().enumerate() {
+                            for (l_ix, (lbl, href)) in links.iter().enumerate() {
                                 list = list.child(reader_link_card(
                                     format!("reader/link/{ix}/{l_ix}"),
                                     &lbl,
@@ -322,10 +333,10 @@ impl RustZone {
                     text: spans,
                 } => {
                     let indent = (*depth as f32) * 16.0;
-                    let links = extract_links(spans);
+                    let links = &doc.flat[ix].links;
                     let mut item_col = col().grow(1.0).min_w(0.0).gap(6.0);
                     if !links.is_empty() && is_links_only(spans) {
-                        for (l_ix, (lbl, href)) in links.into_iter().enumerate() {
+                        for (l_ix, (lbl, href)) in links.iter().enumerate() {
                             item_col = item_col.child(reader_link_card(
                                 format!("reader/item-link/{ix}/{l_ix}"),
                                 &lbl,
@@ -334,14 +345,14 @@ impl RustZone {
                         }
                     } else {
                         item_col = item_col.child(
-                            text(plain(spans))
+                            text(doc.flat[ix].body.as_str())
                                 .font(font_prose(prose_size, 400.0))
                                 .color(rgb(p.foreground))
                                 .w_full()
                                 .wrap()
                                 .selectable(true),
                         );
-                        for (l_ix, (lbl, href)) in links.into_iter().enumerate() {
+                        for (l_ix, (lbl, href)) in links.iter().enumerate() {
                             item_col = item_col.child(reader_link_card(
                                 format!("reader/item-link/{ix}/{l_ix}"),
                                 &lbl,
@@ -423,7 +434,7 @@ impl RustZone {
                                 ),
                         );
                 }
-                Block::Quote(spans) => {
+                Block::Quote(_) => {
                     stack = stack.child(
                         row()
                             .w_full()
@@ -433,7 +444,7 @@ impl RustZone {
                             .fill(tint(p.accent, 0x12))
                             .border_sides([0.0, 0.0, 0.0, 3.0], rgb(p.accent))
                             .child(
-                                text(plain(spans))
+                                text(doc.flat[ix].body.as_str())
                                     .font(font_prose(prose_size, 400.0).italic())
                                     .color(rgb(p.foreground))
                                     .grow(1.0)
@@ -499,10 +510,10 @@ impl RustZone {
                             })
                             .border_sides([0.0, 0.0, 1.0, 0.0], divider_subtle());
                         for (c_ix, cell) in r.iter().enumerate() {
-                            let links = extract_links(&cell.text);
+                            let links = &cell.flat.links;
                             if !links.is_empty() && is_links_only(&cell.text) {
                                 let mut ccol = col().grow(1.0).min_w(0.0).gap(4.0);
-                                for (l_ix, (lbl, href)) in links.into_iter().enumerate() {
+                                for (l_ix, (lbl, href)) in links.iter().enumerate() {
                                     ccol = ccol.child(reader_link_card(
                                         format!("reader/tbl/{ix}/{r_ix}/{c_ix}/{l_ix}"),
                                         &lbl,
@@ -512,7 +523,7 @@ impl RustZone {
                                 trow = trow.child(ccol);
                             } else {
                                 trow = trow.child(
-                                    text(plain(&cell.text))
+                                    text(cell.flat.body.as_str())
                                         .font(font_ui(
                                             12.5,
                                             if cell.header || r_ix == 0 {
@@ -704,7 +715,7 @@ impl RustZone {
                 for (ix, b) in doc.blocks.iter().enumerate() {
                     if let Block::Heading {
                         level: lvl,
-                        text: spans,
+                        text: _,
                     } = b
                     {
                         let indent = ((*lvl).saturating_sub(1) as f32) * 10.0;
@@ -720,7 +731,7 @@ impl RustZone {
                                     tx.scroll_into_view(format!("reader/block/{ix}"));
                                 })
                                 .child(
-                                    text(plain(spans))
+                                    text(doc.flat[ix].body.as_str())
                                         .font(font_ui(12.5, 500.0))
                                         .color(rgb(p.foreground))
                                         .truncate(),
@@ -760,18 +771,18 @@ impl RustZone {
     }
 }
 
-fn extract_links(spans: &[Span]) -> Vec<(String, String)> {
+pub(crate) fn extract_links(spans: &[Span]) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
     for s in spans {
         let Some(href) = &s.style.link else {
             continue;
         };
         if let Some(last) = out.last_mut()
-            && last.1 == *href
+            && last.1 == href.as_ref()
         {
             last.0.push_str(&s.text);
         } else {
-            out.push((s.text.clone(), href.clone()));
+            out.push((s.text.clone(), href.to_string()));
         }
     }
     for (lbl, href) in &mut out {

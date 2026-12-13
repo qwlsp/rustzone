@@ -228,6 +228,12 @@ impl RustZone {
                     }
                     if cached && !cfg!(target_os = "android") {
                         entries.push(Entry::new(Reveal, "Show in folder", "folder", 0));
+                    }
+                    if !cfg!(target_os = "android")
+                        && (cached
+                            || (self.client.is_some()
+                                && !self.downloading.contains(&topic.topic_id)))
+                    {
                         entries.push(Entry::new(CopyFile, "Copy file", "copy", 1));
                     }
                 }
@@ -568,7 +574,12 @@ mod tests {
 
     #[test]
     fn mobile_pills_fit_narrow_landscape_and_zoomed_layouts_with_large_fonts() {
-        for (width, height) in [(240.0, 640.0), (320.0, 640.0), (390.0, 844.0), (640.0, 320.0)] {
+        for (width, height) in [
+            (240.0, 640.0),
+            (320.0, 640.0),
+            (390.0, 844.0),
+            (640.0, 320.0),
+        ] {
             for zoom in [1.0, 1.5, 2.0] {
                 for font_size in [14.0, 22.0] {
                     for downloading in [false, true] {
@@ -577,30 +588,59 @@ mod tests {
                         let mut theme = (*palette()).clone();
                         theme.font_size = font_size;
                         crate::theme::apply(theme);
-                        let long_name = format!("{}_最终提交.zip", "VeryLongSubmissionFilenameWithoutSpaces".repeat(8));
+                        let long_name = format!(
+                            "{}_最终提交.zip",
+                            "VeryLongSubmissionFilenameWithoutSpaces".repeat(8)
+                        );
                         if downloading {
                             let id = state.transfers.begin(long_name);
                             state.transfers.update(id, 25_000, Some(100_000));
-                        } else { state.push_toast(format!("Copied {long_name}")); }
-                        let mut rt = rune::Runtime::new(state, crate::view, (width, height), rune::Env::new(true, 1.0));
+                        } else {
+                            state.push_toast(format!("Copied {long_name}"));
+                        }
+                        let mut rt = rune::Runtime::new(
+                            state,
+                            crate::view,
+                            (width, height),
+                            rune::Env::new(true, 1.0),
+                        );
                         rt.frame(0.0);
                         rt.settle_all();
                         rt.frame(0.0);
                         let elements = rt.elements();
-                        let card = elements.iter().find(|e| e.key.as_deref() == Some("app/toast-card")).unwrap();
+                        let card = elements
+                            .iter()
+                            .find(|e| e.key.as_deref() == Some("app/toast-card"))
+                            .unwrap();
                         let [x, y, w, h] = card.rect;
                         let vw = width / zoom;
                         let vh = height / zoom;
-                        assert!(x >= -0.1 && y >= -0.1 && x + w <= vw + 0.1 && y + h <= vh + 0.1,
-                            "pill {:?} outside {vw}x{vh}, font={font_size}, download={downloading}", card.rect);
+                        assert!(
+                            x >= -0.1 && y >= -0.1 && x + w <= vw + 0.1 && y + h <= vh + 0.1,
+                            "pill {:?} outside {vw}x{vh}, font={font_size}, download={downloading}",
+                            card.rect
+                        );
                         for e in &elements {
-                            if e.key.as_deref().is_some_and(|key| key.starts_with("download/") || key == "notification/message") {
+                            if e.key.as_deref().is_some_and(|key| {
+                                key.starts_with("download/") || key == "notification/message"
+                            }) {
                                 let [cx, cy, cw, ch] = e.rect;
-                                assert!(cx >= x - 0.1 && cy >= y - 0.1 && cx + cw <= x + w + 0.1 && cy + ch <= y + h + 0.1,
-                                    "{:?} {:?} outside pill {:?}, font={font_size}, view={vw}x{vh}", e.key, e.rect, card.rect);
+                                assert!(
+                                    cx >= x - 0.1
+                                        && cy >= y - 0.1
+                                        && cx + cw <= x + w + 0.1
+                                        && cy + ch <= y + h + 0.1,
+                                    "{:?} {:?} outside pill {:?}, font={font_size}, view={vw}x{vh}",
+                                    e.key,
+                                    e.rect,
+                                    card.rect
+                                );
                             }
                         }
-                        let nav = elements.iter().find(|e| e.key.as_deref() == Some("app/mobile-bottom-nav")).unwrap();
+                        let nav = elements
+                            .iter()
+                            .find(|e| e.key.as_deref() == Some("app/mobile-bottom-nav"))
+                            .unwrap();
                         assert!(nav.rect[0] >= 0.0 && nav.rect[0] + nav.rect[2] <= vw + 0.1);
                     }
                 }
@@ -613,9 +653,18 @@ mod tests {
         fn badge_view(zoom: &f32, cx: &mut rune::Cx<f32>) -> El {
             cx.zoom(*zoom);
             col().w_full().h_full().padding(12.0).child(
-                row().w_full().gap(8.0).flex_wrap()
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .flex_wrap()
                     .child(crate::ui::pill("Submitted", palette().green).key("badge/short"))
-                    .child(crate::ui::pill("VeryLongSubmissionFilenameWithoutAnySpacesOrBreaks_FinalVersion.docx", palette().red).key("badge/long")),
+                    .child(
+                        crate::ui::pill(
+                            "VeryLongSubmissionFilenameWithoutAnySpacesOrBreaks_FinalVersion.docx",
+                            palette().red,
+                        )
+                        .key("badge/long"),
+                    ),
             )
         }
         for width in [240.0, 320.0, 390.0] {
@@ -623,13 +672,27 @@ mod tests {
                 let mut theme = (*palette()).clone();
                 theme.font_size = 22.0;
                 crate::theme::apply(theme);
-                let mut badges = rune::Runtime::new(zoom, badge_view, (width, 640.0), rune::Env::new(true, 1.0));
+                let mut badges =
+                    rune::Runtime::new(zoom, badge_view, (width, 640.0), rune::Env::new(true, 1.0));
                 badges.frame(0.0);
-                for badge in badges.elements().iter().filter(|e| e.key.as_deref().is_some_and(|k| k.starts_with("badge/"))) {
-                    assert!(badge.rect[0] >= 0.0 && badge.rect[0] + badge.rect[2] <= width / zoom + 0.1,
-                        "badge {:?} overflows {}", badge.rect, width / zoom);
+                for badge in badges
+                    .elements()
+                    .iter()
+                    .filter(|e| e.key.as_deref().is_some_and(|k| k.starts_with("badge/")))
+                {
+                    assert!(
+                        badge.rect[0] >= 0.0 && badge.rect[0] + badge.rect[2] <= width / zoom + 0.1,
+                        "badge {:?} overflows {}",
+                        badge.rect,
+                        width / zoom
+                    );
                 }
-                for view in [View::Deadlines, View::Announcements, View::Grades, View::Course] {
+                for view in [
+                    View::Deadlines,
+                    View::Announcements,
+                    View::Grades,
+                    View::Course,
+                ] {
                     let mut state = app();
                     state.ui_zoom = crate::zoom::UiZoom::new(zoom);
                     state.view = view;
@@ -637,16 +700,35 @@ mod tests {
                     state.course_tab = crate::CourseTab::Files;
                     state.toc = state.content_cache.get(&101).cloned();
                     state.rebuild_rows();
-                    state.grades_cache.insert(101, vec![serde_json::from_str("{}").unwrap()]);
+                    state
+                        .grades_cache
+                        .insert(101, vec![serde_json::from_str("{}").unwrap()]);
                     let mut theme = (*palette()).clone();
                     theme.font_size = 22.0;
                     crate::theme::apply(theme);
-                    let mut rt = rune::Runtime::new(state, crate::view, (width, 640.0), rune::Env::new(true, 1.0));
+                    let mut rt = rune::Runtime::new(
+                        state,
+                        crate::view,
+                        (width, 640.0),
+                        rune::Env::new(true, 1.0),
+                    );
                     rt.frame(0.0);
-                    for item in rt.elements().iter().filter(|e| e.key.as_deref().is_some_and(|k|
-                        k.ends_with("segmented-glass") || k == "app/course-bottom-nav" || k == "files/filter-cycle" || k == "files/sort")) {
-                        assert!(item.rect[0] >= -0.1 && item.rect[0] + item.rect[2] <= width / zoom + 0.1,
-                            "{:?} {:?} overflows width {}, view={view:?}", item.key, item.rect, width / zoom);
+                    for item in rt.elements().iter().filter(|e| {
+                        e.key.as_deref().is_some_and(|k| {
+                            k.ends_with("segmented-glass")
+                                || k == "app/course-bottom-nav"
+                                || k == "files/filter-cycle"
+                                || k == "files/sort"
+                        })
+                    }) {
+                        assert!(
+                            item.rect[0] >= -0.1
+                                && item.rect[0] + item.rect[2] <= width / zoom + 0.1,
+                            "{:?} {:?} overflows width {}, view={view:?}",
+                            item.key,
+                            item.rect,
+                            width / zoom
+                        );
                     }
                 }
             }
@@ -658,15 +740,30 @@ mod tests {
         let mut state = app();
         let id = state.transfers.begin("Case 2.zip".into());
         state.transfers.update(id, 250, Some(1000));
-        state.toast = Some(("Old notification".into(), std::time::Instant::now() - std::time::Duration::from_secs(10)));
-        let mut rt = rune::Runtime::new(state, crate::view, (390.0, 844.0), rune::Env::new(true, 1.0));
-        rt.update(|s, tx| { s.poll(10.0, tx); });
+        state.toast = Some((
+            "Old notification".into(),
+            std::time::Instant::now() - std::time::Duration::from_secs(10),
+        ));
+        let mut rt = rune::Runtime::new(
+            state,
+            crate::view,
+            (390.0, 844.0),
+            rune::Env::new(true, 1.0),
+        );
+        rt.update(|s, tx| {
+            s.poll(10.0, tx);
+        });
         rt.frame(0.0);
         assert!(rt.state.toast.is_none());
         assert!(rt.find("download/percent").is_some());
         assert!(rt.find(&format!("download/progress/{id}/track")).is_some());
         rt.update(|s, tx| {
-            s.tx_msg.try_send(crate::AppMsg::TransferFinished { id, message: "Copied Case 2.zip".into() }).unwrap();
+            s.tx_msg
+                .try_send(crate::AppMsg::TransferFinished {
+                    id,
+                    message: "Copied Case 2.zip".into(),
+                })
+                .unwrap();
             s.poll(11.0, tx);
         });
         rt.frame(0.0);
@@ -814,6 +911,59 @@ mod tests {
         rt.touch(1, rune::TouchPhase::Ended, x, y - 80.0, 0.8);
         rt.frame(0.0);
         assert!(rt.state.context_menu.is_none());
+    }
+
+    #[test]
+    fn files_align_actions_and_grid_opens_topic_menu() {
+        use crate::cache::ResourceViewMode::{Compact, Grid, List};
+        for mode in [List, Compact, Grid] {
+            let mut state = app();
+            state.course = Some(state.courses[0].clone());
+            state.toc = state.content_cache.get(&101).cloned();
+            state.view = View::Course;
+            state.course_tab = crate::CourseTab::Files;
+            state.state.resource_view_mode = mode;
+            state.rebuild_rows();
+            let mut file = state.rows.remove(0);
+            let topic = Arc::make_mut(&mut file.topic);
+            topic.type_identifier = "File".into();
+            topic.url = "/content/test.pdf".into();
+            topic.topic_id = 201;
+            file.is_cached = true;
+            let mut link = crate::ResourceRow {
+                topic: Arc::clone(&file.topic),
+                title: "Link".into(),
+                folder: file.folder.clone(),
+                kind: "LINK".into(),
+                is_cached: false,
+            };
+            let topic = Arc::make_mut(&mut link.topic);
+            topic.topic_id = 202;
+            topic.type_identifier = "Link".into();
+            state.rows = vec![file, link];
+            let mut rt =
+                rune::Runtime::new(state, crate::view, (1240., 820.), rune::Env::new(true, 1.));
+            rt.frame(0.);
+            rt.frame(0.8);
+            if mode == Grid {
+                let (x, y) = rt.find("file-grid/201").unwrap();
+                let (next, _) = rt.find("file-grid/202").unwrap();
+                assert!((140.0..210.0).contains(&(next - x)));
+                assert!(rt.find("file-pin/201").is_none());
+                rt.secondary_down(x, y);
+                rt.secondary_up(x, y);
+                rt.frame(1.);
+                let menu = rt.state.context_menu.as_ref().unwrap();
+                assert!(matches!(&menu.target, Target::Topic(101, topic) if topic.topic_id == 201));
+                assert!(menu.entries.iter().any(|e| e.action == Action::Notes));
+            } else {
+                for action in ["pin", "note", "dl"] {
+                    let (x, _) = rt.find(&format!("file-{action}/201")).unwrap();
+                    let (other, _) = rt.find(&format!("file-{action}/202")).unwrap();
+                    assert!((x - other).abs() < 1.0, "{action} at {x} and {other}");
+                }
+            }
+        }
     }
 
     #[test]

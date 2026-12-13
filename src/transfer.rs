@@ -34,7 +34,15 @@ impl Download {
                 cache::format_bytes(total)
             ),
             None if self.downloaded > 0 => {
-                format!("{} {}", cache::format_bytes(self.downloaded), if self.uploading { "uploaded" } else { "downloaded" })
+                format!(
+                    "{} {}",
+                    cache::format_bytes(self.downloaded),
+                    if self.uploading {
+                        "uploaded"
+                    } else {
+                        "downloaded"
+                    }
+                )
             }
             None => return "Connecting…".into(),
         };
@@ -144,8 +152,16 @@ impl RustZone {
             .transition(motion::toast_transition())
             .transition_motion(motion::POP, motion::SNAPPY);
         if let Some((id, download)) = self.transfers.active.last_key_value() {
-            let direction = if download.uploading { "upload" } else { "download" };
-            let action = if download.uploading { "Uploading" } else { "Downloading" };
+            let direction = if download.uploading {
+                "upload"
+            } else {
+                "download"
+            };
+            let action = if download.uploading {
+                "Uploading"
+            } else {
+                "Downloading"
+            };
             let fraction = download.fraction();
             let percent = fraction.map_or("…".into(), |value| {
                 format!("{:.0}%", (value * 100.0).floor())
@@ -154,9 +170,10 @@ impl RustZone {
             if self.transfers.active.len() > 1 {
                 detail.push_str(&format!(" · {} transfers", self.transfers.active.len()));
             }
-            let mut bar = crate::ui::progress_bar(format!("{direction}/progress/{id}"), fraction, 3.0)
-                .role("progressbar")
-                .label(format!("{action} {}", download.label));
+            let mut bar =
+                crate::ui::progress_bar(format!("{direction}/progress/{id}"), fraction, 3.0)
+                    .role("progressbar")
+                    .label(format!("{action} {}", download.label));
             if let Some(value) = fraction {
                 bar = bar.range_value(value as f64, 0.0, 1.0);
             }

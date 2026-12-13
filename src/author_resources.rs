@@ -158,12 +158,16 @@ impl Client {
             .timeout_per_read(Some(std::time::Duration::from_secs(45)))
             .build()
             .send(ureq::SendBody::from_reader(&mut body))?;
+        if matches!(response.status().as_u16(), 401 | 403) {
+            self.invalidate_oauth_token(&token);
+        }
         self.check_session_status(response.status().as_u16(), &csrf);
         ensure!(
             response.status().is_success(),
             "LearningZone rejected an announcement attachment (HTTP {})",
             response.status()
         );
+        crate::api::drain(response);
         Ok(())
     }
 }

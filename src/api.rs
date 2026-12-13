@@ -38,6 +38,15 @@ fn set_read_flag(progress: &mut serde_json::Value, user: u64, topic: u64) -> Res
     Ok(true)
 }
 
+struct Verified {
+    key: [u8; 32],
+    lp: String,
+    le: String,
+    uid: Option<u64>,
+    at: std::time::Instant,
+}
+static VERIFIED: Mutex<Option<Verified>> = Mutex::new(None);
+
 static DOWNLOAD_LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
 
 fn lock_download_target(target: &Path) -> Arc<Mutex<()>> {
@@ -383,23 +392,16 @@ fn actor_profile(value: &serde_json::Value) -> (String, Option<String>) {
         .and_then(|profile| related(profile, "https://api.brightspace.com/rels/profile-image"))
         .and_then(|image| image["links"].as_array())
         .and_then(|links| {
-            links
-                .iter()
-                .find(|link| {
-                    link["rel"].as_array().is_some_and(|rels| {
-                        rels.iter().any(|rel| {
-                            rel.as_str()
-                                == Some("https://api.brightspace.com/rels/thumbnail#regular")
-                        })
-                    })
+            let find_rel = |target: &str| {
+                links.iter().find(|link| {
+                    link["rel"]
+                        .as_array()
+                        .is_some_and(|rels| rels.iter().any(|rel| rel.as_str() == Some(target)))
                 })
-                .or_else(|| {
-                    links.iter().find(|link| {
-                        link["rel"].as_array().is_some_and(|rels| {
-                            rels.iter().any(|rel| rel.as_str() == Some("alternate"))
-                        })
-                    })
-                })
+            };
+            find_rel("alternate")
+                .or_else(|| find_rel("https://api.brightspace.com/rels/thumbnail#tile"))
+                .or_else(|| find_rel("https://api.brightspace.com/rels/thumbnail#regular"))
         })
         .and_then(|link| link["href"].as_str())
         .map(ToOwned::to_owned);
@@ -1088,6 +1090,7 @@ pub fn strip_html_plain(html: &str) -> String {
 struct ClientCaches {
     csrf: Arc<Mutex<Option<(String, std::time::Instant)>>>,
     oauth_token: Option<(String, std::time::Instant)>,
+    identity_lock: Arc<Mutex<()>>,
     token_lock: Arc<Mutex<()>>,
     whoami_id: Option<u64>,
     quiz_lists: HashMap<u64, (std::time::Instant, Arc<str>)>,
@@ -1118,13 +1121,34 @@ fn open_with_mode(opts: &mut fs::OpenOptions, _mode: u32) -> &mut fs::OpenOption
     opts
 }
 
+fn backoff(attempt: u32) -> Duration {
+    let jitter = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .subsec_nanos()
+        % 125;
+    Duration::from_millis((250 << attempt) + jitter as u64)
+}
+fn transient(e: &ureq::Error) -> bool {
+    matches!(
+        e,
+        ureq::Error::Timeout(_) | ureq::Error::HostNotFound | ureq::Error::ConnectionFailed
+    ) || matches!(e,ureq::Error::Io(io) if matches!(io.kind(),std::io::ErrorKind::TimedOut|std::io::ErrorKind::Interrupted|std::io::ErrorKind::ConnectionReset|std::io::ErrorKind::UnexpectedEof|std::io::ErrorKind::BrokenPipe))
+}
+pub(crate) fn drain(mut response: ureq::http::Response<ureq::Body>) {
+    use std::io::Read;
+    let _ = std::io::copy(
+        &mut response.body_mut().as_reader().take(65536),
+        &mut std::io::sink(),
+    );
+}
 fn retry_delay(resp: &ureq::http::Response<ureq::Body>, attempt: u32) -> Duration {
     resp.headers()
         .get("retry-after")
         .and_then(|h| h.to_str().ok())
         .and_then(|s| s.parse::<u64>().ok())
         .map(Duration::from_secs)
-        .unwrap_or(Duration::from_millis(250 << attempt))
+        .unwrap_or(backoff(attempt))
 }
 
 pub(crate) fn cache_fresh(path: &Path, seconds: u64) -> bool {
@@ -1136,6 +1160,17 @@ pub(crate) fn cache_fresh(path: &Path, seconds: u64) -> bool {
 }
 
 impl Client {
+    pub(crate) fn remember_verified(cookie: &str, lp: String, le: String, uid: Option<u64>) {
+        use sha2::Digest;
+        let key: [u8; 32] = sha2::Sha256::digest(cookie.trim().as_bytes()).into();
+        *VERIFIED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Verified {
+            key,
+            lp,
+            le,
+            uid,
+            at: std::time::Instant::now(),
+        });
+    }
     pub fn connect(cookie_file: &Path) -> Result<Self> {
         Self::connect_reusing(cookie_file, None)
     }
@@ -1173,7 +1208,7 @@ impl Client {
         private_dir(&cache)?;
         let agent = ureq::Agent::config_builder()
             .timeout_global(Some(Duration::from_secs(45)))
-            .max_idle_connections_per_host(10)
+            .max_idle_connections_per_host(16)
             .max_redirects(0)
             .http_status_as_error(false)
             .build()
@@ -1186,6 +1221,23 @@ impl Client {
             cache,
             caches: std::sync::Arc::new(std::sync::Mutex::new(ClientCaches::default())),
         };
+        use sha2::Digest;
+        let key: [u8; 32] = sha2::Sha256::digest(cookie.as_bytes()).into();
+        if let Some(v) = VERIFIED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .filter(|v| v.key == key && v.at.elapsed() < Duration::from_secs(60))
+        {
+            client.lp = v.lp;
+            client.le = v.le;
+            client
+                .caches
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .whoami_id = v.uid;
+            return Ok(client);
+        }
         #[derive(Deserialize)]
         #[serde(rename_all = "PascalCase")]
         struct Version {
@@ -1257,13 +1309,13 @@ impl Client {
                 match request.call() {
                     Ok(resp) => {
                         let status = resp.status().as_u16();
-                        if matches!(status, 429 | 500 | 502 | 503 | 504) && attempt < 2 {
+                        if matches!(status, 429 | 502 | 503 | 504) && attempt < 2 {
                             let delay = retry_delay(&resp, attempt);
                             if delay > Duration::from_secs(30) {
                                 response = Some(resp);
                                 break;
                             }
-                            drop(resp);
+                            drain(resp);
                             std::thread::sleep(delay);
                             continue;
                         }
@@ -1272,8 +1324,11 @@ impl Client {
                     }
                     Err(err) => {
                         last_err = Some(err.to_string());
+                        if !transient(&err) {
+                            break;
+                        }
                         if attempt < 2 {
-                            std::thread::sleep(Duration::from_millis(250 * (1 << attempt)));
+                            std::thread::sleep(backoff(attempt));
                             continue;
                         }
                     }
@@ -1297,7 +1352,13 @@ impl Client {
                         .get("location")
                         .and_then(|h| h.to_str().ok())
                         .context("LearningZone returned a redirect without a destination")?;
-                    url = url.join(location)?;
+                    let next = url.join(location)?;
+                    drain(response);
+                    ensure!(
+                        url.origin() == next.origin(),
+                        "Your LearningZone session expired."
+                    );
+                    url = next;
                     ensure!(
                         !url.path().contains("login") && !url.path().contains("Login"),
                         "Your LearningZone session expired. Sign in in your browser, paste your cookie and press Refresh."
@@ -1307,7 +1368,9 @@ impl Client {
                     "Your LearningZone session expired or requires sign-in. Sign in in your browser, paste your cookie and press Refresh."
                 ),
                 403 => {
-                    bail!("LearningZone denied access. Refresh your session cookie and try again.")
+                    bail!(
+                        "LearningZone denied access (HTTP 403). Refresh your session cookie and try again."
+                    )
                 }
                 404 => bail!("This course resource is not available (HTTP 404)."),
                 code => bail!("LearningZone returned HTTP {code}. Try again shortly."),
@@ -1317,11 +1380,19 @@ impl Client {
     }
 
     pub(crate) fn json<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
-        self.response(path)?.body_mut().read_json().map_err(|_| {
-            anyhow::anyhow!(
-                "LearningZone did not return the expected data. Your session may have expired."
-            )
-        })
+        let mut response = self.response(path)?;
+        ensure!(
+            !response
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.to_ascii_lowercase().starts_with("text/html")),
+            "Your LearningZone session expired."
+        );
+        response
+            .body_mut()
+            .read_json()
+            .context("Invalid LearningZone JSON response")
     }
 
     pub(crate) fn quiz_list<T: DeserializeOwned>(&self, id: u64) -> Result<T> {
@@ -1504,6 +1575,12 @@ impl Client {
             .remove(&course);
     }
 
+    pub(crate) fn invalidate_oauth_token(&self, token: &str) {
+        let mut cache = self.caches.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.oauth_token.as_ref().is_some_and(|(t, _)| t == token) {
+            cache.oauth_token = None;
+        }
+    }
     pub(crate) fn oauth_token(&self) -> Result<String> {
         let lock = self
             .caches
@@ -1517,38 +1594,68 @@ impl Client {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .oauth_token
-            && fetched_at.elapsed() < Duration::from_secs(480)
+            && *fetched_at > std::time::Instant::now()
         {
             return Ok(tok.clone());
         }
         #[derive(Deserialize)]
         struct OAuthToken {
             access_token: String,
+            expires_at: Option<serde_json::Value>,
+            expires_in: Option<serde_json::Value>,
         }
-        let csrf = self.csrf_token()?;
-        let mut resp = self
-            .agent
-            .post(&format!("{BASE}/d2l/lp/auth/oauth2/token"))
-            .header("Cookie", &self.cookie)
-            .header("User-Agent", "RustZone/0.2 (student desktop client)")
-            .header("Referer", &format!("{BASE}/d2l/home"))
-            .header("Origin", crate::instance::origin())
-            .header("X-Csrf-Token", csrf.as_str())
-            .header("Content-Type", "application/x-www-form-urlencoded")
-            .send("scope=*:*:*")
-            .context("Failed to request Brightspace OAuth token")?;
-        self.check_session_status(resp.status().as_u16(), &csrf);
-        ensure!(
-            resp.status().as_u16() == 200,
-            "Brightspace OAuth token request returned HTTP {}",
-            resp.status().as_u16()
-        );
-        let token: OAuthToken = resp.body_mut().read_json()?;
-        self.caches
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .oauth_token = Some((token.access_token.clone(), std::time::Instant::now()));
-        Ok(token.access_token)
+        let mut retried = false;
+        loop {
+            let csrf = self.csrf_token()?;
+            let mut resp = self
+                .agent
+                .post(&format!("{BASE}/d2l/lp/auth/oauth2/token"))
+                .header("Cookie", &self.cookie)
+                .header("User-Agent", "RustZone/0.2 (student desktop client)")
+                .header("Referer", &format!("{BASE}/d2l/home"))
+                .header("Origin", crate::instance::origin())
+                .header("X-Csrf-Token", csrf.as_str())
+                .header("Content-Type", "application/x-www-form-urlencoded")
+                .send("scope=*:*:*")
+                .context("Failed to request Brightspace OAuth token")?;
+            self.check_session_status(resp.status().as_u16(), &csrf);
+            if resp.status().as_u16() == 403 && !retried {
+                retried = true;
+                drain(resp);
+                continue;
+            }
+            ensure!(
+                resp.status().as_u16() == 200,
+                "Brightspace OAuth token request returned HTTP {}",
+                resp.status().as_u16()
+            );
+            let token: OAuthToken = resp.body_mut().read_json()?;
+            let seconds = |v: serde_json::Value| {
+                v.as_u64().or_else(|| {
+                    v.as_str()?
+                        .parse::<u64>()
+                        .ok()
+                        .or_else(|| parse_iso_unix(v.as_str()?)?.try_into().ok())
+                })
+            };
+            let ttl = token
+                .expires_at
+                .and_then(seconds)
+                .map(|n| if n > 100_000_000_000 { n / 1000 } else { n })
+                .map(|n| n.saturating_sub(now_unix_secs() as u64))
+                .or_else(|| token.expires_in.and_then(seconds))
+                .unwrap_or(510)
+                .saturating_sub(30)
+                .min(86400);
+            self.caches
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .oauth_token = Some((
+                token.access_token.clone(),
+                std::time::Instant::now() + Duration::from_secs(ttl),
+            ));
+            return Ok(token.access_token);
+        }
     }
 
     // Read-modify-write only the signed-in learner's read flag. Completion,
@@ -1566,6 +1673,13 @@ impl Client {
     }
 
     pub(crate) fn whoami_user_id(&self) -> Option<u64> {
+        let lock = self
+            .caches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .identity_lock
+            .clone();
+        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(uid) = self
             .caches
             .lock()
@@ -1607,7 +1721,12 @@ impl Client {
             let delay = match response {
                 Ok(resp) => {
                     let status = resp.status().as_u16();
-                    if attempt == 2 || !matches!(status, 429 | 500 | 502 | 503 | 504) {
+                    if matches!(status, 401 | 403)
+                        && let Some(t) = auth.strip_prefix("Bearer ")
+                    {
+                        self.invalidate_oauth_token(t);
+                    }
+                    if attempt == 2 || !matches!(status, 429 | 502 | 503 | 504) {
                         return Ok(resp);
                     }
                     let delay = retry_delay(&resp, attempt);
@@ -1616,8 +1735,8 @@ impl Client {
                     }
                     delay
                 }
-                Err(e) if attempt == 2 => return Err(e.into()),
-                Err(_) => Duration::from_millis(250 << attempt),
+                Err(e) if attempt == 2 || !transient(&e) => return Err(e.into()),
+                Err(_) => backoff(attempt),
             };
             std::thread::sleep(delay);
         }
@@ -1656,17 +1775,23 @@ impl Client {
                 .collect::<Vec<_>>()
         };
         // Bound parallelism even when a feed contains many distinct authors.
-        for group in unknown.chunks(3) {
+        {
+            let work = Mutex::new(unknown.iter().copied());
             std::thread::scope(|scope| {
-                for &url in group {
-                    let auth = &auth;
-                    scope.spawn(move || {
-                        if let Some(actor) = self.resolve_actor(url, auth) {
-                            self.caches
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .actors
-                                .insert(url.to_owned(), actor);
+                for _ in 0..unknown.len().min(2) {
+                    scope.spawn(|| {
+                        loop {
+                            let Some(url) = work.lock().unwrap_or_else(|e| e.into_inner()).next()
+                            else {
+                                break;
+                            };
+                            if let Some(actor) = self.resolve_actor(url, &auth) {
+                                self.caches
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .actors
+                                    .insert(url.to_owned(), actor);
+                            }
                         }
                     });
                 }
@@ -1763,19 +1888,15 @@ impl Client {
         if parsed.scheme() != "https" || !host.ends_with(".brightspace.com") {
             return None;
         }
-        use std::hash::{Hash, Hasher};
-        let mut hash = std::collections::hash_map::DefaultHasher::new();
-        actor_url.hash(&mut hash);
-        let user = self
-            .caches
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .whoami_id;
+        let hash = crate::cache::assignment_file_id(actor_url);
+        let user = self.whoami_user_id();
         let file = self.cache.join("meta").join(format!(
-            "actor-{}-{:x}.json",
+            "actor-v2-{}-{:x}.json",
             user.unwrap_or_default(),
-            hash.finish()
+            hash
         ));
+        let lock = lock_download_target(&file);
+        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         if user.is_some()
             && cache_fresh(&file, 86400)
             && let Some((name, image)) = crate::cache::read_json::<(String, Option<PathBuf>)>(&file)
@@ -1803,7 +1924,6 @@ impl Client {
     }
 
     fn actor_image(&self, source: &str, auth: &str) -> Result<PathBuf> {
-        use std::hash::{Hash, Hasher};
         let url = Url::parse(source)?;
         ensure!(
             url.scheme() == "https"
@@ -1812,11 +1932,12 @@ impl Client {
                     .is_some_and(|host| host.ends_with(".brightspace.com")),
             "Unsupported profile image host"
         );
-        let mut hash = std::collections::hash_map::DefaultHasher::new();
-        source.hash(&mut hash);
+        let hash = crate::cache::assignment_file_id(source);
         let directory = self.cache.join("avatars");
         private_dir(&directory)?;
-        let target = directory.join(format!("{:x}.image", hash.finish()));
+        let target = directory.join(format!("{:x}.image", hash));
+        let lock = lock_download_target(&target);
+        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         if target.is_file() {
             return Ok(target);
         }
@@ -1872,27 +1993,59 @@ impl Client {
             "/d2l/api/le/{}/{course_id}/dropbox/folders/{folder_id}",
             self.le
         );
-        let (folder, submissions_json, history, list) = std::thread::scope(|scope| {
-            let subs = scope.spawn(|| {
-                self.json::<Vec<serde_json::Value>>(&format!("{root}/submissions/mysubmissions/"))
+        let (folder, (submissions_json, fallback, rubrics), history, list) =
+            std::thread::scope(|scope| {
+                let subs = scope.spawn(|| {
+                    let subs = self.json::<Vec<serde_json::Value>>(&format!(
+                        "{root}/submissions/mysubmissions/"
+                    ));
+                    let embedded = subs
+                        .as_ref()
+                        .ok()
+                        .and_then(|s| s.first())
+                        .and_then(|s| s.get("Feedback"))
+                        .filter(|v| !v.is_null());
+                    let fallback = if embedded.is_none() {
+                        self.whoami_user_id().and_then(|uid| {
+                            self.json::<serde_json::Value>(&format!("{root}/feedback/user/{uid}"))
+                                .ok()
+                                .map(|fb| (uid, fb))
+                        })
+                    } else {
+                        None
+                    };
+                    let rubrics = embedded
+                        .or_else(|| fallback.as_ref().map(|(_, fb)| fb))
+                        .map(|fb| self.rubric_reports(course_id, folder_id, fb))
+                        .unwrap_or_default();
+                    (subs, fallback, rubrics)
+                });
+                let history = scope.spawn(|| {
+                    self.get_text(&format!(
+                        "/d2l/lms/dropbox/user/folders_history.d2l?db={folder_id}&ou={course_id}"
+                    ))
+                });
+                let list = scope.spawn(|| {
+                    let list = self.get_text(&format!(
+                        "/d2l/lms/dropbox/user/folders_list.d2l?ou={course_id}"
+                    ));
+                    let page = list
+                        .as_ref()
+                        .ok()
+                        .and_then(|list| feedback_link_dom(&folder_dom(list), course_id, folder_id))
+                        .map(|path| {
+                            let html = self.get_text(&path);
+                            (path, html)
+                        });
+                    (list, page)
+                });
+                (
+                    self.json::<serde_json::Value>(&root),
+                    subs.join().unwrap(),
+                    history.join().unwrap(),
+                    list.join().unwrap(),
+                )
             });
-            let history = scope.spawn(|| {
-                self.get_text(&format!(
-                    "/d2l/lms/dropbox/user/folders_history.d2l?db={folder_id}&ou={course_id}"
-                ))
-            });
-            let list = scope.spawn(|| {
-                self.get_text(&format!(
-                    "/d2l/lms/dropbox/user/folders_list.d2l?ou={course_id}"
-                ))
-            });
-            (
-                self.json::<serde_json::Value>(&root),
-                subs.join().unwrap(),
-                history.join().unwrap(),
-                list.join().unwrap(),
-            )
-        });
         let folder = folder?;
         let name = folder
             .get("Name")
@@ -1963,14 +2116,13 @@ impl Client {
         };
         let mut submissions = Vec::new();
         progress("Loading submission history…", 1, 3);
-        let mut got_feedback = false;
+        feedback.rubrics = rubrics;
         if let Ok(subs_json) = submissions_json
             && let Some(entry) = subs_json.first()
         {
             if let Some(fb) = entry.get("Feedback").filter(|v| !v.is_null()) {
-                got_feedback = true;
                 let entity = &entry["Entity"];
-                feedback.rubrics = self.rubric_reports(course_id, folder_id, fb);
+
                 feedback.read_feedback_object(
                     fb,
                     entity["EntityType"].as_str(),
@@ -2033,14 +2185,7 @@ impl Client {
             merge_submission_reports(&mut submissions, &parse_submission_history_html(&html));
         }
         progress("Loading feedback and grades…", 2, 3);
-        if !got_feedback
-            && let Some(uid) = self.whoami_user_id()
-            && let Ok(fb) = self.json::<serde_json::Value>(&format!(
-                "/d2l/api/le/{}/{course_id}/dropbox/folders/{folder_id}/feedback/user/{uid}",
-                self.le
-            ))
-        {
-            feedback.rubrics = self.rubric_reports(course_id, folder_id, &fb);
+        if let Some((uid, fb)) = fallback {
             feedback.read_feedback_object(
                 &fb,
                 Some("User"),
@@ -2053,14 +2198,15 @@ impl Client {
         let mut feedback_page = None;
         let mut feedback_date = None;
         // Feedback may be the only page that includes a submission table.
+        let (list, page) = list;
         if let Ok(list) = list {
             let dom = folder_dom(&list);
             if let Some((sent, score)) = folder_status(&dom).remove(&folder_id) {
                 submitted |= sent;
                 feedback.score = feedback.score.or(score);
             }
-            if let Some(path) = feedback_link_dom(&dom, course_id, folder_id) {
-                if let Ok(page) = self.get_text(&path) {
+            if let Some((path, html)) = page {
+                if let Ok(page) = html {
                     feedback_date = feedback_timestamp(&page);
                     merge_submission_reports(
                         &mut submissions,
@@ -2113,7 +2259,7 @@ impl Client {
         );
         enum MultipartPart {
             Bytes(std::io::Cursor<Vec<u8>>),
-            File(fs::File),
+            File(std::io::Take<fs::File>),
         }
         struct MultipartReader {
             parts: std::collections::VecDeque<MultipartPart>,
@@ -2158,7 +2304,7 @@ impl Client {
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or("submission.bin")
-                .replace(['"', '\r', '\n'], "_");
+                .replace(['"', '\\', '\r', '\n'], "_");
             let file = fs::File::open(path)
                 .with_context(|| format!("Could not read file {}", path.display()))?;
             let file_len = file
@@ -2171,7 +2317,7 @@ impl Client {
             .into_bytes();
             total_len += header.len() as u64 + file_len + 2;
             parts.push_back(MultipartPart::Bytes(std::io::Cursor::new(header)));
-            parts.push_back(MultipartPart::File(file));
+            parts.push_back(MultipartPart::File(std::io::Read::take(file, file_len)));
             parts.push_back(MultipartPart::Bytes(std::io::Cursor::new(b"\r\n".to_vec())));
         }
         let tail = format!("--{boundary}--\r\n").into_bytes();
@@ -2208,6 +2354,7 @@ impl Client {
             .context("Failed to upload assignment submission")?;
         self.check_session_status(resp.status().as_u16(), &csrf);
         let status = resp.status().as_u16();
+        drain(resp);
         ensure!(
             (200..=299).contains(&status),
             "LearningZone rejected the submission (HTTP {status})."
@@ -2227,6 +2374,12 @@ impl Client {
         let (mut items, folders_ok, quizzes, calendar) = std::thread::scope(|scope| {
             let quizzes = scope.spawn(|| self.quiz_list::<QuizPage>(course_id));
             let calendar = scope.spawn(|| self.calendar_events(course_id, batch));
+            let statuses = scope.spawn(|| {
+                self.get_text(&format!(
+                    "/d2l/lms/dropbox/user/folders_list.d2l?ou={course_id}"
+                ))
+                .map(|html| parse_folders_list_status_html(&html))
+            });
             let mut items = Vec::new();
             let folders = self.json::<Vec<DropboxFolder>>(&format!(
                 "/d2l/api/le/{}/{course_id}/dropbox/folders/",
@@ -2236,15 +2389,10 @@ impl Client {
             if let Ok(folders) = folders
                 && folders.iter().any(|f| !f.is_hidden)
             {
-                let status_map = self
-                    .get_text(&format!(
-                        "/d2l/lms/dropbox/user/folders_list.d2l?ou={course_id}"
-                    ))
-                    .map(|html| parse_folders_list_status_html(&html))
-                    .unwrap_or_else(|_| {
-                        folders_ok = false;
-                        Default::default()
-                    });
+                let status_map = statuses.join().unwrap().unwrap_or_else(|_| {
+                    folders_ok = false;
+                    Default::default()
+                });
                 for folder in folders.into_iter().filter(|f| !f.is_hidden) {
                     let (submitted, score) = status_map
                         .get(&folder.id)
@@ -2306,6 +2454,8 @@ impl Client {
 
     pub fn image(&self, course: &Course) -> Result<PathBuf> {
         let target = self.cache.join(format!("course-{}.image", course.id));
+        let lock = lock_download_target(&target);
+        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         if cache_fresh(&target, 86400) {
             return Ok(target);
         }
@@ -2386,7 +2536,10 @@ impl Client {
             if let Ok(meta) = fs::metadata(&target) {
                 on_progress(meta.len(), Some(meta.len()));
             }
-            return Ok(target);
+            return {
+                crate::cache::touch_download(&self.cache, &target);
+                Ok(target)
+            };
         }
         let path_lock = lock_download_target(&target);
         let _dl_guard = path_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -2394,10 +2547,16 @@ impl Client {
             if let Ok(meta) = fs::metadata(&target) {
                 on_progress(meta.len(), Some(meta.len()));
             }
-            return Ok(target);
+            return {
+                crate::cache::touch_download(&self.cache, &target);
+                Ok(target)
+            };
         }
         self.download_to_with_progress(topic, &target, 0o600, on_progress)?;
-        Ok(target)
+        {
+            crate::cache::touch_download(&self.cache, &target);
+            Ok(target)
+        }
     }
 
     /// Downloads a topic atomically to a user-facing destination path (e.g.
@@ -2468,6 +2627,19 @@ impl Client {
             let dir = crate::cache::downloads_dir();
             fs::create_dir_all(&dir)?;
             let target = dir.join(&clean_name);
+            let lock = lock_download_target(&target);
+            let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let cached = crate::cache::assignment_file_cache_path(&self.cache, name, url);
+            if cached.is_file() {
+                let tmp = crate::cache::unique_temp_path(&target);
+                let copied = fs::copy(cached, &tmp)
+                    .and_then(|n| crate::cache::rename_replacing(&tmp, &target).map(|_| n));
+                if let Ok(n) = copied {
+                    on_progress(n, Some(n));
+                    return Ok(target);
+                }
+                let _ = fs::remove_file(tmp);
+            }
             self.download_url_to_with_progress(url, &target, 0o644, false, on_progress)?;
             Ok(target)
         } else {
@@ -2488,6 +2660,7 @@ impl Client {
                     self.download_url_to_with_progress(url, &target, 0o600, false, on_progress)?;
                 }
             }
+            crate::cache::touch_download(&self.cache, &target);
             Ok(target)
         }
     }
@@ -2570,12 +2743,10 @@ impl Client {
     }
 
     pub fn page_image(&self, url: &str) -> Result<PathBuf> {
-        use std::hash::{Hash, Hasher};
-        let mut hash = std::collections::hash_map::DefaultHasher::new();
-        url.hash(&mut hash);
-        let target = self
-            .cache
-            .join(format!("page-image-{:x}.image", hash.finish()));
+        let hash = crate::cache::assignment_file_id(url);
+        let target = self.cache.join(format!("page-image-{:x}.image", hash));
+        let lock = lock_download_target(&target);
+        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         if target.is_file() {
             return Ok(target);
         }
@@ -3232,7 +3403,7 @@ mod tests {
     }
 
     #[test]
-    fn author_profile_uses_the_real_regular_thumbnail() {
+    fn author_profile_prefers_full_image_with_thumbnail_fallback() {
         let actor = serde_json::json!({"entities": [
             {"rel": ["https://api.brightspace.com/rels/display-name"], "properties": {"name": " Paul Morrison "}},
             {"rel": ["https://api.brightspace.com/rels/user-profile"], "entities": [
@@ -3246,6 +3417,19 @@ mod tests {
         assert_eq!(name, "Paul Morrison");
         assert_eq!(
             photo.as_deref(),
+            Some("https://test.brightspace.com/full.png")
+        );
+
+        let thumb_only = serde_json::json!({"entities": [
+            {"rel": ["https://api.brightspace.com/rels/display-name"], "properties": {"name": "Jane"}},
+            {"rel": ["https://api.brightspace.com/rels/user-profile"], "entities": [
+                {"rel": ["https://api.brightspace.com/rels/profile-image"], "links": [
+                    {"rel": ["preview", "https://api.brightspace.com/rels/thumbnail#regular"], "href": "https://test.brightspace.com/photo.png?size=42"}
+                ]}
+            ]}
+        ]});
+        assert_eq!(
+            actor_profile(&thumb_only).1.as_deref(),
             Some("https://test.brightspace.com/photo.png?size=42")
         );
         assert_eq!(

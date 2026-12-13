@@ -21,6 +21,10 @@ static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
 pub fn unique_temp_path(target: &Path) -> PathBuf {
     let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
+    #[cfg(windows)]
+    if target.as_os_str().len() > 215 {
+        return target.with_file_name(format!(".part-{pid}-{seq}"));
+    }
     let mut name = target
         .file_name()
         .map(OsString::from)
@@ -34,7 +38,7 @@ pub fn unique_temp_path(target: &Path) -> PathBuf {
 pub fn rename_replacing(from: &Path, to: &Path) -> std::io::Result<()> {
     #[cfg(target_os = "windows")]
     {
-        const DELAYS_MS: [u64; 5] = [15, 30, 60, 100, 150];
+        const DELAYS_MS: [u64; 8] = [15, 30, 60, 100, 150, 250, 400, 600];
         let mut last_err = None;
         for (attempt, &delay_ms) in std::iter::once(&0).chain(DELAYS_MS.iter()).enumerate() {
             if attempt > 0 {
@@ -44,7 +48,7 @@ pub fn rename_replacing(from: &Path, to: &Path) -> std::io::Result<()> {
                 Ok(()) => return Ok(()),
                 Err(err)
                     if err.kind() == std::io::ErrorKind::PermissionDenied
-                        || matches!(err.raw_os_error(), Some(5 | 32)) =>
+                        || matches!(err.raw_os_error(), Some(5 | 32 | 33)) =>
                 {
                     last_err = Some(err);
                 }
@@ -78,10 +82,9 @@ pub fn assignment_file_cache_path(root: &Path, name: &str, url: &str) -> PathBuf
 }
 
 pub fn assignment_file_id(url: &str) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut hash = std::collections::hash_map::DefaultHasher::new();
-    url.hash(&mut hash);
-    hash.finish()
+    url.bytes().fold(0xcbf29ce484222325, |hash, b| {
+        (hash ^ b as u64).wrapping_mul(0x100000001b3)
+    })
 }
 
 /// Default cookie file path under `$XDG_STATE_HOME/rustzone/cookie` (persists across reboots).
@@ -166,6 +169,13 @@ struct Writer {
 static WRITER: std::sync::OnceLock<Writer> = std::sync::OnceLock::new();
 
 fn save_snapshot(path: PathBuf, value: impl Serialize + Send + 'static) {
+    queue_write(path.clone(), move || {
+        if let Err(e) = write_json_atomic(&path, &value) {
+            eprintln!("Could not save {}: {e}", path.display());
+        }
+    });
+}
+pub(crate) fn queue_write(path: PathBuf, task: impl FnOnce() + Send + 'static) {
     let writer = WRITER.get_or_init(|| {
         let pending: Pending = Default::default();
         let tasks = pending.clone();
@@ -174,7 +184,9 @@ fn save_snapshot(path: PathBuf, value: impl Serialize + Send + 'static) {
             while let Ok(barrier) = rx.recv() {
                 let batch = std::mem::take(&mut *tasks.lock().unwrap());
                 for task in batch.into_values() {
-                    task();
+                    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(task)).is_err() {
+                        eprintln!("Cache write failed");
+                    }
                 }
                 if let Some(done) = barrier {
                     let _ = done.send(());
@@ -183,14 +195,7 @@ fn save_snapshot(path: PathBuf, value: impl Serialize + Send + 'static) {
         });
         Writer { pending, signal }
     });
-    writer.pending.lock().unwrap().insert(
-        path.clone(),
-        Box::new(move || {
-            if let Err(e) = write_json_atomic(&path, &value) {
-                eprintln!("Could not save {}: {e}", path.display());
-            }
-        }),
-    );
+    writer.pending.lock().unwrap().insert(path, Box::new(task));
     let _ = writer.signal.try_send(None);
 }
 
@@ -325,11 +330,11 @@ pub fn load_deadlines(course_id: u64) -> Option<Vec<Deadline>> {
 }
 
 pub fn save_deadlines(course_id: u64, deadlines: &[Deadline]) {
-    let _ = write_json_atomic(
-        &cache_dir()
+    save_snapshot(
+        cache_dir()
             .join("meta")
             .join(format!("deadlines-{course_id}.json")),
-        &deadlines,
+        deadlines.to_vec(),
     );
 }
 
@@ -447,6 +452,29 @@ fn percent_decode(input: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+// Snapshots share large collections until the next mutation, preserving the JSON schema.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Shared<T>(std::sync::Arc<T>);
+impl<T> std::ops::Deref for Shared<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+impl<T: Clone> std::ops::DerefMut for Shared<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        std::sync::Arc::make_mut(&mut self.0)
+    }
+}
+fn trim_ids(set: &mut Shared<HashSet<u64>>, limit: usize) {
+    if set.len() > limit {
+        let mut ids: Vec<_> = set.iter().copied().collect();
+        ids.sort_unstable();
+        let threshold = ids[ids.len() - limit * 9 / 10];
+        set.retain(|id| *id >= threshold);
+    }
+}
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct DownloadEntry {
     pub path: PathBuf,
@@ -456,14 +484,16 @@ pub struct DownloadEntry {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct DownloadManifest {
-    pub entries: HashMap<u64, DownloadEntry>,
+    pub entries: Shared<HashMap<u64, DownloadEntry>>,
     #[serde(skip)]
     pub loading: bool,
 }
 
 impl DownloadManifest {
     pub fn load() -> Self {
-        read_json(&state_dir().join("downloads.json")).unwrap_or_default()
+        let mut manifest: Self = read_json(&state_dir().join("downloads.json")).unwrap_or_default();
+        manifest.compact();
+        manifest
     }
 
     pub fn save(&self) {
@@ -491,7 +521,16 @@ impl DownloadManifest {
         self.save();
     }
 
+    fn compact(&mut self) {
+        if self.entries.len() > 20000 {
+            let mut ids = self.entries.keys().copied().collect::<Vec<_>>();
+            ids.sort_unstable();
+            let cutoff = ids[ids.len() - 18000];
+            self.entries.retain(|id, _| *id >= cutoff);
+        }
+    }
     pub fn record_unsaved(&mut self, topic_id: u64, path: PathBuf, revision: String) {
+        self.compact();
         self.entries
             .insert(topic_id, DownloadEntry { path, revision });
     }
@@ -533,9 +572,10 @@ pub fn library_target_path(
         .path_segments()
         .and_then(|mut s| s.next_back())
         .unwrap_or("resource");
-    let course_dir = sanitize_name(course_title, "Course", 60);
-    let module_dir = sanitize_name(module_title, "Resources", 60);
-    let file_name = sanitize_name(raw_name, "resource", 100);
+    let component = if cfg!(windows) { 28 } else { 60 };
+    let course_dir = sanitize_name(course_title, "Course", component);
+    let module_dir = sanitize_name(module_title, "Resources", component);
+    let file_name = sanitize_name(raw_name, "resource", if cfg!(windows) { 64 } else { 100 });
     let dir = base_dir.join(course_dir).join(module_dir);
     let candidate = dir.join(&file_name);
     if manifest.path_owned_by_other(topic.topic_id, &candidate) {
@@ -658,7 +698,10 @@ pub fn cache_stats() -> CacheStats {
             }
         }
     }
-    let (resources_bytes, _) = dir_size(&cache_dir().join("resources"));
+    let resources_bytes = ["resources", "feedback", "lecturer-attachments"]
+        .iter()
+        .map(|name| dir_size(&cache_dir().join(name)).0)
+        .sum();
     let (downloads_bytes, downloads_count) = dir_size(&downloads_dir());
     CacheStats {
         previews_bytes,
@@ -671,7 +714,7 @@ pub fn cache_stats() -> CacheStats {
 
 pub fn clear_file_cache(root: &Path) -> Result<u64> {
     let mut bytes = 0;
-    for name in ["previews", "resources"] {
+    for name in ["previews", "resources", "feedback", "lecturer-attachments"] {
         let dir = root.join(name);
         if dir.is_dir() {
             bytes += dir_size(&dir).0;
@@ -748,7 +791,7 @@ pub fn notes_dir() -> PathBuf {
     study_dir().join("notes")
 }
 
-fn note_path(course_id: u64, topic_id: u64) -> PathBuf {
+pub(crate) fn note_path(course_id: u64, topic_id: u64) -> PathBuf {
     notes_dir().join(format!("{course_id}-{topic_id}.md"))
 }
 
@@ -760,12 +803,16 @@ pub fn save_topic_note(course_id: u64, topic_id: u64, content: &str) -> Result<(
     let path = note_path(course_id, topic_id);
     if content.trim().is_empty() {
         if path.exists() {
-            let _ = fs::remove_file(&path);
+            fs::remove_file(&path)?;
         }
         return Ok(());
     }
     private_dir(&notes_dir())?;
-    fs::write(path, content)?;
+    let temp = unique_temp_path(&path);
+    if let Err(e) = fs::write(&temp, content).and_then(|_| rename_replacing(&temp, &path)) {
+        let _ = fs::remove_file(temp);
+        return Err(e.into());
+    }
     Ok(())
 }
 
@@ -896,6 +943,8 @@ pub struct AppState {
     pub recent_topics: Vec<RecentTopic>,
     pub reader_font_size: f32,
     pub reader_prose_font: bool,
+    #[serde(default)]
+    pub scroll_order: Vec<u64>,
     pub page_scroll: HashMap<u64, usize>,
     pub course_view_mode: CourseViewMode,
     pub course_sort: CourseSort,
@@ -913,15 +962,15 @@ pub struct AppState {
     pub ui_zoom: f32,
     #[serde(default)]
     pub text_size_version: u8,
-    pub completed_topics: HashSet<u64>,
+    pub completed_topics: Shared<HashSet<u64>>,
     pub read_user: Option<u64>,
     pub pending_reads: HashSet<(u64, u64, u64)>,
-    pub read_notifications: HashSet<String>,
+    pub read_notifications: Shared<HashSet<String>>,
     pub notifications_seen: i64,
-    pub grade_updates: HashMap<String, i64>,
-    pub seen_announcements: HashSet<u64>,
-    pub seen_topics: HashMap<u64, HashSet<u64>>,
-    pub seen_grades: HashMap<u64, HashSet<String>>,
+    pub grade_updates: Shared<HashMap<String, i64>>,
+    pub seen_announcements: Shared<HashSet<u64>>,
+    pub seen_topics: Shared<HashMap<u64, HashSet<u64>>>,
+    pub seen_grades: Shared<HashMap<u64, HashSet<String>>>,
     pub notifications_enabled: bool,
     pub preview_cache_limit_mb: u64,
     #[serde(default)]
@@ -938,6 +987,7 @@ impl Default for AppState {
             recent_topics: Vec::new(),
             reader_font_size: crate::theme::DEFAULT_TEXT_SIZE,
             reader_prose_font: true,
+            scroll_order: vec![],
             page_scroll: HashMap::new(),
             course_view_mode: CourseViewMode::Grid,
             course_sort: CourseSort::Year,
@@ -952,15 +1002,15 @@ impl Default for AppState {
             ui_font_size: None,
             ui_zoom: 1.0,
             text_size_version: 2,
-            completed_topics: HashSet::new(),
+            completed_topics: Default::default(),
             read_user: None,
             pending_reads: HashSet::new(),
-            read_notifications: HashSet::new(),
+            read_notifications: Default::default(),
             notifications_seen: 0,
-            grade_updates: HashMap::new(),
-            seen_announcements: HashSet::new(),
-            seen_topics: HashMap::new(),
-            seen_grades: HashMap::new(),
+            grade_updates: Default::default(),
+            seen_announcements: Default::default(),
+            seen_topics: Default::default(),
+            seen_grades: Default::default(),
             notifications_enabled: true,
             preview_cache_limit_mb: 500,
             onboarded: false,
@@ -977,6 +1027,7 @@ impl AppState {
         {
             state.completed_topics = done;
         }
+        state.compact();
         let layout_changed = state.upgrade_content_layout();
         let text_changed = state.upgrade_text_sizes();
         if layout_changed || text_changed {
@@ -1016,7 +1067,34 @@ impl AppState {
         true
     }
 
-    pub fn save(&self) {
+    fn compact(&mut self) {
+        trim_ids(&mut self.completed_topics, 100000);
+        trim_ids(&mut self.seen_announcements, 20000);
+        // Obsolete per-course snapshots are no longer consulted for unread indicators.
+        self.seen_topics.clear();
+        self.seen_grades.clear();
+        if self.grade_updates.len() > 10000 {
+            let mut times = self.grade_updates.values().copied().collect::<Vec<_>>();
+            times.sort_unstable();
+            let cutoff = times[times.len() - 9000];
+            self.grade_updates.retain(|_, at| *at > cutoff);
+        }
+        if self.read_notifications.len() > 20000 {
+            let mut keys = self.read_notifications.iter().cloned().collect::<Vec<_>>();
+            keys.sort_unstable_by_key(|s| {
+                s.rsplit('/')
+                    .next()
+                    .and_then(|n| n.parse::<i64>().ok())
+                    .unwrap_or_default()
+            });
+            keys.truncate(keys.len() - 18000);
+            for k in keys {
+                self.read_notifications.remove(&k);
+            }
+        }
+    }
+    pub fn save(&mut self) {
+        self.compact();
         save_snapshot(state_dir().join("state.json"), self.clone());
     }
 
@@ -1051,10 +1129,14 @@ impl AppState {
         self.completed_topics.contains(&topic_id)
     }
 
-    fn save_completion(&self) {
+    fn save_completion(&mut self) {
+        trim_ids(&mut self.completed_topics, 100000);
         self.save();
         if study_dir() != state_dir() {
-            let _ = write_json_atomic(&study_dir().join("completion.json"), &self.completed_topics);
+            save_snapshot(
+                study_dir().join("completion.json"),
+                self.completed_topics.clone(),
+            );
         }
     }
     pub fn mark_topic_completed(&mut self, topic_id: u64) {
@@ -1084,15 +1166,24 @@ impl AppState {
     }
 
     pub fn remember_scroll(&mut self, topic_id: u64, index: usize) {
+        self.scroll_order.retain(|&id| id != topic_id);
         if index > 0 {
+            self.scroll_order.push(topic_id);
             self.page_scroll.insert(topic_id, index);
         } else {
             self.page_scroll.remove(&topic_id);
         }
         if self.page_scroll.len() > 200 {
             // Keep state compact by clearing oldest overflow lazily.
-            if let Some(&first_key) = self.page_scroll.keys().next() {
+            if let Some(&first_key) = self.page_scroll.keys().min_by_key(|id| {
+                self.scroll_order
+                    .iter()
+                    .position(|v| v == *id)
+                    .map(|i| i + 1)
+                    .unwrap_or(0)
+            }) {
                 self.page_scroll.remove(&first_key);
+                self.scroll_order.retain(|&id| id != first_key);
             }
         }
         self.save();
@@ -1443,5 +1534,60 @@ mod tests {
         let parsed: Option<(i32, i32)> = read_json(&target);
         let _ = fs::remove_dir_all(&dir);
         assert!(parsed.is_some());
+    }
+}
+
+pub(crate) fn maintain_previews(dir: &Path, mb: u64) {
+    let touch = dir.join(".lru");
+    let _ = fs::write(&touch, []);
+    let _ = fs::remove_file(touch);
+    static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if mb != 0 && last.is_none_or(|t| t.elapsed().as_secs() >= 30) {
+        *last = Some(std::time::Instant::now());
+        enforce_preview_cache_limit(mb.saturating_mul(1024 * 1024));
+    }
+}
+pub(crate) fn touch_download(root: &Path, target: &Path) {
+    let now = SystemTime::now();
+    if let Ok(file) = fs::File::options().write(true).open(target) {
+        let _ = file.set_modified(now);
+    }
+    static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if last.is_some_and(|t| t.elapsed().as_secs() < 30) {
+        return;
+    }
+    *last = Some(std::time::Instant::now());
+    let mut files = Vec::new();
+    let mut bytes = 0u64;
+    let mut dirs = vec![
+        root.join("resources"),
+        root.join("feedback"),
+        root.join("lecturer-attachments"),
+    ];
+    while let Some(dir) = dirs.pop() {
+        for e in fs::read_dir(dir).into_iter().flatten().flatten() {
+            if let Ok(meta) = e.metadata() {
+                if meta.is_dir() {
+                    dirs.push(e.path());
+                } else if meta.is_file() && !e.file_name().to_string_lossy().contains(".part-") {
+                    bytes += meta.len();
+                    files.push((meta.modified().unwrap_or(now), meta.len(), e.path()));
+                }
+            }
+        }
+    }
+    files.sort_unstable();
+    for (_, size, path) in files {
+        if bytes <= 2 * 1024 * 1024 * 1024 {
+            break;
+        }
+        if path != target
+            && !path.starts_with(root.join("lecturer-attachments"))
+            && fs::remove_file(&path).is_ok()
+        {
+            bytes -= size;
+        }
     }
 }

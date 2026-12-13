@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "macos", target_os = "windows")))]
 use std::path::Path;
 use std::{
     fs,
@@ -23,6 +23,7 @@ pub struct UpdateInfo {
     pub asset_name: String,
     pub asset_url: String,
     pub asset_size: u64,
+    pub digest: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -64,6 +65,8 @@ struct GhAsset {
     name: String,
     browser_download_url: String,
     #[serde(default)]
+    digest: Option<String>,
+    #[serde(default)]
     size: u64,
 }
 
@@ -96,32 +99,59 @@ fn select_android_asset<'a>(assets: &'a [GhAsset], arch: &str) -> Option<&'a GhA
         .or_else(|| assets.iter().find(|a| a.name.ends_with("-universal.apk")))
 }
 
+fn compatible(name: &str, arch: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    if n.contains("universal") {
+        return true;
+    }
+    for (cpu, aliases) in [
+        ("x86_64", &["x86_64", "amd64", "x64"][..]),
+        ("aarch64", &["aarch64", "arm64"][..]),
+        ("arm", &["armv7", "armhf"][..]),
+        ("x86", &["i386", "i686", "-x86."][..]),
+    ] {
+        if aliases.iter().any(|alias| n.contains(alias)) {
+            return cpu == arch;
+        }
+    }
+    true
+}
 fn select_asset_for<'a>(assets: &'a [GhAsset], os: &str) -> Option<&'a GhAsset> {
     match os {
-        "windows" => assets
-            .iter()
-            .find(|a| {
-                let n = a.name.to_ascii_lowercase();
-                n.ends_with("-setup.exe") || n.ends_with(".exe")
+        "windows" => {
+            let portable = cfg!(windows)
+                && !cfg!(test)
+                && std::env::current_exe()
+                    .is_ok_and(|exe| !exe.with_file_name("unins000.exe").is_file());
+            let suffix = if portable {
+                "-portable.zip"
+            } else {
+                "-setup.exe"
+            };
+            assets.iter().find(|a| {
+                a.name.to_ascii_lowercase().ends_with(suffix)
+                    && compatible(&a.name, std::env::consts::ARCH)
             })
-            .or_else(|| {
-                assets
-                    .iter()
-                    .find(|a| a.name.to_ascii_lowercase().ends_with("-portable.zip"))
-            }),
-        "macos" => assets
-            .iter()
-            .find(|a| a.name.to_ascii_lowercase().ends_with(".dmg")),
+        }
+        "macos" => assets.iter().find(|a| {
+            compatible(&a.name, std::env::consts::ARCH)
+                && a.name.to_ascii_lowercase().ends_with(".dmg")
+        }),
         "android" => select_android_asset(assets, std::env::consts::ARCH),
-        _ => assets
-            .iter()
-            .find(|a| a.name.to_ascii_lowercase().ends_with(".tar.gz")),
+        _ => assets.iter().find(|a| {
+            compatible(&a.name, std::env::consts::ARCH)
+                && a.name.to_ascii_lowercase().ends_with(".tar.gz")
+        }),
     }
 }
 
 fn http_agent(timeout_secs: u64) -> ureq::Agent {
     ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(timeout_secs)))
+        .timeout_global((timeout_secs != 0).then(|| Duration::from_secs(timeout_secs)))
+        .timeout_resolve(Some(Duration::from_secs(30)))
+        .timeout_connect(Some(Duration::from_secs(30)))
+        .timeout_recv_response(Some(Duration::from_secs(45)))
+        .timeout_per_read(Some(Duration::from_secs(45)))
         .user_agent(format!("rustzone/{CURRENT_VERSION}"))
         .build()
         .into()
@@ -188,6 +218,7 @@ pub fn check_for_update() -> Result<UpdateCheckResult> {
         asset_name: asset.name.clone(),
         asset_url: asset.browser_download_url.clone(),
         asset_size: asset.size,
+        digest: asset.digest.clone(),
     }))
 }
 
@@ -214,7 +245,19 @@ fn download_asset(
         fraction: fallback_total.map(|_| 0.02),
     });
 
-    let agent = http_agent(180);
+    let url = url::Url::parse(&info.asset_url)?;
+    ensure!(
+        url.scheme() == "https"
+            && url.host_str() == Some("github.com")
+            && url.port_or_known_default() == Some(443)
+            && url.path().starts_with("/qwlsp/rustzone/releases/download/"),
+        "Unexpected release download URL"
+    );
+    ensure!(
+        info.asset_size > 0 && info.asset_size <= MAX_UPDATE_BYTES,
+        "Invalid release asset size"
+    );
+    let agent = http_agent(0);
     let mut resp = agent
         .get(&info.asset_url)
         .call()
@@ -232,6 +275,8 @@ fn download_asset(
         let mut file = fs::File::create(&temp)?;
         let mut reader = resp.body_mut().as_reader().take(MAX_UPDATE_BYTES + 1);
         let mut buf = [0u8; 32 * 1024];
+        use sha2::Digest;
+        let mut hash = sha2::Sha256::new();
         let mut written: u64 = 0;
         let mut last_emit = std::time::Instant::now();
         on_progress(UpdateProgress {
@@ -245,6 +290,7 @@ fn download_asset(
             if n == 0 {
                 break;
             }
+            hash.update(&buf[..n]);
             file.write_all(&buf[..n])?;
             written += n as u64;
             ensure!(
@@ -262,7 +308,28 @@ fn download_asset(
                 last_emit = std::time::Instant::now();
             }
         }
-        ensure!(written > 0, "Downloaded update file was empty.");
+        ensure!(
+            written == info.asset_size && total_bytes == Some(written),
+            "Incomplete update package"
+        );
+        if let Some(digest) = &info.digest {
+            ensure!(
+                format!(
+                    "sha256:{}",
+                    hash.finalize()
+                        .iter()
+                        .map(|b| format!("{b:02x}"))
+                        .collect::<String>()
+                )
+                .eq_ignore_ascii_case(digest),
+                "Update checksum mismatch"
+            );
+        } else {
+            ensure!(
+                !info.asset_name.to_ascii_lowercase().ends_with(".exe"),
+                "Missing installer SHA-256 digest"
+            );
+        }
         on_progress(UpdateProgress {
             stage: format!("Downloaded v{}", info.version),
             downloaded: written,
@@ -280,6 +347,16 @@ fn download_asset(
         let _ = fs::remove_file(&temp);
     }
     result?;
+    for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if path != target
+            && path.extension().is_some_and(|ext| {
+                matches!(ext.to_str(), Some("apk" | "exe" | "dmg" | "zip" | "gz"))
+            })
+        {
+            let _ = fs::remove_file(path);
+        }
+    }
     Ok(target)
 }
 
@@ -325,8 +402,6 @@ fn install_windows(
     info: &UpdateInfo,
     mut on_progress: impl FnMut(UpdateProgress),
 ) -> Result<InstallOutcome> {
-    use std::process::{Command, Stdio};
-
     let file = download_asset(info, &mut on_progress)?;
     on_progress(UpdateProgress {
         stage: format!("Launching v{} installer…", info.version),
@@ -336,18 +411,26 @@ fn install_windows(
     });
     let lower = file.to_string_lossy().to_ascii_lowercase();
     if lower.ends_with(".exe") {
-        Command::new(&file)
-            .args([
-                "/SILENT",
-                "/CLOSEAPPLICATIONS",
-                "/RESTARTAPPLICATIONS",
-                "/RELAUNCH",
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .context("Failed to launch Windows installer")?;
+        use std::os::windows::ffi::OsStrExt;
+        let wide = |s: &std::ffi::OsStr| s.encode_wide().chain(Some(0)).collect::<Vec<_>>();
+        let op = wide("open".as_ref());
+        let file = wide(file.as_os_str());
+        let params = wide("/SILENT /CLOSEAPPLICATIONS /RELAUNCH".as_ref());
+        let result = unsafe {
+            windows_sys::Win32::UI::Shell::ShellExecuteW(
+                std::ptr::null_mut(),
+                op.as_ptr(),
+                file.as_ptr(),
+                params.as_ptr(),
+                std::ptr::null(),
+                1,
+            )
+        };
+        ensure!(
+            result as isize > 32,
+            "Failed to launch Windows installer ({})",
+            result as isize
+        );
         Ok(InstallOutcome::Restarting(format!(
             "Installing RustZone v{}… the app will restart automatically.",
             info.version
@@ -387,10 +470,14 @@ fn install_macos(
     if let Some(bundle_path) = app_bundle
         && let Some(parent_dir) = bundle_path.parent()
     {
-        let mount_dir = crate::platform::cache_dir()
-            .join("updates")
-            .join("dmg-mount");
-        let _ = fs::create_dir_all(&mount_dir);
+        let mount_dir = crate::platform::cache_dir().join("updates").join(format!(
+            "dmg-mount-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+        ));
+        fs::create_dir(&mount_dir)?;
 
         let attached = Command::new("hdiutil")
             .args(["attach", "-nobrowse", "-quiet", "-mountpoint"])
@@ -419,18 +506,25 @@ fn install_macos(
                     .status()
                     .is_ok_and(|s| s.success());
 
-            let _ = Command::new("hdiutil")
-                .args(["detach", "-quiet"])
-                .arg(&mount_dir)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-
+            let detach = |force: bool| {
+                let mut cmd = Command::new("hdiutil");
+                cmd.arg("detach");
+                if force {
+                    cmd.arg("-force");
+                }
+                cmd.arg(&mount_dir).status().is_ok_and(|s| s.success())
+            };
+            ensure!(
+                detach(false) || detach(true),
+                "Failed to eject {}",
+                mount_dir.display()
+            );
+            let _ = fs::remove_dir(&mount_dir);
             if copy_ok {
                 if fs::rename(&bundle_path, &backup_app).is_ok() {
                     if fs::rename(&staged_app, &bundle_path).is_ok() {
                         let _ = fs::remove_dir_all(&backup_app);
+                        let _ = fs::remove_file(&dmg);
                         let _ = Command::new("open")
                             .args(["-n"])
                             .arg(&bundle_path)
@@ -448,6 +542,8 @@ fn install_macos(
                 }
                 let _ = fs::remove_dir_all(&staged_app);
             }
+        } else {
+            let _ = fs::remove_dir(&mount_dir);
         }
     }
 
@@ -473,8 +569,13 @@ fn install_android(
     });
     crate::platform::open_target(&apk)
         .context("Failed to launch Android package installer for downloaded APK")?;
+    if crate::android_bridge::waiting_for_permission() {
+        return Ok(InstallOutcome::ManualAction(
+            "Allow installs in Settings, then return to RustZone to continue.".into(),
+        ));
+    }
     Ok(InstallOutcome::ManualAction(format!(
-        "Downloaded {} — confirm the Android install prompt.",
+        "Downloaded {} — confirm installation.",
         info.asset_name
     )))
 }
@@ -506,7 +607,7 @@ fn install_linux(
 
     if !writable {
         return Ok(InstallOutcome::ManualAction(format!(
-            "v{} is available — update via AUR (`yay -Syu rustzone`) or GitHub Releases.",
+            "v{} is available — use your package manager or download the update from GitHub Releases.",
             info.version
         )));
     }
@@ -598,6 +699,7 @@ mod tests {
             name: format!("RustZone-1-{abi}.apk"),
             browser_download_url: String::new(),
             size: 0,
+            digest: None,
         });
         assert!(
             select_android_asset(&assets, "aarch64")
@@ -621,26 +723,31 @@ mod tests {
                 name: "rustzone-0.7.1-x86_64.tar.gz".into(),
                 browser_download_url: "https://example.com/linux.tar.gz".into(),
                 size: 10,
+                digest: None,
             },
             GhAsset {
-                name: "RustZone-0.7.1-arm64.dmg".into(),
+                name: "RustZone-0.7.1-universal.dmg".into(),
                 browser_download_url: "https://example.com/macos.dmg".into(),
                 size: 20,
+                digest: None,
             },
             GhAsset {
                 name: "RustZone-0.7.1-x86_64-portable.zip".into(),
                 browser_download_url: "https://example.com/win.zip".into(),
                 size: 30,
+                digest: None,
             },
             GhAsset {
                 name: "RustZone-0.7.1-x86_64-setup.exe".into(),
                 browser_download_url: "https://example.com/win-setup.exe".into(),
                 size: 40,
+                digest: None,
             },
             GhAsset {
                 name: "RustZone-0.7.1-universal.apk".into(),
                 browser_download_url: "https://example.com/android.apk".into(),
                 size: 50,
+                digest: None,
             },
         ];
 
@@ -650,7 +757,7 @@ mod tests {
         );
         assert_eq!(
             select_asset_for(&assets, "macos").unwrap().name,
-            "RustZone-0.7.1-arm64.dmg"
+            "RustZone-0.7.1-universal.dmg"
         );
         assert_eq!(
             select_asset_for(&assets, "linux").unwrap().name,
@@ -660,5 +767,14 @@ mod tests {
             select_asset_for(&assets, "android").unwrap().name,
             "RustZone-0.7.1-universal.apk"
         );
+    }
+
+    #[test]
+    fn desktop_arch_filtering_rejects_mismatched_arch() {
+        assert!(compatible("RustZone-0.8.4-arm64.dmg", "aarch64"));
+        assert!(!compatible("RustZone-0.8.4-arm64.dmg", "x86_64"));
+        assert!(compatible("RustZone-0.8.4-universal.dmg", "x86_64"));
+        assert!(compatible("rustzone-0.8.4-x86_64.tar.gz", "x86_64"));
+        assert!(!compatible("rustzone-0.8.4-x86_64.tar.gz", "aarch64"));
     }
 }

@@ -15,6 +15,7 @@ impl RustZone {
             return;
         }
         self.state.mark_topic_completed(id);
+        self.bump_data_rev();
         self.new_topics.remove(&id);
         if let Some(user) = self.state.read_user {
             if self.state.pending_reads.insert((user, course, id)) {
@@ -46,8 +47,14 @@ impl RustZone {
             let mut done = vec![];
             if client.whoami_user_id() == Some(user) {
                 for &(u, c, t) in &work {
-                    if client.mark_file_read(c, t).is_err() {
-                        break;
+                    if let Err(e) = client.mark_file_read(c, t) {
+                        let message = format!("{e:#}");
+                        if !["HTTP 400", "HTTP 403", "HTTP 404"]
+                            .iter()
+                            .any(|code| message.contains(code))
+                        {
+                            break;
+                        }
                     }
                     done.push((u, c, t));
                 }

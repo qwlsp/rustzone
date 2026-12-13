@@ -1,13 +1,13 @@
 //! Course Content browser: module sidebar, topic list, and live inline preview pane.
 use crate::{
     AppMsg, ContentPreview, LoadProgress, RustZone,
-    api::{Module, Toc, Topic},
-    cache, motion, office, platform, preview,
+    api::{Toc, Topic},
+    cache, motion, office, preview,
     theme::palette,
     ui::{
-        breakable_name, button, button_accent, caption, divider_color, divider_subtle, font_ui,
-        h_divider, icon, icon_button, icon_control, pill, progress_card, r_md, r_sm, rgb,
-        scroll_spec, tint,
+        breakable_name, button_accent, caption, divider_color, divider_subtle, font_ui,
+        glass_capsule, h_divider, icon, icon_button, icon_control, pill, progress_card, r_md, r_sm,
+        rgb, scroll_spec, tint,
     },
     views::topic_icon_and_color,
 };
@@ -15,49 +15,88 @@ use rune::{Color, Cursor, El, SurfaceFit, col, el, row, text};
 use std::sync::{Arc, atomic::Ordering};
 
 #[derive(Clone)]
-pub enum Entry<'a> {
-    Module(&'a Module),
+enum Entry {
+    Module(ModuleRow),
     Topic(Arc<Topic>),
 }
-
-impl Entry<'_> {
+#[derive(Clone)]
+struct ModuleRow {
+    module_id: u64,
+    title: String,
+    is_hidden: bool,
+    completion: (usize, usize),
+}
+impl Entry {
     fn title(&self) -> &str {
         match self {
-            Entry::Module(m) => &m.title,
-            Entry::Topic(t) => &t.title,
+            Self::Module(m) => &m.title,
+            Self::Topic(t) => &t.title,
         }
     }
 }
-
-fn entries_for<'a>(toc: &'a Toc, module_id: Option<u64>, query: &str) -> Vec<Entry<'a>> {
-    let q = query.trim().to_lowercase();
-    let mut out = Vec::new();
-    if let Some(id) = module_id {
-        if let Some(m) = toc.modules.iter().find_map(|m| m.find(id)) {
-            for sub in &m.modules {
-                if q.is_empty() || sub.title.to_lowercase().contains(&q) {
-                    out.push(Entry::Module(sub));
-                }
-            }
-            for t in &m.topics {
-                if q.is_empty() || t.title.to_lowercase().contains(&q) {
-                    out.push(Entry::Topic(Arc::new(t.clone())));
-                }
-            }
+pub(crate) struct ContentIndex {
+    revision: u64,
+    course: Option<u64>,
+    module: Option<u64>,
+    query: String,
+    counts: std::collections::HashMap<u64, usize>,
+    rows: Arc<Vec<Entry>>,
+}
+impl RustZone {
+    fn content_rows(&self, toc: &Toc) -> Arc<Vec<Entry>> {
+        let mut cache = self.content_index.borrow_mut();
+        let course = self.course.as_ref().map(|c| c.id);
+        if let Some(c) = cache.as_ref()
+            && c.revision == self.data_rev
+            && c.course == course
+            && c.module == self.module
+            && c.query == self.query()
+        {
+            return c.rows.clone();
         }
-    } else {
-        for m in &toc.modules {
-            if q.is_empty() || m.title.to_lowercase().contains(&q) {
-                out.push(Entry::Module(m));
-            }
+        let query = self.query().trim().to_lowercase();
+        let matches = |title: &str| query.is_empty() || title.to_lowercase().contains(&query);
+        let mut rows = Vec::new();
+        let parent = self
+            .module
+            .and_then(|id| toc.modules.iter().find_map(|m| m.find(id)));
+        let modules = parent.map_or(toc.modules.as_slice(), |m| m.modules.as_slice());
+        for m in modules.iter().filter(|m| matches(&m.title)) {
+            rows.push(Entry::Module(ModuleRow {
+                module_id: m.module_id,
+                title: m.title.clone(),
+                is_hidden: m.is_hidden,
+                completion: m.completion(&self.state.completed_topics),
+            }));
         }
+        if let Some(m) = parent {
+            rows.extend(
+                m.topics
+                    .iter()
+                    .filter(|t| matches(&t.title))
+                    .map(|t| Entry::Topic(Arc::new(t.clone()))),
+            );
+        }
+        let rows = Arc::new(rows);
+        *cache = Some(ContentIndex {
+            revision: self.data_rev,
+            course,
+            module: self.module,
+            query: self.query().to_owned(),
+            counts: toc
+                .modules
+                .iter()
+                .map(|m| (m.module_id, m.count()))
+                .collect(),
+            rows: rows.clone(),
+        });
+        rows
     }
-    out
 }
 
-// Two HiDPI thumbnails fit in 16 MiB including mip levels for ordinary pages.
-// Check dimensions too, since PDFs can contain arbitrarily tall artwork.
-const INLINE_PAGES: usize = 2;
+const PAGE_WIDTH: f32 = 344.0;
+const PAGE_GAP: f32 = 10.0;
+
 fn inline_fits(px: &rune::Pixels) -> bool {
     let (w, h) = px.size();
     u64::from(w) * u64::from(h) <= 1_500_000
@@ -66,7 +105,7 @@ fn inline_fits(px: &rune::Pixels) -> bool {
 impl RustZone {
     pub fn selected_content_topic(&self) -> Option<Arc<Topic>> {
         let toc = self.toc.as_ref()?;
-        let entries = entries_for(toc, self.module, self.query());
+        let entries = self.content_rows(toc);
         match entries.get(self.content_selected)? {
             Entry::Topic(topic) => Some(Arc::clone(topic)),
             _ => None,
@@ -74,13 +113,12 @@ impl RustZone {
     }
 
     pub fn ensure_content_preview_for_selected(&mut self) {
-        if cfg!(target_os = "android")
-            || self
-                .preview_display
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .0
-                < 1100.
+        if self
+            .preview_display
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .0
+            < 1100.
         {
             self.clear_inline_previews();
             return;
@@ -94,11 +132,29 @@ impl RustZone {
         let Some(toc) = self.toc.clone() else {
             return;
         };
-        let entries = entries_for(&toc, self.module, self.query());
+        let entries = self.content_rows(&toc);
         let Some(Entry::Topic(topic)) = entries.get(self.content_selected).cloned() else {
             return;
         };
         let tid = topic.topic_id;
+        if let Some(course) = &self.course {
+            let key = (course.id, tid);
+            if !self.note_previews.contains_key(&key) {
+                if self.note_previews.len() >= 128 {
+                    self.note_previews.clear();
+                }
+                self.note_previews.insert(key, None);
+                self.spawn_bg(move |tx, w| {
+                    let _ = tx.try_send(AppMsg::NoteLoaded(
+                        key,
+                        cache::load_topic_note(key.0, key.1),
+                    ));
+                    if let Some(w) = w {
+                        w();
+                    }
+                });
+            }
+        }
         if self.content_previews.contains_key(&tid) || self.content_preview_pending.contains(&tid) {
             return;
         }
@@ -219,45 +275,18 @@ impl RustZone {
                 }
                 let load = || -> anyhow::Result<ContentPreview> {
                     let source =
-                        preview::prepare_pages(&local_path, tid, &rev, &kind, cache_limit)?;
+                        preview::prepare_pages(&local_path, tid, &rev, &kind, cache_limit, || {
+                            gen_counter.load(Ordering::Relaxed) == my_gen
+                        })?;
                     let doc = source.open()?;
-                    let total = doc.inline_page_count()?;
-                    let mut pages = Vec::new();
-                    let initial_end = total.min(INLINE_PAGES);
-                    send_prog(
-                        format!("Rendering first {} pages…", initial_end.max(1)),
-                        Some(format!("0 / {initial_end} pages")),
-                        Some(0.80),
-                    );
-                    // Twice the 344px card width for HiDPI displays.
-                    let active = || gen_counter.load(Ordering::Relaxed) == my_gen;
-                    doc.stream(
-                        &(0..initial_end).collect::<Vec<_>>(),
-                        688.0,
-                        active,
-                        |ix, px, aspect| {
-                            if !active() {
-                                return false;
-                            }
-                            if ix != pages.len() || !inline_fits(&px) {
-                                return false;
-                            }
-                            pages.push((px, aspect));
-                            let done_n = pages.len();
-                            let frac = 0.80 + 0.18 * (done_n as f32 / initial_end.max(1) as f32);
-                            send_prog(
-                                "Rendering preview…".to_owned(),
-                                Some(format!("{done_n} / {initial_end} pages")),
-                                Some(frac),
-                            );
-                            true
-                        },
-                    )?;
+                    let (total, aspects) = doc.aspects()?;
+                    anyhow::ensure!(total > 0, "Empty document");
                     Ok(ContentPreview::Pages {
-                        source,
-                        pages,
-                        first: 0,
-                        total,
+                        source: doc,
+                        aspects,
+                        pages: Default::default(),
+                        window: 0..0,
+                        label: rune::LiveText::new(format!("1 / {total}")),
                         loading_more: false,
                     })
                 };
@@ -270,39 +299,45 @@ impl RustZone {
         });
     }
 
-    fn change_inline_pages(&mut self, topic_id: u64, start: usize) {
+    pub(crate) fn change_inline_pages(&mut self, topic_id: u64, next: std::ops::Range<usize>) {
         let Some(ContentPreview::Pages {
             source,
-            total,
+            pages,
+            window,
             loading_more,
             ..
         }) = self.content_previews.get_mut(&topic_id)
         else {
             return;
         };
-        if *loading_more || start >= *total {
+        if *loading_more || *window == next {
+            return;
+        }
+        pages.retain(|ix, _| next.contains(ix));
+        let missing: Vec<_> = next.clone().filter(|ix| !pages.contains_key(ix)).collect();
+        *window = next;
+        if missing.is_empty() {
             return;
         }
         *loading_more = true;
-        let end = (*total).min(start + INLINE_PAGES);
         let source = source.clone();
         let gen_counter = Arc::clone(&self.content_preview_gen);
         let my_gen = gen_counter.load(Ordering::Relaxed);
         self.spawn_dedicated(move |tx, waker| {
-            let mut batch = Vec::with_capacity(end.saturating_sub(start));
-            if let Ok(doc) = source.open() {
+            let mut batch = Vec::with_capacity(missing.len());
+            {
+                let doc = source;
                 let _ = doc.stream(
-                    &(start..end).collect::<Vec<_>>(),
-                    688.0,
+                    &missing,
+                    PAGE_WIDTH * 2.0,
                     || gen_counter.load(Ordering::Relaxed) == my_gen,
                     |ix, px, aspect| {
                         if gen_counter.load(Ordering::Relaxed) != my_gen {
                             return false;
                         }
-                        if ix != start + batch.len() || !inline_fits(&px) {
-                            return false;
+                        if inline_fits(&px) {
+                            batch.push((ix, px, aspect));
                         }
-                        batch.push((px, aspect));
                         true
                     },
                 );
@@ -314,7 +349,6 @@ impl RustZone {
                 topic_id,
                 pages: batch,
                 generation: my_gen,
-                first: start,
             });
             if let Some(w) = &waker {
                 w();
@@ -386,10 +420,13 @@ impl RustZone {
                 .child(caption(format!("{}", toc.modules.len()))),
         ));
 
+        let entries = self.content_rows(toc);
+        let index = self.content_index.borrow();
+        let index = index.as_ref().unwrap();
         for m in &toc.modules {
             let mid = m.module_id;
             let active = self.module == Some(mid);
-            let count = m.count();
+            let count = index.counts[&mid];
             sidebar_items = sidebar_items.child(motion::interactive(
                 row()
                     .key(format!("mod/{mid}"))
@@ -451,7 +488,6 @@ impl RustZone {
             .child(sidebar_items);
 
         // Middle: entries list for selected module
-        let entries = entries_for(toc, self.module, self.query());
         let mut list_col = col()
             .w_full()
             .px(if is_mobile { 12.0 } else { 16.0 })
@@ -534,191 +570,204 @@ impl RustZone {
                     .child(caption("No items in this section.")),
             );
         } else {
-            for (ix, entry) in entries.iter().enumerate() {
-                let selected = ix == self.content_selected;
-                match entry {
-                    Entry::Module(sub) => {
-                        let sid = sub.module_id;
-                        let count = sub.count();
-                        list_col = list_col.child(motion::interactive(
-                            row()
-                                .key(format!("entry/mod/{sid}"))
-                                .w_full()
-                                .px(14.0)
-                                .py(11.0)
-                                .items_center()
-                                .justify_between()
-                                .gap(10.0)
-                                .radius(r_md())
-                                .continuous_corners()
-                                .fill(if selected {
-                                    tint(p.accent, 0x1e)
-                                } else {
-                                    rgb(p.panel)
-                                })
-                                .border(
-                                    1.0,
-                                    if selected {
-                                        tint(p.accent, 0x66)
+            let rows = entries.clone();
+            list_col = list_col.child(self.windowed_rows(
+                col().w_full().gap(6.),
+                format!("content/rows/{course_id}/{:?}", self.module),
+                (0..rows.len()).collect(),
+                55.,
+                |_, i, _| format!("content/entry/{i}"),
+                move |s, ix, _| {
+                    let entry = &rows[ix];
+                    let p = palette();
+                    let selected = ix == s.content_selected;
+                    match entry {
+                        Entry::Module(sub) => {
+                            let sid = sub.module_id;
+                            let count = sub.completion.1;
+                            motion::interactive(
+                                row()
+                                    .key(format!("entry/mod/{sid}"))
+                                    .w_full()
+                                    .px(14.0)
+                                    .py(11.0)
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(10.0)
+                                    .radius(r_md())
+                                    .continuous_corners()
+                                    .fill(if selected {
+                                        tint(p.accent, 0x1e)
                                     } else {
-                                        divider_subtle()
-                                    },
-                                )
-                                .hover_fill(rgb(p.raised))
-                                .cursor(Cursor::Pointer)
-                                .on_press(move |s: &mut RustZone| s.select_module(Some(sid)))
-                                .child(
-                                    row()
-                                        .items_center()
-                                        .gap(10.0)
-                                        .grow(1.0)
-                                        .min_w(0.0)
-                                        .child(
-                                            el().size(30.0, 30.0)
-                                                .radius(r_sm())
-                                                .continuous_corners()
-                                                .fill(tint(p.accent, 0x22))
-                                                .center()
-                                                .child(icon("folder", 15.0, rgb(p.accent))),
-                                        )
-                                        .child(
-                                            text(sub.title.as_str())
-                                                .font(font_ui(13.0, 600.0))
-                                                .color(rgb(p.foreground))
-                                                .truncate(),
-                                        ),
-                                )
-                                .child(self.content_author_actions(
-                                    crate::lecturer::Kind::Module,
-                                    sid,
-                                    sub.is_hidden,
-                                ))
-                                .child(
-                                    row()
-                                        .items_center()
-                                        .gap(6.0)
-                                        .child(caption(format!("{count} items")))
-                                        .child(icon("chevron", 14.0, rgb(p.muted))),
-                                ),
-                        ));
-                    }
-                    Entry::Topic(topic) => {
-                        let tid = topic.topic_id;
-                        let kind = topic.kind();
-                        let (ic, color) = topic_icon_and_color(topic, &kind);
-                        let done = topic.is_completed() || self.state.is_topic_completed(tid);
-                        let topic_open = Arc::clone(topic);
-                        let title_note = topic.title.clone();
-
-                        list_col = list_col.child(motion::interactive(
-                            row()
-                                .key(format!("entry/topic/{tid}"))
-                                .on_secondary_press_local(crate::context_menu::topic_handler(
-                                    course_id,
-                                    Arc::clone(topic),
-                                ))
-                                .has_popup(rune::HasPopup::Menu)
-                                .w_full()
-                                .px(14.0)
-                                .py(11.0)
-                                .items_center()
-                                .justify_between()
-                                .gap(10.0)
-                                .radius(r_md())
-                                .continuous_corners()
-                                .fill(if selected {
-                                    tint(p.accent, 0x1e)
-                                } else {
-                                    rgb(p.panel)
-                                })
-                                .border(
-                                    1.0,
-                                    if selected {
-                                        tint(p.accent, 0x66)
-                                    } else {
-                                        divider_subtle()
-                                    },
-                                )
-                                .hover_fill(rgb(p.raised))
-                                .cursor(Cursor::Pointer)
-                                .on_press(move |s: &mut RustZone| {
-                                    if is_mobile || !show_inspector || s.content_selected == ix {
-                                        s.content_selected = ix;
-                                        s.open_topic(Arc::clone(&topic_open));
-                                    } else {
-                                        s.content_selected = ix;
-                                        s.ensure_content_preview_for_selected();
-                                        s.inspector_read = None;
-                                        if s.content_preview_pending.contains(&tid) {
-                                            s.inspector_read = Some(tid);
-                                        } else if s
-                                            .content_previews
-                                            .get(&tid)
-                                            .is_some_and(|p| !matches!(p, ContentPreview::Error(_)))
-                                        {
-                                            s.record_file_read(tid);
-                                        }
-                                    }
-                                })
-                                .child(
-                                    row()
-                                        .items_center()
-                                        .gap(10.0)
-                                        .grow(1.0)
-                                        .min_w(0.0)
-                                        .child(
-                                            el().size(30.0, 30.0)
-                                                .radius(r_sm())
-                                                .continuous_corners()
-                                                .fill(tint(color, 0x22))
-                                                .center()
-                                                .child(icon(ic, 15.0, rgb(color))),
-                                        )
-                                        .child(
-                                            col()
-                                                .grow(1.0)
-                                                .min_w(0.0)
-                                                .gap(2.0)
-                                                .child(
-                                                    text(topic.title.as_str())
-                                                        .font(font_ui(13.0, 500.0))
-                                                        .color(rgb(p.foreground))
-                                                        .truncate(),
-                                                )
-                                                .child(
-                                                    row()
-                                                        .items_center()
-                                                        .gap(6.0)
-                                                        .child(pill(kind.clone(), color))
-                                                        .child(if done {
-                                                            icon("check", 12.0, rgb(p.green))
-                                                        } else {
-                                                            el()
-                                                        }),
-                                                ),
-                                        ),
-                                )
-                                .child(self.content_author_actions(
-                                    crate::lecturer::Kind::Lesson,
-                                    tid,
-                                    topic.is_hidden,
-                                ))
-                                .child(
-                                    icon_button(
-                                        format!("topic-note/{tid}"),
-                                        "file_text",
-                                        "Topic notes",
-                                    )
-                                    .on_press(
-                                        move |s: &mut RustZone| {
-                                            s.open_note_editor(course_id, tid, title_note.clone());
+                                        rgb(p.panel)
+                                    })
+                                    .border(
+                                        1.0,
+                                        if selected {
+                                            tint(p.accent, 0x66)
+                                        } else {
+                                            divider_subtle()
                                         },
+                                    )
+                                    .hover_fill(rgb(p.raised))
+                                    .cursor(Cursor::Pointer)
+                                    .on_press(move |s: &mut RustZone| s.select_module(Some(sid)))
+                                    .child(
+                                        row()
+                                            .items_center()
+                                            .gap(10.0)
+                                            .grow(1.0)
+                                            .min_w(0.0)
+                                            .child(
+                                                el().size(30.0, 30.0)
+                                                    .radius(r_sm())
+                                                    .continuous_corners()
+                                                    .fill(tint(p.accent, 0x22))
+                                                    .center()
+                                                    .child(icon("folder", 15.0, rgb(p.accent))),
+                                            )
+                                            .child(
+                                                text(sub.title.as_str())
+                                                    .font(font_ui(13.0, 600.0))
+                                                    .color(rgb(p.foreground))
+                                                    .truncate(),
+                                            ),
+                                    )
+                                    .child(s.content_author_actions(
+                                        crate::lecturer::Kind::Module,
+                                        sid,
+                                        sub.is_hidden,
+                                    ))
+                                    .child(
+                                        row()
+                                            .items_center()
+                                            .gap(6.0)
+                                            .child(caption(format!("{count} items")))
+                                            .child(icon("chevron", 14.0, rgb(p.muted))),
                                     ),
-                                ),
-                        ));
+                            )
+                        }
+                        Entry::Topic(topic) => {
+                            let tid = topic.topic_id;
+                            let kind = topic.kind();
+                            let (ic, color) = topic_icon_and_color(topic, &kind);
+                            let done = topic.is_completed() || s.state.is_topic_completed(tid);
+                            let topic_open = Arc::clone(topic);
+                            let title_note = topic.title.clone();
+
+                            motion::interactive(
+                                row()
+                                    .key(format!("entry/topic/{tid}"))
+                                    .on_secondary_press_local(crate::context_menu::topic_handler(
+                                        course_id,
+                                        Arc::clone(topic),
+                                    ))
+                                    .has_popup(rune::HasPopup::Menu)
+                                    .w_full()
+                                    .px(14.0)
+                                    .py(11.0)
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(10.0)
+                                    .radius(r_md())
+                                    .continuous_corners()
+                                    .fill(if selected {
+                                        tint(p.accent, 0x1e)
+                                    } else {
+                                        rgb(p.panel)
+                                    })
+                                    .border(
+                                        1.0,
+                                        if selected {
+                                            tint(p.accent, 0x66)
+                                        } else {
+                                            divider_subtle()
+                                        },
+                                    )
+                                    .hover_fill(rgb(p.raised))
+                                    .cursor(Cursor::Pointer)
+                                    .on_press(move |s: &mut RustZone| {
+                                        if is_mobile || !show_inspector || s.content_selected == ix
+                                        {
+                                            s.content_selected = ix;
+                                            s.open_topic(Arc::clone(&topic_open));
+                                        } else {
+                                            s.content_selected = ix;
+                                            s.ensure_content_preview_for_selected();
+                                            s.inspector_read = None;
+                                            if s.content_preview_pending.contains(&tid) {
+                                                s.inspector_read = Some(tid);
+                                            } else if s.content_previews.get(&tid).is_some_and(
+                                                |p| !matches!(p, ContentPreview::Error(_)),
+                                            ) {
+                                                s.record_file_read(tid);
+                                            }
+                                        }
+                                    })
+                                    .child(
+                                        row()
+                                            .items_center()
+                                            .gap(10.0)
+                                            .grow(1.0)
+                                            .min_w(0.0)
+                                            .child(
+                                                el().size(30.0, 30.0)
+                                                    .radius(r_sm())
+                                                    .continuous_corners()
+                                                    .fill(tint(color, 0x22))
+                                                    .center()
+                                                    .child(icon(ic, 15.0, rgb(color))),
+                                            )
+                                            .child(
+                                                col()
+                                                    .grow(1.0)
+                                                    .min_w(0.0)
+                                                    .gap(2.0)
+                                                    .child(
+                                                        text(topic.title.as_str())
+                                                            .font(font_ui(13.0, 500.0))
+                                                            .color(rgb(p.foreground))
+                                                            .truncate(),
+                                                    )
+                                                    .child(
+                                                        row()
+                                                            .items_center()
+                                                            .gap(6.0)
+                                                            .child(pill(kind.clone(), color))
+                                                            .child(if done {
+                                                                icon("check", 12.0, rgb(p.green))
+                                                            } else {
+                                                                el()
+                                                            }),
+                                                    ),
+                                            ),
+                                    )
+                                    .child(s.content_author_actions(
+                                        crate::lecturer::Kind::Lesson,
+                                        tid,
+                                        topic.is_hidden,
+                                    ))
+                                    .child(
+                                        icon_button(
+                                            format!("topic-note/{tid}"),
+                                            "file_text",
+                                            "Topic notes",
+                                        )
+                                        .on_press(
+                                            move |s: &mut RustZone| {
+                                                s.open_note_editor(
+                                                    course_id,
+                                                    tid,
+                                                    title_note.clone(),
+                                                );
+                                            },
+                                        ),
+                                    ),
+                            )
+                        }
                     }
-                }
-            }
+                },
+            ));
         }
 
         if is_mobile {
@@ -776,7 +825,7 @@ impl RustZone {
         match entry {
             Entry::Module(m) => {
                 let mid = m.module_id;
-                let (done, total) = m.completion(&self.state.completed_topics);
+                let (done, total) = m.completion;
                 pane = pane.child(
                     col()
                         .w_full()
@@ -820,7 +869,12 @@ impl RustZone {
                 let title_note = topic.title.clone();
                 let rev = cache::topic_revision(topic);
                 let cached_path = self.downloads.get_recorded(tid, &rev);
-                let note_preview = cache::load_topic_note(course_id, tid);
+                let note_preview = self
+                    .note_previews
+                    .get(&(course_id, tid))
+                    .cloned()
+                    .flatten()
+                    .unwrap_or_default();
 
                 let topic_open_page = Arc::clone(topic);
                 let mut icon_tools = row().items_center().gap(6.0).child(
@@ -869,16 +923,12 @@ impl RustZone {
                     .on_press(move |s: &mut RustZone| s.toggle_pin_topic_ui(course_id, tid)),
                 );
                 if let Some(path) = cached_path.map(std::path::Path::to_owned) {
-                    icon_tools =
-                        icon_tools.child(
-                            icon_button("inspector/copy", "copy", "Yank file to clipboard (y)")
-                                .on_press(move |s: &mut RustZone| {
-                                    match platform::copy_file_to_clipboard(&path) {
-                                        Ok(()) => s.push_toast("Yanked file to clipboard"),
-                                        Err(e) => s.push_toast(format!("Copy failed: {e}")),
-                                    }
-                                }),
-                        );
+                    icon_tools = icon_tools.child(
+                        icon_button("inspector/copy", "copy", "Yank file to clipboard (y)")
+                            .on_press(move |s: &mut RustZone| {
+                                s.yank_file_to_clipboard(&path, "file");
+                            }),
+                    );
                 }
 
                 let actions =
@@ -892,6 +942,13 @@ impl RustZone {
                         ))
                         .child(icon_tools);
 
+                let mut title = topic.title.clone();
+                if topic.file() && !matches!(kind.as_str(), "FILE" | "ASSIGNMENT") {
+                    let ext = format!(".{}", kind.to_ascii_lowercase());
+                    if !title.to_ascii_lowercase().ends_with(&ext) {
+                        title.push_str(&ext);
+                    }
+                }
                 let mut inner = col()
                     .w_full()
                     .px(18.0)
@@ -913,19 +970,12 @@ impl RustZone {
                                     .child(icon(ic, 17.0, rgb(color))),
                             )
                             .child(
-                                col()
+                                text(breakable_name(&title))
                                     .grow(1.0)
                                     .min_w(0.0)
-                                    .items_start()
-                                    .gap(5.0)
-                                    .child(
-                                        text(breakable_name(topic.title.as_str()))
-                                            .w_full()
-                                            .font(font_ui(13.5, 600.0))
-                                            .color(rgb(p.foreground))
-                                            .wrap(),
-                                    )
-                                    .child(pill(kind.clone(), color)),
+                                    .font(font_ui(13.5, 600.0))
+                                    .color(rgb(p.foreground))
+                                    .wrap(),
                             ),
                     )
                     .child(actions)
@@ -955,91 +1005,101 @@ impl RustZone {
                 if let Some(prev) = self.content_previews.get(&tid) {
                     match prev {
                         ContentPreview::Pages {
+                            aspects,
                             pages,
-                            first,
-                            total,
+                            window,
+                            label,
                             loading_more,
                             ..
                         } => {
-                            let mut pages_col = col().w_full().gap(10.0).child(
-                                row()
-                                    .w_full()
-                                    .items_center()
-                                    .justify_between()
-                                    .child(caption(if pages.is_empty() {
-                                        format!("{total} pages")
-                                    } else {
-                                        format!(
-                                            "Pages {}–{} of {}",
-                                            first + 1,
-                                            first + pages.len(),
-                                            total
-                                        )
-                                    }))
-                                    .child(if *loading_more {
-                                        caption("Loading more…")
-                                    } else {
-                                        el()
-                                    }),
-                            );
-
-                            for (ix, (px, aspect)) in pages.iter().enumerate() {
-                                let w = 344.0;
-                                let h = (w * aspect).clamp(160.0, 620.0);
-                                let ix = ix + first;
-                                let open_t = Arc::clone(&topic_open_page);
-                                pages_col = pages_col.child(
-                                    el().key(format!("inline-pdf/{tid}/{ix}"))
-                                        .size(w, h)
-                                        .radius(r_sm())
-                                        .clip_rounded(r_sm())
-                                        .fill(rgb(0xffffff))
-                                        .cursor(Cursor::Pointer)
-                                        .pixels_fit(px, SurfaceFit::Fit)
-                                        .on_press(move |s: &mut RustZone| {
-                                            s.open_topic(Arc::clone(&open_t))
-                                        }),
-                                );
+                            let mut height = 0.0;
+                            let bottoms: Vec<_> = aspects
+                                .iter()
+                                .map(|aspect| {
+                                    height += (PAGE_WIDTH * aspect).clamp(160.0, 620.0) + PAGE_GAP;
+                                    height
+                                })
+                                .collect();
+                            let total = bottoms.len();
+                            let mut stack = col().w_full().items_center().shrink_by(0.0);
+                            let mut top = if window.start == 0 {
+                                0.0
+                            } else {
+                                bottoms[window.start - 1]
+                            };
+                            if top > 0.0 {
+                                stack = stack.child(el().h(top));
                             }
-                            let next = first + INLINE_PAGES;
-                            let previous = first.saturating_sub(INLINE_PAGES);
-                            if !*loading_more {
-                                let mut actions = row().w_full().items_center().justify_between();
-                                if *first > 0 {
-                                    actions = actions.child(
-                                        button(format!("inline-prev/{tid}"), "Previous").on_press(
-                                            move |s: &mut RustZone| {
-                                                s.change_inline_pages(tid, previous)
-                                            },
-                                        ),
-                                    );
-                                }
-                                if next < *total && pages.len() == INLINE_PAGES {
-                                    actions = actions.child(
-                                        button(format!("inline-next/{tid}"), "Next").on_press(
-                                            move |s: &mut RustZone| {
-                                                s.change_inline_pages(tid, next)
-                                            },
-                                        ),
-                                    );
-                                }
-                                pages_col = pages_col.child(actions);
-                            }
-                            if pages.len() < (*total - first).min(INLINE_PAGES) {
-                                pages_col = pages_col.child(caption(
-                                    "Open the full document to see the remaining pages.",
-                                ));
-                            }
-                            if *total > pages.len() {
+                            for ix in window.clone() {
                                 let open = Arc::clone(&topic_open_page);
-                                pages_col = pages_col.child(
-                                    button(format!("inline-open/{tid}"), "Open full document")
-                                        .on_press(move |s: &mut RustZone| {
-                                            s.open_topic(Arc::clone(&open))
-                                        }),
-                                );
+                                let page = el()
+                                    .key(format!("inline-pdf/{tid}/{ix}"))
+                                    .size(PAGE_WIDTH, bottoms[ix] - top - PAGE_GAP)
+                                    .radius(r_sm())
+                                    .clip_rounded(r_sm())
+                                    .center()
+                                    .cursor(Cursor::Pointer)
+                                    .on_press(move |s: &mut RustZone| {
+                                        s.open_topic(Arc::clone(&open))
+                                    });
+                                let page = match pages.get(&ix) {
+                                    Some(Some(px)) => {
+                                        page.fill(rgb(0xffffff)).pixels_fit(px, SurfaceFit::Fit)
+                                    }
+                                    Some(None) => page.child(caption("Page unavailable")),
+                                    None => page.child(caption("Rendering…")),
+                                };
+                                stack = stack.child(page).child(el().h(PAGE_GAP));
+                                top = bottoms[ix];
                             }
-                            inner = inner.child(pages_col);
+                            if top < height {
+                                stack = stack.child(el().h(height - top));
+                            }
+                            let tx = self.tx_msg.clone();
+                            let wake = self.waker.clone();
+                            let generation = self.content_preview_gen.load(Ordering::Relaxed);
+                            let current = window.clone();
+                            let busy = *loading_more;
+                            let counter = label.clone();
+                            let scroll = col()
+                                .key("scroll/content-preview")
+                                .w_full()
+                                .grow(1.0)
+                                .min_h(0.0)
+                                .scroll(scroll_spec())
+                                .on_scroll_offset(move |pos: rune::ScrollPos| {
+                                    let y = pos.offset[1];
+                                    let h = pos.viewport[1];
+                                    let ix = preview::compute_page_indicator(y, h, 0.0, &bottoms);
+                                    counter.set(format!("{} / {total}", ix + 1));
+                                    let (_, (start, end)) =
+                                        preview::compute_visible_and_desired_range(y, h, &bottoms);
+                                    if !busy && current != (start..end) {
+                                        let _ = tx.try_send(AppMsg::ContentPreviewWindow {
+                                            topic_id: tid,
+                                            generation,
+                                            window: start..end,
+                                        });
+                                        if let Some(w) = &wake {
+                                            w();
+                                        }
+                                    }
+                                })
+                                .child(stack);
+                            let badge = glass_capsule(
+                                row().center().child(
+                                    text(format!("{total} / {total}"))
+                                        .font(crate::ui::font_mono(12.0, 600.0))
+                                        .align(rune::Align::Center)
+                                        .color(rgb(p.foreground))
+                                        .live_text(label),
+                                ),
+                            )
+                            .px(16.0);
+                            return pane
+                                .child(inner.pb(12.0).shrink_by(0.0))
+                                .child(scroll)
+                                .child(row().w_full().center().py(10.0).child(badge));
                         }
                         ContentPreview::Workbook(office::NativeOfficeDoc::Workbook(sheets)) => {
                             inner = inner.child(

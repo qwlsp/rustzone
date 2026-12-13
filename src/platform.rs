@@ -55,7 +55,12 @@ pub fn open_target(target: impl AsRef<OsStr>) -> std::io::Result<()> {
     {
         use windows_sys::Win32::UI::Shell::ShellExecuteW;
         let op = to_wide_null("open");
-        let file = to_wide_null(target);
+        let file = to_wide_null(strip_verbatim_prefix(Path::new(target.as_ref())));
+        use windows_sys::Win32::System::Com::{
+            COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize,
+        };
+        let initialized =
+            unsafe { CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32) } >= 0;
         // SW_SHOWNORMAL = 1
         let res = unsafe {
             ShellExecuteW(
@@ -67,6 +72,11 @@ pub fn open_target(target: impl AsRef<OsStr>) -> std::io::Result<()> {
                 1,
             )
         };
+        if initialized {
+            unsafe {
+                CoUninitialize();
+            }
+        }
         if (res as isize) <= 32 {
             return Err(std::io::Error::other(format!(
                 "ShellExecuteW failed with code {}",
@@ -77,12 +87,17 @@ pub fn open_target(target: impl AsRef<OsStr>) -> std::io::Result<()> {
     }
     #[cfg(all(not(target_os = "android"), not(target_os = "windows")))]
     {
-        Command::new(open_command_name())
-            .arg(target)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()?;
+        let mut command = Command::new(open_command_name());
+        #[cfg(target_os = "macos")]
+        command.arg("--");
+        reap(
+            command
+                .arg(target)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()?,
+        );
         Ok(())
     }
 }
@@ -114,13 +129,15 @@ fn reveal_path(path: &Path) -> std::io::Result<()> {
 
     #[cfg(target_os = "macos")]
     {
-        Command::new("open")
-            .arg("-R")
-            .arg(&abs)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()?;
+        reap(
+            Command::new("open")
+                .args(["-R", "--"])
+                .arg(&abs)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()?,
+        );
         Ok(())
     }
 
@@ -132,7 +149,10 @@ fn reveal_path(path: &Path) -> std::io::Result<()> {
             return open_target(&clean);
         }
         Command::new("explorer.exe")
-            .raw_arg(format!("/select,\"{}\"", clean.display()))
+            .raw_arg(format!(
+                "/select,\"{}\"",
+                clean.to_string_lossy().replace('/', "\\")
+            ))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -157,7 +177,7 @@ fn reveal_path(path: &Path) -> std::io::Result<()> {
                     "--dest=org.freedesktop.FileManager1",
                     "/org/freedesktop/FileManager1",
                     "org.freedesktop.FileManager1.ShowItems",
-                    &format!("array:string:{uri}"),
+                    &format!("array:string:{}", uri.as_str().replace(',', "%2C")),
                     "string:",
                 ])
                 .stdin(Stdio::null())
@@ -193,15 +213,17 @@ pub fn copy_file_to_clipboard(path: &Path) -> anyhow::Result<()> {
         use objc2_foundation::NSString;
         let uri =
             url::Url::from_file_path(&abs).map_err(|_| anyhow::anyhow!("Invalid file path"))?;
-        let pasteboard = NSPasteboard::generalPasteboard();
-        pasteboard.clearContents();
-        anyhow::ensure!(
-            pasteboard.setString_forType(&NSString::from_str(uri.as_str()), unsafe {
-                NSPasteboardTypeFileURL
-            }),
-            "Could not copy file URL"
-        );
-        Ok(())
+        objc2::rc::autoreleasepool(|_| {
+            let pasteboard = NSPasteboard::generalPasteboard();
+            pasteboard.clearContents();
+            anyhow::ensure!(
+                pasteboard.setString_forType(&NSString::from_str(uri.as_str()), unsafe {
+                    NSPasteboardTypeFileURL
+                }),
+                "Could not copy file URL"
+            );
+            Ok(())
+        })
     }
 
     #[cfg(target_os = "windows")]
@@ -209,7 +231,7 @@ pub fn copy_file_to_clipboard(path: &Path) -> anyhow::Result<()> {
         use std::os::windows::ffi::OsStrExt;
         use windows_sys::Win32::Foundation::{GlobalFree, POINT};
         use windows_sys::Win32::System::DataExchange::{
-            CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+            CloseClipboard, EmptyClipboard, SetClipboardData,
         };
         use windows_sys::Win32::System::Memory::{
             GMEM_MOVEABLE, GMEM_ZEROINIT, GlobalAlloc, GlobalLock, GlobalUnlock,
@@ -248,11 +270,15 @@ pub fn copy_file_to_clipboard(path: &Path) -> anyhow::Result<()> {
             );
             GlobalUnlock(hmem);
 
-            if OpenClipboard(std::ptr::null_mut()) == 0 {
+            if !open_clipboard() {
                 GlobalFree(hmem);
                 anyhow::bail!("Could not open Windows clipboard");
             }
-            EmptyClipboard();
+            if EmptyClipboard() == 0 {
+                CloseClipboard();
+                GlobalFree(hmem);
+                anyhow::bail!("Cannot empty clipboard");
+            }
             let set = SetClipboardData(CF_HDROP as u32, hmem);
             CloseClipboard();
             if set.is_null() {
@@ -275,28 +301,34 @@ pub fn copy_file_to_clipboard(path: &Path) -> anyhow::Result<()> {
             .map_err(|_| anyhow::anyhow!("Invalid file path for clipboard URI"))?;
         let payload = format!("{uri}\r\n");
 
-        let mut child = match Command::new("wl-copy")
-            .args(["--type", "text/uri-list"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-        {
-            Ok(child) => child,
-            Err(wl_err) => Command::new("xclip")
-                .args(["-selection", "clipboard", "-t", "text/uri-list"])
+        for (program, args) in [
+            ("wl-copy", &["--type", "text/uri-list"][..]),
+            (
+                "xclip",
+                &["-selection", "clipboard", "-t", "text/uri-list"][..],
+            ),
+        ] {
+            if program == "wl-copy" && std::env::var_os("WAYLAND_DISPLAY").is_none() {
+                continue;
+            }
+            let Ok(mut child) = Command::new(program)
+                .args(args)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .spawn()
-                .map_err(|_| wl_err)?,
-        };
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(payload.as_bytes())?;
+            else {
+                continue;
+            };
+            let wrote = child
+                .stdin
+                .take()
+                .is_some_and(|mut input| input.write_all(payload.as_bytes()).is_ok());
+            if child.wait().is_ok_and(|s| s.success()) && wrote {
+                return Ok(());
+            }
         }
-        let status = child.wait()?;
-        anyhow::ensure!(status.success(), "clipboard command exited with {status}");
-        Ok(())
+        anyhow::bail!("Could not copy file using wl-copy or xclip")
     }
 }
 
@@ -320,13 +352,20 @@ pub fn paste_files_from_clipboard() -> Vec<PathBuf> {
     #[cfg(target_os = "macos")]
     {
         use objc2_app_kit::{NSPasteboard, NSPasteboardTypeFileURL};
-        if let Some(value) =
-            NSPasteboard::generalPasteboard().stringForType(unsafe { NSPasteboardTypeFileURL })
-            && let Ok(uri) = url::Url::parse(&value.to_string())
-            && let Ok(path) = uri.to_file_path()
-        {
-            push_path(&mut out, path);
-        }
+        objc2::rc::autoreleasepool(|_| {
+            if let Some(items) = NSPasteboard::generalPasteboard().pasteboardItems() {
+                for i in 0..items.count() {
+                    let item = items.objectAtIndex(i);
+                    if let Some(value) = item.stringForType(unsafe { NSPasteboardTypeFileURL })
+                        && let Some(url) = objc2_foundation::NSURL::URLWithString(&value)
+                        && url.isFileURL()
+                        && let Some(path) = url.filePathURL().and_then(|u| u.path())
+                    {
+                        push_path(&mut out, PathBuf::from(path.to_string()));
+                    }
+                }
+            }
+        });
         return out;
     }
 
@@ -335,15 +374,13 @@ pub fn paste_files_from_clipboard() -> Vec<PathBuf> {
         use std::ffi::OsString;
         use std::os::windows::ffi::OsStringExt;
         use windows_sys::Win32::System::DataExchange::{
-            CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
+            CloseClipboard, GetClipboardData, IsClipboardFormatAvailable,
         };
         use windows_sys::Win32::System::Ole::CF_HDROP;
         use windows_sys::Win32::UI::Shell::{DragQueryFileW, HDROP};
 
         unsafe {
-            if IsClipboardFormatAvailable(CF_HDROP as u32) != 0
-                && OpenClipboard(std::ptr::null_mut()) != 0
-            {
+            if IsClipboardFormatAvailable(CF_HDROP as u32) != 0 && open_clipboard() {
                 let handle = GetClipboardData(CF_HDROP as u32) as HDROP;
                 if !handle.is_null() {
                     let count = DragQueryFileW(handle, u32::MAX, std::ptr::null_mut(), 0);
@@ -354,7 +391,7 @@ pub fn paste_files_from_clipboard() -> Vec<PathBuf> {
                             let copied = DragQueryFileW(handle, i, buf.as_mut_ptr(), len + 1);
                             if copied > 0 {
                                 let os = OsString::from_wide(&buf[..copied as usize]);
-                                push_path(&mut out, PathBuf::from(os));
+                                out.push(PathBuf::from(os));
                             }
                         }
                     }
@@ -362,6 +399,8 @@ pub fn paste_files_from_clipboard() -> Vec<PathBuf> {
                 CloseClipboard();
             }
         }
+        out.retain(|p| p.is_file());
+        out.dedup();
         return out;
     }
 
@@ -446,35 +485,50 @@ pub fn send_desktop_notification(title: &str, body: &str) {
             UNAuthorizationOptions, UNMutableNotificationContent, UNNotificationRequest,
             UNUserNotificationCenter,
         };
-        // UserNotifications requires a bundle identifier. Unbundled CLI
-        // builds have no notification identity.
-        if NSBundle::mainBundle().bundleIdentifier().is_none() {
-            return;
-        }
-        let title = title.to_owned();
-        let body = body.to_owned();
-        let on_access = block2::RcBlock::new(
-            move |allowed: objc2::runtime::Bool, _: *mut objc2_foundation::NSError| {
-                if !allowed.as_bool() {
-                    return;
-                }
-                let content = UNMutableNotificationContent::new();
-                content.setTitle(&NSString::from_str(&title));
-                content.setBody(&NSString::from_str(&body));
-                let id =
-                    NSString::from_str(&format!("rustzone-{:?}", std::time::SystemTime::now()));
-                let request = UNNotificationRequest::requestWithIdentifier_content_trigger(
-                    &id, &content, None,
-                );
-                UNUserNotificationCenter::currentNotificationCenter()
-                    .addNotificationRequest_withCompletionHandler(&request, None);
-            },
-        );
-        UNUserNotificationCenter::currentNotificationCenter()
-            .requestAuthorizationWithOptions_completionHandler(
-                UNAuthorizationOptions::Alert,
-                &on_access,
+        objc2::rc::autoreleasepool(|_| {
+            // UserNotifications requires a bundle identifier. Unbundled CLI
+            // builds have no notification identity.
+            if NSBundle::mainBundle().bundleIdentifier().is_none() {
+                return;
+            }
+            let title = title.to_owned();
+            let body = body.to_owned();
+            let on_access = block2::RcBlock::new(
+                move |allowed: objc2::runtime::Bool, _: *mut objc2_foundation::NSError| {
+                    if !allowed.as_bool() {
+                        return;
+                    }
+                    objc2::rc::autoreleasepool(|_| {
+                        let content = UNMutableNotificationContent::new();
+                        content.setTitle(&NSString::from_str(&title));
+                        content.setBody(&NSString::from_str(&body));
+                        let id = NSString::from_str(&format!(
+                            "rustzone-{:?}",
+                            std::time::SystemTime::now()
+                        ));
+                        let request = UNNotificationRequest::requestWithIdentifier_content_trigger(
+                            &id, &content, None,
+                        );
+                        UNUserNotificationCenter::currentNotificationCenter()
+                            .addNotificationRequest_withCompletionHandler(&request, None);
+                    });
+                },
             );
+            static INIT: std::sync::Once = std::sync::Once::new();
+            let mut requested = false;
+            INIT.call_once(|| {
+                requested = true;
+                let center = UNUserNotificationCenter::currentNotificationCenter();
+                mac_notifications::register(&center);
+                center.requestAuthorizationWithOptions_completionHandler(
+                    UNAuthorizationOptions::Alert,
+                    &on_access,
+                );
+            });
+            if !requested {
+                on_access.call((objc2::runtime::Bool::YES, std::ptr::null_mut()));
+            }
+        });
     }
 
     #[cfg(target_os = "windows")]
@@ -491,17 +545,24 @@ pub fn send_desktop_notification(title: &str, body: &str) {
             if unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.is_err() {
                 return;
             }
-            let _ = (|| -> windows::core::Result<()> {
+            let result = (|| -> windows::core::Result<()> {
                 let xml = XmlDocument::new()?;
                 xml.LoadXml(&HSTRING::from("<toast><visual><binding template='ToastGeneric'><text/><text/></binding></visual></toast>"))?;
                 let nodes = xml.GetElementsByTagName(&HSTRING::from("text"))?;
                 nodes.Item(0)?.SetInnerText(&HSTRING::from(title))?;
                 nodes.Item(1)?.SetInnerText(&HSTRING::from(body))?;
                 let toast = ToastNotification::CreateToastNotification(&xml)?;
-                ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from("RustZone"))?
-                    .Show(&toast)
+                let notifier = if crate::updater::updates_managed_by_package() {
+                    ToastNotificationManager::CreateToastNotifier()?
+                } else {
+                    ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from("RustZone"))?
+                };
+                notifier.Show(&toast)
             })();
             unsafe {
+                if let Err(e) = result {
+                    eprintln!("Windows toast failed: {e}");
+                }
                 RoUninitialize();
             }
         });
@@ -513,13 +574,22 @@ pub fn send_desktop_notification(title: &str, body: &str) {
         not(target_os = "windows")
     ))]
     {
-        let _ = Command::new("notify-send")
+        if let Ok(child) = Command::new("notify-send")
             .args(["-a", "RustZone", "-i", "rustzone", title, body])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .spawn();
+            .spawn()
+        {
+            reap(child);
+        }
     }
+}
+#[cfg(unix)]
+fn reap(mut child: std::process::Child) {
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
 }
 
 pub fn cache_dir() -> PathBuf {
@@ -530,7 +600,10 @@ pub fn cache_dir() -> PathBuf {
 
     #[cfg(target_os = "macos")]
     {
-        PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
+        std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .unwrap_or_else(std::env::temp_dir)
             .join("Library")
             .join("Caches")
             .join("rustzone")
@@ -542,7 +615,10 @@ pub fn cache_dir() -> PathBuf {
             .map(PathBuf::from)
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| {
-                PathBuf::from(std::env::var_os("USERPROFILE").unwrap_or_default())
+                std::env::var_os("USERPROFILE")
+                    .map(PathBuf::from)
+                    .filter(|p| p.is_absolute())
+                    .unwrap_or_else(std::env::temp_dir)
                     .join("AppData")
                     .join("Local")
             })
@@ -560,7 +636,11 @@ pub fn cache_dir() -> PathBuf {
             .map(PathBuf::from)
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| {
-                PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".cache")
+                std::env::var_os("HOME")
+                    .map(PathBuf::from)
+                    .filter(|p| p.is_absolute())
+                    .unwrap_or_else(std::env::temp_dir)
+                    .join(".cache")
             })
             .join("rustzone")
     }
@@ -574,7 +654,10 @@ pub fn state_dir() -> PathBuf {
 
     #[cfg(target_os = "macos")]
     {
-        PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
+        std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .unwrap_or_else(std::env::temp_dir)
             .join("Library")
             .join("Application Support")
             .join("rustzone")
@@ -587,7 +670,10 @@ pub fn state_dir() -> PathBuf {
             .map(PathBuf::from)
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| {
-                PathBuf::from(std::env::var_os("USERPROFILE").unwrap_or_default())
+                std::env::var_os("USERPROFILE")
+                    .map(PathBuf::from)
+                    .filter(|p| p.is_absolute())
+                    .unwrap_or_else(std::env::temp_dir)
                     .join("AppData")
                     .join("Roaming")
             })
@@ -604,7 +690,10 @@ pub fn state_dir() -> PathBuf {
             .map(PathBuf::from)
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| {
-                PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
+                std::env::var_os("HOME")
+                    .map(PathBuf::from)
+                    .filter(|p| p.is_absolute())
+                    .unwrap_or_else(std::env::temp_dir)
                     .join(".local")
                     .join("state")
             })
@@ -641,7 +730,10 @@ pub fn downloads_dir() -> PathBuf {
                 return path.join("LearningZone");
             }
         }
-        return PathBuf::from(std::env::var_os("USERPROFILE").unwrap_or_default())
+        return std::env::var_os("USERPROFILE")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .unwrap_or_else(std::env::temp_dir)
             .join("Downloads")
             .join("LearningZone");
     }
@@ -658,7 +750,58 @@ pub fn downloads_dir() -> PathBuf {
     }
 
     #[cfg(all(not(target_os = "android"), not(target_os = "windows")))]
-    PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(std::env::temp_dir)
         .join("Downloads")
         .join("LearningZone")
+}
+
+#[cfg(windows)]
+fn open_clipboard() -> bool {
+    (0..8).any(|i| {
+        if i > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        unsafe {
+            windows_sys::Win32::System::DataExchange::OpenClipboard(std::ptr::null_mut()) != 0
+        }
+    })
+}
+
+#[cfg(target_os = "macos")]
+mod mac_notifications {
+    use objc2::{
+        define_class,
+        rc::Retained,
+        runtime::{NSObject, NSObjectProtocol, ProtocolObject},
+    };
+    use objc2_user_notifications::{
+        UNNotification, UNNotificationPresentationOptions, UNUserNotificationCenter,
+        UNUserNotificationCenterDelegate,
+    };
+    define_class!(
+        #[unsafe(super(NSObject))]
+        struct Presenter;
+        unsafe impl NSObjectProtocol for Presenter {}
+        unsafe impl UNUserNotificationCenterDelegate for Presenter {
+            #[unsafe(method(userNotificationCenter:willPresentNotification:withCompletionHandler:))]
+            fn present(
+                &self,
+                _center: &UNUserNotificationCenter,
+                _notification: &UNNotification,
+                completion: &block2::DynBlock<dyn Fn(UNNotificationPresentationOptions)>,
+            ) {
+                completion.call((UNNotificationPresentationOptions::Banner,));
+            }
+        }
+    );
+    pub(super) fn register(center: &UNUserNotificationCenter) {
+        let delegate: Retained<Presenter> =
+            unsafe { objc2::msg_send![<Presenter as objc2::ClassType>::class(), new] };
+        center.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+        // The center keeps a weak reference. This singleton lives for the process.
+        std::mem::forget(delegate);
+    }
 }

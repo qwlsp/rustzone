@@ -21,6 +21,10 @@ pub static ICON_AWARD: Icon = Icon::svg(
     "award",
     r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m15.477 12.89 1.515 8.526a.5.5 0 0 1-.81.47l-3.58-2.687a1 1 0 0 0-1.197 0l-3.586 2.686a.5.5 0 0 1-.81-.469l1.514-8.526" /> <circle cx="12" cy="8" r="6" /></svg>"#,
 );
+pub static ICON_HOME: Icon = Icon::svg(
+    "home",
+    r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10 12 3l9 7v10a1 1 0 0 1-1 1h-5v-8H9v8H4a1 1 0 0 1-1-1z"/></svg>"#,
+);
 pub static ICON_BACK: Icon = Icon::svg(
     "back",
     r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m12 19-7-7 7-7" /> <path d="M19 12H5" /></svg>"#,
@@ -320,6 +324,7 @@ pub fn icon_by_name(name: &str) -> &'static Icon {
         "archive" => &ICON_ARCHIVE,
         "arrow" => &ICON_ARROW,
         "award" => &ICON_AWARD,
+        "home" => &ICON_HOME,
         "back" => &ICON_BACK,
         "discussion" => &ICON_DISCUSSION,
         "people" => &ICON_PEOPLE,

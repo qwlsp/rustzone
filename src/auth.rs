@@ -6,6 +6,10 @@ use std::{
     net::{TcpListener, TcpStream},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 use url::Url;
@@ -21,8 +25,55 @@ pub enum LoginOutcome {
     MfaRequired,
     /// Silent re-auth needed interactive user input for a non-MFA reason.
     NeedsInteractive(String),
-    /// Saved DMU credentials were rejected by `idpedir.dmu.ac.uk`.
+    /// Supplied or saved DMU credentials were rejected by `idpedir.dmu.ac.uk` or Microsoft.
     InvalidCredentials,
+    /// Sign-in was cancelled by the user before completion.
+    Cancelled,
+}
+
+#[derive(Clone, Debug)]
+pub struct LoginOptions {
+    pub silent: bool,
+    /// Credentials supplied directly by the UI (e.g. onboarding or Settings) for this attempt.
+    pub credentials_override: Option<SavedCredentials>,
+    /// Whether to load saved credentials from the OS keyring when `credentials_override` is `None`.
+    pub use_saved_credentials: bool,
+    /// When true and `credentials_override` is `Some`, persist those credentials to the OS keyring
+    /// only after `LoginOutcome::SignedIn` succeeds.
+    pub persist_override: bool,
+    /// Optional cancellation flag polled during browser startup and monitoring.
+    pub cancel: Option<Arc<AtomicBool>>,
+}
+
+impl LoginOptions {
+    pub fn interactive() -> Self {
+        Self {
+            silent: false,
+            credentials_override: None,
+            use_saved_credentials: true,
+            persist_override: false,
+            cancel: None,
+        }
+    }
+
+    pub fn silent() -> Self {
+        Self {
+            silent: true,
+            credentials_override: None,
+            use_saved_credentials: true,
+            persist_override: false,
+            cancel: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LoginReport {
+    pub outcome: LoginOutcome,
+    /// True when `persist_override` succeeded and saved credentials to the OS keyring.
+    pub credentials_saved: bool,
+    /// Non-fatal warning if sign-in succeeded but persisting credentials to the keyring failed.
+    pub keyring_warning: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -46,11 +97,17 @@ pub fn has_saved_profile() -> bool {
     }
 }
 
+pub(crate) static LOGIN_IO: std::sync::Mutex<()> = std::sync::Mutex::new(());
 pub fn clear_saved_profile() -> Result<()> {
-    cleanup_stale_auth_browsers(&auth_profile_dir());
-    let dir = auth_profile_dir();
-    if dir.exists() {
-        std::fs::remove_dir_all(&dir)?;
+    #[cfg(target_os = "android")]
+    crate::android_bridge::clear_profile()?;
+    #[cfg(not(target_os = "android"))]
+    {
+        cleanup_stale_auth_browsers(&auth_profile_dir());
+        let dir = auth_profile_dir();
+        if dir.exists() {
+            std::fs::remove_dir_all(&dir)?;
+        }
     }
     Ok(())
 }
@@ -104,7 +161,7 @@ fn win_cred_target() -> Vec<u16> {
         .collect()
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(test)]
 fn hex_encode(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
@@ -201,7 +258,9 @@ pub fn save_credentials(username: &str, password: &str) -> Result<()> {
     {
         let tool = find_secret_tool()
             .context("`secret-tool` is not installed; cannot access the system keyring.")?;
-        let mut child = Command::new(tool)
+        let mut child = Command::new("timeout")
+            .arg("15s")
+            .arg(tool)
             .args([
                 "store",
                 "--label=RustZone DMU LearningZone",
@@ -289,7 +348,9 @@ pub fn load_credentials() -> Option<SavedCredentials> {
     ))]
     {
         let tool = find_secret_tool()?;
-        let output = Command::new(tool)
+        let output = Command::new("timeout")
+            .arg("15s")
+            .arg(tool)
             .args(["lookup", "app", KEYRING_APP, "kind", KEYRING_KIND])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -321,6 +382,19 @@ pub fn has_saved_credentials() -> bool {
     load_credentials().is_some()
 }
 
+/// Returns the saved DMU username when it can be read without prompting the user.
+/// On macOS this returns `None` to avoid triggering a Keychain authorization dialog.
+pub fn saved_username() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        None
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        load_credentials().map(|c| c.username)
+    }
+}
+
 pub fn clear_credentials() -> Result<()> {
     if !crate::instance::dmu() {
         return Ok(());
@@ -346,7 +420,12 @@ pub fn clear_credentials() -> Result<()> {
         use windows_sys::Win32::Security::Credentials::{CRED_TYPE_GENERIC, CredDeleteW};
         let target = win_cred_target();
         unsafe {
-            CredDeleteW(target.as_ptr(), CRED_TYPE_GENERIC, 0);
+            if CredDeleteW(target.as_ptr(), CRED_TYPE_GENERIC, 0) == 0 {
+                let e = std::io::Error::last_os_error();
+                if e.raw_os_error() != Some(1168) {
+                    return Err(e.into());
+                }
+            }
         }
         Ok(())
     }
@@ -360,12 +439,17 @@ pub fn clear_credentials() -> Result<()> {
         let Some(tool) = find_secret_tool() else {
             return Ok(());
         };
-        let _ = Command::new(tool)
+        let status = Command::new("timeout")
+            .arg("15s")
+            .arg(tool)
             .args(["clear", "app", KEYRING_APP, "kind", KEYRING_KIND])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .status();
+            .status()?;
+        if !status.success() {
+            bail!("Could not clear keyring credentials ({status})");
+        }
         Ok(())
     }
 }
@@ -451,6 +535,9 @@ pub fn find_chromium() -> Option<PathBuf> {
     {
         let candidates = [
             "chromium",
+            "brave-browser",
+            "microsoft-edge",
+            "microsoft-edge-stable",
             "chromium-browser",
             "google-chrome",
             "google-chrome-stable",
@@ -499,7 +586,12 @@ fn find_matching_browser_pids(needle: &str, my_pid: u32) -> Vec<u32> {
             .iter()
             .filter_map(|(pid, process)| {
                 let id = pid.as_u32();
-                (id != my_pid && process.cmd().iter().any(|arg| arg == needle)).then_some(id)
+                (id != my_pid
+                    && process.cmd().iter().any(|arg| {
+                        arg == needle
+                            || (cfg!(windows) && arg.to_string_lossy().eq_ignore_ascii_case(needle))
+                    }))
+                .then_some(id)
             })
             .collect()
     }
@@ -578,9 +670,15 @@ pub fn cleanup_stale_auth_browsers(profile: &Path) {
                 }
             }
         }
+        let deadline = Instant::now() + Duration::from_millis(1500);
         for handle in wait_handles {
             unsafe {
-                WaitForSingleObject(handle, 1500);
+                WaitForSingleObject(
+                    handle,
+                    deadline
+                        .saturating_duration_since(Instant::now())
+                        .as_millis() as u32,
+                );
                 CloseHandle(handle);
             }
         }
@@ -671,13 +769,37 @@ impl Drop for BrowserGuard {
     fn drop(&mut self) {
         shutdown_browser(&mut self.child, self.port);
         #[cfg(target_os = "windows")]
-        if self.job.take().is_none() {
-            cleanup_stale_auth_browsers(&self.profile);
+        if let Some(job) = self.job.take() {
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::System::JobObjects::*;
+            unsafe {
+                let handle = job.as_raw_handle();
+                TerminateJobObject(handle, 1);
+                for _ in 0..40 {
+                    let mut info: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = std::mem::zeroed();
+                    if QueryInformationJobObject(
+                        handle,
+                        JobObjectBasicAccountingInformation,
+                        (&mut info as *mut JOBOBJECT_BASIC_ACCOUNTING_INFORMATION).cast(),
+                        std::mem::size_of_val(&info) as u32,
+                        std::ptr::null_mut(),
+                    ) == 0
+                        || info.ActiveProcesses == 0
+                    {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+            }
         }
-        #[cfg(not(target_os = "windows"))]
         cleanup_stale_auth_browsers(&self.profile);
         if self.remove_profile_on_drop {
-            let _ = std::fs::remove_dir_all(&self.profile);
+            for _ in 0..10 {
+                if std::fs::remove_dir_all(&self.profile).is_ok() || !self.profile.exists() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
         }
     }
 }
@@ -695,6 +817,7 @@ fn should_retry_browser_startup(exit_code: Option<i32>, windows: bool) -> bool {
 }
 
 #[cfg(not(target_os = "android"))]
+#[allow(clippy::too_many_arguments)]
 fn launch_and_monitor_browser(
     browser: &Path,
     profile: &Path,
@@ -702,6 +825,8 @@ fn launch_and_monitor_browser(
     login_url: &str,
     silent: bool,
     creds: Option<&SavedCredentials>,
+    fail_on_invalid_creds: bool,
+    cancel: Option<&AtomicBool>,
     remove_profile_on_drop: bool,
 ) -> Result<MonitorResult> {
     crate::api::private_dir(profile)?;
@@ -738,6 +863,8 @@ fn launch_and_monitor_browser(
         not(target_os = "android")
     ))]
     cmd.arg("--password-store=basic");
+    #[cfg(target_os = "macos")]
+    cmd.arg("--use-mock-keychain");
 
     if silent {
         // Start on about:blank so we can clear stale Brightspace session cookies via the
@@ -775,6 +902,8 @@ fn launch_and_monitor_browser(
         login_url,
         silent,
         creds,
+        fail_on_invalid_creds,
+        cancel,
     );
     #[cfg(target_os = "windows")]
     if matches!(result, Ok(MonitorResult::RetryableStartupExit(_))) {
@@ -796,41 +925,157 @@ fn launch_and_monitor_browser(
 /// When `silent` is true, runs `--headless=new` without showing a window and fails fast if
 /// interactive input (e.g. MFA) is required.
 pub fn browser_login(cookie_file: &Path, silent: bool) -> Result<LoginOutcome> {
+    let options = if silent {
+        LoginOptions::silent()
+    } else {
+        LoginOptions::interactive()
+    };
+    Ok(browser_login_with_options(cookie_file, options)?.outcome)
+}
+
+pub fn browser_login_with_options(
+    cookie_file: &Path,
+    options: LoginOptions,
+) -> Result<LoginReport> {
+    let _login = LOGIN_IO.lock().unwrap_or_else(|e| e.into_inner());
+    if options
+        .cancel
+        .as_ref()
+        .is_some_and(|flag| flag.load(Ordering::Relaxed))
+    {
+        return Ok(LoginReport {
+            outcome: LoginOutcome::Cancelled,
+            credentials_saved: false,
+            keyring_warning: None,
+        });
+    }
     #[cfg(target_os = "android")]
     {
         let login_url = crate::instance::login().to_owned();
-        if silent {
-            if !has_saved_profile() && load_credentials().is_none() {
-                return Ok(LoginOutcome::NeedsInteractive(
-                    "no saved session or credentials".into(),
-                ));
+        let mut previous_creds: Option<Option<SavedCredentials>> = None;
+        let mut keyring_warning = None;
+
+        if let Some(ref creds) = options.credentials_override
+            && crate::instance::dmu()
+        {
+            previous_creds = Some(load_credentials());
+            if let Err(e) = save_credentials(&creds.username, &creds.password) {
+                keyring_warning = Some(e.to_string());
+                previous_creds = None;
             }
-            match crate::android_bridge::silent_webview_login(&login_url, Duration::from_secs(45))?
-            {
-                crate::android_bridge::SilentLoginOutcome::Cookie(cookie_header) => {
-                    if verify_cookie_live(&cookie_header) {
-                        cache::save_cookie_atomic(cookie_file, &cookie_header)?;
-                        return Ok(LoginOutcome::SignedIn);
+        }
+
+        let restore_previous = |prev: Option<Option<SavedCredentials>>| {
+            if let Some(old) = prev {
+                match old {
+                    Some(c) => {
+                        let _ = save_credentials(&c.username, &c.password);
                     }
+                    None => {
+                        let _ = clear_credentials();
+                    }
+                }
+            }
+        };
+
+        let use_saved = crate::instance::dmu()
+            && (options.use_saved_credentials || options.credentials_override.is_some());
+        let cancelled = || {
+            options
+                .cancel
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::Relaxed))
+        };
+        let result: Result<LoginOutcome> = (|| {
+            if cancelled() {
+                return Ok(LoginOutcome::Cancelled);
+            }
+            if options.silent {
+                if !has_saved_profile()
+                    && options.credentials_override.is_none()
+                    && (!use_saved || load_credentials().is_none())
+                {
                     return Ok(LoginOutcome::NeedsInteractive(
-                        "captured session was not accepted".into(),
+                        "no saved session or credentials".into(),
                     ));
                 }
-                crate::android_bridge::SilentLoginOutcome::InvalidCredentials => {
-                    return Ok(LoginOutcome::InvalidCredentials);
+                match crate::android_bridge::silent_webview_login(
+                    &login_url,
+                    Duration::from_secs(45),
+                    use_saved,
+                    options.cancel.as_deref(),
+                )? {
+                    crate::android_bridge::SilentLoginOutcome::Cookie(cookie_header) => {
+                        if verify_cookie_live(&cookie_header) {
+                            if cancelled() {
+                                return Ok(LoginOutcome::Cancelled);
+                            }
+                            cache::save_cookie_atomic(cookie_file, &cookie_header)?;
+                            Ok(LoginOutcome::SignedIn)
+                        } else {
+                            Ok(LoginOutcome::NeedsInteractive(
+                                "captured session was not accepted".into(),
+                            ))
+                        }
+                    }
+                    crate::android_bridge::SilentLoginOutcome::InvalidCredentials => {
+                        Ok(LoginOutcome::InvalidCredentials)
+                    }
+                    crate::android_bridge::SilentLoginOutcome::NeedsInteractive => {
+                        Ok(LoginOutcome::MfaRequired)
+                    }
                 }
-                crate::android_bridge::SilentLoginOutcome::NeedsInteractive => {
-                    return Ok(LoginOutcome::MfaRequired);
+            } else {
+                let cookie_header = crate::android_bridge::webview_login(
+                    &login_url,
+                    Duration::from_secs(300),
+                    use_saved,
+                    options.cancel.as_deref(),
+                )?;
+                if !verify_cookie_live(&cookie_header) {
+                    bail!("Captured Android WebView cookies were not accepted by LearningZone.");
                 }
+                if cancelled() {
+                    return Ok(LoginOutcome::Cancelled);
+                }
+                cache::save_cookie_atomic(cookie_file, &cookie_header)?;
+                Ok(LoginOutcome::SignedIn)
             }
+        })();
+
+        if cancelled() {
+            restore_previous(previous_creds);
+            return Ok(LoginReport {
+                outcome: LoginOutcome::Cancelled,
+                credentials_saved: false,
+                keyring_warning,
+            });
         }
-        let cookie_header =
-            crate::android_bridge::webview_login(&login_url, Duration::from_secs(300))?;
-        if !verify_cookie_live(&cookie_header) {
-            bail!("Captured Android WebView cookies were not accepted by LearningZone.");
-        }
-        cache::save_cookie_atomic(cookie_file, &cookie_header)?;
-        return Ok(LoginOutcome::SignedIn);
+        let outcome = match result {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                restore_previous(previous_creds);
+                return Err(err);
+            }
+        };
+
+        let credentials_saved = if outcome == LoginOutcome::SignedIn {
+            if options.persist_override && options.credentials_override.is_some() {
+                previous_creds.is_some()
+            } else {
+                restore_previous(previous_creds);
+                false
+            }
+        } else {
+            restore_previous(previous_creds);
+            false
+        };
+
+        return Ok(LoginReport {
+            outcome,
+            credentials_saved,
+            keyring_warning,
+        });
     }
 
     #[cfg(not(target_os = "android"))]
@@ -839,57 +1084,91 @@ pub fn browser_login(cookie_file: &Path, silent: bool) -> Result<LoginOutcome> {
             "No Chromium-based browser found (chromium, google-chrome, brave). Use Paste Cookie instead.",
         )?;
         let profile = auth_profile_dir();
-        let creds = load_credentials();
-        if silent && !profile.is_dir() && creds.is_none() {
-            return Ok(LoginOutcome::NeedsInteractive(
-                "no saved session or credentials".into(),
-            ));
+        let creds = if options.credentials_override.is_some() {
+            options.credentials_override.clone()
+        } else if options.use_saved_credentials {
+            load_credentials()
+        } else {
+            None
+        };
+        if options.silent && !profile.is_dir() && creds.is_none() {
+            return Ok(LoginReport {
+                outcome: LoginOutcome::NeedsInteractive("no saved session or credentials".into()),
+                credentials_saved: false,
+                keyring_warning: None,
+            });
         }
+        let fail_on_invalid_creds = options.silent || options.credentials_override.is_some();
+        let cancel = options.cancel.as_deref();
         let login_url = crate::instance::login().to_owned();
 
-        match launch_and_monitor_browser(
+        let outcome = match launch_and_monitor_browser(
             &browser,
             &profile,
             cookie_file,
             &login_url,
-            silent,
+            options.silent,
             creds.as_ref(),
+            fail_on_invalid_creds,
+            cancel,
             false,
         )? {
-            MonitorResult::Outcome(outcome) => Ok(outcome),
+            MonitorResult::Outcome(outcome) => outcome,
             MonitorResult::RetryableStartupExit(status) => {
-                if silent {
-                    return Ok(LoginOutcome::NeedsInteractive(format!(
+                if options.silent {
+                    LoginOutcome::NeedsInteractive(format!(
                         "headless browser exited during startup ({status})"
-                    )));
-                }
-                // On Windows, Chromium can hand off the launch to an existing browser
-                // for this profile and exit successfully, leaving our debug port unopened.
-                // An isolated profile also avoids an explicit profile-in-use error.
-                let nonce = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_millis())
-                    .unwrap_or(0);
-                let fallback_profile = cache::state_dir()
-                    .join(format!("auth-profile-tmp-{}-{nonce}", std::process::id()));
-                match launch_and_monitor_browser(
-                    &browser,
-                    &fallback_profile,
-                    cookie_file,
-                    &login_url,
-                    false,
-                    creds.as_ref(),
-                    true,
-                )? {
-                    MonitorResult::Outcome(outcome) => Ok(outcome),
-                    MonitorResult::RetryableStartupExit(status) => {
-                        bail!(
-                            "The sign-in browser exited before connecting, even with a temporary profile ({status})."
-                        )
+                    ))
+                } else {
+                    // On Windows, Chromium can hand off the launch to an existing browser
+                    // for this profile and exit successfully, leaving our debug port unopened.
+                    // An isolated profile also avoids an explicit profile-in-use error.
+                    let nonce = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis())
+                        .unwrap_or(0);
+                    let fallback_profile = cache::state_dir()
+                        .join(format!("auth-profile-tmp-{}-{nonce}", std::process::id()));
+                    match launch_and_monitor_browser(
+                        &browser,
+                        &fallback_profile,
+                        cookie_file,
+                        &login_url,
+                        false,
+                        creds.as_ref(),
+                        fail_on_invalid_creds,
+                        cancel,
+                        true,
+                    )? {
+                        MonitorResult::Outcome(outcome) => outcome,
+                        MonitorResult::RetryableStartupExit(status) => {
+                            bail!(
+                                "The sign-in browser exited before connecting, even with a temporary profile ({status})."
+                            )
+                        }
                     }
                 }
             }
+        };
+
+        let mut credentials_saved = false;
+        let mut keyring_warning = None;
+        if outcome == LoginOutcome::SignedIn
+            && options.persist_override
+            && crate::instance::dmu()
+            && let Some(ref creds) = options.credentials_override
+        {
+            match save_credentials(&creds.username, &creds.password) {
+                Ok(()) => credentials_saved = true,
+                Err(e) => keyring_warning = Some(e.to_string()),
+            }
         }
+
+        Ok(LoginReport {
+            outcome,
+            credentials_saved,
+            keyring_warning,
+        })
     }
 }
 
@@ -973,6 +1252,7 @@ fn pick_auth_page(targets: Vec<CdpTarget>) -> Option<CdpTarget> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn monitor_cdp_for_cookies(
     child: &mut Child,
     port: u16,
@@ -980,6 +1260,8 @@ fn monitor_cdp_for_cookies(
     login_url: &str,
     silent: bool,
     creds: Option<&SavedCredentials>,
+    fail_on_invalid_creds: bool,
+    cancel: Option<&AtomicBool>,
 ) -> Result<MonitorResult> {
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(2)))
@@ -997,6 +1279,9 @@ fn monitor_cdp_for_cookies(
     let list_url = format!("http://127.0.0.1:{port}/json/list");
     let start = Instant::now();
     let ws_url = loop {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Ok(MonitorResult::Outcome(LoginOutcome::Cancelled));
+        }
         if let Some(status) = child.try_wait()? {
             if should_retry_browser_startup(status.code(), cfg!(target_os = "windows")) {
                 return Ok(MonitorResult::RetryableStartupExit(status));
@@ -1069,6 +1354,10 @@ fn monitor_cdp_for_cookies(
     }
 
     loop {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            let _ = ws.close_browser(&mut req_id);
+            return Ok(MonitorResult::Outcome(LoginOutcome::Cancelled));
+        }
         if child.try_wait()?.is_some() {
             if silent {
                 return Ok(MonitorResult::Outcome(LoginOutcome::NeedsInteractive(
@@ -1089,11 +1378,14 @@ fn monitor_cdp_for_cookies(
         if let Ok(cookies) = ws.get_cookies(&mut req_id) {
             if let Some(header) = build_learningzone_cookie_header(&cookies) {
                 let should_test = header != last_tested_cookie
-                    || last_tested_at.is_none_or(|at| at.elapsed() >= Duration::from_secs(2));
+                    || last_tested_at.is_none_or(|at| at.elapsed() >= Duration::from_secs(30));
                 if should_test {
                     last_tested_cookie = header.clone();
                     last_tested_at = Some(Instant::now());
                     if verify_cookie_live_with(&verify_agent, &header) {
+                        if cancel.is_some_and(|v| v.load(Ordering::Relaxed)) {
+                            return Ok(MonitorResult::Outcome(LoginOutcome::Cancelled));
+                        }
                         cache::save_cookie_atomic(cookie_file, &header)?;
                         let _ = ws.close_browser(&mut req_id);
                         return Ok(MonitorResult::Outcome(LoginOutcome::SignedIn));
@@ -1117,6 +1409,7 @@ fn monitor_cdp_for_cookies(
                 &mut cached_page_ws,
                 &mut page_req_id,
                 silent,
+                fail_on_invalid_creds,
                 creds,
                 &mut autofill,
             ) {
@@ -1166,12 +1459,14 @@ fn eval_on_page(
     Some(val)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_page_step(
     page_url: &str,
     page_ws_url: &str,
     cached_ws: &mut Option<(String, CdpSocket)>,
     req_id: &mut u64,
     silent: bool,
+    fail_on_invalid_creds: bool,
     creds: Option<&SavedCredentials>,
     state: &mut AutofillState,
 ) -> PageAction {
@@ -1271,8 +1566,13 @@ fn handle_page_step(
                         state.idp_attempts += 1;
                         state.submitted_at = Some(Instant::now());
                     }
-                    Some("invalid") if silent => {
-                        return PageAction::InvalidCredentials;
+                    Some("invalid") => {
+                        // Never resubmit or overwrite manual input after an IdP error.
+                        state.idp_attempts = 2;
+                        state.submitted_ms_pass = true;
+                        if fail_on_invalid_creds {
+                            return PageAction::InvalidCredentials;
+                        }
                     }
                     _ => {}
                 }
@@ -1290,11 +1590,14 @@ fn handle_page_step(
                 if (hasError && p) return 'invalid';
                 return 'waiting';
             })()"#;
-            if silent
-                && let Some(val) = eval_on_page(page_ws_url, cached_ws, req_id, js)
+            if let Some(val) = eval_on_page(page_ws_url, cached_ws, req_id, js)
                 && val.as_str() == Some("invalid")
             {
-                return PageAction::InvalidCredentials;
+                state.idp_attempts = 2;
+                state.submitted_ms_pass = true;
+                if fail_on_invalid_creds {
+                    return PageAction::InvalidCredentials;
+                }
             }
         }
         return PageAction::Continue;
@@ -1387,6 +1690,12 @@ fn handle_page_step(
                     }}
                 }}
 
+                // 4b. Microsoft password error after autofill
+                const passErr = document.querySelector('#passwordError');
+                if (isVisible(passErr)) {{
+                    return 'ms-invalid';
+                }}
+
                 // 5. Visible MFA / Authenticator / OTP prompt — requires human approval.
                 const mfaSelectors = ['#idDiv_SAOTCAS_Title', '#idRichContext_DisplaySign', '#idTxtBx_SAOTCC_OTC', '#idDiv_SAOTCS_Title', '#idDiv_SAOTCC_Description'];
                 const hasVisibleMfaEl = mfaSelectors.some(sel => isVisible(document.querySelector(sel)));
@@ -1418,6 +1727,12 @@ fn handle_page_step(
                 }
                 Some("pass-submitted") => {
                     state.submitted_ms_pass = true;
+                }
+                Some("ms-invalid") if state.submitted_ms_pass => {
+                    state.idp_attempts = 2;
+                    if fail_on_invalid_creds {
+                        return PageAction::InvalidCredentials;
+                    }
                 }
                 Some("mfa") if silent => {
                     return PageAction::MfaRequired;
@@ -1520,35 +1835,66 @@ fn verify_cookie_live_with(agent: &ureq::Agent, cookie_header: &str) -> bool {
         product_code: String,
         latest_version: String,
     }
-    let lp_version = agent
+    let versions = agent
         .get(&format!("{BASE}/d2l/api/versions/"))
         .header("Cookie", cookie_header)
         .header("User-Agent", "RustZone/0.2 (student desktop client)")
         .header("Referer", &format!("{BASE}/d2l/home"))
         .call()
         .ok()
-        .filter(|r| r.status().as_u16() == 200)
-        .and_then(|mut r| r.body_mut().read_json::<Vec<Version>>().ok())
-        .and_then(|vs| {
-            vs.into_iter()
-                .find(|v| v.product_code == "lp")
-                .map(|v| v.latest_version)
+        .and_then(|mut r| {
+            if r.status().as_u16() == 200 {
+                r.body_mut().read_json::<Vec<Version>>().ok()
+            } else {
+                crate::api::drain(r);
+                None
+            }
         })
-        .unwrap_or_else(|| "1.46".into());
-
+        .unwrap_or_default();
+    let version = |code: &str| {
+        versions
+            .iter()
+            .find(|v| v.product_code == code)
+            .map(|v| v.latest_version.as_str())
+    };
+    let lp_version = version("lp").unwrap_or("1.46");
     for path in [
         format!("{BASE}/d2l/api/lp/{lp_version}/users/whoami"),
         format!("{BASE}/d2l/api/lp/{lp_version}/enrollments/myenrollments/?orgUnitTypeId=3"),
     ] {
-        if let Ok(resp) = agent
+        if let Ok(mut resp) = agent
             .get(&path)
             .header("Cookie", cookie_header)
             .header("User-Agent", "RustZone/0.2 (student desktop client)")
             .header("Referer", &format!("{BASE}/d2l/home"))
             .call()
-            && resp.status().as_u16() == 200
         {
-            return true;
+            if resp.status().as_u16() == 200
+                && resp
+                    .headers()
+                    .get("content-type")
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|v| v.to_ascii_lowercase().contains("json"))
+            {
+                if let Ok(body) = resp.body_mut().read_json::<serde_json::Value>()
+                    && body.is_object()
+                {
+                    if let (Some(lp), Some(le)) = (version("lp"), version("le")) {
+                        let uid = body["Identifier"]
+                            .as_u64()
+                            .or_else(|| body["Identifier"].as_str()?.parse().ok());
+                        crate::api::Client::remember_verified(
+                            cookie_header,
+                            lp.into(),
+                            le.into(),
+                            uid,
+                        );
+                    }
+                    return true;
+                }
+            } else {
+                crate::api::drain(resp);
+            }
         }
     }
     false
@@ -1664,6 +2010,9 @@ impl CdpSocket {
                 }
                 0xA => {}
                 0x1 | 0x0 => {
+                    if assembled.len() + payload.len() > 16 * 1024 * 1024 {
+                        bail!("CDP message too large");
+                    }
                     assembled.extend_from_slice(&payload);
                     if fin {
                         return Ok(String::from_utf8(assembled)?);
@@ -1687,13 +2036,15 @@ impl CdpSocket {
             None => serde_json::json!({"id": id, "method": method}).to_string(),
         };
         self.send_frame(0x1, payload.as_bytes())?;
-        for _ in 0..32 {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
             let text = self.recv_text()?;
             let val: serde_json::Value = serde_json::from_str(&text)?;
             if val.get("id").and_then(|v| v.as_u64()) == Some(id) {
                 return Ok(val);
             }
         }
+        let _ = self.stream.shutdown(std::net::Shutdown::Both);
         bail!("No CDP response for {method}")
     }
 
@@ -1729,13 +2080,14 @@ impl CdpSocket {
     }
 
     fn delete_learningzone_session_cookies(&mut self, req_id: &mut u64) -> Result<()> {
+        let origin = crate::instance::origin();
         for name in ["d2lSessionVal", "d2lSecureSessionVal"] {
             let _ = self.call_with_params(
                 req_id,
                 "Network.deleteCookies",
                 Some(serde_json::json!({
                     "name": name,
-                    "url": "https://learningzone.dmu.ac.uk"
+                    "url": origin
                 })),
             );
         }
@@ -1830,10 +2182,27 @@ mod tests {
     fn normalizes_dmu_short_username_and_microsoft_upn() {
         assert_eq!(dmu_short_username("p1234567"), "p1234567");
         assert_eq!(dmu_short_username(" p1234567@my365.dmu.ac.uk "), "p1234567");
+        assert_eq!(dmu_short_username("staff@dmu.ac.uk"), "staff");
         assert_eq!(dmu_microsoft_upn("p1234567"), "p1234567@my365.dmu.ac.uk");
         assert_eq!(
             dmu_microsoft_upn("p1234567@my365.dmu.ac.uk"),
             "p1234567@my365.dmu.ac.uk"
         );
+        assert_eq!(dmu_microsoft_upn("staff@dmu.ac.uk"), "staff@dmu.ac.uk");
+    }
+
+    #[test]
+    fn login_options_defaults_match_modes() {
+        let interactive = LoginOptions::interactive();
+        assert!(!interactive.silent);
+        assert!(interactive.use_saved_credentials);
+        assert!(!interactive.persist_override);
+        assert!(interactive.credentials_override.is_none());
+        assert!(interactive.cancel.is_none());
+
+        let silent = LoginOptions::silent();
+        assert!(silent.silent);
+        assert!(silent.use_saved_credentials);
+        assert!(!silent.persist_override);
     }
 }

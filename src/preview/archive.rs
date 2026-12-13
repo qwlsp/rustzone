@@ -3,6 +3,29 @@ use anyhow::ensure;
 use std::io::Read;
 
 const LIMIT: u64 = 512 * 1024 * 1024;
+fn safe_component(name: &str) -> bool {
+    let base = name
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end()
+        .to_ascii_uppercase();
+    !name.ends_with(['.', ' '])
+        && !name.contains(['<', '>', '"', '|', '?', '*'])
+        && !name.chars().any(char::is_control)
+        && !matches!(
+            base.as_str(),
+            "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+        )
+        && !["COM", "LPT"].iter().any(|p| {
+            base.strip_prefix(p).is_some_and(|v| {
+                matches!(
+                    v,
+                    "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+                )
+            })
+        })
+}
 fn checked_path(path: &Path) -> Result<()> {
     ensure!(
         path.components().count() <= 48
@@ -11,7 +34,7 @@ fn checked_path(path: &Path) -> Result<()> {
                 .components()
                 // Windows inserts backslashes between components of enclosed ZIP paths.
                 .all(|part| matches!(part, std::path::Component::Normal(name)
-                    if !name.to_string_lossy().contains(['\\', ':']))),
+                    if safe_component(&name.to_string_lossy()) && !name.to_string_lossy().contains(['\\', ':']))),
         "Unsafe archive path"
     );
     Ok(())
@@ -117,8 +140,20 @@ impl crate::RustZone {
 }
 #[test]
 fn archive_names_stay_inside_destination() {
-    for name in ["/etc/a", "../x", "course/../../x", "C:\\a", "file:stream"] {
-        assert!(checked_path(Path::new(name)).is_err())
+    for name in [
+        "/etc/a",
+        "../x",
+        "course/../../x",
+        "C:\\a",
+        "file:stream",
+        "CON",
+        "aux.c",
+        "dir/nul.txt",
+        "notes?.txt",
+        "trailing.",
+        "trailing ",
+    ] {
+        assert!(checked_path(Path::new(name)).is_err(), "should reject {name}");
     }
     assert!(checked_path(&Path::new("lab").join("src").join("main.c")).is_ok());
     assert!(checked_path(&Path::new("lab").join("..").join("main.c")).is_err());
@@ -205,8 +240,8 @@ fn zip_groups_files_and_extracts_only_the_selected_entry() -> Result<()> {
         panic!("expected a file")
     };
     let source = dir.join("preview");
-    assert!(preview_member(&path, index, crc, "demo.java", &source).is_err());
-    let pdf = preview_member(&path, index, crc, "slides.pdf", &source)?;
+    assert!(preview_member(&path, index, crc, "demo.java", &source, 0).is_err());
+    let pdf = preview_member(&path, index, crc, "slides.pdf", &source, 0)?;
     assert_eq!(fs::read(pdf)?, b"slides");
     assert_eq!(fs::read_dir(source)?.count(), 1);
     assert!(!dir.join("Case 2").exists());
@@ -227,6 +262,7 @@ pub fn preview_member(
     crc: u32,
     name: &str,
     dir: &Path,
+    limit: u64,
 ) -> Result<PathBuf> {
     let mut archive = zip::ZipArchive::new(fs::File::open(path)?)?;
     let mut entry = archive.by_index(index)?;
@@ -245,6 +281,7 @@ pub fn preview_member(
     crate::api::private_dir(dir)?;
     let target = dir.join(cache::sanitize_name(name, "file", 140));
     if target.is_file() {
+        cache::maintain_previews(dir.parent().unwrap_or(dir), limit);
         return Ok(target);
     }
     let tmp = cache::unique_temp_path(&target);
@@ -260,5 +297,6 @@ pub fn preview_member(
         let _ = fs::remove_file(&tmp);
     }
     result?;
+    cache::maintain_previews(dir.parent().unwrap_or(dir), limit);
     Ok(target)
 }

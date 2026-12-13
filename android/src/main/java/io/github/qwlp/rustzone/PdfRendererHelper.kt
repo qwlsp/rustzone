@@ -25,6 +25,9 @@ object PdfRendererHelper {
     private var staging: ByteBuffer? = null
 
     @Synchronized
+    fun closeIfPath(path: String) { if (cachedPath == path) closeCachedLocked() }
+
+    @Synchronized
     fun close() {
         closeCachedLocked()
         staging = null

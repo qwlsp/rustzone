@@ -1,14 +1,13 @@
-//! Animated, minimal 4-step onboarding experience:
+//! Animated, minimal 3-step onboarding experience:
 //! 0. Welcome (choreographed staggered entrance + levitating R²L squircle with sheen)
-//! 1. DMU Browser SSO + Microsoft MFA sign-in (kinetic signal bridge + celebratory check pop)
-//! 2. System Keyring credentials (levitating vault keycard + wave dots + sheen)
-//! 3. Live theme picker & launch (staggered floating live palette chips)
+//! 1. Single-entry DMU SSO + Microsoft MFA sign-in with optional OS keyring persistence
+//! 2. Live theme picker & launch (staggered floating live palette chips)
 use crate::{
-    RustZone, motion,
+    RustZone, instance, motion,
     theme::palette,
     ui::{
         contrast_text, divider_color, divider_subtle, font_ui, icon, icon_button, modal_shadow,
-        r_lg, r_md, r_pill, rgb, tint,
+        r_lg, r_md, r_pill, r_sm, rgb, tint,
     },
 };
 use rune::{
@@ -48,18 +47,6 @@ const LOGO_ALIVE: &[Beat] = &[
     Beat::new(2.8)
         .scale(1.0)
         .rotate(-0.04)
-        .easing(Easing::EASE_IN_OUT),
-];
-
-const CARD_ALIVE: &[Beat] = &[
-    Beat::new(0.0).scale(1.0).rotate(-0.016),
-    Beat::new(1.5)
-        .scale(1.035)
-        .rotate(0.016)
-        .easing(Easing::EASE_IN_OUT),
-    Beat::new(3.0)
-        .scale(1.0)
-        .rotate(-0.016)
         .easing(Easing::EASE_IN_OUT),
 ];
 
@@ -153,6 +140,24 @@ fn quiet_link(key: &str, label: &str) -> El {
     )
 }
 
+fn quiet_icon_link(key: &str, icon_name: &str, label: &str) -> El {
+    let p = palette();
+    motion::interactive(
+        row()
+            .key(key)
+            .px(10.0)
+            .py(6.0)
+            .items_center()
+            .gap(5.0)
+            .radius(r_pill())
+            .hover_fill(tint(p.foreground, 0x0e))
+            .motion(motion::SNAPPY)
+            .cursor(Cursor::Pointer)
+            .child(icon(icon_name, 12.5, rgb(p.muted)))
+            .child(text(label).font(font_ui(12.0, 500.0)).color(rgb(p.muted))),
+    )
+}
+
 /// Reusable pure-black R²L squircle tile with vivid green D2L underline bar.
 fn r2l_tile(size: f32, radius: f32, shimmer: bool) -> El {
     let brand_green: u32 = 0x34e82a;
@@ -167,11 +172,11 @@ fn r2l_tile(size: f32, radius: f32, shimmer: bool) -> El {
         .center()
         .child(
             el().size(mark, mark)
-                .child(
-                    el().absolute(0.0, 0.0)
-                        .size(mark, mark)
-                        .child(icon("brand", mark, Color::WHITE)),
-                )
+                .child(el().absolute(0.0, 0.0).size(mark, mark).child(icon(
+                    "brand",
+                    mark,
+                    Color::WHITE,
+                )))
                 .child(
                     el().key("onboard/r2l-bar")
                         .absolute(0.0, 0.0)
@@ -188,9 +193,7 @@ fn r2l_tile(size: f32, radius: f32, shimmer: bool) -> El {
                 .h(size * 1.5)
                 .rotate(0.32)
                 .fill(tint(0xffffff, 0x34))
-                .looping(
-                    LoopSpec::slide(2.2, [-1.8, 0.0], [4.5, 0.0]).easing(Easing::LINEAR),
-                ),
+                .looping(LoopSpec::slide(2.2, [-1.8, 0.0], [4.5, 0.0]).easing(Easing::LINEAR)),
         );
     }
     tile
@@ -199,11 +202,11 @@ fn r2l_tile(size: f32, radius: f32, shimmer: bool) -> El {
 impl RustZone {
     pub fn onboarding_modal(&self) -> El {
         let p = palette();
-        let step = self.onboarding_step.min(3);
+        let step = self.onboarding_step.min(2);
 
         // Slim animated segmented progress bars
         let mut progress_bars = row().items_center().gap(6.0);
-        for ix in 0..4 {
+        for ix in 0..3 {
             let is_cur = ix == step;
             let is_done = ix < step;
             let bar_w = if is_cur { 28.0 } else { 14.0 };
@@ -301,7 +304,8 @@ impl RustZone {
                     ))
             }
             1 => {
-                // ── Step 1: DMU Sign-in & MFA — Kinetic Connection Bridge ────
+                // ── Step 1: Unified Sign-in (Credentials + SSO + MFA) ────────
+                let is_dmu = instance::dmu();
                 let signed_in =
                     self.onboarding_signed_in || (!self.offline && self.client.is_some());
 
@@ -313,7 +317,7 @@ impl RustZone {
                     p.muted
                 };
 
-                // 5 staggered kinetic signal bars streaming between R²L and DMU
+                // 5 staggered kinetic signal bars streaming between R²L and Brightspace
                 let mut bridge_bars = row().items_center().gap(7.0);
                 let bar_heights = [10.0, 16.0, 22.0, 16.0, 10.0];
                 for (ix, &h) in bar_heights.iter().enumerate() {
@@ -330,7 +334,7 @@ impl RustZone {
                     );
                 }
 
-                // Right endpoint node (DMU SSO / connecting / verified)
+                // Right endpoint node (SSO / connecting / verified)
                 let right_node = {
                     let node_ic = if self.auth_in_progress {
                         icon("refresh", 20.0, rgb(p.accent))
@@ -392,274 +396,290 @@ impl RustZone {
                             .items_center()
                             .justify_center()
                             .gap(18.0)
-                            .py(8.0)
-                            .child(r2l_tile(56.0, 15.0, false))
+                            .py(4.0)
+                            .child(r2l_tile(52.0, 14.0, false))
                             .child(bridge_bars)
                             .child(right_node),
                     );
 
-                col()
+                let heading = if signed_in {
+                    "You're signed in".to_owned()
+                } else if is_dmu {
+                    "Sign in with DMU".to_owned()
+                } else {
+                    format!("Sign in to {}", instance::host())
+                };
+
+                let subtitle = if self.auth_in_progress {
+                    if is_dmu {
+                        "Approve MFA in the browser window"
+                    } else {
+                        "Finish sign-in in the browser window"
+                    }
+                } else if signed_in {
+                    if self.has_saved_credentials {
+                        "Auto sign-in enabled"
+                    } else {
+                        "Connected to LearningZone"
+                    }
+                } else if is_dmu {
+                    "DMU credentials"
+                } else {
+                    "Browser SSO"
+                };
+
+                let mut body = col()
                     .w_full()
                     .items_center()
-                    .gap(22.0)
+                    .gap(16.0)
                     .child(connection_stage)
-                    .child(
-                        col()
-                            .w_full()
-                            .items_center()
-                            .gap(8.0)
-                            .child(stagger_rise(
-                                "onboard/s1-title",
-                                0.08,
-                                text(if signed_in {
-                                    "You're signed in"
-                                } else {
-                                    "Sign in with DMU"
-                                })
-                                .font(font_ui(23.0, 700.0))
-                                .color(rgb(p.foreground)),
-                            ))
-                            .child(stagger_rise(
-                                "onboard/s1-sub",
-                                0.14,
-                                text(if self.auth_in_progress {
-                                    "Complete login & Microsoft MFA in the browser window"
-                                } else if signed_in {
-                                    "Connected to DMU LearningZone"
-                                } else {
-                                    "Log in once via DMU SSO and approve Microsoft MFA"
-                                })
-                                .w_full()
-                                .align(rune::Align::Center)
-                                .font(font_ui(13.5, 400.0))
-                                .color(rgb(p.muted))
-                                .wrap(),
-                            )),
-                    )
-                    .child(stagger_rise(
-                        "onboard/s1-cta",
-                        0.20,
-                        if signed_in {
-                            col()
-                                .items_center()
-                                .gap(8.0)
-                                .pt(4.0)
-                                .child(
-                                    primary_cta("onboard/next-1", "Continue", Some("arrow"))
-                                        .on_press(|s: &mut RustZone| s.onboarding_step = 2),
-                                )
-                                .child(
-                                    quiet_link("onboard/reauth", "Sign in again")
-                                        .on_press(|s: &mut RustZone| s.start_browser_login(false)),
-                                )
-                        } else {
-                            col()
-                                .items_center()
-                                .gap(10.0)
-                                .child(
-                                    primary_cta(
-                                        "onboard/browser-login",
-                                        if self.auth_in_progress {
-                                            "Waiting for browser…"
-                                        } else {
-                                            "Sign in with DMU SSO"
-                                        },
-                                        if self.auth_in_progress {
-                                            None
-                                        } else {
-                                            Some("external")
-                                        },
-                                    )
-                                    .on_press(|s: &mut RustZone| s.start_browser_login(false)),
-                                )
-                                .child(
-                                    row()
-                                        .items_center()
-                                        .gap(8.0)
-                                        .child(
-                                            quiet_link("onboard/paste-cookie", "Paste cookie")
-                                                .on_press(|s: &mut RustZone| s.cookie_modal = true),
-                                        )
-                                        .child(
-                                            quiet_link("onboard/skip-1", "Skip for now")
-                                                .on_press(|s: &mut RustZone| s.onboarding_step = 2),
-                                        ),
-                                )
-                        },
-                    ))
-            }
-            2 => {
-                // ── Step 2: Save DMU Password — Levitating Vault Keycard ─────
-                let saved = self.has_saved_credentials;
-                let dot_color = if saved { 0x34e82a } else { p.accent };
-
-                let mut pin_bars = row().items_center().gap(7.0);
-                for ix in 0..4 {
-                    pin_bars = pin_bars.child(
-                        el().key(format!("onboard/pin/{ix}"))
-                            .w(9.0)
-                            .h(9.0)
-                            .radius(4.5)
-                            .fill(rgb(dot_color))
-                            .looping(LoopSpec::sequence(
-                                Sequence::new(SIGNAL_WAVE)
-                                    .delay(ix as f64 * 0.16)
-                                    .repeating(),
-                            )),
-                    );
-                }
-
-                let keycard = el()
-                    .key("onboard/s2-hero-enter")
-                    .looping(LoopSpec::sequence(Sequence::new(HERO_ENTER)))
-                    .child(
-                        el().key("onboard/keycard-alive")
-                            .looping(LoopSpec::sequence(Sequence::new(CARD_ALIVE).repeating()))
-                            .child(
-                                row()
-                                    .w(168.0)
-                                    .h(58.0)
-                                    .px(16.0)
-                                    .radius(15.0)
-                                    .continuous_corners()
-                                    .clip_rounded(15.0)
-                                    .fill(rgb(p.background))
-                                    .border(
-                                        1.0,
-                                        if saved {
-                                            tint(0x34e82a, 0x66)
-                                        } else {
-                                            divider_color()
-                                        },
-                                    )
-                                    .items_center()
-                                    .justify_between()
-                                    .child(
-                                        el().size(32.0, 32.0)
-                                            .radius(9.0)
-                                            .fill(tint(dot_color, 0x20))
-                                            .center()
-                                            .child(icon(
-                                                if saved { "lock" } else { "key" },
-                                                16.0,
-                                                rgb(dot_color),
-                                            )),
-                                    )
-                                    .child(pin_bars)
-                                    .child(
-                                        el().key("onboard/keycard-shimmer")
-                                            .absolute(0.0, -14.0)
-                                            .w(32.0)
-                                            .h(86.0)
-                                            .rotate(0.32)
-                                            .fill(tint(0xffffff, 0x26))
-                                            .looping(
-                                                LoopSpec::slide(2.2, [-1.8, 0.0], [6.5, 0.0])
-                                                    .easing(Easing::LINEAR),
-                                            ),
-                                    ),
-                            ),
-                    );
-
-                col()
-                    .w_full()
-                    .items_center()
-                    .gap(18.0)
-                    .child(keycard)
                     .child(
                         col()
                             .w_full()
                             .items_center()
                             .gap(6.0)
                             .child(stagger_rise(
-                                "onboard/s2-title",
+                                "onboard/s1-title",
                                 0.08,
-                                text("Stay signed in")
+                                text(heading)
                                     .font(font_ui(22.0, 700.0))
                                     .color(rgb(p.foreground)),
                             ))
                             .child(stagger_rise(
-                                "onboard/s2-sub",
+                                "onboard/s1-sub",
                                 0.14,
-                                text(if cfg!(target_os = "android") {
-                                    "Encrypted in Android Keystore for silent re-login"
-                                } else {
-                                    "Saved in your OS keyring for silent re-login"
-                                })
-                                .w_full()
-                                .align(rune::Align::Center)
-                                .font(font_ui(13.0, 400.0))
-                                .color(rgb(p.muted))
-                                .wrap(),
+                                text(subtitle)
+                                    .w_full()
+                                    .align(rune::Align::Center)
+                                    .font(font_ui(13.0, 400.0))
+                                    .color(rgb(p.muted))
+                                    .wrap(),
                             )),
-                    )
-                    .child(stagger_rise(
-                        "onboard/s2-form",
-                        0.18,
+                    );
+
+                if !signed_in && is_dmu {
+                    let remember = self.onboarding_remember_creds && self.keyring_available;
+                    let remember_row = if self.keyring_available {
+                        let check_box = el()
+                            .size(16.0, 16.0)
+                            .radius(4.0)
+                            .fill(if remember {
+                                rgb(p.accent)
+                            } else {
+                                rgb(p.background)
+                            })
+                            .border(
+                                1.0,
+                                if remember {
+                                    rgb(p.accent)
+                                } else {
+                                    divider_color()
+                                },
+                            )
+                            .center()
+                            .child(if remember {
+                                icon("check", 11.0, contrast_text(p.accent))
+                            } else {
+                                el()
+                            });
+                        row()
+                            .key("onboard/remember-toggle")
+                            .w_full()
+                            .px(2.0)
+                            .py(2.0)
+                            .items_center()
+                            .gap(7.0)
+                            .cursor(Cursor::Pointer)
+                            .on_press(|s: &mut RustZone| {
+                                s.onboarding_remember_creds = !s.onboarding_remember_creds;
+                            })
+                            .child(check_box)
+                            .child(icon(
+                                "key",
+                                12.5,
+                                if remember {
+                                    rgb(p.accent)
+                                } else {
+                                    rgb(p.muted)
+                                },
+                            ))
+                            .child(
+                                text("Stay signed in")
+                                    .font(font_ui(12.0, 500.0))
+                                    .color(rgb(p.muted)),
+                            )
+                    } else {
+                        row()
+                            .w_full()
+                            .px(2.0)
+                            .items_center()
+                            .gap(6.0)
+                            .child(icon("key", 12.5, rgb(p.muted)))
+                            .child(
+                                text("Install secret-tool for auto sign-in")
+                                    .font(font_ui(11.5, 400.0))
+                                    .color(rgb(p.muted))
+                                    .wrap(),
+                            )
+                    };
+
+                    body = body.child(stagger_rise(
+                        "onboard/s1-form",
+                        0.16,
                         col()
                             .w_full()
-                            .max_w(340.0)
-                            .gap(10.0)
+                            .max_w(350.0)
+                            .gap(9.0)
                             .child(
-                                el().w_full()
-                                    .px(14.0)
-                                    .py(10.0)
+                                row()
+                                    .w_full()
+                                    .px(12.0)
+                                    .py(9.0)
+                                    .items_center()
+                                    .gap(9.0)
                                     .radius(r_md())
                                     .fill(rgb(p.background))
                                     .border(1.0, divider_color())
+                                    .child(icon("people", 14.0, rgb(p.muted)))
                                     .child(
                                         text_input(&self.cred_username_edit, font_ui(13.0, 400.0))
                                             .key("onboard/username")
-                                            .label("DMU username")
+                                            .label("DMU username or email")
                                             .single_line()
-                                            .w_full()
+                                            .grow(1.0)
+                                            .min_w(0.0)
                                             .color(rgb(p.foreground))
-                                            .placeholder("DMU username (e.g. p1234567)", rgb(p.muted))
+                                            .placeholder("Username or email", rgb(p.muted))
                                             .on_edit(|s: &mut RustZone| &mut s.cred_username_edit),
                                     ),
                             )
                             .child(
-                                el().w_full()
-                                    .px(14.0)
-                                    .py(10.0)
+                                row()
+                                    .w_full()
+                                    .px(12.0)
+                                    .py(9.0)
+                                    .items_center()
+                                    .gap(9.0)
                                     .radius(r_md())
                                     .fill(rgb(p.background))
                                     .border(1.0, divider_color())
+                                    .child(icon("lock", 14.0, rgb(p.muted)))
                                     .child(
                                         text_input(&self.cred_password_edit, font_ui(13.0, 400.0))
                                             .key("onboard/password")
                                             .label("DMU password")
                                             .single_line()
                                             .secure()
-                                            .w_full()
+                                            .grow(1.0)
+                                            .min_w(0.0)
                                             .color(rgb(p.foreground))
-                                            .placeholder("DMU password", rgb(p.muted))
+                                            .placeholder("Password", rgb(p.muted))
                                             .on_edit(|s: &mut RustZone| &mut s.cred_password_edit),
                                     ),
-                            ),
-                    ))
-                    .child(stagger_rise(
-                        "onboard/s2-cta",
-                        0.24,
-                        col()
-                            .items_center()
-                            .gap(8.0)
-                            .child(if saved && self.cred_username_edit.text.trim().is_empty() {
-                                primary_cta("onboard/next-2", "Continue", Some("arrow"))
-                                    .on_press(|s: &mut RustZone| s.onboarding_step = 3)
-                            } else {
-                                primary_cta(
-                                    "onboard/save-keyring",
-                                    "Save & Continue",
-                                    Some("arrow"),
-                                )
-                                .on_press(|s: &mut RustZone| s.save_onboarding_credentials())
-                            })
+                            )
+                            .child(remember_row),
+                    ));
+                }
+
+                if let Some(err) = &self.onboarding_error {
+                    body = body.child(
+                        el().w_full()
+                            .max_w(350.0)
+                            .px(12.0)
+                            .py(8.0)
+                            .radius(r_sm())
+                            .fill(tint(p.red, 0x20))
+                            .border(1.0, tint(p.red, 0x55))
                             .child(
-                                quiet_link("onboard/skip-2", "Skip for now")
-                                    .on_press(|s: &mut RustZone| s.onboarding_step = 3),
+                                text(err.as_str())
+                                    .w_full()
+                                    .align(rune::Align::Center)
+                                    .font(font_ui(12.0, 500.0))
+                                    .color(rgb(p.red))
+                                    .wrap(),
                             ),
-                    ))
+                    );
+                }
+
+                let cta = if signed_in {
+                    col()
+                        .items_center()
+                        .gap(8.0)
+                        .pt(2.0)
+                        .child(
+                            primary_cta("onboard/next-1", "Continue", Some("arrow"))
+                                .on_press(|s: &mut RustZone| s.onboarding_step = 2),
+                        )
+                        .child(
+                            quiet_icon_link("onboard/reauth", "refresh", "Sign in again")
+                                .on_press(|s: &mut RustZone| s.start_browser_login_fresh()),
+                        )
+                } else if self.auth_in_progress {
+                    col()
+                        .items_center()
+                        .gap(8.0)
+                        .child(primary_cta(
+                            "onboard/signing-in",
+                            "Waiting for browser…",
+                            None,
+                        ))
+                        .child(
+                            quiet_icon_link("onboard/cancel-login", "close", "Cancel")
+                                .on_press(|s: &mut RustZone| s.cancel_browser_login()),
+                        )
+                } else if is_dmu {
+                    col()
+                        .items_center()
+                        .gap(8.0)
+                        .child(
+                            primary_cta("onboard/sign-in-submit", "Sign in", Some("arrow"))
+                                .on_press(|s: &mut RustZone| s.submit_onboarding_login()),
+                        )
+                        .child(
+                            row()
+                                .items_center()
+                                .gap(6.0)
+                                .child(
+                                    quiet_icon_link("onboard/browser-only", "external", "Browser")
+                                        .on_press(|s: &mut RustZone| s.start_browser_login_fresh()),
+                                )
+                                .child(
+                                    quiet_icon_link("onboard/paste-cookie", "clipboard", "Cookie")
+                                        .on_press(|s: &mut RustZone| s.cookie_modal = true),
+                                )
+                                .child(
+                                    quiet_icon_link("onboard/skip-1", "arrow", "Skip")
+                                        .on_press(|s: &mut RustZone| s.onboarding_step = 2),
+                                ),
+                        )
+                } else {
+                    col()
+                        .items_center()
+                        .gap(8.0)
+                        .child(
+                            primary_cta(
+                                "onboard/browser-login",
+                                "Sign in with Browser",
+                                Some("external"),
+                            )
+                            .on_press(|s: &mut RustZone| s.start_browser_login_fresh()),
+                        )
+                        .child(
+                            row()
+                                .items_center()
+                                .gap(8.0)
+                                .child(
+                                    quiet_icon_link("onboard/paste-cookie", "clipboard", "Cookie")
+                                        .on_press(|s: &mut RustZone| s.cookie_modal = true),
+                                )
+                                .child(
+                                    quiet_icon_link("onboard/skip-1", "arrow", "Skip")
+                                        .on_press(|s: &mut RustZone| s.onboarding_step = 2),
+                                ),
+                        )
+                };
+
+                body.child(stagger_rise("onboard/s1-cta", 0.20, cta))
             }
             _ => {
                 // ── Step 3: Live Theme Picker — Pulsing Live Palette Chips ───
@@ -691,61 +711,64 @@ impl RustZone {
                             .child(palette_chip("ob/chip-blu", p.blue, 0.66)),
                     );
 
-                let render_swatch =
-                    |key: String, label: String, bg: u32, acc: u32, grn: u32, active: bool, target: Option<String>| {
-                        motion::interactive_card(
-                            row()
-                                .key(key)
-                                .grow(1.0)
-                                .min_w(0.0)
-                                .px(10.0)
-                                .py(9.0)
-                                .items_center()
-                                .justify_between()
-                                .gap(6.0)
-                                .radius(r_md())
-                                .continuous_corners()
-                                .fill(if active {
-                                    tint(p.accent, 0x24)
+                let render_swatch = |key: String,
+                                     label: String,
+                                     bg: u32,
+                                     acc: u32,
+                                     grn: u32,
+                                     active: bool,
+                                     target: Option<String>| {
+                    motion::interactive_card(
+                        row()
+                            .key(key)
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .px(10.0)
+                            .py(9.0)
+                            .items_center()
+                            .justify_between()
+                            .gap(6.0)
+                            .radius(r_md())
+                            .continuous_corners()
+                            .fill(if active {
+                                tint(p.accent, 0x24)
+                            } else {
+                                rgb(p.background)
+                            })
+                            .border(
+                                1.0,
+                                if active {
+                                    rgb(p.accent)
                                 } else {
-                                    rgb(p.background)
-                                })
-                                .border(
-                                    1.0,
-                                    if active {
-                                        rgb(p.accent)
-                                    } else {
-                                        divider_subtle()
-                                    },
-                                )
-                                .hover_fill(rgb(p.raised))
-                                .cursor(Cursor::Pointer)
-                                .on_press(move |s: &mut RustZone| {
-                                    s.set_theme_override(target.clone())
-                                })
-                                .child(
-                                    text(label)
-                                        .font(font_ui(11.5, if active { 600.0 } else { 500.0 }))
-                                        .color(rgb(p.foreground))
-                                        .grow(1.0)
-                                        .min_w(0.0)
-                                        .truncate(),
-                                )
-                                .child(
-                                    row()
-                                        .items_center()
-                                        .gap(3.0)
-                                        .child(
-                                            el().size(8.0, 8.0)
-                                                .radius(4.0)
-                                                .fill(rgb(bg))
-                                                .border(1.0, tint(p.foreground, 0x30)),
-                                        )
-                                        .child(el().size(8.0, 8.0).radius(4.0).fill(rgb(acc)))
-                                        .child(el().size(8.0, 8.0).radius(4.0).fill(rgb(grn))),
-                                ),
-                        )
-                    };
+                                    divider_subtle()
+                                },
+                            )
+                            .hover_fill(rgb(p.raised))
+                            .cursor(Cursor::Pointer)
+                            .on_press(move |s: &mut RustZone| s.set_theme_override(target.clone()))
+                            .child(
+                                text(label)
+                                    .font(font_ui(11.5, if active { 600.0 } else { 500.0 }))
+                                    .color(rgb(p.foreground))
+                                    .grow(1.0)
+                                    .min_w(0.0)
+                                    .truncate(),
+                            )
+                            .child(
+                                row()
+                                    .items_center()
+                                    .gap(3.0)
+                                    .child(
+                                        el().size(8.0, 8.0)
+                                            .radius(4.0)
+                                            .fill(rgb(bg))
+                                            .border(1.0, tint(p.foreground, 0x30)),
+                                    )
+                                    .child(el().size(8.0, 8.0).radius(4.0).fill(rgb(acc)))
+                                    .child(el().size(8.0, 8.0).radius(4.0).fill(rgb(grn))),
+                            ),
+                    )
+                };
 
                 let mut tiles: Vec<El> = Vec::new();
                 tiles.push(render_swatch(
@@ -758,8 +781,7 @@ impl RustZone {
                     None,
                 ));
                 for entry in self.available_themes.iter().filter(|e| e.builtin).take(8) {
-                    let active =
-                        self.state.theme_override.as_deref() == Some(entry.name.as_str());
+                    let active = self.state.theme_override.as_deref() == Some(entry.name.as_str());
                     tiles.push(render_swatch(
                         format!("ob-theme/{}", entry.name),
                         entry.name.clone(),

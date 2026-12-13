@@ -69,6 +69,9 @@ impl Client {
             .header("X-Upload-File-Name", name)
             .header("Content-Length", "0")
             .send(&[] as &[u8])?;
+        if matches!(start.status().as_u16(), 401 | 403) {
+            self.invalidate_oauth_token(&token);
+        }
         self.check_session_status(start.status().as_u16(), &csrf);
         ensure!(
             start.status().as_u16() == 308,
@@ -81,6 +84,7 @@ impl Client {
             .and_then(|v| v.to_str().ok())
             .context("Missing upload location")?;
         let (upload_url, key) = upload_target(location)?;
+        crate::api::drain(start);
         let response = request(&upload_url)
             .header("Content-Type", "application/octet-stream")
             .header("Content-Length", &length.to_string())
@@ -93,12 +97,16 @@ impl Client {
             .timeout_per_read(Some(std::time::Duration::from_secs(45)))
             .build()
             .send(ureq::SendBody::from_reader(&mut file))?;
+        if matches!(response.status().as_u16(), 401 | 403) {
+            self.invalidate_oauth_token(&token);
+        }
         self.check_session_status(response.status().as_u16(), &csrf);
         ensure!(
             response.status().as_u16() == 200,
             "LearningZone did not finish the attachment upload (HTTP {}).",
             response.status()
         );
+        crate::api::drain(response);
         let form = url::form_urlencoded::Serializer::new(String::new())
             .append_pair("fileKey", &key)
             .append_pair("fileName", name)
@@ -110,6 +118,7 @@ impl Client {
             "application/x-www-form-urlencoded",
             form.into_bytes(),
         )?;
+        crate::lecturer_files::discard(path.to_owned());
         Ok(())
     }
 

@@ -954,7 +954,7 @@ fn extract_hit_code_seed(html: &str) -> String {
     let Some(idx) = html.find("Xsrf.Init") else {
         return String::new();
     };
-    let tail = &html[idx..html.len().min(idx + 256)];
+    let tail = &html[idx..html.floor_char_boundary(idx + 256)];
     let Some(close) = tail.find(']') else {
         return String::new();
     };
@@ -1232,7 +1232,7 @@ pub fn parse_quiz_page_html(
         let header_end = [
             chunk.find("<d2l-html-block"),
             chunk.find("<fieldset"),
-            Some(chunk.len().min(1200)),
+            Some(chunk.floor_char_boundary(1200)),
         ]
         .into_iter()
         .flatten()
@@ -1265,7 +1265,7 @@ pub fn parse_quiz_page_html(
         let object_id = chunk
             .find("d2l-quiz-question-object-id")
             .and_then(|p| {
-                let sub = &chunk[p..chunk.len().min(p + 180)];
+                let sub = &chunk[p..chunk.floor_char_boundary(p + 180)];
                 extract_attr(sub, "value").map(ToOwned::to_owned)
             })
             .unwrap_or_else(|| number.to_string());
@@ -1273,7 +1273,7 @@ pub fn parse_quiz_page_html(
         let tid = chunk
             .find("d2l-quiz-question-autosave-tid")
             .and_then(|p| {
-                let sub = &chunk[p..chunk.len().min(p + 180)];
+                let sub = &chunk[p..chunk.floor_char_boundary(p + 180)];
                 extract_attr(sub, "value").map(ToOwned::to_owned)
             })
             .unwrap_or_default();
@@ -1281,7 +1281,7 @@ pub fn parse_quiz_page_html(
         let tvid = chunk
             .find("d2l-quiz-question-autosave-tvid")
             .and_then(|p| {
-                let sub = &chunk[p..chunk.len().min(p + 180)];
+                let sub = &chunk[p..chunk.floor_char_boundary(p + 180)];
                 extract_attr(sub, "value").map(ToOwned::to_owned)
             })
             .unwrap_or_default();
@@ -1289,7 +1289,7 @@ pub fn parse_quiz_page_html(
         let saved = chunk
             .find("d2l-quiz-question-autosave-is-saved")
             .is_some_and(|p| {
-                let sub = &chunk[p..chunk.len().min(p + 180)];
+                let sub = &chunk[p..chunk.floor_char_boundary(p + 180)];
                 extract_attr(sub, "value").is_some_and(|v| v.eq_ignore_ascii_case("true"))
             });
 
@@ -1591,7 +1591,7 @@ pub fn parse_attempt_result_html(
         let Some(pos) = html.find(needle) else {
             return String::new();
         };
-        let tail = &html[pos..html.len().min(pos + 900)];
+        let tail = &html[pos..html.floor_char_boundary(pos + 900)];
         let Some(sc) = tail.find("d2l-grades-score") else {
             return String::new();
         };
@@ -1614,12 +1614,12 @@ pub fn parse_attempt_result_html(
     for (idx, chunk) in parts.iter().skip(1).enumerate() {
         let header_end = chunk
             .find("<d2l-html-block")
-            .unwrap_or_else(|| chunk.len().min(600));
+            .unwrap_or_else(|| chunk.floor_char_boundary(600));
         let number = extract_question_number(&chunk[..header_end], idx + 1);
         let score = chunk
             .find("dlay_r")
             .and_then(|p| {
-                let sub = &chunk[p..chunk.len().min(p + 200)];
+                let sub = &chunk[p..chunk.floor_char_boundary(p + 200)];
                 let start = sub.find('>')? + 1;
                 let end = sub[start..].find("</td>")? + start;
                 let txt = strip_html_plain(&html_unescape(&sub[start..end]))
@@ -2021,27 +2021,39 @@ type Write = (Option<(u64, usize)>, Box<dyn FnOnce() + Send>);
 pub(crate) struct Writes(Option<std::sync::mpsc::Sender<Write>>);
 impl Writes {
     pub fn push(&mut self, key: Option<(u64, usize)>, task: impl FnOnce() + Send + 'static) {
-        let tx = self.0.get_or_insert_with(|| {
-            let (tx, rx) = std::sync::mpsc::channel::<Write>();
-            std::thread::spawn(move || {
-                let mut next = None;
-                while let Some((key, mut run)) = next.take().or_else(|| rx.recv().ok()) {
-                    if key.is_some() {
-                        while let Ok(item) = rx.recv_timeout(std::time::Duration::from_millis(100))
-                        {
-                            if key != item.0 {
-                                next = Some(item);
-                                break;
+        let mut item: Write = (key, Box::new(task));
+        loop {
+            let tx = self.0.get_or_insert_with(|| {
+                let (tx, rx) = std::sync::mpsc::channel::<Write>();
+                std::thread::spawn(move || {
+                    let mut next = None;
+                    while let Some((key, mut run)) = next.take().or_else(|| rx.recv().ok()) {
+                        if key.is_some() {
+                            while let Ok(item) =
+                                rx.recv_timeout(std::time::Duration::from_millis(100))
+                            {
+                                if key != item.0 {
+                                    next = Some(item);
+                                    break;
+                                }
+                                run = item.1;
                             }
-                            run = item.1;
+                        }
+                        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).is_err() {
+                            eprintln!("Quiz write panicked");
                         }
                     }
-                    run();
-                }
+                });
+                tx
             });
-            tx
-        });
-        tx.send((key, Box::new(task))).expect("quiz writer stopped");
+            match tx.send(item) {
+                Ok(()) => break,
+                Err(e) => {
+                    item = e.0;
+                    self.0 = None;
+                }
+            }
+        }
     }
 }
 
@@ -2063,4 +2075,43 @@ fn quiz_edits_coalesce_in_order_before_submission() {
     drop(tx);
     start.send(()).unwrap();
     assert_eq!(rx.iter().collect::<Vec<_>>(), [2, 3, 4]);
+}
+
+#[test]
+fn quiz_writes_recovers_after_task_panic() {
+    let mut writes = Writes::default();
+    let (tx, rx) = std::sync::mpsc::channel();
+    writes.push(None, || panic!("simulated quiz writer panic"));
+    writes.push(None, move || {
+        let _ = tx.send(7);
+    });
+    assert_eq!(
+        rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap(),
+        7
+    );
+}
+
+#[test]
+fn utf8_multibyte_boundaries_do_not_panic_quiz_parsers() {
+    let filler = "—’é∑".repeat(400);
+    let seed_html = format!("D2L.LP.Web.Authentication.Xsrf.Init{filler}");
+    let _ = extract_hit_code_seed(&seed_html);
+
+    let page_html = format!(
+        r#"<div class="d2l-quiz-question-header-row">{filler}
+        <input name="d2l-quiz-question-object-id" value="1" />{filler}
+        <input name="d2l-quiz-question-autosave-tid" value="2" />{filler}
+        <input name="d2l-quiz-question-autosave-tvid" value="3" />{filler}
+        <input name="d2l-quiz-question-autosave-is-saved" value="true" />{filler}
+        <d2l-html-block html="&lt;p&gt;Prompt — café&lt;/p&gt;"></d2l-html-block>
+        <fieldset></fieldset></div>"#
+    );
+    let parsed = parse_quiz_page_html(&page_html, 1, 1, 1, 1);
+    assert_eq!(parsed.questions.len(), 1);
+
+    let result_html = format!(
+        r#"<div class="d2l-quiz-question-number">Question 1 {filler}
+        <d2l-icon icon="tier1:check-circle"></d2l-icon>{filler}</div>"#
+    );
+    let _ = parse_attempt_result_html(&result_html, 1, 1, 1);
 }

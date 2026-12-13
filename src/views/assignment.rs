@@ -384,7 +384,10 @@ impl RustZone {
                     .child(if is_mobile {
                         el()
                     } else {
-                        caption("or press Ctrl+V to paste")
+                        caption(format!(
+                            "or press {}V to paste",
+                            crate::platform::MOD_PREFIX
+                        ))
                     }),
             );
 

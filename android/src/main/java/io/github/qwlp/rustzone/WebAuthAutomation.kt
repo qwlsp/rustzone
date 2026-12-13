@@ -45,6 +45,7 @@ object WebAuthAutomation {
         val passJson = JSONObject.quote(creds.password)
         return """
             (() => {
+                if (location.origin !== 'https://idpedir.dmu.ac.uk') return 'wrong-origin';
                 if (document.readyState === 'loading') return 'loading';
                 const u = document.querySelector('#Ecom_User_ID, input[name="Ecom_User_ID"]');
                 const p = document.querySelector('#Ecom_Password, input[name="Ecom_Password"]');
@@ -89,6 +90,7 @@ object WebAuthAutomation {
         val passJson = JSONObject.quote(creds?.password.orEmpty())
         return """
             (() => {
+                if (location.origin !== 'https://login.microsoftonline.com') return 'wrong-origin';
                 if (document.readyState === 'loading') return 'loading';
                 const text = (document.body && document.body.innerText || '');
                 const lower = text.toLowerCase();
@@ -160,18 +162,18 @@ object WebAuthAutomation {
         return trimmed
     }
 
-    fun isLearningZoneAuthenticatedUrl(url: String): Boolean {
-        val lower = url.lowercase()
-        if (!lower.contains("learningzone.dmu.ac.uk")) return false
+    fun isLearningZoneAuthenticatedUrl(url: String, host: String): Boolean {
+        val uri = Uri.parse(url)
+        if (uri.scheme != "https" || !uri.host.equals(host, true) || uri.port !in listOf(-1, 443)) return false
+        val lower = uri.path.orEmpty().lowercase()
         return !lower.contains("/d2l/login") &&
             !lower.contains("shibboleth") &&
             !lower.contains("saml")
     }
 
-    fun readLearningZoneCookie(): String? {
+    fun readLearningZoneCookie(origin: String): String? {
         val cm = CookieManager.getInstance()
-        cm.flush()
-        val raw = cm.getCookie("https://learningzone.dmu.ac.uk").orEmpty().trim()
+        val raw = cm.getCookie(origin).orEmpty().trim()
         return if (raw.contains("d2lSessionVal=") && raw.contains("d2lSecureSessionVal=")) {
             raw
         } else {
@@ -183,18 +185,19 @@ object WebAuthAutomation {
      * Expires only Brightspace's stale session cookies on `learningzone.dmu.ac.uk` while keeping
      * Microsoft Entra ID and DMU IdP persistent cookies intact so silent SSO cleanly mints a fresh session.
      */
-    fun clearStaleLearningZoneSessionCookies() {
-        try {
-            val cm = CookieManager.getInstance()
-            val origins = listOf("https://learningzone.dmu.ac.uk", "learningzone.dmu.ac.uk")
-            for (origin in origins) {
-                cm.setCookie(origin, "d2lSessionVal=; Max-Age=0; Path=/")
-                cm.setCookie(origin, "d2lSecureSessionVal=; Max-Age=0; Path=/; Secure")
+    fun clearStaleLearningZoneSessionCookies(origin: String, done: () -> Unit) {
+        val cm = CookieManager.getInstance()
+        cm.setCookie(origin, "d2lSessionVal=; Max-Age=0; Path=/; Secure") {
+            cm.setCookie(origin, "d2lSecureSessionVal=; Max-Age=0; Path=/; Secure") {
+                RustZoneBridge.io.execute { cm.flush() }
+                done()
             }
-            cm.flush()
-        } catch (_: Throwable) {
         }
     }
+
+    private val running = java.util.concurrent.atomic.AtomicBoolean()
+    private var cancel: (() -> Unit)? = null
+    fun cancelSilent() { cancel?.invoke() }
 
     /**
      * Runs a headless/offscreen WebView on the main looper to silently refresh LearningZone cookies
@@ -204,11 +207,16 @@ object WebAuthAutomation {
     fun runSilentLogin(
         context: Context,
         startUrl: String,
+        useSaved: Boolean,
         onResult: (status: String, cookieHeader: String) -> Unit,
     ) {
         val handler = Handler(Looper.getMainLooper())
-        handler.post {
-            val creds = CredentialStore.loadParsed(context)
+        val lzHost = requireNotNull(Uri.parse(startUrl).host).lowercase()
+        val origin = "https://$lzHost"
+        if (!running.compareAndSet(false, true)) { onResult("needs_interactive", ""); return }
+        RustZoneBridge.io.execute {
+            val creds = if (useSaved) CredentialStore.loadParsed(context) else null
+            handler.post {
             var finished = false
             var clickedLzSso = false
             var submittedIdp = false
@@ -223,8 +231,7 @@ object WebAuthAutomation {
 
             // Clear stale Brightspace cookies BEFORE loading startUrl so we never immediately
             // return an expired cookie before SSO redirects finish.
-            val staleCookie = readLearningZoneCookie()
-            clearStaleLearningZoneSessionCookies()
+            val staleCookie = readLearningZoneCookie(origin)
 
             lateinit var webView: WebView
             lateinit var pollRunnable: Runnable
@@ -239,6 +246,9 @@ object WebAuthAutomation {
                     webView.destroy()
                 } catch (_: Throwable) {
                 }
+                cancel = null
+                running.set(false)
+                if (cookie.isNotEmpty()) RustZoneBridge.io.execute { CookieManager.getInstance().flush() }
                 onResult(status, cookie)
             }
 
@@ -254,6 +264,7 @@ object WebAuthAutomation {
                 cm.setAcceptCookie(true)
                 cm.setAcceptThirdPartyCookies(webView, true)
             } catch (_: Throwable) {
+                running.set(false)
                 onResult("needs_interactive", "")
                 return@post
             }
@@ -261,8 +272,8 @@ object WebAuthAutomation {
             fun inspectCurrentPage(url: String, fromPageFinished: Boolean) {
                 if (finished || url.isEmpty()) return
                 lastUrl = url
-                if (isLearningZoneAuthenticatedUrl(url)) {
-                    readLearningZoneCookie()?.let { cookie ->
+                if (isLearningZoneAuthenticatedUrl(url, lzHost)) {
+                    readLearningZoneCookie(origin)?.let { cookie ->
                         if (cookie != staleCookie || fromPageFinished) {
                             finish("ok", cookie)
                             return
@@ -274,10 +285,11 @@ object WebAuthAutomation {
                 } catch (_: Throwable) {
                     null
                 }
-                val host = uri?.host?.lowercase().orEmpty()
+                if (uri?.scheme != "https" || uri.port !in listOf(-1, 443) || webView.url != url) return
+                val host = uri.host?.lowercase().orEmpty()
                 val path = uri?.path?.lowercase().orEmpty()
 
-                if (host == "learningzone.dmu.ac.uk" && path.contains("/d2l/login") && !clickedLzSso) {
+                if (host == lzHost && path.contains("/d2l/login") && !clickedLzSso) {
                     webView.evaluateJavascript(LZ_LOGIN_SSO_JS) { res ->
                         if (!finished && decodeEvalResult(res) == "clicked") {
                             clickedLzSso = true
@@ -375,8 +387,14 @@ object WebAuthAutomation {
                 }
             }
 
-            handler.postDelayed(pollRunnable, 500L)
-            webView.loadUrl(startUrl)
+            cancel = { finish("needs_interactive") }
+            clearStaleLearningZoneSessionCookies(origin) {
+                if (!finished) {
+                    handler.postDelayed(pollRunnable, 500L)
+                    webView.loadUrl(startUrl)
+                }
+            }
+            }
         }
     }
 }

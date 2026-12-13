@@ -245,10 +245,11 @@ fn assessment_progress_reporter(
 pub enum ContentPreview {
     Source(preview::listing::Source),
     Pages {
-        source: preview::PageSource,
-        pages: Vec<(Pixels, f32)>,
-        first: usize,
-        total: usize,
+        source: preview::PageDocument,
+        aspects: Vec<f32>,
+        pages: HashMap<usize, Option<Pixels>>,
+        window: std::ops::Range<usize>,
+        label: LiveText,
         loading_more: bool,
     },
     Workbook(office::NativeOfficeDoc),
@@ -411,6 +412,7 @@ pub struct DocPreview {
     pub visible_range: (usize, usize),
     pub desired_range: (usize, usize),
     pub last_scroll_window: Arc<Mutex<(usize, usize)>>,
+    pub media_playing: bool,
     pub page_label: LiveText,
     pub scroll_pos: Arc<Mutex<([f32; 2], [f32; 2])>>,
     pub page_layouts: Vec<preview::PdfPageLayout>,
@@ -509,6 +511,7 @@ pub struct CachedCourseHydration {
 }
 
 pub enum AppMsg {
+    Ui(Box<dyn FnOnce(&mut RustZone) + Send>),
     Tool(course_tools::Update),
     StartupHydrated(CachedCourseHydration),
     StartupDownloads(cache::DownloadManifest),
@@ -541,7 +544,9 @@ pub enum AppMsg {
     },
     AuthFinished {
         silent: bool,
-        result: Result<auth::LoginOutcome, String>,
+        from_credentials_form: bool,
+        saved_username: Option<String>,
+        result: Result<auth::LoginReport, String>,
     },
     ReaderPageLoaded {
         nav: u64,
@@ -610,11 +615,15 @@ pub enum AppMsg {
         preview: ContentPreview,
     },
     InspectorVisibilityChanged,
+    ContentPreviewWindow {
+        topic_id: u64,
+        generation: u64,
+        window: std::ops::Range<usize>,
+    },
     ContentPreviewMorePages {
         topic_id: u64,
         generation: u64,
-        first: usize,
-        pages: Vec<(Pixels, f32)>,
+        pages: Vec<(usize, Pixels, f32)>,
     },
     AssessmentLoadProgress {
         nav: u64,
@@ -644,7 +653,9 @@ pub enum AppMsg {
         nav: u64,
         result: Result<quiz::QuizPageData, String>,
     },
+    CredentialsCleared(Result<(), String>),
     QuizSaved {
+        question_ix: Option<usize>,
         nav: u64,
         revision: u64,
         result: Result<(), String>,
@@ -671,8 +682,11 @@ pub enum AppMsg {
         reveal: bool,
         result: Result<PathBuf, String>,
     },
-    FileCacheCleared(Result<u64, String>, cache::CacheStats),
+    NoteLoaded((u64, u64), String),
+    NoteSaved(Result<(), String>),
+    FileCacheCleared(Result<u64, String>, cache::CacheStats, Vec<(u64, PathBuf)>),
     BatchDownloadDone {
+        ids: Vec<u64>,
         saved: Vec<(u64, PathBuf, String)>,
         failed: usize,
     },
@@ -698,6 +712,7 @@ pub enum AppMsg {
         fonts: Option<Vec<String>>,
         cache_stats: cache::CacheStats,
         has_saved_credentials: bool,
+        saved_username: Option<String>,
     },
     PullRefresh,
     AssignmentFileCached {
@@ -754,6 +769,10 @@ pub struct RustZone {
     preview_display: Arc<Mutex<(f32, f32)>>,
     pub course: Option<Course>,
     pub course_tab: CourseTab,
+    last_student_tab: CourseTab,
+    last_teaching_tab: lecturer_manage::ManageTab,
+    course_tab_history: Vec<CourseTab>,
+    course_forward: Vec<(u64, CourseTab)>,
     pub toc: Option<Arc<Toc>>,
     pub content_cache: HashMap<u64, Arc<Toc>>,
     pub news_cache: HashMap<u64, Vec<NewsItem>>,
@@ -770,6 +789,7 @@ pub struct RustZone {
     pub assignment: Option<AssignmentView>,
     pub quiz: Option<views::quiz::QuizSession>,
     quiz_writes: quiz::Writes,
+    quiz_pending: HashMap<usize, u64>,
     quiz_save_revision: u64,
     pub quiz_text_edit: Vec<Vec<TextEdit>>,
     pub quiz_picker: Option<(usize, usize)>,
@@ -790,6 +810,7 @@ pub struct RustZone {
     pub selected_index: usize,
     pub state: cache::AppState,
     pub downloads: cache::DownloadManifest,
+    reader_gen: Arc<AtomicU64>,
     pub navigation: u64,
     initial_course: Option<u64>,
     initial_page: Option<u64>,
@@ -818,6 +839,9 @@ pub struct RustZone {
     pub onboarding_open: bool,
     pub onboarding_step: usize,
     pub onboarding_signed_in: bool,
+    pub onboarding_remember_creds: bool,
+    pub onboarding_error: Option<String>,
+    pub settings_account_error: Option<String>,
     pub help_open: bool,
     pub cache_stats: cache::CacheStats,
     clearing_file_cache: bool,
@@ -846,7 +870,11 @@ pub struct RustZone {
     pub available_fonts: Vec<String>,
     pub font_dropdown_open: bool,
     pub has_saved_credentials: bool,
+    pub saved_username: Option<String>,
+    pub keyring_available: bool,
     pub auth_in_progress: bool,
+    auth_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    pending_login_creds: Option<(auth::SavedCredentials, bool)>,
     checking_reauth: bool,
     silent_reauth_tried: bool,
 
@@ -869,6 +897,11 @@ pub struct RustZone {
     pub is_demo_scene: bool,
     #[cfg(debug_assertions)]
     pub lecturer_ui: bool,
+    note_previews: HashMap<(u64, u64), Option<String>>,
+    notice_cache: std::cell::RefCell<(u64, Vec<notifications::Notice>)>,
+    rich_cache: std::cell::RefCell<HashMap<String, Arc<reader::Document>>>,
+    palette_cache: std::cell::RefCell<(u64, String, Arc<Vec<PaletteItem>>)>,
+    content_index: std::cell::RefCell<Option<views::content::ContentIndex>>,
     pub data_rev: u64,
     feed_index: std::cell::RefCell<Option<Arc<views::feeds::FeedIndex>>>,
     pub dashboard_cache: std::cell::RefCell<Option<Arc<DashboardDerived>>>,
@@ -914,6 +947,7 @@ impl RustZone {
         let available_themes = Vec::new();
         let has_cookie = options.cookie.is_file();
         let has_saved_credentials = false;
+        let keyring_available = auth::keyring_available();
         let first_run_onboarding = !state.onboarded && !has_cookie;
 
         let mut app = Self {
@@ -940,6 +974,10 @@ impl RustZone {
             preview_display: Arc::new(Mutex::new((1080.0, 1.0))),
             course: None,
             course_tab: CourseTab::Activity,
+            last_student_tab: CourseTab::Activity,
+            last_teaching_tab: lecturer_manage::ManageTab::Create,
+            course_tab_history: Vec::new(),
+            course_forward: Vec::new(),
             toc: None,
             content_cache: HashMap::new(),
             news_cache: HashMap::new(),
@@ -955,6 +993,7 @@ impl RustZone {
             assignment: None,
             quiz: None,
             quiz_writes: Default::default(),
+            quiz_pending: Default::default(),
             quiz_save_revision: 0,
             quiz_text_edit: Vec::new(),
             quiz_picker: None,
@@ -975,6 +1014,7 @@ impl RustZone {
             selected_index: 0,
             state,
             downloads,
+            reader_gen: Default::default(),
             navigation: 1,
             initial_course: options.initial_course,
             initial_page: options.initial_page,
@@ -1001,6 +1041,9 @@ impl RustZone {
             onboarding_open: options.onboarding || first_run_onboarding,
             onboarding_step: 0,
             onboarding_signed_in: has_cookie,
+            onboarding_remember_creds: keyring_available,
+            onboarding_error: None,
+            settings_account_error: None,
             help_open: false,
             cache_stats: cache::CacheStats::default(),
             clearing_file_cache: false,
@@ -1027,7 +1070,11 @@ impl RustZone {
             available_fonts: Vec::new(),
             font_dropdown_open: false,
             has_saved_credentials,
+            saved_username: None,
+            keyring_available,
             auth_in_progress: false,
+            auth_cancel: None,
+            pending_login_creds: None,
             checking_reauth: false,
             silent_reauth_tried: false,
             loading: true,
@@ -1051,6 +1098,11 @@ impl RustZone {
             is_demo_scene: false,
             #[cfg(debug_assertions)]
             lecturer_ui: false,
+            note_previews: Default::default(),
+            notice_cache: Default::default(),
+            rich_cache: Default::default(),
+            palette_cache: Default::default(),
+            content_index: Default::default(),
             data_rev: 1,
             feed_index: Default::default(),
             dashboard_cache: std::cell::RefCell::new(None),
@@ -1059,7 +1111,9 @@ impl RustZone {
         // Load only the lightweight course list immediately for instant frame 1;
         // per-course metadata (TOC, news, activity, grades, deadlines) and credential status
         // are hydrated asynchronously in `setup()` so the Android UI thread never stalls on startup.
-        if let Some(cached) = cache::load_courses() {
+        if !options.onboarding
+            && let Some(cached) = cache::load_courses()
+        {
             app.courses = cached;
             if app.year.is_none() {
                 app.year = app.courses.iter().filter_map(Course::year).max();
@@ -1089,6 +1143,33 @@ impl RustZone {
         }
     }
 
+    fn bulk_result<T: Send + 'static>(
+        &self,
+        work: impl FnOnce() -> T + Send + 'static,
+        apply: impl FnOnce(&mut Self, T) + Send + 'static,
+    ) {
+        self.spawn_bulk(move |tx, w| {
+            if tx.is_closed() {
+                return;
+            }
+            let value = work();
+            let _ = tx.try_send(AppMsg::Ui(Box::new(move |s| apply(s, value))));
+            if let Some(w) = w {
+                w();
+            }
+        });
+    }
+    fn clipboard_paths(&self, apply: impl FnOnce(&mut Self, Vec<PathBuf>) + Send + 'static) {
+        #[cfg(target_os = "macos")]
+        {
+            let paths = platform::paste_files_from_clipboard();
+            let _ = self
+                .tx_msg
+                .try_send(AppMsg::Ui(Box::new(move |s| apply(s, paths))));
+        }
+        #[cfg(not(target_os = "macos"))]
+        self.bulk_result(platform::paste_files_from_clipboard, apply);
+    }
     pub fn spawn_bg(
         &self,
         f: impl FnOnce(async_channel::Sender<AppMsg>, Option<Waker>) + Send + 'static,
@@ -1101,6 +1182,21 @@ impl RustZone {
         let waker = self.waker.clone();
         static POOL: std::sync::OnceLock<fetch::Pool> = std::sync::OnceLock::new();
         POOL.get_or_init(|| fetch::Pool::new(4))
+            .submit(move || f(tx, waker));
+    }
+
+    fn spawn_bulk(
+        &self,
+        f: impl FnOnce(async_channel::Sender<AppMsg>, Option<Waker>) + Send + 'static,
+    ) {
+        #[cfg(debug_assertions)]
+        if self.lecturer_ui {
+            return;
+        }
+        let tx = self.tx_msg.clone();
+        let waker = self.waker.clone();
+        static POOL: std::sync::OnceLock<fetch::Pool> = std::sync::OnceLock::new();
+        POOL.get_or_init(|| fetch::Pool::new(3))
             .submit(move || f(tx, waker));
     }
 
@@ -1193,7 +1289,7 @@ impl RustZone {
             self.started_data_load = true;
             startup::record("setup");
             #[cfg(target_os = "linux")]
-            self.spawn_bg(|tx, w| {
+            self.spawn_bulk(|tx, w| {
                 theme::resolve_system_fonts();
                 let _ = tx.send_blocking(AppMsg::SystemFontsReady);
                 if let Some(w) = w {
@@ -1201,7 +1297,7 @@ impl RustZone {
                 }
             });
             if self.onboarding_open {
-                self.spawn_bg(move |tx, w| {
+                self.spawn_bulk(move |tx, w| {
                     let _ = tx.send_blocking(AppMsg::StartupThemes(theme::available_themes()));
                     if let Some(w) = &w {
                         w();
@@ -1214,7 +1310,7 @@ impl RustZone {
                     }
                 });
             }
-            self.spawn_bg(|tx, w| {
+            self.spawn_bulk(|tx, w| {
                 let mut downloads = cache::DownloadManifest::load();
                 downloads.entries.retain(|_, e| e.path.is_file());
                 let _ = tx.send_blocking(AppMsg::StartupDownloads(downloads));
@@ -1228,7 +1324,7 @@ impl RustZone {
                 .iter()
                 .map(|c| c.id)
                 .partition(|id| visible.contains(id));
-            self.spawn_bg(move |tx, waker| {
+            self.spawn_bulk(move |tx, waker| {
                 for (ix, course_ids) in [active, archived].into_iter().enumerate() {
                     if ix > 0 && course_ids.is_empty() {
                         continue;
@@ -1343,7 +1439,7 @@ impl RustZone {
             self.push_toast("Lecturer UI preview — live requests are disabled");
             return;
         }
-        if self.fetches.listing || self.fetches.refreshing {
+        if self.auth_in_progress || self.fetches.listing || self.fetches.refreshing {
             return;
         }
         self.fetches.listing = true;
@@ -1359,41 +1455,90 @@ impl RustZone {
                 }
             };
             match Client::connect_reusing(&cookie_file, previous) {
-                Ok(client) => match client.courses() {
-                    Ok(courses) => {
-                        cache::save_courses(&courses);
-                        let user = client.whoami_user_id();
-                        send(AppMsg::CoursesLoaded(client, courses, user));
+                Ok(client) => std::thread::scope(|scope| {
+                    let user = scope.spawn(|| client.whoami_user_id());
+                    let courses = client.courses();
+                    let user = user.join().unwrap_or(None);
+                    match courses {
+                        Ok(courses) => {
+                            if tx.is_closed() {
+                                return;
+                            }
+                            cache::save_courses(&courses);
+                            send(AppMsg::CoursesLoaded(client.clone(), courses, user));
+                        }
+                        Err(e) => send(AppMsg::Error(e.to_string())),
                     }
-                    Err(e) => send(AppMsg::Error(e.to_string())),
-                },
+                }),
                 Err(e) => send(AppMsg::Error(e.to_string())),
             }
         });
     }
 
     pub fn start_browser_login(&mut self, silent: bool) {
+        let options = if silent {
+            auth::LoginOptions::silent()
+        } else {
+            auth::LoginOptions::interactive()
+        };
+        self.start_browser_login_with_options(options, false);
+    }
+
+    pub fn start_browser_login_fresh(&mut self) {
+        let mut options = auth::LoginOptions::interactive();
+        options.use_saved_credentials = false;
+        self.pending_login_creds = None;
+        self.start_browser_login_with_options(options, false);
+    }
+
+    pub fn start_browser_login_with_options(
+        &mut self,
+        mut options: auth::LoginOptions,
+        from_credentials_form: bool,
+    ) {
         if self.auth_in_progress {
             return;
         }
+        let silent = options.silent;
+        let saved_username = options
+            .credentials_override
+            .as_ref()
+            .map(|c| c.username.clone());
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        options.cancel = Some(cancel.clone());
+        self.auth_cancel = Some(cancel);
         self.auth_in_progress = true;
         self.cookie_modal_error = None;
+        self.onboarding_error = None;
+        self.settings_account_error = None;
         self.status_message = Some(if silent {
             "Signing in automatically…".into()
+        } else if from_credentials_form {
+            "Signing in with your credentials…".into()
         } else {
-            "Opening DMU sign-in browser…".into()
+            "Opening sign-in browser…".into()
         });
         let cookie_file = self.cookie_file.clone();
         self.spawn_dedicated(move |tx, waker| {
-            let res = auth::browser_login(&cookie_file, silent).map_err(|e| e.to_string());
+            let res =
+                auth::browser_login_with_options(&cookie_file, options).map_err(|e| e.to_string());
             let _ = tx.send_blocking(AppMsg::AuthFinished {
                 silent,
+                from_credentials_form,
+                saved_username,
                 result: res,
             });
             if let Some(w) = &waker {
                 w();
             }
         });
+    }
+
+    pub fn cancel_browser_login(&mut self) {
+        if let Some(cancel) = &self.auth_cancel {
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            self.status_message = Some("Cancelling sign-in…".into());
+        }
     }
 
     pub fn reload_theme(&mut self) {
@@ -1414,6 +1559,7 @@ impl RustZone {
         });
         self.onboarding_signed_in = self.client.is_some() || self.cookie_file.is_file();
         self.onboarding_step = 0;
+        self.onboarding_error = None;
         self.onboarding_open = true;
         self.settings_modal = false;
         self.palette_open = false;
@@ -1429,25 +1575,27 @@ impl RustZone {
         self.refresh();
     }
 
-    pub fn save_onboarding_credentials(&mut self) {
+    pub fn submit_onboarding_login(&mut self) {
         let user = self.cred_username_edit.text.trim().to_owned();
         let pass = self.cred_password_edit.text.clone();
         if user.is_empty() || pass.is_empty() {
-            self.push_toast("Enter both username and password");
+            self.onboarding_error = Some("Enter both username and password.".into());
             return;
         }
-        match auth::save_credentials(&user, &pass) {
-            Ok(()) => {
-                self.has_saved_credentials = true;
-                self.cred_password_edit.clear();
-                self.silent_reauth_tried = false;
-                self.push_toast("Credentials saved to system keyring");
-                self.onboarding_step = 3;
-            }
-            Err(e) => {
-                self.push_toast(format!("Could not save credentials: {e}"));
-            }
-        }
+        let creds = auth::SavedCredentials {
+            username: user,
+            password: pass,
+        };
+        let persist = self.onboarding_remember_creds && self.keyring_available && instance::dmu();
+        self.pending_login_creds = Some((creds.clone(), persist));
+        let options = auth::LoginOptions {
+            silent: false,
+            credentials_override: Some(creds),
+            use_saved_credentials: false,
+            persist_override: persist,
+            cancel: None,
+        };
+        self.start_browser_login_with_options(options, true);
     }
 
     pub fn open_settings(&mut self) {
@@ -1467,12 +1615,17 @@ impl RustZone {
                 None
             };
             let cache_stats = cache::cache_stats();
+            let saved_username = auth::saved_username();
+            #[cfg(target_os = "macos")]
             let has_saved_credentials = auth::has_saved_credentials();
+            #[cfg(not(target_os = "macos"))]
+            let has_saved_credentials = saved_username.is_some();
             let _ = tx.send_blocking(AppMsg::SettingsInfoLoaded {
                 themes,
                 fonts,
                 cache_stats,
                 has_saved_credentials,
+                saved_username,
             });
             if let Some(w) = &waker {
                 w();
@@ -1524,36 +1677,140 @@ impl RustZone {
         let user = self.cred_username_edit.text.trim().to_owned();
         let pass = self.cred_password_edit.text.clone();
         if user.is_empty() || pass.is_empty() {
-            self.push_toast("Enter both username and password");
+            self.settings_account_error = Some("Enter both username and password.".into());
             return;
         }
-        match auth::save_credentials(&user, &pass) {
-            Ok(()) => {
-                self.has_saved_credentials = true;
-                self.cred_password_edit.clear();
-                self.silent_reauth_tried = false;
-                self.push_toast("Saved DMU credentials — signing in…");
-                self.start_browser_login(true);
-            }
-            Err(e) => {
-                self.push_toast(format!("Could not save credentials: {e}"));
-            }
-        }
+        let creds = auth::SavedCredentials {
+            username: user,
+            password: pass,
+        };
+        let persist = self.keyring_available && instance::dmu();
+        let silent = auth::has_saved_profile();
+        self.pending_login_creds = Some((creds.clone(), persist));
+        let options = auth::LoginOptions {
+            silent,
+            credentials_override: Some(creds),
+            use_saved_credentials: false,
+            persist_override: persist,
+            cancel: None,
+        };
+        self.start_browser_login_with_options(options, true);
     }
 
     pub fn clear_dmu_credentials(&mut self) {
-        match auth::clear_credentials() {
+        self.spawn_bg(|tx, w| {
+            let _ = tx.send_blocking(AppMsg::CredentialsCleared(
+                auth::clear_credentials().map_err(|e| e.to_string()),
+            ));
+            if let Some(w) = w {
+                w()
+            }
+        });
+    }
+    fn credentials_cleared(&mut self, result: Result<(), String>) {
+        match result {
             Ok(()) => {
                 self.has_saved_credentials = false;
+                self.saved_username = None;
                 self.cred_username_edit.clear();
                 self.cred_password_edit.clear();
+                self.settings_account_error = None;
                 self.push_toast("Cleared saved DMU credentials");
             }
             Err(e) => self.push_toast(format!("Could not clear credentials: {e}")),
         }
     }
 
+    fn reset_session(&mut self) {
+        self.cancel_browser_login();
+        self.cancel_course_offline_sync();
+        if let Some(p) = &self.doc_preview {
+            p.active_render_gen.store(0, Ordering::Relaxed);
+        }
+        // Each session owns a fresh channel. Dropping the receiver rejects all late results.
+        let cookie = self.cookie_file.clone();
+        let waker = self.waker.clone();
+        let image_cache = self.image_cache.take();
+        self.reader_gen.fetch_add(1, Ordering::Relaxed);
+        self.clear_inline_previews();
+        let preferences = cache::AppState {
+            theme_override: self.state.theme_override.clone(),
+            ui_font_override: self.state.ui_font_override.clone(),
+            ui_font_size: self.state.ui_font_size,
+            ui_zoom: self.state.ui_zoom,
+            preview_cache_limit_mb: self.state.preview_cache_limit_mb,
+            notifications_enabled: self.state.notifications_enabled,
+            auto_update_check: self.state.auto_update_check,
+            ..Default::default()
+        };
+        *self = Self::from_state(
+            cli::CliOptions {
+                cookie,
+                initial_course: None,
+                initial_page: None,
+                benchmark: false,
+                scroll_check: false,
+                onboarding: true,
+            },
+            preferences,
+        );
+        self.image_cache = image_cache;
+        self.started_data_load = true;
+        self.waker = waker;
+        #[cfg(target_os = "android")]
+        if let Some(w) = self.waker.clone() {
+            android_bridge::register_trim(self.tx_msg.clone(), w);
+        }
+        self.client = None;
+        self.offline = true;
+        self.has_saved_credentials = false;
+        self.saved_username = None;
+        self.onboarding_signed_in = false;
+        self.pending_login_creds = None;
+        self.cred_username_edit.clear();
+        self.cred_password_edit.clear();
+        self.settings_account_error = None;
+        self.cookie_modal_error = None;
+        self.onboarding_error = None;
+        self.error = None;
+        self.silent_reauth_tried = true;
+        self.settings_modal = false;
+        self.downloads.loading = false;
+    }
+    pub fn sign_out(&mut self) {
+        self.reset_session();
+        self.auth_in_progress = true;
+        let cookie_file = self.cookie_file.clone();
+        self.spawn_dedicated(move |tx, waker| {
+            let _login = auth::LOGIN_IO.lock().unwrap_or_else(|e| e.into_inner());
+            let cookie = std::fs::remove_file(&cookie_file).or_else(|e| {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    Ok(())
+                } else {
+                    Err(e)
+                }
+            });
+            let result = cookie
+                .map_err(anyhow::Error::from)
+                .and(auth::clear_saved_profile())
+                .and(auth::clear_credentials());
+            let _ = tx.try_send(AppMsg::Ui(Box::new(move |s| {
+                s.auth_in_progress = false;
+                if let Err(e) = result {
+                    s.push_toast(format!("Sign-out cleanup failed: {e}"));
+                }
+            })));
+            if let Some(w) = waker {
+                w();
+            }
+        });
+        self.push_toast("Signed out of LearningZone");
+    }
+
     pub fn paste_cookie_from_clipboard(&mut self) {
+        if self.auth_in_progress {
+            return;
+        }
         let bytes = rune::clipboard::clipboard_read_format("text/plain;charset=utf-8")
             .or_else(|| rune::clipboard::clipboard_read_format("text/plain"));
         let Some(raw) = bytes.and_then(|b| String::from_utf8(b).ok()) else {
@@ -1569,7 +1826,7 @@ impl RustZone {
             Ok(()) => {
                 self.cookie_modal = false;
                 self.cookie_modal_error = None;
-                self.push_toast("Session cookie saved — refreshing…");
+                self.push_toast("Session cookie saved. Refreshing…");
                 self.refresh();
             }
             Err(e) => {
@@ -1579,6 +1836,7 @@ impl RustZone {
     }
 
     pub fn set_view(&mut self, view: View) {
+        self.course_forward.clear();
         self.view = view;
         self.reader = None;
         self.close_doc_preview();
@@ -1599,6 +1857,7 @@ impl RustZone {
 
     pub fn home(&mut self) {
         self.course_tools.reset();
+        self.course_tab_history.clear();
         self.course = None;
         self.set_view(View::Courses);
     }
@@ -1632,15 +1891,153 @@ impl RustZone {
             && self.course_tab == CourseTab::Content
             && self.lecturer.content_mode != lecturer::ContentMode::Browse
         {
+            if self.lecturer.content_mode == lecturer::ContentMode::Create
+                && self.lecturer.kind == lecturer::Kind::Quiz
+                && self.quiz_navigate_back()
+            {
+                return;
+            }
             self.return_to_content();
+        } else if self.view == View::Course && self.lecturer_navigate_back() {
+            // Handled nested lecturer subpage navigation.
         } else if self.view == View::Course
-            && (self.course_tab != CourseTab::Tools || !self.tool_back())
+            && self.course_tab == CourseTab::Tools
+            && self.tool_back()
         {
-            self.home();
+            // Handled nested course tool navigation.
+        } else if self.view == View::Course {
+            let leaving = self.course.as_ref().map(|c| (c.id, self.course_tab));
+            if let Some(prev_tab) = self.course_tab_history.pop() {
+                self.set_course_tab_inner(prev_tab, false);
+                if self.course_tab != prev_tab {
+                    return;
+                }
+            } else {
+                let forward = std::mem::take(&mut self.course_forward);
+                self.home();
+                self.course_forward = forward;
+            }
+            self.course_forward.extend(leaving);
+        }
+    }
+
+    fn navigate_forward(&mut self) {
+        let Some((course_id, tab)) = self.course_forward.pop() else {
+            return;
+        };
+        // Normal course and tab opens start a new branch. Preserve the rest on replay.
+        let remaining = std::mem::take(&mut self.course_forward);
+        if self.view == View::Courses {
+            let Some(course) = self.courses.iter().find(|c| c.id == course_id).cloned() else {
+                return;
+            };
+            self.open_course(course);
+            if self.course_tab != tab {
+                self.set_course_tab_inner(tab, false);
+            }
+        } else if self.view == View::Course
+            && self.course.as_ref().is_some_and(|c| c.id == course_id)
+        {
+            self.set_course_tab(tab);
+        } else {
+            return;
+        }
+        if self.course_tab == tab {
+            self.course_forward = remaining;
+        }
+    }
+
+    fn quiz_navigate_back(&mut self) -> bool {
+        if self.lecturer.quiz.preview {
+            self.lecturer.quiz.preview = false;
+            return true;
+        }
+        if self.lecturer.quiz.show_options {
+            self.lecturer.quiz.show_options = false;
+            return true;
+        }
+        if self.lecturer.quiz.editor.is_some() {
+            self.lecturer.quiz.editor = None;
+            return true;
+        }
+        if self.lecturer.quiz.picking && !self.lecturer.questions.is_empty() {
+            self.lecturer.quiz.picking = false;
+            return true;
+        }
+        if self.lecturer.quiz.pane != author_quiz::QuizPane::Details {
+            self.lecturer.quiz.pane = author_quiz::QuizPane::Details;
+            self.lecturer.quiz.picking = false;
+            return true;
+        }
+        false
+    }
+
+    fn lecturer_navigate_back(&mut self) -> bool {
+        let CourseTab::Teaching(tab) = self.course_tab else {
+            return false;
+        };
+        match tab {
+            lecturer_manage::ManageTab::Marking => {
+                if self.lecturer.manage.selected_entry.is_some() {
+                    if !self.lecturer.manage.loading {
+                        if self.lecturer.manage.marking_dirty() {
+                            self.lecturer.manage.error =
+                                Some("Save or discard your feedback first.".into());
+                        } else {
+                            self.lecturer.manage.selected_entry = None;
+                            self.lecturer.active_dropdown = None;
+                        }
+                    }
+                    return true;
+                }
+                if self.lecturer.manage.folder.is_some() {
+                    if !self.lecturer.manage.loading {
+                        if self.lecturer.manage.marking_dirty() {
+                            self.lecturer.manage.error =
+                                Some("Save or discard your feedback first.".into());
+                        } else {
+                            self.lecturer.manage.folder = None;
+                            self.lecturer.active_dropdown = None;
+                        }
+                    }
+                    return true;
+                }
+                false
+            }
+            lecturer_manage::ManageTab::Items => {
+                if self.lecturer.manage.selected.is_some() {
+                    if !self.lecturer.manage.loading {
+                        let list_kind = self.lecturer.manage.list_kind;
+                        self.load_lecturer_items(list_kind);
+                    }
+                    return true;
+                }
+                false
+            }
+            lecturer_manage::ManageTab::Create => {
+                if self.lecturer.receipt.is_some() {
+                    self.lecturer.new_draft();
+                    return true;
+                }
+                if self.lecturer.kind == lecturer::Kind::Quiz && self.quiz_navigate_back() {
+                    return true;
+                }
+                false
+            }
+            lecturer_manage::ManageTab::Classlist => false,
         }
     }
 
     pub fn set_course_tab(&mut self, tab: CourseTab) {
+        self.set_course_tab_inner(tab, true);
+    }
+
+    fn set_course_tab_inner(&mut self, tab: CourseTab, record_history: bool) {
+        let previous_tab = self.course_tab;
+        self.lecturer.teach_menu_open = false;
+        self.lecturer.active_dropdown = None;
+        self.lecturer.show_drafts = false;
+        self.lecturer.show_modules = false;
         if let CourseTab::Teaching(teaching_tab) = tab {
             let Some(id) = self.course.as_ref().map(|c| c.id) else {
                 return;
@@ -1670,10 +2067,23 @@ impl RustZone {
                 lecturer::ContentMode::Browse => {}
             }
         }
-        if self.course_tab != tab {
+        if previous_tab != tab {
+            if record_history {
+                self.course_forward.clear();
+            }
+            if record_history && self.course_tab_history.last().copied() != Some(previous_tab) {
+                self.course_tab_history.push(previous_tab);
+                if self.course_tab_history.len() > 24 {
+                    self.course_tab_history.remove(0);
+                }
+            }
             self.clear_inline_previews();
         }
         self.course_tab = tab;
+        match tab {
+            CourseTab::Teaching(t) => self.last_teaching_tab = t,
+            other => self.last_student_tab = other,
+        }
         self.reader = None;
         self.close_doc_preview();
         self.assignment = None;
@@ -1685,7 +2095,8 @@ impl RustZone {
                 CourseTab::Teaching(_) | CourseTab::Tools => {}
                 CourseTab::Activity => self.request_resources(id, &[fetch::Resource::Activity]),
                 CourseTab::Quizzes => self.fetch_course_quizzes(id),
-                CourseTab::Grades => self.request_resources(id, &[fetch::Resource::Grades]),
+                CourseTab::Grades => self
+                    .request_resources(id, &[fetch::Resource::Grades, fetch::Resource::Deadlines]),
                 CourseTab::Files => self.rebuild_rows(),
                 CourseTab::Content => self.ensure_content_preview_for_selected(),
             }
@@ -1733,7 +2144,12 @@ impl RustZone {
     }
 
     pub fn open_note_editor(&mut self, course_id: u64, topic_id: u64, title: String) {
-        let existing = cache::load_topic_note(course_id, topic_id);
+        let existing = self
+            .note_previews
+            .get(&(course_id, topic_id))
+            .cloned()
+            .flatten()
+            .unwrap_or_else(|| cache::load_topic_note(course_id, topic_id));
         let editor = NoteEditor::new(course_id, topic_id, title, existing, &mut self.note_edit);
         self.note_editor = Some(editor);
         self.palette_open = false;
@@ -1743,13 +2159,20 @@ impl RustZone {
 
     pub fn save_and_close_note_editor(&mut self) {
         if let Some(mut editor) = self.note_editor.take() {
-            match cache::save_topic_note(editor.course_id, editor.topic_id, &self.note_edit.text) {
-                Ok(()) => {
-                    editor.mark_saved(&self.note_edit);
-                    self.push_toast("Note saved");
+            let key = (editor.course_id, editor.topic_id);
+            let content = self.note_edit.text.clone();
+            self.note_previews.insert(key, Some(content.clone()));
+            editor.mark_saved(&self.note_edit);
+            let tx = self.tx_msg.clone();
+            let w = self.waker.clone();
+            cache::queue_write(cache::note_path(key.0, key.1), move || {
+                let result =
+                    cache::save_topic_note(key.0, key.1, &content).map_err(|e| e.to_string());
+                let _ = tx.try_send(AppMsg::NoteSaved(result));
+                if let Some(w) = w {
+                    w();
                 }
-                Err(e) => self.push_toast(format!("Could not save note: {e}")),
-            }
+            });
         }
     }
 
@@ -1759,9 +2182,19 @@ impl RustZone {
         }
         self.clearing_file_cache = true;
         self.clear_inline_previews();
-        self.spawn_bg(|tx, waker| {
+        let entries = self
+            .downloads
+            .entries
+            .iter()
+            .map(|(&id, e)| (id, e.path.clone()))
+            .collect::<Vec<_>>();
+        self.spawn_bulk(move |tx, waker| {
             let result = cache::clear_file_cache(&cache::cache_dir()).map_err(|e| e.to_string());
-            let _ = tx.send_blocking(AppMsg::FileCacheCleared(result, cache::cache_stats()));
+            let _ = tx.send_blocking(AppMsg::FileCacheCleared(
+                result,
+                cache::cache_stats(),
+                entries.into_iter().filter(|(_, p)| !p.is_file()).collect(),
+            ));
             if let Some(w) = waker {
                 w();
             }
@@ -1777,11 +2210,15 @@ impl RustZone {
     }
 
     pub fn open_course(&mut self, course: Course) {
+        self.course_forward.clear();
         self.course_tools.reset();
         let id = course.id;
         self.course = Some(course);
         self.view = View::Course;
         self.course_tab = CourseTab::Activity;
+        self.last_student_tab = CourseTab::Activity;
+        self.last_teaching_tab = lecturer_manage::ManageTab::Create;
+        self.course_tab_history.clear();
         self.reader = None;
         self.close_doc_preview();
         self.clear_inline_previews();
@@ -2106,6 +2543,10 @@ impl RustZone {
         let nav = self.navigation;
         // Stop any competing inline content preview renders or previous DocPreview worker jobs
         // so PdfRenderer / CPU aren't contended during inspectAspects.
+        let promoted = match self.content_previews.remove(&topic.topic_id) {
+            Some(ContentPreview::Workbook(wb)) => Some(wb),
+            _ => None,
+        };
         self.clear_inline_previews();
         if let Some(prev) = &self.doc_preview {
             prev.active_render_gen.store(0, Ordering::Relaxed);
@@ -2139,7 +2580,7 @@ impl RustZone {
             local_path: None,
             player: None,
             document: None,
-            office: None,
+            office: promoted,
             active_sheet: 0,
             text_mode: false,
             page_images: HashMap::new(),
@@ -2152,6 +2593,7 @@ impl RustZone {
             visible_range: (0, preview::INITIAL_RENDER_PAGES),
             desired_range: (0, preview::INITIAL_RENDER_PAGES),
             last_scroll_window: Arc::new(Mutex::new((0, preview::INITIAL_RENDER_PAGES))),
+            media_playing: false,
             page_label: LiveText::new(""),
             scroll_pos: Arc::new(Mutex::new(([0.0, 0.0], [1000.0, 700.0]))),
             page_layouts: Vec::new(),
@@ -2217,6 +2659,7 @@ impl RustZone {
             }
         }
         prev.pending_nav = None;
+        let promoted = prev.office.take();
         let topic = Arc::clone(&prev.topic);
         let kind = prev.kind.clone();
         let initial_raster_width = prev.raster_width;
@@ -2240,6 +2683,9 @@ impl RustZone {
                     },
                 });
             };
+            if active_render_gen.load(Ordering::Relaxed) == 0 {
+                return;
+            }
             let local = if let Some((path, index, crc)) = member {
                 path.ok_or_else(|| anyhow::anyhow!("Missing ZIP file"))
                     .and_then(|path| {
@@ -2249,6 +2695,7 @@ impl RustZone {
                             crc,
                             &topic.title,
                             &preview::preview_target_dir(topic.topic_id, &rev).join("source"),
+                            cache_limit,
                         )
                     })
             } else {
@@ -2305,6 +2752,9 @@ impl RustZone {
                 }
             };
 
+            if active_render_gen.load(Ordering::Relaxed) == 0 {
+                return;
+            }
             if kind == "ZIP" || preview::listing::is_source(&kind) {
                 let result = if kind == "ZIP" {
                     preview::archive::list(&local_path)
@@ -2339,9 +2789,15 @@ impl RustZone {
                 });
                 return;
             }
+            if active_render_gen.load(Ordering::Relaxed) == 0 {
+                return;
+            }
             if office::is_native_office(&kind) {
                 send_prog(format!("Parsing {} spreadsheet…", kind), None, Some(0.85));
-                match office::parse_office_file(&local_path, topic.topic_id, &rev, &kind) {
+                match promoted.map_or_else(
+                    || office::parse_office_file(&local_path, topic.topic_id, &rev, &kind),
+                    Ok,
+                ) {
                     Ok(doc) => {
                         send(AppMsg::DocPreviewReady {
                             nav,
@@ -2377,28 +2833,40 @@ impl RustZone {
             } else {
                 send_prog("Preparing PDF…".into(), None, Some(0.78));
             }
-            let document =
-                match preview::prepare_pages(&local_path, topic.topic_id, &rev, &kind, cache_limit)
-                    .and_then(|source| source.open())
-                {
-                    Ok(p) => p,
-                    Err(e) => {
-                        send(AppMsg::DocPreviewReady {
-                            nav,
-                            local_path,
-                            document: None,
-                            office: None,
-                            total_pages: 0,
-                            layouts: Vec::new(),
-                            error: Some(e.to_string()),
-                        });
-                        return;
-                    }
-                };
+            if active_render_gen.load(Ordering::Relaxed) == 0 {
+                return;
+            }
+            let document = match preview::prepare_pages(
+                &local_path,
+                topic.topic_id,
+                &rev,
+                &kind,
+                cache_limit,
+                || active_render_gen.load(Ordering::Relaxed) != 0,
+            )
+            .and_then(|source| source.open())
+            {
+                Ok(p) => p,
+                Err(e) => {
+                    send(AppMsg::DocPreviewReady {
+                        nav,
+                        local_path,
+                        document: None,
+                        office: None,
+                        total_pages: 0,
+                        layouts: Vec::new(),
+                        error: Some(e.to_string()),
+                    });
+                    return;
+                }
+            };
 
             send_prog("Inspecting pages…".into(), None, Some(0.90));
             // Fast aspect-only pass first so the document opens immediately without blocking on
             // full text/link extraction across all pages.
+            if active_render_gen.load(Ordering::Relaxed) == 0 {
+                return;
+            }
             let (total_pages, aspects) = match document.aspects() {
                 Ok(res) => res,
                 Err(e) => {
@@ -2784,8 +3252,10 @@ impl RustZone {
         }
         self.page_worker = None;
         #[cfg(target_os = "android")]
-        if self.doc_preview.is_some() {
-            std::thread::spawn(android_bridge::close_pdf);
+        if let Some(preview::PageDocument::Pdf(path)) =
+            self.doc_preview.as_ref().and_then(|p| p.document.as_ref())
+        {
+            android_bridge::close_pdf(path);
         }
         self.doc_preview = None;
     }
@@ -2843,10 +3313,16 @@ impl RustZone {
     }
 
     pub fn yank_file_to_clipboard(&mut self, path: &std::path::Path, label: &str) {
-        match platform::copy_file_to_clipboard(path) {
-            Ok(()) => self.push_toast(format!("Yanked {label} to clipboard")),
-            Err(e) => self.push_toast(format!("Copy failed: {e}")),
-        }
+        let path = path.to_owned();
+        let label = label.to_owned();
+        let apply = move |s: &mut Self, result: anyhow::Result<()>| match result {
+            Ok(()) => s.push_toast(format!("Yanked {label} to clipboard")),
+            Err(e) => s.push_toast(format!("Copy failed: {e}")),
+        };
+        #[cfg(target_os = "macos")]
+        apply(self, platform::copy_file_to_clipboard(&path));
+        #[cfg(not(target_os = "macos"))]
+        self.bulk_result(move || platform::copy_file_to_clipboard(&path), apply);
     }
 
     pub fn yank_topic_file(&mut self, topic: Arc<Topic>) {
@@ -2865,15 +3341,21 @@ impl RustZone {
         };
         let transfer_id = self.transfers.begin(label.clone());
         let topic_bg = Arc::clone(&topic);
-        self.spawn_bg(move |tx, waker| {
+        self.spawn_bulk(move |tx, waker| {
             let msg = match client.download_with_progress(
                 &topic_bg,
                 transfer::reporter(transfer_id, tx.clone(), waker.clone()),
             ) {
-                Ok(path) => match platform::copy_file_to_clipboard(&path) {
-                    Ok(()) => format!("Yanked {label} to clipboard"),
-                    Err(e) => format!("Copy failed: {e}"),
-                },
+                Ok(path) => {
+                    let _ = tx.try_send(AppMsg::Ui(Box::new(move |s| {
+                        s.transfers.finish(transfer_id);
+                        s.yank_file_to_clipboard(&path, &label);
+                    })));
+                    if let Some(w) = waker {
+                        w();
+                    }
+                    return;
+                }
                 Err(e) => format!("Download failed: {e}"),
             };
             let _ = tx.send_blocking(AppMsg::TransferFinished {
@@ -2948,15 +3430,21 @@ impl RustZone {
         };
         let transfer_id = self.transfers.begin(label.clone());
         let topic_bg = Arc::clone(&topic);
-        self.spawn_bg(move |tx, waker| {
+        self.spawn_bulk(move |tx, waker| {
             let msg = match client.download_with_progress(
                 &topic_bg,
                 transfer::reporter(transfer_id, tx.clone(), waker.clone()),
             ) {
-                Ok(path) => match platform::copy_file_to_clipboard(&path) {
-                    Ok(()) => format!("Yanked {label} to clipboard"),
-                    Err(e) => format!("Copy failed: {e}"),
-                },
+                Ok(path) => {
+                    let _ = tx.try_send(AppMsg::Ui(Box::new(move |s| {
+                        s.transfers.finish(transfer_id);
+                        s.yank_file_to_clipboard(&path, &label);
+                    })));
+                    if let Some(w) = waker {
+                        w();
+                    }
+                    return;
+                }
                 Err(e) => format!("Download failed: {e}"),
             };
             let _ = tx.send_blocking(AppMsg::TransferFinished {
@@ -2992,7 +3480,7 @@ impl RustZone {
         let Some(client) = self.client.clone() else {
             if let Some(a) = &mut self.assignment {
                 a.loading = false;
-                a.error = Some("Offline — sign in to view assignment details.".into());
+                a.error = Some("Offline. Sign in to view assignment details.".into());
             }
             return;
         };
@@ -3026,6 +3514,7 @@ impl RustZone {
     }
 
     pub fn close_assignment(&mut self) {
+        self.navigation += 1;
         self.assignment = None;
     }
 
@@ -3064,7 +3553,7 @@ impl RustZone {
             return;
         };
         let transfer_id = self.transfers.begin(name.clone());
-        self.spawn_bg(move |tx, waker| {
+        self.spawn_bulk(move |tx, waker| {
             let msg = match client.download_assignment_file_with_progress(
                 &name,
                 &url,
@@ -3126,7 +3615,7 @@ impl RustZone {
             return;
         }
         let transfer_id = cached.is_none().then(|| self.transfers.begin(name.clone()));
-        self.spawn_bg(move |tx, waker| {
+        self.spawn_bulk(move |tx, waker| {
             let result = match cached {
                 Some(path) => Ok(path),
                 None => client
@@ -3151,7 +3640,16 @@ impl RustZone {
                     let action = if reveal {
                         platform::show_in_folder(&path).map_err(anyhow::Error::from)
                     } else {
-                        platform::copy_file_to_clipboard(&path)
+                        let _ = tx.try_send(AppMsg::Ui(Box::new(move |s| {
+                            if let Some(id) = transfer_id {
+                                s.transfers.finish(id);
+                            }
+                            s.yank_file_to_clipboard(&path, &name);
+                        })));
+                        if let Some(w) = waker {
+                            w();
+                        }
+                        return;
                     };
                     match action {
                         Ok(()) => format!("{} {name}", if reveal { "Showing" } else { "Copied" }),
@@ -3174,8 +3672,15 @@ impl RustZone {
         });
     }
 
-    pub fn paste_assignment_files(&mut self) -> usize {
-        let pasted = platform::paste_files_from_clipboard();
+    pub fn paste_assignment_files(&mut self) {
+        let nav = self.navigation;
+        self.clipboard_paths(move |s, pasted| {
+            if nav == s.navigation && s.assignment.is_some() && s.attach_pasted_files(pasted) == 0 {
+                s.push_toast("No new file on clipboard to attach");
+            }
+        });
+    }
+    fn attach_pasted_files(&mut self, pasted: Vec<PathBuf>) -> usize {
         let mut added = 0;
         if let Some(av) = &mut self.assignment {
             for p in pasted {
@@ -3221,7 +3726,7 @@ impl RustZone {
         let Some(client) = self.client.clone() else {
             if let Some(q) = &mut self.quiz {
                 q.loading = false;
-                q.error = Some("Offline — sign in to take quizzes.".into());
+                q.error = Some("Offline. Sign in to take quizzes.".into());
             }
             return;
         };
@@ -3289,6 +3794,7 @@ impl RustZone {
 
     pub fn start_or_continue_quiz(&mut self, page: usize) {
         self.sync_quiz_inputs();
+        self.quiz_pending.clear();
         let Some(qs) = &mut self.quiz else { return };
         let Some(client) = self.client.clone() else {
             qs.error = Some("Offline — cannot load quiz attempt.".into());
@@ -3390,10 +3896,16 @@ impl RustZone {
 
     fn sync_quiz_inputs(&mut self) {
         if let Some(page) = self.quiz.as_mut().and_then(|qs| qs.page_data.as_mut()) {
-            for (q, edits) in page.questions.iter_mut().zip(&self.quiz_text_edit) {
+            for (ix, (q, edits)) in page
+                .questions
+                .iter_mut()
+                .zip(&self.quiz_text_edit)
+                .enumerate()
+            {
                 for (input, edit) in q.inputs.iter_mut().zip(edits) {
                     if input.value != edit.text {
                         input.value.clone_from(&edit.text);
+                        self.quiz_pending.remove(&ix);
                         q.saved = false;
                     }
                 }
@@ -3422,12 +3934,28 @@ impl RustZone {
         qs.saving = true;
         self.quiz_save_revision = self.quiz_save_revision.wrapping_add(1);
         let revision = self.quiz_save_revision;
+        for (ix, q) in qs
+            .page_data
+            .as_mut()
+            .unwrap()
+            .questions
+            .iter_mut()
+            .enumerate()
+        {
+            if question_ix.is_none_or(|i| i == ix) {
+                self.quiz_pending.insert(ix, revision);
+                q.saved = false;
+            }
+        }
         let nav = self.navigation;
         self.queue_quiz_write(question_ix.map(|ix| (nav, ix)), move |tx, waker| {
-            let res = client
-                .quiz_save_page(&data, question_ix, false)
-                .map_err(|e| e.to_string());
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                client.quiz_save_page(&data, question_ix, false)
+            }))
+            .map_err(|_| "Quiz writer failed".to_owned())
+            .and_then(|result| result.map_err(|e| e.to_string()));
             let _ = tx.send_blocking(AppMsg::QuizSaved {
+                question_ix,
                 nav,
                 revision,
                 result: res,
@@ -3474,7 +4002,7 @@ impl RustZone {
                     return;
                 }
                 let nav = s.navigation;
-                s.spawn_bg(move |tx, waker| {
+                s.spawn_bulk(move |tx, waker| {
                     let count = handles.len();
                     let paths: Vec<_> = handles
                         .iter()
@@ -3607,9 +4135,11 @@ impl RustZone {
         };
         let topic_id = topic.topic_id;
         let title = topic.title.clone();
-        self.downloading.insert(topic_id);
+        if !self.downloading.insert(topic_id) {
+            return;
+        }
         let transfer_id = self.transfers.begin(title.clone());
-        self.spawn_bg(move |tx, waker| {
+        self.spawn_bulk(move |tx, waker| {
             let res = client
                 .download_with_progress(
                     &topic,
@@ -3639,7 +4169,7 @@ impl RustZone {
         let topics: Vec<Arc<Topic>> = self
             .rows
             .iter()
-            .filter(|r| r.topic.file() && !r.is_cached)
+            .filter(|r| r.topic.file() && !r.is_cached && self.downloading.insert(r.topic.topic_id))
             .map(|r| Arc::clone(&r.topic))
             .collect();
         if topics.is_empty() {
@@ -3647,16 +4177,17 @@ impl RustZone {
             return;
         }
         self.push_toast(format!("Downloading {} files…", topics.len()));
-        self.spawn_bg(move |tx, waker| {
+        self.spawn_bulk(move |tx, waker| {
             let mut saved = Vec::new();
             let mut failed = 0;
+            let ids = topics.iter().map(|t| t.topic_id).collect();
             for t in topics {
                 match client.download(&t) {
                     Ok(path) => saved.push((t.topic_id, path, cache::topic_revision(&t))),
                     Err(_) => failed += 1,
                 }
             }
-            let _ = tx.send_blocking(AppMsg::BatchDownloadDone { saved, failed });
+            let _ = tx.send_blocking(AppMsg::BatchDownloadDone { ids, saved, failed });
             if let Some(w) = &waker {
                 w();
             }
@@ -3664,10 +4195,13 @@ impl RustZone {
     }
 
     pub fn start_course_offline_sync(&mut self) {
+        if self.course_sync.is_some() {
+            return;
+        }
         let Some(course) = &self.course else { return };
         let Some(toc) = self.toc.clone() else { return };
         let Some(client) = self.client.clone() else {
-            self.push_toast("Offline — sign in to sync course");
+            self.push_toast("Offline. Sign in to sync course.");
             return;
         };
         let course_id = course.id;
@@ -3703,23 +4237,26 @@ impl RustZone {
                 }
             };
             let work = Mutex::new(topics.into_iter());
-            let completed = Mutex::new(0usize);
+            let completed = std::sync::atomic::AtomicUsize::new(0);
             std::thread::scope(|scope| {
                 for _ in 0..total.min(2) {
                     scope.spawn(|| {
                         while !cancel.load(Ordering::Relaxed) {
-                            let Some(t) = work.lock().unwrap().next() else {
+                            let Some(t) = work.lock().unwrap_or_else(|e| e.into_inner()).next()
+                            else {
                                 break;
                             };
-                            let saved = client
-                                .download(&t)
+                            let saved =
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    client.download(&t)
+                                }))
                                 .ok()
+                                .and_then(Result::ok)
                                 .map(|path| (t.topic_id, path, cache::topic_revision(&t)));
-                            let mut count = completed.lock().unwrap();
-                            *count += 1;
+                            let count = completed.fetch_add(1, Ordering::Relaxed) + 1;
                             send(AppMsg::SyncProgress {
                                 course_id,
-                                completed: *count,
+                                completed: count,
                                 total,
                                 topic_id: saved,
                             });
@@ -3727,7 +4264,7 @@ impl RustZone {
                     });
                 }
             });
-            let completed = completed.into_inner().unwrap();
+            let completed = completed.into_inner();
             send(AppMsg::SyncDone {
                 course_id,
                 completed,
@@ -3795,44 +4332,86 @@ impl RustZone {
             || self.quiz.is_some()
             || self.assignment.is_some();
 
+        let navigation_controls = |in_course: bool| {
+            let group = row().key("header/navigation");
+            let mut controls = if is_mobile {
+                ui::glass_capsule(group)
+            } else {
+                group
+                    .items_center()
+                    .shrink_by(0.0)
+                    .radius(r_md())
+                    .fill(tint(p.foreground, 0x09))
+                    .border(1.0, ui::divider_subtle())
+            };
+            if in_course {
+                controls = controls.child(
+                    icon_button("header/home", "home", "Home")
+                        .on_press(|s: &mut RustZone| s.home()),
+                );
+            }
+            let forward = !self.course_forward.is_empty();
+            controls = controls.child(
+                icon_button(
+                    "header/back",
+                    "back",
+                    if in_course { "Back (Esc)" } else { "Back" },
+                )
+                .on_press(|s: &mut RustZone| s.navigate_back())
+                .disabled(!in_course)
+                .opacity(if in_course { 1.0 } else { 0.32 }),
+            );
+            if is_mobile && !forward {
+                return controls;
+            }
+            controls.child(
+                icon_button("header/forward", "arrow", "Forward")
+                    .on_press(|s: &mut RustZone| s.navigate_forward())
+                    .disabled(!forward)
+                    .opacity(if forward { 1.0 } else { 0.32 }),
+            )
+        };
         let left = if let Some(course) = &self.course
             && (self.view == View::Course || has_subview)
         {
-            let back_hint = if has_subview {
-                "Back to course (Esc)"
+            let controls = if has_subview {
+                icon_button("header/back", "back", "Back (Esc)")
+                    .on_press(|s: &mut RustZone| s.navigate_back())
             } else {
-                "Back to courses (Esc)"
+                navigation_controls(true)
+            };
+            let title = if is_mobile && !has_subview {
+                text(course.title())
+                    .key("header/course-title")
+                    .help(format!("{}\n{}", course.title(), course.label()))
+                    .font(font_ui(13.0, 600.0))
+                    .color(rgb(p.foreground))
+                    .align(rune::Align::Center)
+                    .wrap()
+                    .max_lines(2)
+            } else {
+                col()
+                    .gap(1.0)
+                    .child(
+                        text(course.title())
+                            .font(font_ui(13.5, 600.0))
+                            .color(rgb(p.foreground))
+                            .truncate(),
+                    )
+                    .child(
+                        text(course.label())
+                            .font(font_ui(11.0, 400.0))
+                            .color(rgb(p.muted))
+                            .truncate(),
+                    )
             };
             row()
                 .items_center()
                 .gap(8.0)
                 .grow(1.0)
                 .min_w(0.0)
-                .child(if is_mobile {
-                    ui::glass_circle_button("header/back", "back", back_hint)
-                        .on_press(|s: &mut RustZone| s.navigate_back())
-                } else {
-                    icon_button("header/back", "back", back_hint)
-                        .on_press(|s: &mut RustZone| s.navigate_back())
-                })
-                .child(
-                    col()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .gap(1.0)
-                        .child(
-                            text(course.title())
-                                .font(font_ui(13.5, 600.0))
-                                .color(rgb(p.foreground))
-                                .truncate(),
-                        )
-                        .child(
-                            text(course.label())
-                                .font(font_ui(11.0, 400.0))
-                                .color(rgb(p.muted))
-                                .truncate(),
-                        ),
-                )
+                .child(controls)
+                .child(title.grow(1.0).min_w(0.0))
         } else if has_subview {
             let subview_title: Option<(String, Option<String>)> = if let Some(a) = &self.assignment
             {
@@ -3930,6 +4509,17 @@ impl RustZone {
                     self.view == View::Grades,
                     View::Grades,
                 ))
+        };
+
+        let left = if self.view == View::Courses && !has_subview && !self.course_forward.is_empty()
+        {
+            row()
+                .items_center()
+                .gap(12.0)
+                .child(navigation_controls(false))
+                .child(left)
+        } else {
+            left
         };
 
         let search_box = if self.searching || !self.query().is_empty() {
@@ -4041,26 +4631,6 @@ impl RustZone {
             icon("refresh", 16.0, rgb(p.foreground)).key("header/refresh-icon")
         };
 
-        let bg_luma = (((p.background >> 16) & 0xff) as f32 * 0.299)
-            + (((p.background >> 8) & 0xff) as f32 * 0.587)
-            + ((p.background & 0xff) as f32 * 0.114);
-        let is_light = bg_luma > 128.0;
-        let glass_fill = if is_light {
-            tint(p.panel, 0xCC)
-        } else {
-            tint(p.panel, 0xB8)
-        };
-        let glass_rim = if is_light {
-            tint(0xffffff, 0x90)
-        } else {
-            tint(0xffffff, 0x24)
-        };
-        let glass_shadow = if is_light {
-            tint(0x000000, 0x1A)
-        } else {
-            tint(0x000000, 0x3C)
-        };
-
         let unread = self.has_notifications();
         let mut bell = el().size(22., 22.).center().child(icon(
             "bell",
@@ -4097,17 +4667,7 @@ impl RustZone {
         };
 
         let right = if is_mobile {
-            let mut glass_group = row()
-                .h(36.0)
-                .px(4.0)
-                .items_center()
-                .gap(2.0)
-                .radius(18.0)
-                .continuous_corners()
-                .fill(glass_fill)
-                .border(1.0, glass_rim)
-                .shadow(4.0, 14.0, glass_shadow)
-                .child(search_box);
+            let mut glass_group = ui::glass_capsule(row().key("header/actions")).child(search_box);
             if self.offline {
                 glass_group = glass_group.child(motion::interactive(
                     row()
@@ -4245,16 +4805,18 @@ impl RustZone {
             .pr(safe_right)
             .window_drag();
         if is_mobile {
+            let inset = if self.view == View::Course { 8.0 } else { 16.0 };
             hdr = hdr.fill(rgb(p.background)).child(
                 row()
                     .w_full()
                     .pt(10.0)
                     .pb(6.0)
-                    .pl(16.0 + chrome_insets.leading)
-                    .pr(16.0 + chrome_insets.trailing)
+                    .pl(inset + chrome_insets.leading)
+                    .pr(inset + chrome_insets.trailing)
                     .items_center()
                     .justify_between()
-                    .gap(10.0)
+                    .flex_wrap()
+                    .gap(8.0)
                     .child(left)
                     .child(right),
             );
@@ -4363,17 +4925,7 @@ impl RustZone {
             )
         };
 
-        let glass_fill = if cfg!(target_os = "android") {
-            if is_light {
-                tint(p.panel, 0xEC)
-            } else {
-                tint(p.panel, 0xE6)
-            }
-        } else if is_light {
-            tint(p.panel, 0xBC)
-        } else {
-            tint(p.panel, 0x9C)
-        };
+        let glass_fill = tint(p.panel, if is_light { 0xec } else { 0xe6 });
         let glass_rim = if is_light {
             tint(0xffffff, 0x8C)
         } else {
@@ -4395,65 +4947,62 @@ impl RustZone {
             tint(p.accent, 0x52)
         };
 
-        ui::adaptive_backdrop_blur(
-            el().key("app/mobile-bottom-nav")
-                .absolute(bar_left, bar_top)
-                .size(bar_w, bar_h)
-                .radius(bar_h * 0.5)
-                .continuous_corners(),
-            26.0,
-        )
-        .fill(glass_fill)
-        .border(1.0, glass_rim)
-        .shadow(10.0, 28.0, glass_shadow)
-        .clip_rounded(bar_h * 0.5)
-        .transition(motion::toast_transition())
-        .transition_motion(motion::POP, motion::SNAPPY)
-        .child(
-            el().key("mnav/active-pill")
-                .absolute(pill_x, pad)
-                .size(tab_w, pill_h)
-                .radius(pill_h * 0.5)
-                .continuous_corners()
-                .fill(pill_fill)
-                .border(1.0, pill_rim)
-                .motion(liquid_spring),
-        )
-        .child(
-            row()
-                .w_full()
-                .h_full()
-                .px(pad)
-                .items_center()
-                .child(tab(
-                    "mnav/courses",
-                    "Courses",
-                    "grid",
-                    self.view == View::Courses,
-                    View::Courses,
-                ))
-                .child(tab(
-                    "mnav/deadlines",
-                    "Deadlines",
-                    "calendar",
-                    self.view == View::Deadlines,
-                    View::Deadlines,
-                ))
-                .child(tab(
-                    "mnav/announcements",
-                    "News",
-                    "news",
-                    self.view == View::Announcements,
-                    View::Announcements,
-                ))
-                .child(tab(
-                    "mnav/grades",
-                    "Grades",
-                    "award",
-                    self.view == View::Grades,
-                    View::Grades,
-                )),
-        )
+        el().key("app/mobile-bottom-nav")
+            .absolute(bar_left, bar_top)
+            .size(bar_w, bar_h)
+            .radius(bar_h * 0.5)
+            .continuous_corners()
+            .fill(glass_fill)
+            .border(1.0, glass_rim)
+            .shadow(10.0, 28.0, glass_shadow)
+            .clip_rounded(bar_h * 0.5)
+            .transition(motion::toast_transition())
+            .transition_motion(motion::POP, motion::SNAPPY)
+            .child(
+                el().key("mnav/active-pill")
+                    .absolute(pill_x, pad)
+                    .size(tab_w, pill_h)
+                    .radius(pill_h * 0.5)
+                    .continuous_corners()
+                    .fill(pill_fill)
+                    .border(1.0, pill_rim)
+                    .motion(liquid_spring),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .h_full()
+                    .px(pad)
+                    .items_center()
+                    .child(tab(
+                        "mnav/courses",
+                        "Courses",
+                        "grid",
+                        self.view == View::Courses,
+                        View::Courses,
+                    ))
+                    .child(tab(
+                        "mnav/deadlines",
+                        "Deadlines",
+                        "calendar",
+                        self.view == View::Deadlines,
+                        View::Deadlines,
+                    ))
+                    .child(tab(
+                        "mnav/announcements",
+                        "News",
+                        "news",
+                        self.view == View::Announcements,
+                        View::Announcements,
+                    ))
+                    .child(tab(
+                        "mnav/grades",
+                        "Grades",
+                        "award",
+                        self.view == View::Grades,
+                        View::Grades,
+                    )),
+            )
     }
 
     fn course_bottom_nav(
@@ -4474,21 +5023,9 @@ impl RustZone {
             .course
             .as_ref()
             .is_some_and(|c| self.has_teaching_access(c.id));
-        let mut tabs = vec![
-            ("cmnav/activity", "Activity", "bell", CourseTab::Activity),
-            ("cmnav/content", "Content", "layers", CourseTab::Content),
-            ("cmnav/files", "Files", "folder", CourseTab::Files),
-            (
-                "cmnav/quizzes",
-                "Quizzes",
-                "clipboard-check",
-                CourseTab::Quizzes,
-            ),
-            ("cmnav/grades", "Grades", "award", CourseTab::Grades),
-            ("cmnav/tools", "Tools", "grid", CourseTab::Tools),
-        ];
-        if teaching {
-            tabs.extend([
+        let in_teaching = teaching && matches!(self.course_tab, CourseTab::Teaching(_));
+        let tabs: Vec<(&str, &str, &str, CourseTab)> = if in_teaching {
+            vec![
                 (
                     "cmnav/create",
                     "Create",
@@ -4496,9 +5033,15 @@ impl RustZone {
                     CourseTab::Teaching(lecturer_manage::ManageTab::Create),
                 ),
                 (
+                    "cmnav/manage",
+                    "Manage",
+                    "settings",
+                    CourseTab::Teaching(lecturer_manage::ManageTab::Items),
+                ),
+                (
                     "cmnav/marking",
                     "Marking",
-                    "check",
+                    "clipboard-check",
                     CourseTab::Teaching(lecturer_manage::ManageTab::Marking),
                 ),
                 (
@@ -4507,17 +5050,40 @@ impl RustZone {
                     "cap",
                     CourseTab::Teaching(lecturer_manage::ManageTab::Classlist),
                 ),
-            ]);
-        }
+            ]
+        } else {
+            vec![
+                ("cmnav/activity", "Activity", "bell", CourseTab::Activity),
+                ("cmnav/content", "Content", "layers", CourseTab::Content),
+                ("cmnav/files", "Files", "folder", CourseTab::Files),
+                (
+                    "cmnav/quizzes",
+                    "Quizzes",
+                    "clipboard-check",
+                    CourseTab::Quizzes,
+                ),
+                ("cmnav/grades", "Grades", "award", CourseTab::Grades),
+                ("cmnav/tools", "Tools", "grid", CourseTab::Tools),
+            ]
+        };
         let horiz_margin = 12.0;
         let inner_w_avail = (viewport_w - safe_left - safe_right).max(1.0);
-        let two_rows = teaching && inner_w_avail < 660.0;
-        let columns = if two_rows { 5 } else { tabs.len() };
-        let bar_h = if two_rows { 114.0 } else { 62.0 };
-        let bar_radius = if two_rows { 28.0 } else { 31.0 };
-        let max_width = if teaching { 756.0 } else { 504.0 };
-        let bar_w = (inner_w_avail - horiz_margin * 2.0).clamp(1.0, max_width);
-        let bar_left = safe_left + ((inner_w_avail - bar_w) * 0.5).max(horiz_margin);
+        let bar_h = 62.0;
+        let bar_radius = 31.0;
+        let pill_gap = if teaching { 10.0 } else { 0.0 };
+        let compact_toggle = inner_w_avail < 560.0;
+        let toggle_w = if !teaching {
+            0.0
+        } else if compact_toggle {
+            70.0
+        } else {
+            98.0
+        };
+        let main_max_w = if in_teaching { 384.0 } else { 504.0 };
+        let main_w =
+            (inner_w_avail - horiz_margin * 2.0 - toggle_w - pill_gap).clamp(1.0, main_max_w);
+        let total_w = main_w + pill_gap + toggle_w;
+        let group_left = safe_left + ((inner_w_avail - total_w) * 0.5).max(horiz_margin);
         let status_lift = if self.status_message.is_some() {
             34.0
         } else {
@@ -4526,15 +5092,14 @@ impl RustZone {
         let bar_bottom_gap = safe_bottom.max(10.0) + 10.0 + status_lift;
         let bar_top = (viewport_h - bar_h - bar_bottom_gap).max(0.0);
         let pad = 5.0;
-        let tab_w = (bar_w - pad * 2.0) / columns as f32;
+        let tab_w = (main_w - pad * 2.0) / tabs.len() as f32;
         let pill_h = 52.0;
         let tab_radius = pill_h * 0.5;
         let active_ix = tabs
             .iter()
             .position(|entry| entry.3 == self.course_tab)
             .unwrap_or(0);
-        let pill_x = pad + (active_ix % columns) as f32 * tab_w;
-        let pill_y = pad + (active_ix / columns) as f32 * pill_h;
+        let pill_x = pad + active_ix as f32 * tab_w;
         let liquid_spring = rune::Spring::new(0.34, 0.18);
 
         let tab = |key: &str, label: &str, icon_name: &str, target: CourseTab| {
@@ -4561,7 +5126,7 @@ impl RustZone {
                     .child(icon(icon_name, 16.5, fg))
                     .child(
                         text(label)
-                            .max_w((tab_w - 8.0).max(1.0))
+                            .max_w((tab_w - 6.0).max(1.0))
                             .truncate()
                             .font(font_ui(10.0, if active { 600.0 } else { 500.0 }))
                             .color(fg),
@@ -4569,17 +5134,7 @@ impl RustZone {
             )
         };
 
-        let glass_fill = if cfg!(target_os = "android") {
-            if is_light {
-                tint(p.panel, 0xEC)
-            } else {
-                tint(p.panel, 0xE6)
-            }
-        } else if is_light {
-            tint(p.panel, 0xBC)
-        } else {
-            tint(p.panel, 0x9C)
-        };
+        let glass_fill = tint(p.panel, if is_light { 0xec } else { 0xe6 });
         let glass_rim = if is_light {
             tint(0xffffff, 0x8C)
         } else {
@@ -4601,39 +5156,102 @@ impl RustZone {
             tint(p.accent, 0x52)
         };
 
-        let mut tab_rows = col().w_full().h_full().px(pad).py(pad);
-        for chunk in tabs.chunks(columns) {
-            let mut tab_row = row().w_full().items_center();
-            for (key, label, icon_name, target) in chunk {
-                tab_row = tab_row.child(tab(key, label, icon_name, *target));
-            }
-            tab_rows = tab_rows.child(tab_row);
+        let mut tab_row = row().w_full().h_full().px(pad).py(pad).items_center();
+        for (key, label, icon_name, target) in tabs {
+            tab_row = tab_row.child(tab(key, label, icon_name, target));
         }
-        ui::adaptive_backdrop_blur(
-            el().key("app/mobile-course-nav")
-                .absolute(bar_left, bar_top)
-                .size(bar_w, bar_h)
-                .radius(bar_radius)
-                .continuous_corners(),
-            26.0,
-        )
-        .fill(glass_fill)
-        .border(1.0, glass_rim)
-        .shadow(10.0, 28.0, glass_shadow)
-        .clip_rounded(bar_radius)
-        .transition(motion::toast_transition())
-        .transition_motion(motion::POP, motion::SNAPPY)
-        .child(
-            el().key("cmnav/active-pill")
-                .absolute(pill_x, pill_y)
-                .size(tab_w, pill_h)
-                .radius(tab_radius)
-                .continuous_corners()
-                .fill(pill_fill)
-                .border(1.0, pill_rim)
-                .motion(liquid_spring),
-        )
-        .child(tab_rows)
+        let main_bar = el()
+            .key("app/mobile-course-nav-main")
+            .size(main_w, bar_h)
+            .radius(bar_radius)
+            .continuous_corners()
+            .fill(glass_fill)
+            .border(1.0, glass_rim)
+            .shadow(10.0, 28.0, glass_shadow)
+            .clip_rounded(bar_radius)
+            .child(
+                el().key("cmnav/active-pill")
+                    .absolute(pill_x, pad)
+                    .size(tab_w, pill_h)
+                    .radius(tab_radius)
+                    .continuous_corners()
+                    .fill(pill_fill)
+                    .border(1.0, pill_rim)
+                    .motion(liquid_spring),
+            )
+            .child(tab_row);
+
+        let mut nav_group = row()
+            .key("app/mobile-course-nav")
+            // Rune defaults to a fade, which isolates the backdrop blur during entry.
+            .transition(rune::Transition::identity())
+            .absolute(group_left, bar_top)
+            .size(total_w, bar_h)
+            .gap(pill_gap)
+            .items_center()
+            .child(main_bar);
+
+        if teaching {
+            let (toggle_icon, toggle_label, toggle_hint) = if in_teaching {
+                ("layers", "Course", "Switch to course tabs")
+            } else {
+                ("cap", "Teach", "Switch to teaching tools")
+            };
+            let toggle_body = if compact_toggle {
+                col()
+                    .w_full()
+                    .h_full()
+                    .center()
+                    .gap(2.5)
+                    .child(icon(toggle_icon, 16.5, rgb(p.accent)))
+                    .child(
+                        text(toggle_label)
+                            .font(font_ui(10.0, 600.0))
+                            .color(rgb(p.foreground)),
+                    )
+            } else {
+                row()
+                    .w_full()
+                    .h_full()
+                    .center()
+                    .gap(6.0)
+                    .child(icon(toggle_icon, 16.0, rgb(p.accent)))
+                    .child(
+                        text(toggle_label)
+                            .font(font_ui(12.0, 600.0))
+                            .color(rgb(p.foreground)),
+                    )
+            };
+
+            let mode_toggle = motion::interactive(
+                el().key("cmnav/teach")
+                    .role("button")
+                    .label(toggle_hint)
+                    .help(toggle_hint)
+                    .size(toggle_w, bar_h)
+                    .radius(bar_radius)
+                    .continuous_corners()
+                    .fill(glass_fill)
+                    .border(1.0, glass_rim)
+                    .hover_fill(tint(p.accent, 0x20))
+                    .hover_border(pill_rim)
+                    .shadow(10.0, 28.0, glass_shadow)
+                    .cursor(Cursor::Pointer)
+                    .on_press(move |s: &mut RustZone| {
+                        if in_teaching {
+                            let target = s.last_student_tab;
+                            s.set_course_tab(target);
+                        } else {
+                            let target = CourseTab::Teaching(s.last_teaching_tab);
+                            s.set_course_tab(target);
+                        }
+                    })
+                    .child(toggle_body),
+            );
+            nav_group = nav_group.child(mode_toggle);
+        }
+
+        nav_group
     }
 
     fn save_ui_zoom(&mut self) {
@@ -4696,8 +5314,7 @@ impl RustZone {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             let changed = *display != metrics;
-            if !cfg!(target_os = "android")
-                && self.view == View::Course
+            if self.view == View::Course
                 && self.course_tab == CourseTab::Content
                 && (display.0 >= 1100.) != (viewport_w >= 1100.)
             {
@@ -4717,7 +5334,7 @@ impl RustZone {
         let [safe_top, safe_right, safe_bottom, safe_left] = cx.safe_area();
         let kb_inset = cx.keyboard_inset();
         let bottom_inset = safe_bottom.max(kb_inset);
-        let is_mobile = cfg!(target_os = "android") || (viewport_w > 0.0 && viewport_w < 720.0);
+        let is_mobile = viewport_w > 0.0 && viewport_w < 720.0;
         let has_subview = self.quiz.is_some()
             || self.doc_preview.is_some()
             || self.reader.is_some()
@@ -5113,6 +5730,9 @@ impl RustZone {
         if let Some(menu) = self.content_add_menu() {
             shell = shell.child(menu);
         }
+        if let Some(popover) = self.lecturer_popover_layer() {
+            shell = shell.child(popover);
+        }
         if let Some(menu) = self.context_menu_view(
             [viewport_w, viewport_h],
             [safe_top, safe_right, bottom_inset, safe_left],
@@ -5276,6 +5896,7 @@ fn init_state() -> RustZone {
 }
 
 fn view(s: &RustZone, cx: &mut Cx<RustZone>) -> El {
+    cx.help_look(ui::tooltip_look());
     let view = s.render_view(cx);
     startup::first_render();
     if let Some(benchmark) = &s.benchmark {
@@ -5557,6 +6178,18 @@ pub fn main_desktop() -> anyhow::Result<()> {
         match cli::parse_and_maybe_run()? {
             cli::CliAction::Exit => return Ok(()),
             cli::CliAction::RunGui(opts) => {
+                #[cfg(target_os = "windows")]
+                unsafe {
+                    if !cfg!(debug_assertions) && std::env::args_os().nth(1).is_some() {
+                        windows_sys::Win32::System::Console::FreeConsole();
+                    }
+                    if !updater::updates_managed_by_package() {
+                        let id = "RustZone\0".encode_utf16().collect::<Vec<_>>();
+                        windows_sys::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID(
+                            id.as_ptr(),
+                        );
+                    }
+                }
                 let _ = CLI_OPTIONS.set(Mutex::new(Some(opts)));
             }
         }
@@ -5645,6 +6278,111 @@ mod assignment_submission_tests {
             (800.0, 600.0),
             rune::Env::new(true, 1.0),
         )
+    }
+
+    #[test]
+    fn mobile_course_title_fits_between_controls() {
+        for width in [360., 412., 496.] {
+            let mut rt = runtime();
+            rt.set_viewport((width, 800.), 1.);
+            rt.update(|s, tx| {
+                s.open_course(s.courses[0].clone());
+                tx.instant();
+            });
+            rt.frame(0.1);
+            let (nav, _) = rt.presented("header/navigation").unwrap();
+            let (actions, _) = rt.presented("header/actions").unwrap();
+            let (title, _) = rt.presented("header/course-title").unwrap();
+            assert_eq!(nav[3], actions[3]);
+            assert!(
+                nav[0] + nav[2] <= title[0] && title[0] + title[2] <= actions[0],
+                "{nav:?} {title:?} {actions:?}"
+            );
+            assert!(
+                title[2] >= 90.0 && (title[1] - actions[1]).abs() < 14.0,
+                "{nav:?} {title:?} {actions:?}"
+            );
+            assert!(actions[0] + actions[2] <= width);
+        }
+    }
+
+    #[test]
+    fn course_nav_is_visible_on_first_frame() {
+        let mut rt = runtime();
+        rt.set_viewport((1280., 740.), 1.);
+        rt.update(|s, _| s.home());
+        rt.frame(0.0);
+        rt.update(|s, _| s.open_course(s.courses[0].clone()));
+        rt.frame(0.1);
+        let (_, opacity) = rt.presented("app/mobile-course-nav").unwrap();
+        assert_eq!(opacity, 1.0);
+    }
+
+    #[test]
+    fn course_header_back_forward_and_home() {
+        let mut rt = runtime();
+        rt.set_viewport((1280., 740.), 1.);
+        rt.update(|s, tx| {
+            s.open_course(s.courses[0].clone());
+            s.set_course_tab(CourseTab::Grades);
+            s.set_course_tab(CourseTab::Files);
+            tx.instant();
+        });
+        rt.frame(0.1);
+        for (i, (key, expected)) in [
+            ("header/back", Some(CourseTab::Grades)),
+            ("header/back", Some(CourseTab::Activity)),
+            ("header/back", None),
+            ("header/forward", Some(CourseTab::Activity)),
+            ("header/forward", Some(CourseTab::Grades)),
+            ("header/forward", Some(CourseTab::Files)),
+            ("header/back", Some(CourseTab::Grades)),
+            ("header/home", None),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            rt.click(key);
+            rt.frame(i as f64 + 1.);
+            if expected.is_some() {
+                assert!(rt.presented("header/navigation").is_some());
+            } else if !rt.state.course_forward.is_empty() {
+                let (courses, _) = rt.find("nav/courses").unwrap();
+                let (back, _) = rt.find("header/back").unwrap();
+                let (forward, _) = rt.find("header/forward").unwrap();
+                assert!(back < forward && forward < courses);
+            }
+            assert_eq!(
+                rt.state.course.as_ref().map(|_| rt.state.course_tab),
+                expected
+            );
+        }
+        assert_eq!(rt.state.view, View::Courses);
+        assert!(rt.state.course_forward.is_empty());
+    }
+
+    #[test]
+    fn activity_deadlines_open_course_grades() {
+        for width in [412.0, 1280.0] {
+            let mut rt = runtime();
+            rt.set_viewport((width, 740.), 1.);
+            rt.update(|s, tx| {
+                s.assignment = None;
+                s.course = Some(s.courses[0].clone());
+                s.activity_cache.clear();
+                s.course_tab = CourseTab::Activity;
+                s.view = View::Course;
+                s.bump_data_rev();
+                tx.instant();
+            });
+            rt.frame(0.1);
+            rt.frame(0.8);
+            rt.click("activity/open-deadlines");
+            rt.frame(1.0);
+            rt.frame(1.8);
+            assert!(rt.presented("grades/deadlines").is_some());
+            assert!(rt.presented("course-dl/active/0").is_some());
+        }
     }
 
     #[test]
