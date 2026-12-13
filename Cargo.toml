@@ -99,7 +99,7 @@ opt-level = 3
 debug = 0
 lto = "thin"
 strip = "symbols"
-codegen-units = 1
+codegen-units = 4
 
 [patch.crates-io]
 # Rune's required workspace patches (must match the exact Rune rev above).
