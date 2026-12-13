@@ -117,6 +117,10 @@ fn compatible(name: &str, arch: &str) -> bool {
     true
 }
 fn select_asset_for<'a>(assets: &'a [GhAsset], os: &str) -> Option<&'a GhAsset> {
+    select_asset_for_arch(assets, os, std::env::consts::ARCH)
+}
+
+fn select_asset_for_arch<'a>(assets: &'a [GhAsset], os: &str, arch: &str) -> Option<&'a GhAsset> {
     match os {
         "windows" => {
             let portable = cfg!(windows)
@@ -129,19 +133,16 @@ fn select_asset_for<'a>(assets: &'a [GhAsset], os: &str) -> Option<&'a GhAsset> 
                 "-setup.exe"
             };
             assets.iter().find(|a| {
-                a.name.to_ascii_lowercase().ends_with(suffix)
-                    && compatible(&a.name, std::env::consts::ARCH)
+                a.name.to_ascii_lowercase().ends_with(suffix) && compatible(&a.name, arch)
             })
         }
-        "macos" => assets.iter().find(|a| {
-            compatible(&a.name, std::env::consts::ARCH)
-                && a.name.to_ascii_lowercase().ends_with(".dmg")
-        }),
-        "android" => select_android_asset(assets, std::env::consts::ARCH),
-        _ => assets.iter().find(|a| {
-            compatible(&a.name, std::env::consts::ARCH)
-                && a.name.to_ascii_lowercase().ends_with(".tar.gz")
-        }),
+        "macos" => assets
+            .iter()
+            .find(|a| compatible(&a.name, arch) && a.name.to_ascii_lowercase().ends_with(".dmg")),
+        "android" => select_android_asset(assets, arch),
+        _ => assets
+            .iter()
+            .find(|a| compatible(&a.name, arch) && a.name.to_ascii_lowercase().ends_with(".tar.gz")),
     }
 }
 
@@ -752,19 +753,27 @@ mod tests {
         ];
 
         assert_eq!(
-            select_asset_for(&assets, "windows").unwrap().name,
+            select_asset_for_arch(&assets, "windows", "x86_64")
+                .unwrap()
+                .name,
             "RustZone-0.7.1-x86_64-setup.exe"
         );
         assert_eq!(
-            select_asset_for(&assets, "macos").unwrap().name,
+            select_asset_for_arch(&assets, "macos", "aarch64")
+                .unwrap()
+                .name,
             "RustZone-0.7.1-universal.dmg"
         );
         assert_eq!(
-            select_asset_for(&assets, "linux").unwrap().name,
+            select_asset_for_arch(&assets, "linux", "x86_64")
+                .unwrap()
+                .name,
             "rustzone-0.7.1-x86_64.tar.gz"
         );
         assert_eq!(
-            select_asset_for(&assets, "android").unwrap().name,
+            select_asset_for_arch(&assets, "android", "aarch64")
+                .unwrap()
+                .name,
             "RustZone-0.7.1-universal.apk"
         );
     }
