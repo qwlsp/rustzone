@@ -20,6 +20,7 @@ import dev.rune.RuneActivity
 class RustZoneActivity : RuneActivity() {
 
     private var preferredRefreshHz: Float = 0f
+    private var lightSystemBarsOverride: Boolean? = null
 
     private val frameRateSurfaceCallback = object : SurfaceHolder.Callback {
         override fun surfaceCreated(holder: SurfaceHolder) {
@@ -56,6 +57,17 @@ class RustZoneActivity : RuneActivity() {
         RustZoneBridge.resumeInstaller(this)
         configureCutoutAndSystemBars()
         configureHighRefreshRate()
+    }
+
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        super.onConfigurationChanged(newConfig)
+        configureCutoutAndSystemBars()
+        RustZoneBridge.notifySystemThemeChanged()
+    }
+
+    fun setLightSystemBars(light: Boolean) {
+        lightSystemBarsOverride = light
+        applySystemBarAppearance()
     }
 
     override fun onTrimMemory(level: Int) {
@@ -146,13 +158,27 @@ class RustZoneActivity : RuneActivity() {
             window.isStatusBarContrastEnforced = false
             window.isNavigationBarContrastEnforced = false
         }
+        applySystemBarAppearance()
+    }
+
+    @Suppress("DEPRECATION")
+    private fun applySystemBarAppearance() {
+        val light = lightSystemBarsOverride
+            ?: (resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK != android.content.res.Configuration.UI_MODE_NIGHT_YES)
         if (Build.VERSION.SDK_INT >= 30) {
-            val light = resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK != android.content.res.Configuration.UI_MODE_NIGHT_YES
             window.insetsController?.setSystemBarsAppearance(
                 if (light) WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS else 0,
                 WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
                     WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS,
             )
+        } else {
+            var flags = window.decorView.systemUiVisibility
+            flags = if (light) {
+                flags or android.view.View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or android.view.View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
+            } else {
+                flags and (android.view.View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or android.view.View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR).inv()
+            }
+            window.decorView.systemUiVisibility = flags
         }
     }
 

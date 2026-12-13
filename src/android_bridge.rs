@@ -29,6 +29,36 @@ pub extern "system" fn Java_io_github_qwlp_rustzone_RustZoneBridge_nativeTrimMem
     });
 }
 
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_qwlp_rustzone_RustZoneBridge_nativeSystemThemeChanged(
+    _: JNIEnv<'_>,
+    _: JClass<'_>,
+) {
+    let _ = std::panic::catch_unwind(|| {
+        if let Some((tx, wake)) = TRIM.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+            let _ = tx.try_send(crate::AppMsg::SystemThemeChanged);
+            wake();
+        }
+    });
+}
+
+pub fn is_dark_mode() -> bool {
+    with_bridge(|env, obj| Ok(env.call_method(obj, "isDarkMode", "()Z", &[])?.z()?))
+        .unwrap_or(true)
+}
+
+pub fn set_light_system_bars(light: bool) {
+    let _ = with_bridge(|env, obj| {
+        env.call_method(
+            obj,
+            "setLightSystemBars",
+            "(Z)V",
+            &[JValue::Bool(light as u8)],
+        )?;
+        Ok(())
+    });
+}
+
 pub fn close_pdf(path: &Path) {
     let _ = with_bridge(|env, bridge| {
         let path = env.new_string(path.to_string_lossy())?;

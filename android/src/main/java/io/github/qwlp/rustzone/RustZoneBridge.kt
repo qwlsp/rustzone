@@ -199,6 +199,20 @@ class RustZoneBridge private constructor(private val appContext: Context) {
 
     fun waitingForInstallPermission() = pendingApk != null
 
+    fun isDarkMode(): Boolean {
+        val ctx: Context = activityRef.get() ?: appContext
+        val mode = ctx.resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK
+        return mode == android.content.res.Configuration.UI_MODE_NIGHT_YES
+    }
+
+    fun setLightSystemBars(light: Boolean) {
+        activityRef.get()?.let { activity ->
+            activity.runOnUiThread {
+                activity.setLightSystemBars(light)
+            }
+        }
+    }
+
     companion object {
         val io = java.util.concurrent.Executors.newSingleThreadExecutor()
         @Volatile private var pendingApk: String? = null
@@ -214,7 +228,12 @@ class RustZoneBridge private constructor(private val appContext: Context) {
             nativeTrimMemory()
         }
 
+        fun notifySystemThemeChanged() {
+            nativeSystemThemeChanged()
+        }
+
         @JvmStatic external fun nativeTrimMemory()
+        @JvmStatic external fun nativeSystemThemeChanged()
         private const val NOTIFICATION_CHANNEL_ID = "rustzone_updates"
         private val nextNotificationId = AtomicInteger(1000)
 

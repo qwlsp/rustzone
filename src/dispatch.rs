@@ -153,6 +153,17 @@ impl RustZone {
                     self.state.ui_font_override.as_deref(),
                     self.state.ui_font_size,
                 )),
+                AppMsg::SystemThemeChanged => {
+                    if self.state.theme_override.is_none() {
+                        self.theme_stamp = theme::ThemeStamp::current(&theme::theme_source_path());
+                        let loaded = theme::Theme::load_with_overrides(
+                            None,
+                            self.state.ui_font_override.as_deref(),
+                            self.state.ui_font_size,
+                        );
+                        theme::apply(loaded);
+                    }
+                }
                 AppMsg::StartupCredentials(saved) => self.has_saved_credentials = saved,
                 AppMsg::StartupDownloads(mut manifest) => {
                     if !self.downloads.entries.is_empty() {

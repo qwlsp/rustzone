@@ -5,8 +5,14 @@ use std::{
     path::{Path, PathBuf},
     rc::Rc,
 };
+#[cfg(all(
+    not(target_os = "macos"),
+    not(target_os = "windows"),
+    not(target_os = "android")
+))]
+use std::time::SystemTime;
 #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
-use std::{fs, time::SystemTime};
+use std::fs;
 
 pub const DEFAULT_TEXT_SIZE: f32 = 16.;
 
@@ -55,26 +61,7 @@ impl Default for Theme {
         }
         #[cfg(target_os = "android")]
         {
-            Self {
-                background: 0x161618,
-                panel: 0x1f1f23,
-                sidebar: 0x111113,
-                raised: 0x28282d,
-                foreground: 0xededf2,
-                muted: 0x9b9ba6,
-                accent: 0xffd60a,
-                selection: 0x3a3a44,
-                border: 0x2e2e36,
-                red: 0xf43841,
-                green: 0x73d936,
-                yellow: 0xffd60a,
-                blue: 0x569cd6,
-                purple: 0xc586c0,
-                radius: 10.0,
-                font: "sans-serif".into(),
-                prose_font: "sans-serif".into(),
-                font_size: DEFAULT_TEXT_SIZE,
-            }
+            Self::android_dark()
         }
         #[cfg(all(
             not(target_os = "macos"),
@@ -206,7 +193,60 @@ fn adjust_windows_accent(accent: u32, dark: bool) -> u32 {
     }
 }
 
+#[cfg(target_os = "android")]
+fn android_is_dark_mode() -> bool {
+    crate::android_bridge::is_dark_mode()
+}
+
 impl Theme {
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn android_dark() -> Self {
+        Self {
+            background: 0x161618,
+            panel: 0x1f1f23,
+            sidebar: 0x111113,
+            raised: 0x28282d,
+            foreground: 0xededf2,
+            muted: 0x9b9ba6,
+            accent: 0xffd60a,
+            selection: 0x3a3a44,
+            border: 0x2e2e36,
+            red: 0xf43841,
+            green: 0x73d936,
+            yellow: 0xffd60a,
+            blue: 0x569cd6,
+            purple: 0xc586c0,
+            radius: 10.0,
+            font: "sans-serif".into(),
+            prose_font: "sans-serif".into(),
+            font_size: DEFAULT_TEXT_SIZE,
+        }
+    }
+
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn android_light() -> Self {
+        Self {
+            background: 0xf4f5f7,
+            panel: 0xffffff,
+            sidebar: 0xeaeaef,
+            raised: 0xe5e7ec,
+            foreground: 0x1a1c22,
+            muted: 0x646874,
+            accent: 0x1a73e8,
+            selection: 0xd3e3fd,
+            border: 0xd8dce3,
+            red: 0xd93025,
+            green: 0x1e8e3e,
+            yellow: 0xc26401,
+            blue: 0x1a73e8,
+            purple: 0x8430ce,
+            radius: 10.0,
+            font: "sans-serif".into(),
+            prose_font: "sans-serif".into(),
+            font_size: DEFAULT_TEXT_SIZE,
+        }
+    }
+
     #[cfg(target_os = "windows")]
     fn windows_dark() -> Self {
         let accent = windows_accent_color()
@@ -790,6 +830,32 @@ pub fn available_themes() -> Vec<ThemeEntry> {
 
     #[cfg(target_os = "android")]
     {
+        let dark = Theme::android_dark();
+        let light = Theme::android_light();
+        entries.insert(
+            0,
+            ThemeEntry {
+                name: "Android Light".into(),
+                background: light.background,
+                panel: light.panel,
+                accent: light.accent,
+                green: light.green,
+                foreground: light.foreground,
+                builtin: true,
+            },
+        );
+        entries.insert(
+            0,
+            ThemeEntry {
+                name: "Android Dark".into(),
+                background: dark.background,
+                panel: dark.panel,
+                accent: dark.accent,
+                green: dark.green,
+                foreground: dark.foreground,
+                builtin: true,
+            },
+        );
         entries
     }
     #[cfg(all(
@@ -850,15 +916,21 @@ pub fn available_themes() -> Vec<ThemeEntry> {
 /// Fingerprint of the active system theme so we only reload when it actually changes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ThemeStamp {
-    #[cfg(target_os = "macos")]
-    dark_mode: bool,
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "android"))]
     dark_mode: bool,
     #[cfg(target_os = "windows")]
     accent: Option<u32>,
-    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    #[cfg(all(
+        not(target_os = "macos"),
+        not(target_os = "windows"),
+        not(target_os = "android")
+    ))]
     modified: Option<SystemTime>,
-    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    #[cfg(all(
+        not(target_os = "macos"),
+        not(target_os = "windows"),
+        not(target_os = "android")
+    ))]
     canonical: Option<PathBuf>,
 }
 
@@ -879,14 +951,19 @@ impl ThemeStamp {
                 accent: windows_accent_color(),
             }
         }
-        #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+        #[cfg(target_os = "android")]
         {
-            if cfg!(target_os = "android") {
-                return Self {
-                    modified: None,
-                    canonical: None,
-                };
+            let _ = path;
+            Self {
+                dark_mode: android_is_dark_mode(),
             }
+        }
+        #[cfg(all(
+            not(target_os = "macos"),
+            not(target_os = "windows"),
+            not(target_os = "android")
+        ))]
+        {
             let canonical = fs::canonicalize(path).ok();
             let modified = fs::metadata(path).and_then(|m| m.modified()).ok();
             Self {
@@ -954,9 +1031,23 @@ impl Theme {
 
         #[cfg(target_os = "android")]
         let mut theme = {
-            let mut t = theme_override
-                .and_then(builtin_theme)
-                .unwrap_or_else(Self::default);
+            let mut t = if let Some(name) = theme_override {
+                match name {
+                    "Android Dark" => Self::android_dark(),
+                    "Android Light" => Self::android_light(),
+                    other => builtin_theme(other).unwrap_or_else(|| {
+                        if android_is_dark_mode() {
+                            Self::android_dark()
+                        } else {
+                            Self::android_light()
+                        }
+                    }),
+                }
+            } else if android_is_dark_mode() {
+                Self::android_dark()
+            } else {
+                Self::android_light()
+            };
             t.font = "sans-serif".into();
             t.prose_font = "sans-serif".into();
             t.radius = 10.0;
@@ -1049,6 +1140,14 @@ pub fn palette() -> Rc<Theme> {
 }
 
 pub fn apply(theme: Theme) {
+    #[cfg(target_os = "android")]
+    {
+        let bg = theme.background;
+        let luma = (((bg >> 16) & 0xff) as f32 * 0.299)
+            + (((bg >> 8) & 0xff) as f32 * 0.587)
+            + ((bg & 0xff) as f32 * 0.114);
+        crate::android_bridge::set_light_system_bars(luma > 128.0);
+    }
     THEME.with(|current| *current.borrow_mut() = Rc::new(theme));
 }
 
@@ -1070,6 +1169,21 @@ mod tests {
         assert_eq!(parsed.get("background"), Some(&0x1a1b26));
         assert_eq!(parsed.get("foreground"), Some(&0xc0caf5));
         assert_eq!(parsed.get("color2"), Some(&0x9ece6a));
+    }
+
+    #[test]
+    fn android_light_and_dark_themes_have_distinct_luminance() {
+        let luma = |c: u32| {
+            (((c >> 16) & 0xff) as f32 * 0.299)
+                + (((c >> 8) & 0xff) as f32 * 0.587)
+                + ((c & 0xff) as f32 * 0.114)
+        };
+        let dark = Theme::android_dark();
+        let light = Theme::android_light();
+        assert!(luma(dark.background) < 64.0);
+        assert!(luma(dark.foreground) > 200.0);
+        assert!(luma(light.background) > 220.0);
+        assert!(luma(light.foreground) < 64.0);
     }
 }
 

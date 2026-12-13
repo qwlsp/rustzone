@@ -520,6 +520,7 @@ pub enum AppMsg {
     AssignmentFiles(u64, Vec<PathBuf>, usize),
     StartupThemes(Vec<theme::ThemeEntry>),
     SystemFontsReady,
+    SystemThemeChanged,
     FetchFinished(u64, fetch::Resource, bool),
     CoursesLoaded(Client, Vec<Course>, Option<u64>),
     LecturerManaged {
@@ -1542,6 +1543,7 @@ impl RustZone {
     }
 
     pub fn reload_theme(&mut self) {
+        self.theme_stamp = theme::ThemeStamp::current(&theme::theme_source_path());
         theme::apply(theme::Theme::load_with_overrides(
             self.state.theme_override.as_deref(),
             self.state.ui_font_override.as_deref(),
@@ -4351,16 +4353,18 @@ impl RustZone {
                 );
             }
             let forward = !self.course_forward.is_empty();
-            controls = controls.child(
-                icon_button(
-                    "header/back",
-                    "back",
-                    if in_course { "Back (Esc)" } else { "Back" },
-                )
-                .on_press(|s: &mut RustZone| s.navigate_back())
-                .disabled(!in_course)
-                .opacity(if in_course { 1.0 } else { 0.32 }),
-            );
+            if in_course || !is_mobile {
+                controls = controls.child(
+                    icon_button(
+                        "header/back",
+                        "back",
+                        if in_course { "Back (Esc)" } else { "Back" },
+                    )
+                    .on_press(|s: &mut RustZone| s.navigate_back())
+                    .disabled(!in_course)
+                    .opacity(if in_course { 1.0 } else { 0.32 }),
+                );
+            }
             if is_mobile && !forward {
                 return controls;
             }
@@ -4371,7 +4375,28 @@ impl RustZone {
                     .opacity(if forward { 1.0 } else { 0.32 }),
             )
         };
-        let left = if let Some(course) = &self.course
+        let mobile_course_title = if is_mobile
+            && !has_subview
+            && self.view == View::Course
+            && let Some(course) = &self.course
+        {
+            Some(
+                text(course.title())
+                    .key("header/course-title")
+                    .help(format!("{}\n{}", course.title(), course.label()))
+                    .font(font_ui(20.0, 700.0))
+                    .color(rgb(p.foreground))
+                    .wrap()
+                    .max_lines(2)
+                    .grow(1.0)
+                    .min_w(0.0),
+            )
+        } else {
+            None
+        };
+        let left = if mobile_course_title.is_some() {
+            navigation_controls(true)
+        } else if let Some(course) = &self.course
             && (self.view == View::Course || has_subview)
         {
             let controls = if has_subview {
@@ -4380,31 +4405,20 @@ impl RustZone {
             } else {
                 navigation_controls(true)
             };
-            let title = if is_mobile && !has_subview {
-                text(course.title())
-                    .key("header/course-title")
-                    .help(format!("{}\n{}", course.title(), course.label()))
-                    .font(font_ui(13.0, 600.0))
-                    .color(rgb(p.foreground))
-                    .align(rune::Align::Center)
-                    .wrap()
-                    .max_lines(2)
-            } else {
-                col()
-                    .gap(1.0)
-                    .child(
-                        text(course.title())
-                            .font(font_ui(13.5, 600.0))
-                            .color(rgb(p.foreground))
-                            .truncate(),
-                    )
-                    .child(
-                        text(course.label())
-                            .font(font_ui(11.0, 400.0))
-                            .color(rgb(p.muted))
-                            .truncate(),
-                    )
-            };
+            let title = col()
+                .gap(1.0)
+                .child(
+                    text(course.title())
+                        .font(font_ui(13.5, 600.0))
+                        .color(rgb(p.foreground))
+                        .truncate(),
+                )
+                .child(
+                    text(course.label())
+                        .font(font_ui(11.0, 400.0))
+                        .color(rgb(p.muted))
+                        .truncate(),
+                );
             row()
                 .items_center()
                 .gap(8.0)
@@ -4475,8 +4489,12 @@ impl RustZone {
                 View::Course => "Course",
             };
             text(title)
-                .font(font_ui(26.0, 700.0))
+                .key("header/page-title")
+                .font(font_ui(24.0, 700.0))
                 .color(rgb(p.foreground))
+                .truncate()
+                .grow(1.0)
+                .min_w(0.0)
         } else {
             row()
                 .items_center()
@@ -4513,19 +4531,23 @@ impl RustZone {
 
         let left = if self.view == View::Courses && !has_subview && !self.course_forward.is_empty()
         {
-            row()
+            let mut r = row()
                 .items_center()
-                .gap(12.0)
+                .gap(if is_mobile { 8.0 } else { 12.0 })
                 .child(navigation_controls(false))
-                .child(left)
+                .child(left);
+            if is_mobile {
+                r = r.grow(1.0).min_w(0.0);
+            }
+            r
         } else {
             left
         };
 
+        let mobile_search_active = is_mobile && (self.searching || !self.query().is_empty());
         let search_box = if self.searching || !self.query().is_empty() {
-            row()
+            let mut wrap = row()
                 .key("topbar/search-wrap")
-                .w(if is_mobile { 156.0 } else { 240.0 })
                 .h(34.0)
                 .px(10.0)
                 .items_center()
@@ -4561,7 +4583,13 @@ impl RustZone {
                             tx.blur();
                         })
                         .child(icon("close", 12.0, rgb(p.muted))),
-                )
+                );
+            if is_mobile {
+                wrap = wrap.w_full();
+            } else {
+                wrap = wrap.w(240.0);
+            }
+            wrap
         } else if is_mobile {
             icon_button("topbar/palette-trigger", "search", "Search").on_press_tx(
                 |s: &mut RustZone, tx: &mut Tx| {
@@ -4666,40 +4694,37 @@ impl RustZone {
             .on_press(|s: &mut RustZone| s.open_notifications())
         };
 
-        let right = if is_mobile {
-            let mut glass_group = ui::glass_capsule(row().key("header/actions")).child(search_box);
+        let (right, mobile_search_row) = if is_mobile {
+            let mut glass_group = ui::glass_capsule(row().key("header/actions"));
+            let search_row = if mobile_search_active {
+                Some(search_box)
+            } else {
+                glass_group = glass_group.child(search_box);
+                None
+            };
             if self.offline {
-                glass_group = glass_group.child(motion::interactive(
-                    row()
-                        .key("header/signin")
-                        .px(9.0)
-                        .py(5.0)
-                        .items_center()
-                        .gap(5.0)
-                        .radius(14.0)
-                        .continuous_corners()
-                        .fill(tint(p.yellow, 0x26))
-                        .border(1.0, tint(p.yellow, 0x55))
-                        .cursor(Cursor::Pointer)
-                        .on_press(|s: &mut RustZone| s.cookie_modal = true)
-                        .child(icon("key", 13.0, rgb(p.yellow)))
-                        .child(
-                            text("Sign in")
-                                .font(font_ui(11.5, 600.0))
-                                .color(rgb(p.yellow)),
-                        ),
-                ));
+                glass_group = glass_group.child(
+                    icon_control("header/signin", "Sign in", icon("key", 15.0, rgb(p.yellow)))
+                        .fill(tint(p.yellow, 0x22))
+                        .border(1.0, tint(p.yellow, 0x48))
+                        .on_press(|s: &mut RustZone| s.cookie_modal = true),
+                );
             }
-            glass_group
-                .child(notifications)
-                .child(
-                    icon_control("header/refresh", &refresh_hint, refresh_icon)
-                        .on_press(|s: &mut RustZone| s.refresh()),
-                )
-                .child(
-                    icon_button("header/settings", "settings", "Settings")
-                        .on_press(|s: &mut RustZone| s.open_settings()),
-                )
+            if !has_subview {
+                glass_group = glass_group.child(notifications);
+            }
+            (
+                glass_group
+                    .child(
+                        icon_control("header/refresh", &refresh_hint, refresh_icon)
+                            .on_press(|s: &mut RustZone| s.refresh()),
+                    )
+                    .child(
+                        icon_button("header/settings", "settings", "Settings")
+                            .on_press(|s: &mut RustZone| s.open_settings()),
+                    ),
+                search_row,
+            )
         } else {
             let mut r = row().items_center().gap(6.0).child(search_box);
             if self.offline {
@@ -4724,19 +4749,22 @@ impl RustZone {
                         ),
                 ));
             }
-            r.child(notifications)
-                .child(
-                    icon_control("header/refresh", &refresh_hint, refresh_icon)
-                        .on_press(|s: &mut RustZone| s.refresh()),
-                )
-                .child(
-                    icon_button("header/settings", "settings", "Settings")
-                        .on_press(|s: &mut RustZone| s.open_settings()),
-                )
-                .child(
-                    icon_button("header/help", "help", "Keyboard shortcuts (?)")
-                        .on_press(|s: &mut RustZone| s.help_open = !s.help_open),
-                )
+            (
+                r.child(notifications)
+                    .child(
+                        icon_control("header/refresh", &refresh_hint, refresh_icon)
+                            .on_press(|s: &mut RustZone| s.refresh()),
+                    )
+                    .child(
+                        icon_button("header/settings", "settings", "Settings")
+                            .on_press(|s: &mut RustZone| s.open_settings()),
+                    )
+                    .child(
+                        icon_button("header/help", "help", "Keyboard shortcuts (?)")
+                            .on_press(|s: &mut RustZone| s.help_open = !s.help_open),
+                    ),
+                None,
+            )
         };
 
         let desktop_course_actions = if !is_mobile
@@ -4805,21 +4833,43 @@ impl RustZone {
             .pr(safe_right)
             .window_drag();
         if is_mobile {
-            let inset = if self.view == View::Course { 8.0 } else { 16.0 };
+            let inset = 16.0;
+            let has_second_row = mobile_course_title.is_some() || mobile_search_row.is_some();
             hdr = hdr.fill(rgb(p.background)).child(
                 row()
                     .w_full()
                     .pt(10.0)
-                    .pb(6.0)
+                    .pb(if has_second_row { 4.0 } else { 6.0 })
                     .pl(inset + chrome_insets.leading)
                     .pr(inset + chrome_insets.trailing)
                     .items_center()
                     .justify_between()
-                    .flex_wrap()
                     .gap(8.0)
                     .child(left)
                     .child(right),
             );
+            if let Some(course_title) = mobile_course_title {
+                hdr = hdr.child(
+                    row()
+                        .w_full()
+                        .pt(4.0)
+                        .pb(if mobile_search_row.is_some() { 4.0 } else { 6.0 })
+                        .pl(inset + chrome_insets.leading)
+                        .pr(inset + chrome_insets.trailing)
+                        .child(course_title),
+                );
+            }
+            if let Some(search_row) = mobile_search_row {
+                hdr = hdr.child(
+                    row()
+                        .w_full()
+                        .pt(2.0)
+                        .pb(6.0)
+                        .pl(inset + chrome_insets.leading)
+                        .pr(inset + chrome_insets.trailing)
+                        .child(search_row),
+                );
+            }
         } else if let Some(course_actions) = desktop_course_actions {
             hdr = hdr
                 .fill(rgb(p.sidebar))
@@ -6281,28 +6331,68 @@ mod assignment_submission_tests {
     }
 
     #[test]
-    fn mobile_course_title_fits_between_controls() {
-        for width in [360., 412., 496.] {
-            let mut rt = runtime();
-            rt.set_viewport((width, 800.), 1.);
-            rt.update(|s, tx| {
-                s.open_course(s.courses[0].clone());
-                tx.instant();
-            });
-            rt.frame(0.1);
-            let (nav, _) = rt.presented("header/navigation").unwrap();
-            let (actions, _) = rt.presented("header/actions").unwrap();
-            let (title, _) = rt.presented("header/course-title").unwrap();
-            assert_eq!(nav[3], actions[3]);
-            assert!(
-                nav[0] + nav[2] <= title[0] && title[0] + title[2] <= actions[0],
-                "{nav:?} {title:?} {actions:?}"
-            );
-            assert!(
-                title[2] >= 90.0 && (title[1] - actions[1]).abs() < 14.0,
-                "{nav:?} {title:?} {actions:?}"
-            );
-            assert!(actions[0] + actions[2] <= width);
+    fn mobile_course_header_places_title_below_non_overlapping_controls() {
+        for width in [360., 390., 412., 496.] {
+            for with_forward in [false, true] {
+                let mut rt = runtime();
+                rt.set_viewport((width, 800.), 1.);
+                rt.update(|s, tx| {
+                    s.open_course(s.courses[0].clone());
+                    if with_forward {
+                        s.set_course_tab(CourseTab::Grades);
+                        s.navigate_back();
+                    }
+                    tx.instant();
+                });
+                rt.frame(0.1);
+                let (nav, _) = rt.presented("header/navigation").unwrap();
+                let (actions, _) = rt.presented("header/actions").unwrap();
+                let (title, _) = rt.presented("header/course-title").unwrap();
+                assert_eq!(nav[3], actions[3]);
+                assert!(
+                    (nav[1] - actions[1]).abs() < 1.0 && nav[0] + nav[2] < actions[0],
+                    "width={width} with_forward={with_forward} nav={nav:?} actions={actions:?}"
+                );
+                assert!(actions[0] + actions[2] <= width);
+                assert!(
+                    title[1] >= nav[1] + nav[3] && title[2] >= width - 40.0,
+                    "width={width} with_forward={with_forward} nav={nav:?} title={title:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn mobile_top_level_header_stays_on_one_row_with_forward_and_offline() {
+        for width in [360., 390., 412., 496.] {
+            for offline in [false, true] {
+                let mut rt = runtime();
+                rt.set_viewport((width, 800.), 1.);
+                rt.update(|s, tx| {
+                    s.offline = offline;
+                    s.open_course(s.courses[0].clone());
+                    s.navigate_back();
+                    tx.instant();
+                });
+                rt.frame(0.1);
+                let (nav, _) = rt.presented("header/navigation").unwrap();
+                let (title, _) = rt.presented("header/page-title").unwrap();
+                let (actions, _) = rt.presented("header/actions").unwrap();
+                assert!(
+                    rt.find("header/back").is_none(),
+                    "mobile home header should not show disabled back button"
+                );
+                assert!(rt.find("header/forward").is_some());
+                assert!(
+                    nav[0] + nav[2] <= title[0] && title[0] + title[2] <= actions[0],
+                    "width={width} offline={offline} nav={nav:?} title={title:?} actions={actions:?}"
+                );
+                assert!(
+                    (nav[1] - actions[1]).abs() < 1.0 && (title[1] - actions[1]).abs() < 14.0,
+                    "header wrapped! width={width} offline={offline} nav={nav:?} title={title:?} actions={actions:?}"
+                );
+                assert!(actions[0] + actions[2] <= width);
+            }
         }
     }
 
