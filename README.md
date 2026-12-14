@@ -30,6 +30,10 @@ A fast, native Brightspace and DMU LearningZone client for students and lecturer
 
 ## Install
 
+On Linux, Files and Content use the default application icons when GTK 3 and Python GObject bindings are available (`gtk3` and `python-gobject` on Arch). Restart RustZone after changing file associations to refresh the icons.
+
+Linux video playback uses GStreamer with the base, good, and libav plugins. Source builds also need the GStreamer base development headers.
+
 - **Prebuilt releases**: Download the latest Linux tarball, macOS DMG, Windows installer or portable zip, or Android APK from [GitHub Releases](https://github.com/qwlsp/rustzone/releases)
 - **Arch Linux / Omarchy**: Install [`rustzone-bin`](https://aur.archlinux.org/packages/rustzone-bin) from the AUR, or build locally with `cd packaging && makepkg -si`
 - **From source**:
@@ -50,6 +54,8 @@ A fast, native Brightspace and DMU LearningZone client for students and lecturer
 - **Synced notes and drafts**: Set `RUSTZONE_STUDY_DIR` to an absolute path in your synced folder to store Markdown notes, lecturer drafts, and completion marks there
 
 ## Keyboard shortcuts
+
+Use Space to play or pause media and the left or right arrow to skip ten seconds.
 
 - `Ctrl+K`: Global Quick Jump search
 - `/` or `Ctrl+F`: Search current view or document

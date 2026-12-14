@@ -131,9 +131,9 @@ fn range_pool(lane: Lane) -> &'static crate::fetch::Pool {
     static HEDGE: OnceLock<crate::fetch::Pool> = OnceLock::new();
     static PREFETCH: OnceLock<crate::fetch::Pool> = OnceLock::new();
     match lane {
-        Lane::Foreground => FOREGROUND.get_or_init(|| crate::fetch::Pool::new(FOREGROUND_WORKERS)),
-        Lane::Hedge => HEDGE.get_or_init(|| crate::fetch::Pool::new(HEDGE_WORKERS)),
-        Lane::Prefetch => PREFETCH.get_or_init(|| crate::fetch::Pool::new(PREFETCH_WORKERS)),
+        Lane::Foreground => FOREGROUND.get_or_init(|| crate::fetch::Pool::io(FOREGROUND_WORKERS)),
+        Lane::Hedge => HEDGE.get_or_init(|| crate::fetch::Pool::io(HEDGE_WORKERS)),
+        Lane::Prefetch => PREFETCH.get_or_init(|| crate::fetch::Pool::io(PREFETCH_WORKERS)),
     }
 }
 
@@ -176,6 +176,7 @@ impl Probe {
             progress(size, Some(size));
             return Ok(());
         }
+        let _ = file.set_len(size);
         let mut done = 0;
         let limit = if cancel.is_some() {
             PREFETCH_WORKERS
@@ -191,7 +192,7 @@ impl Probe {
         let mut hedged = vec![false; count];
         let mut dispatched_at: Vec<Option<Instant>> = vec![None; count];
         let mut durations = Vec::with_capacity(count);
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::sync_channel(streams.max(4));
         let base_lane = if cancel.is_some() {
             Lane::Prefetch
         } else {
@@ -260,7 +261,7 @@ impl Probe {
             if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
                 bail!("Prefetch cancelled")
             }
-            match rx.recv_timeout(Duration::from_millis(40)) {
+            match rx.recv_timeout(Duration::from_millis(80)) {
                 Ok((i, result)) if !received[i] => {
                     let data = match result {
                         Ok(data) => data,

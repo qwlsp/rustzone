@@ -29,6 +29,32 @@ class RustZoneBridge private constructor(private val appContext: Context) {
         activityRef = WeakReference(activity)
     }
 
+    fun appIcon(ext: String): ByteArray? {
+        val intent = if (ext == "link") {
+            Intent(Intent.ACTION_VIEW, Uri.parse("https://example.org"))
+        } else {
+            val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: return null
+            val uri = RustZoneFileProvider.uriForFile(File(appContext.cacheDir, "resource.$ext"))
+            Intent(Intent.ACTION_VIEW).setDataAndType(uri, mime)
+        }
+        val pm = appContext.packageManager
+        val resolved = intent.resolveActivity(pm) ?: return null
+        // The system chooser is not a default application.
+        if (resolved.packageName == "android") return null
+        val icon = pm.getApplicationIcon(resolved.packageName)
+        val bitmap = android.graphics.Bitmap.createBitmap(96, 96, android.graphics.Bitmap.Config.ARGB_8888)
+        return try {
+            icon.setBounds(0, 0, 96, 96)
+            icon.draw(android.graphics.Canvas(bitmap))
+            java.io.ByteArrayOutputStream().use {
+                bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it)
+                it.toByteArray()
+            }
+        } finally {
+            bitmap.recycle()
+        }
+    }
+
     /** Opens an external URL or local file via an Android VIEW intent. */
     fun openTarget(target: String): Boolean {
         val context: Context = activityRef.get() ?: appContext
@@ -262,7 +288,7 @@ class RustZoneBridge private constructor(private val appContext: Context) {
             bridge.updateActivity(activity)
             val downloadsDir = appCtx.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
                 ?: File(appCtx.filesDir, "downloads")
-            downloadsDir.mkdirs()
+            Thread { downloadsDir.mkdirs() }.start()
             nativeInit(
                 bridge,
                 appCtx.filesDir.absolutePath,

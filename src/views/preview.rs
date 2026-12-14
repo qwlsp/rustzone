@@ -40,7 +40,7 @@ impl RustZone {
             return el();
         };
         let topic = Arc::clone(&prev.topic);
-        let course_id = self.course.as_ref().map_or(0, |c| c.id);
+        let course_id = prev.course_id.unwrap_or(0);
         let tid = topic.topic_id;
         let title_note = topic.title.clone();
         let local_path = prev.local_path.clone();
@@ -177,6 +177,13 @@ impl RustZone {
                 ),
             );
         }
+        if prev.kind == "MP4" && topic.file() && local_path.is_none() {
+            let download = topic.clone();
+            action_tools = action_tools.child(
+                icon_button("media/download", "download", "Download video")
+                    .on_press(move |s: &mut RustZone| s.resource(download.clone(), false, false)),
+            );
+        }
         if let Some(path) = local_path {
             let p_open = path.clone();
             let p_reveal = path.clone();
@@ -286,7 +293,10 @@ impl RustZone {
                 )
                 .child(right_tools)
         } else {
-            let course_sub = self.course.as_ref().map(|c| c.title().to_owned());
+            let course_sub = prev
+                .course_id
+                .and_then(|cid| self.courses.iter().find(|c| c.id == cid))
+                .map(|c| c.title().to_owned());
             let mut title_block = col().grow(1.0).min_w(0.0).clip_rounded(0.0).gap(1.0).child(
                 text(topic.title.as_str())
                     .w_full()
@@ -393,7 +403,7 @@ impl RustZone {
         } else if let Some(listing) = &prev.zip {
             self.archive_view(listing, is_mobile)
         } else if let Some(player) = &prev.player {
-            crate::preview::media::view(player, &prev.page_label)
+            crate::preview::media::view(player, prev.scrub, viewport_w)
         } else if let Some(office::NativeOfficeDoc::Workbook(sheets)) = &prev.office {
             self.render_native_workbook(sheets, prev.active_sheet)
         } else if prev.text_mode {

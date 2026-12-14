@@ -491,33 +491,36 @@ pub fn send_desktop_notification(title: &str, body: &str) {
             if NSBundle::mainBundle().bundleIdentifier().is_none() {
                 return;
             }
-            let title = title.to_owned();
-            let body = body.to_owned();
-            let on_access = block2::RcBlock::new(
-                move |allowed: objc2::runtime::Bool, _: *mut objc2_foundation::NSError| {
-                    if !allowed.as_bool() {
-                        return;
-                    }
-                    objc2::rc::autoreleasepool(|_| {
-                        let content = UNMutableNotificationContent::new();
-                        content.setTitle(&NSString::from_str(&title));
-                        content.setBody(&NSString::from_str(&body));
-                        let id = NSString::from_str(&format!(
-                            "rustzone-{:?}",
-                            std::time::SystemTime::now()
-                        ));
-                        let request = UNNotificationRequest::requestWithIdentifier_content_trigger(
-                            &id, &content, None,
-                        );
-                        UNUserNotificationCenter::currentNotificationCenter()
-                            .addNotificationRequest_withCompletionHandler(&request, None);
-                    });
-                },
-            );
+            let post = |title: &str, body: &str| {
+                objc2::rc::autoreleasepool(|_| {
+                    let content = UNMutableNotificationContent::new();
+                    content.setTitle(&NSString::from_str(title));
+                    content.setBody(&NSString::from_str(body));
+                    let id = NSString::from_str(&format!(
+                        "rustzone-{:?}",
+                        std::time::SystemTime::now()
+                    ));
+                    let request = UNNotificationRequest::requestWithIdentifier_content_trigger(
+                        &id, &content, None,
+                    );
+                    UNUserNotificationCenter::currentNotificationCenter()
+                        .addNotificationRequest_withCompletionHandler(&request, None);
+                });
+            };
             static INIT: std::sync::Once = std::sync::Once::new();
             let mut requested = false;
             INIT.call_once(|| {
                 requested = true;
+                let title = title.to_owned();
+                let body = body.to_owned();
+                let on_access = block2::RcBlock::new(
+                    move |allowed: objc2::runtime::Bool, _: *mut objc2_foundation::NSError| {
+                        if !allowed.as_bool() {
+                            return;
+                        }
+                        post(&title, &body);
+                    },
+                );
                 let center = UNUserNotificationCenter::currentNotificationCenter();
                 mac_notifications::register(&center);
                 center.requestAuthorizationWithOptions_completionHandler(
@@ -526,46 +529,55 @@ pub fn send_desktop_notification(title: &str, body: &str) {
                 );
             });
             if !requested {
-                on_access.call((objc2::runtime::Bool::YES, std::ptr::null_mut()));
+                post(title, body);
             }
         });
     }
 
     #[cfg(target_os = "windows")]
     {
-        // Run in a dedicated WinRT apartment to keep COM initialization off the UI thread.
-        let (title, body) = (title.to_owned(), body.to_owned());
-        std::thread::spawn(move || {
-            use windows::{
-                Data::Xml::Dom::XmlDocument,
-                UI::Notifications::{ToastNotification, ToastNotificationManager},
-                Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize},
-                core::HSTRING,
-            };
-            if unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.is_err() {
-                return;
-            }
-            let result = (|| -> windows::core::Result<()> {
-                let xml = XmlDocument::new()?;
-                xml.LoadXml(&HSTRING::from("<toast><visual><binding template='ToastGeneric'><text/><text/></binding></visual></toast>"))?;
-                let nodes = xml.GetElementsByTagName(&HSTRING::from("text"))?;
-                nodes.Item(0)?.SetInnerText(&HSTRING::from(title))?;
-                nodes.Item(1)?.SetInnerText(&HSTRING::from(body))?;
-                let toast = ToastNotification::CreateToastNotification(&xml)?;
-                let notifier = if crate::updater::updates_managed_by_package() {
-                    ToastNotificationManager::CreateToastNotifier()?
-                } else {
-                    ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from("RustZone"))?
+        // Reuse a single long-lived MTA worker thread for WinRT toasts instead of
+        // spawning a thread and running RoInitialize/RoUninitialize per notification.
+        static TOAST_TX: std::sync::OnceLock<std::sync::mpsc::Sender<(String, String)>> =
+            std::sync::OnceLock::new();
+        let tx = TOAST_TX.get_or_init(|| {
+            let (tx, rx) = std::sync::mpsc::channel::<(String, String)>();
+            std::thread::spawn(move || {
+                use windows::{
+                    Data::Xml::Dom::XmlDocument,
+                    UI::Notifications::{ToastNotification, ToastNotificationManager},
+                    Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize},
+                    core::HSTRING,
                 };
-                notifier.Show(&toast)
-            })();
-            unsafe {
-                if let Err(e) = result {
-                    eprintln!("Windows toast failed: {e}");
+                if unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.is_err() {
+                    return;
                 }
-                RoUninitialize();
-            }
+                while let Ok((title, body)) = rx.recv() {
+                    let result = (|| -> windows::core::Result<()> {
+                        let xml = XmlDocument::new()?;
+                        xml.LoadXml(&HSTRING::from("<toast><visual><binding template='ToastGeneric'><text/><text/></binding></visual></toast>"))?;
+                        let nodes = xml.GetElementsByTagName(&HSTRING::from("text"))?;
+                        nodes.Item(0)?.SetInnerText(&HSTRING::from(title))?;
+                        nodes.Item(1)?.SetInnerText(&HSTRING::from(body))?;
+                        let toast = ToastNotification::CreateToastNotification(&xml)?;
+                        let notifier = if crate::updater::updates_managed_by_package() {
+                            ToastNotificationManager::CreateToastNotifier()?
+                        } else {
+                            ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from("RustZone"))?
+                        };
+                        notifier.Show(&toast)
+                    })();
+                    if let Err(e) = result {
+                        eprintln!("Windows toast failed: {e}");
+                    }
+                }
+                unsafe {
+                    RoUninitialize();
+                }
+            });
+            tx
         });
+        let _ = tx.send((title.to_owned(), body.to_owned()));
     }
 
     #[cfg(all(

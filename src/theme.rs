@@ -110,25 +110,25 @@ pub(crate) fn macos_monospace_font() -> String {
 #[cfg(target_os = "macos")]
 fn macos_is_dark_mode() -> bool {
     use objc2_foundation::{NSString, NSUserDefaults};
-    NSUserDefaults::standardUserDefaults()
-        .stringForKey(&NSString::from_str("AppleInterfaceStyle"))
-        .is_some_and(|s| s.to_string().eq_ignore_ascii_case("Dark"))
+    objc2::rc::autoreleasepool(|_| {
+        NSUserDefaults::standardUserDefaults()
+            .stringForKey(&NSString::from_str("AppleInterfaceStyle"))
+            .is_some_and(|s| s.to_string().eq_ignore_ascii_case("Dark"))
+    })
 }
 
 #[cfg(target_os = "windows")]
-fn win_reg_dword(subkey: &str, value: &str) -> Option<u32> {
+fn win_reg_dword_wide(subkey: *const u16, value: *const u16) -> Option<u32> {
     use windows_sys::Win32::Foundation::ERROR_SUCCESS;
     use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 
-    let subkey_w: Vec<u16> = subkey.encode_utf16().chain(std::iter::once(0)).collect();
-    let value_w: Vec<u16> = value.encode_utf16().chain(std::iter::once(0)).collect();
     let mut data: u32 = 0;
     let mut size: u32 = std::mem::size_of::<u32>() as u32;
     let status = unsafe {
         RegGetValueW(
             HKEY_CURRENT_USER,
-            subkey_w.as_ptr(),
-            value_w.as_ptr(),
+            subkey,
+            value,
             RRF_RT_REG_DWORD,
             std::ptr::null_mut(),
             &mut data as *mut u32 as *mut std::ffi::c_void,
@@ -141,9 +141,9 @@ fn win_reg_dword(subkey: &str, value: &str) -> Option<u32> {
 #[cfg(target_os = "windows")]
 fn windows_is_dark_mode() -> bool {
     // AppsUseLightTheme == 0 means Dark Mode, 1 means Light Mode. Default to dark.
-    win_reg_dword(
-        r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
-        "AppsUseLightTheme",
+    win_reg_dword_wide(
+        windows_sys::w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"),
+        windows_sys::w!("AppsUseLightTheme"),
     )
     .is_none_or(|v| v == 0)
 }
@@ -167,7 +167,10 @@ fn windows_accent_color() -> Option<u32> {
 #[cfg(target_os = "windows")]
 fn read_windows_accent() -> Option<u32> {
     // DWM AccentColor is stored as 0xAABBGGRR; convert to 0xRRGGBB.
-    let abgr = win_reg_dword(r"Software\Microsoft\Windows\DWM", "AccentColor")?;
+    let abgr = win_reg_dword_wide(
+        windows_sys::w!(r"Software\Microsoft\Windows\DWM"),
+        windows_sys::w!("AccentColor"),
+    )?;
     let r = abgr & 0xff;
     let g = (abgr >> 8) & 0xff;
     let b = (abgr >> 16) & 0xff;

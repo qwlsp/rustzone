@@ -37,6 +37,26 @@ pub static ICON_PEOPLE: Icon = Icon::svg(
     "people",
     r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="8" r="4"/><path d="M2 21v-2a5 5 0 0 1 5-5h4a5 5 0 0 1 5 5v2M16 4a4 4 0 0 1 0 8M18 14a5 5 0 0 1 4 5v2"/></svg>"#,
 );
+pub static ICON_PLAY: Icon = Icon::svg(
+    "play",
+    r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path fill="currentColor" stroke="none" d="M6 4.8Q6 2.5 8 3.7L20 10.9Q22 12 20 13.1L8 20.3Q6 21.5 6 19.2Z"/></svg>"#,
+);
+pub static ICON_PAUSE: Icon = Icon::svg(
+    "pause",
+    r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path stroke-width="4.2" d="M8 5.5v13M16 5.5v13"/></svg>"#,
+);
+pub static ICON_MUTED: Icon = Icon::svg(
+    "muted",
+    r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 9h4l5-5v16l-5-5H3zM16 9l6 6m0-6-6 6"/></svg>"#,
+);
+pub static ICON_BACK_TEN: Icon = Icon::svg(
+    "back-ten",
+    r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 1.5L8.5 5 12 8.3M9 5h3a8.5 8.5 0 1 1-7.5 4.5"/><path stroke-width="1.45" d="M8 11.5l1.6-1v6m4.8-6a1.8 1.8 0 0 0-1.8 1.8v2.4a1.8 1.8 0 0 0 3.6 0v-2.4a1.8 1.8 0 0 0-1.8-1.8Z"/></svg>"#,
+);
+pub static ICON_FORWARD_TEN: Icon = Icon::svg(
+    "forward-ten",
+    r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 1.5L15.5 5 12 8.3M15 5h-3a8.5 8.5 0 1 0 7.5 4.5"/><path stroke-width="1.45" d="M8 11.5l1.6-1v6m4.8-6a1.8 1.8 0 0 0-1.8 1.8v2.4a1.8 1.8 0 0 0 3.6 0v-2.4a1.8 1.8 0 0 0-1.8-1.8Z"/></svg>"#,
+);
 pub static ICON_VOLUME: Icon = Icon::svg(
     "volume",
     r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 9h4l5-5v16l-5-5H3zM16 8q4 4 0 8M19 5q7 7 0 14"/></svg>"#,
@@ -328,6 +348,11 @@ pub fn icon_by_name(name: &str) -> &'static Icon {
         "back" => &ICON_BACK,
         "discussion" => &ICON_DISCUSSION,
         "people" => &ICON_PEOPLE,
+        "play" => &ICON_PLAY,
+        "pause" => &ICON_PAUSE,
+        "muted" => &ICON_MUTED,
+        "back-ten" => &ICON_BACK_TEN,
+        "forward-ten" => &ICON_FORWARD_TEN,
         "volume" => &ICON_VOLUME,
         "news" => &ICON_NEWS,
         "bell" => &ICON_BELL,

@@ -46,6 +46,7 @@ object PdfRendererHelper {
         cachedPfd = null
         cachedPath = null
         cachedLastModified = -1L
+        staging = null
     }
 
     private fun openOrReuseRendererLocked(path: String): PdfRenderer? {

@@ -687,13 +687,23 @@ pub fn cleanup_stale_auth_browsers(profile: &Path) {
 
     #[cfg(not(target_os = "windows"))]
     if !pids.is_empty() {
+        let send_signal = |pid: u32, kill_flag: bool| {
+            #[cfg(target_os = "macos")]
+            unsafe {
+                libc::kill(pid as i32, if kill_flag { libc::SIGKILL } else { libc::SIGTERM });
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = Command::new("kill")
+                    .args([if kill_flag { "-KILL" } else { "-TERM" }, &pid.to_string()])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+        };
         for &pid in &pids {
-            let _ = Command::new("kill")
-                .args(["-TERM", &pid.to_string()])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
+            send_signal(pid, false);
         }
         let deadline = Instant::now() + Duration::from_millis(1500);
         while Instant::now() < deadline {
@@ -704,12 +714,7 @@ pub fn cleanup_stale_auth_browsers(profile: &Path) {
         }
         for &pid in &pids {
             if pid_is_alive(pid) {
-                let _ = Command::new("kill")
-                    .args(["-KILL", &pid.to_string()])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status();
+                send_signal(pid, true);
             }
         }
         std::thread::sleep(Duration::from_millis(100));
@@ -769,6 +774,8 @@ impl Drop for BrowserGuard {
     fn drop(&mut self) {
         shutdown_browser(&mut self.child, self.port);
         #[cfg(target_os = "windows")]
+        let mut job_reaped = false;
+        #[cfg(target_os = "windows")]
         if let Some(job) = self.job.take() {
             use std::os::windows::io::AsRawHandle;
             use windows_sys::Win32::System::JobObjects::*;
@@ -786,12 +793,25 @@ impl Drop for BrowserGuard {
                     ) == 0
                         || info.ActiveProcesses == 0
                     {
+                        job_reaped = info.ActiveProcesses == 0;
                         break;
                     }
                     std::thread::sleep(Duration::from_millis(25));
                 }
             }
         }
+        #[cfg(target_os = "windows")]
+        if job_reaped {
+            for lock in ["SingletonLock", "SingletonSocket", "SingletonCookie", "lockfile"] {
+                let path = self.profile.join(lock);
+                if path.symlink_metadata().is_ok() {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
+        } else {
+            cleanup_stale_auth_browsers(&self.profile);
+        }
+        #[cfg(not(target_os = "windows"))]
         cleanup_stale_auth_browsers(&self.profile);
         if self.remove_profile_on_drop {
             for _ in 0..10 {
@@ -1431,7 +1451,12 @@ fn monitor_cdp_for_cookies(
             }
         }
 
-        std::thread::sleep(Duration::from_millis(300));
+        let sleep_ms = if start.elapsed() < Duration::from_secs(6) {
+            300
+        } else {
+            750
+        };
+        std::thread::sleep(Duration::from_millis(sleep_ms));
     }
 }
 

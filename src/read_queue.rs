@@ -14,13 +14,20 @@ impl RustZone {
         if !topic.file() || topic.is_locked || topic.is_hidden || topic.is_completed() {
             return;
         }
+        let mut pending_added = false;
+        if let Some(user) = self.state.read_user
+            && self.state.pending_reads.insert((user, course, id))
+        {
+            pending_added = true;
+        }
+        let was_completed = self.state.is_topic_completed(id);
         self.state.mark_topic_completed(id);
+        if pending_added && was_completed {
+            self.state.save();
+        }
         self.bump_data_rev();
         self.new_topics.remove(&id);
-        if let Some(user) = self.state.read_user {
-            if self.state.pending_reads.insert((user, course, id)) {
-                self.state.save()
-            }
+        if self.state.read_user.is_some() {
             self.flush_reads();
         }
     }

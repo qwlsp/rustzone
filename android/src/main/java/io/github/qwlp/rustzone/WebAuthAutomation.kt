@@ -70,7 +70,7 @@ object WebAuthAutomation {
     const val IDP_CHECK_ERROR_JS: String = """
         (() => {
             if (document.readyState === 'loading') return 'waiting';
-            const text = (document.body && document.body.innerText || '').toLowerCase();
+            const text = (document.body && document.body.textContent || '').toLowerCase();
             const hasError = text.includes('failed') || text.includes('invalid') || text.includes('incorrect') || text.includes('denied') || text.includes('locked');
             const p = document.querySelector('#Ecom_Password, input[name="Ecom_Password"]');
             if (hasError && p) return 'invalid';
@@ -92,7 +92,7 @@ object WebAuthAutomation {
             (() => {
                 if (location.origin !== 'https://login.microsoftonline.com') return 'wrong-origin';
                 if (document.readyState === 'loading') return 'loading';
-                const text = (document.body && document.body.innerText || '');
+                const text = (document.body && document.body.textContent || '');
                 const lower = text.toLowerCase();
 
                 // 1. "Stay signed in?" (KMSI) prompt — always accept so MFA stays remembered.

@@ -91,7 +91,7 @@ impl RustZone {
         } else {
             None
         };
-        self.spawn_bg(move |tx, waker| {
+        self.spawn_dedicated(move |tx, waker| {
             #[cfg(target_os = "linux")]
             if webkit(&url, &title, &target, session.as_deref()) {
                 return;

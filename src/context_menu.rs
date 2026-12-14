@@ -347,8 +347,8 @@ impl RustZone {
             },
             Target::Topic(cid, topic) => match entry {
                 Open => {
-                    if cid != 0 && self.course.as_ref().is_none_or(|c| c.id != cid) {
-                        self.jump_to_topic(cid, topic.topic_id);
+                    if cid != 0 {
+                        self.open_topic_in_course(Some(cid), topic);
                     } else {
                         self.open_topic(topic);
                     }
@@ -717,7 +717,7 @@ mod tests {
                         e.key.as_deref().is_some_and(|k| {
                             k.ends_with("segmented-glass")
                                 || k == "app/course-bottom-nav"
-                                || k == "files/filter-cycle"
+                                || k == "files/filter"
                                 || k == "files/sort"
                         })
                     }) {
@@ -963,6 +963,274 @@ mod tests {
                     assert!((x - other).abs() < 1.0, "{action} at {x} and {other}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn dashboard_pager_fits_and_jumps_to_last_page() {
+        for width in [320., 390., 720., 840., 1272.] {
+            let mut state = app();
+            let toc = Arc::make_mut(state.content_cache.get_mut(&101).unwrap());
+            let topics = &mut toc.modules[0].topics;
+            for id in 0..157 {
+                let mut topic = topics[0].clone();
+                topic.topic_id = 8000 + id;
+                topics.push(topic);
+            }
+            let mut rt =
+                rune::Runtime::new(state, crate::view, (width, 2800.), rune::Env::new(true, 1.));
+            rt.frame(0.);
+            let bounds = |rt: &rune::Runtime<RustZone>| {
+                rt.elements()
+                    .iter()
+                    .find(|e| e.key.as_deref() == Some("dash/pager"))
+                    .unwrap()
+                    .rect
+            };
+            let rect = bounds(&rt);
+            assert!(
+                rect[0] >= 0. && rect[0] + rect[2] <= width + 0.1,
+                "{width} {rect:?}"
+            );
+            for page in [22, 20, 0] {
+                let (x, y) = rt.find(&format!("dash/page/{page}")).unwrap();
+                rt.pointer_down(x, y);
+                rt.pointer_up(x, y);
+                rt.frame(0.);
+                assert_eq!(rt.state.dashboard_page, page, "width {width}");
+                let after = bounds(&rt);
+                assert_eq!((rect[0], rect[2]), (after[0], after[2]));
+            }
+        }
+    }
+
+    #[test]
+    fn dashboard_content_filters_before_limiting_rows() {
+        let mut state = app();
+        let toc = Arc::make_mut(state.content_cache.get_mut(&101).unwrap());
+        let topics = &mut toc.modules[0].topics;
+        for ix in 0..9 {
+            let mut topic = topics[0].clone();
+            topic.topic_id = 5000 + ix;
+            topic.last_modified_date = Some("2026-11-01T00:00:00Z".into());
+            topic.url = format!("/content/{ix}.pdf");
+            topics.push(topic);
+        }
+        let mut video = topics[0].clone();
+        video.topic_id = 6000;
+        video.url = "/content/lecture.mp4".into();
+        video.last_modified_date = None;
+        topics.push(video);
+        let mut quiz = topics[0].clone();
+        quiz.topic_id = 6001;
+        quiz.url = "/d2l/lms/quizzing/quiz.d2l?qi=10".into();
+        topics.push(quiz);
+        let mut rt =
+            rune::Runtime::new(state, crate::view, (1440., 1600.), rune::Env::new(true, 1.));
+        rt.frame(0.);
+        for (category, expected) in [("ASSESSMENTS", 2), ("MP4", 1), ("LINK", 2), ("all", 7)] {
+            for key in ["dash/filter", &format!("dash/filter-{category}")] {
+                let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
+                rt.pointer_down(x, y);
+                rt.pointer_up(x, y);
+                rt.frame(0.);
+            }
+            let cache = rt.state.dashboard_cache.borrow();
+            let items = &cache.as_ref().unwrap().content_items;
+            assert_eq!(items.len(), expected, "{category}");
+            assert_eq!(
+                rt.find("dash/new-yank/0").is_some(),
+                matches!(category, "MP4" | "all")
+            );
+        }
+        for (key, page) in [("dash/next", 1), ("dash/prev", 0)] {
+            let (x, y) = rt.find(key).unwrap();
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.);
+            let cache = rt.state.dashboard_cache.borrow();
+            let page_data = cache.as_ref().unwrap();
+            assert_eq!(page_data.content_page, page);
+            assert_eq!(page_data.content_total, 14);
+            assert_eq!(rt.find("dash/next").is_some(), page == 0);
+        }
+    }
+
+    #[test]
+    fn dashboard_includes_standalone_assessments_and_deduplicates_course_links() {
+        let mut state = app();
+        let assignment = |id, start: Option<&str>| crate::api::Deadline {
+            id,
+            course_id: 101,
+            kind: crate::api::DeadlineKind::Assignment,
+            title: format!("Assessment {id}"),
+            start_date: start.map(str::to_owned),
+            due_date: Some("2099-01-01T00:00:00Z".into()),
+            url: String::new(),
+            submitted: None,
+            score: None,
+            end_date: None,
+        };
+        state.deadlines_cache.insert(
+            101,
+            vec![
+                assignment(601, Some("2026-12-20T12:00:00Z")),
+                assignment(501, None),
+            ],
+        );
+        let _ = state.dashboard(1440.);
+        {
+            let cache = state.dashboard_cache.borrow();
+            let page = cache.as_ref().unwrap();
+            assert_eq!(page.content_total, 4);
+            assert!(
+                matches!(&page.content_items[0].2, crate::DashboardItem::Assessment(d) if d.id == 601)
+            );
+        }
+        state.dashboard_filter = Some("ASSESSMENTS".into());
+        let _ = state.dashboard(1440.);
+        assert_eq!(
+            state
+                .dashboard_cache
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .content_total,
+            2
+        );
+    }
+
+    #[test]
+    fn assessments_survive_pagination_and_open_from_files_and_recent() {
+        use crate::api::{Deadline, DeadlineKind};
+        let mut state = app();
+        let toc = Arc::make_mut(state.content_cache.get_mut(&101).unwrap());
+        let topics = &mut toc.modules[0].topics;
+        for id in 0..30 {
+            let mut t = topics[0].clone();
+            t.topic_id = 7000 + id;
+            topics.push(t);
+        }
+        state.deadlines_cache.insert(
+            101,
+            (501..513)
+                .map(|id| Deadline {
+                    id,
+                    course_id: 101,
+                    kind: DeadlineKind::Assignment,
+                    title: format!("Assessment {id}"),
+                    start_date: (id != 512)
+                        .then(|| format!("2026-12-{:02}T10:00:00Z", 10 + (id - 501))),
+                    due_date: (id != 512).then(|| "2099-01-01T00:00:00Z".into()),
+                    url: String::new(),
+                    submitted: Some(id == 502),
+                    score: None,
+                    end_date: None,
+                })
+                .collect(),
+        );
+        state.course = Some(state.courses[0].clone());
+        state.toc = state.content_cache.get(&101).cloned();
+        state.state.resource_sort = crate::cache::ResourceSort::Modified;
+        state.bump_data_rev();
+        state.rebuild_rows();
+        assert_eq!(
+            state.rows.iter().filter(|r| r.kind == "ASSIGNMENT").count(),
+            12
+        );
+        // Most recently published standalone assessment sorts to the top of Files (Recent).
+        assert_eq!(state.rows[0].topic.dropbox_folder_id(), Some(511));
+        let mut seen = std::collections::HashSet::new();
+        for page in 0..7 {
+            state.dashboard_page = page;
+            let _ = state.dashboard(1273.);
+            let cache = state.dashboard_cache.borrow();
+            let data = cache.as_ref().unwrap();
+            assert_eq!(data.content_total, 44);
+            for (_, _, item) in &data.content_items {
+                if let crate::DashboardItem::Assessment(d) = item {
+                    assert!(seen.insert(d.id));
+                }
+            }
+            if page == 0 {
+                assert!(
+                    matches!(&data.content_items[0].2, crate::DashboardItem::Assessment(d) if d.id == 511)
+                );
+            }
+        }
+        assert_eq!(seen.len(), 12);
+        let topic = state
+            .rows
+            .iter()
+            .find(|r| r.topic.dropbox_folder_id() == Some(502))
+            .unwrap()
+            .topic
+            .clone();
+        state.open_topic(topic);
+        assert_eq!(state.assignment.as_ref().unwrap().folder_id, 502);
+        state.dashboard_files_tab = 1;
+        state.dashboard_page = 0;
+        let _ = state.dashboard(1273.);
+        assert!(
+            matches!(&state.dashboard_cache.borrow().as_ref().unwrap().content_items[0].2, crate::DashboardItem::Topic(t) if t.dropbox_folder_id() == Some(502))
+        );
+        state.assignment = None;
+        state.view = View::Course;
+        state.course_tab = crate::CourseTab::Activity;
+        let mut rt =
+            rune::Runtime::new(state, crate::view, (1280., 1500.), rune::Env::new(true, 1.));
+        rt.frame(0.);
+        assert!(rt.find("course-dl/active/11").is_some());
+        assert!(rt.find("course-dl/toggle-done").is_none());
+    }
+
+    #[test]
+    fn demo_cleanup_keeps_real_recent_items() {
+        let mut state = app();
+        assert!(state.state.transient);
+        let mut real = state.state.recent_topics[0].clone();
+        real.course_id = 999;
+        state.state.recent_topics.push(real);
+        state.state.remove_demo_history();
+        assert_eq!(state.state.recent_topics.len(), 1);
+        assert_eq!(state.state.recent_topics[0].course_id, 999);
+    }
+
+    #[test]
+    fn file_type_dropdown_selects_and_resets() {
+        for size in [(1240., 820.), (390., 844.)] {
+            let mut state = app();
+            state.course = Some(state.courses[0].clone());
+            state.toc = state.content_cache.get(&101).cloned();
+            state.view = View::Course;
+            state.course_tab = crate::CourseTab::Files;
+            state.rebuild_rows();
+            let count = state.rows.len();
+            let kind = state.available_kinds[0].clone();
+            let mut rt = rune::Runtime::new(state, crate::view, size, rune::Env::new(true, 1.0));
+            rt.frame(0.);
+            for key in [
+                "files/filter",
+                &format!("files/filter-{kind}"),
+                "files/filter",
+                "files/filter-all",
+            ] {
+                let (x, y) = rt
+                    .find(key)
+                    .unwrap_or_else(|| panic!("missing {key} at {size:?}"));
+                rt.pointer_down(x, y);
+                rt.pointer_up(x, y);
+                rt.frame(0.);
+                if key == "files/filter" {
+                    assert!(rt.state.resource_filters_open);
+                } else if key != "files/filter-all" {
+                    assert_eq!(rt.state.resource_filter.as_ref(), Some(&kind));
+                    assert!(rt.state.rows.iter().all(|r| r.kind == kind));
+                }
+            }
+            assert!(!rt.state.resource_filters_open);
+            assert!(rt.state.resource_filter.is_none());
+            assert_eq!(rt.state.rows.len(), count);
         }
     }
 

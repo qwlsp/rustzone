@@ -273,7 +273,7 @@ fn download_asset(
         .or(fallback_total);
 
     let result = (|| -> Result<()> {
-        let mut file = fs::File::create(&temp)?;
+        let mut file = std::io::BufWriter::with_capacity(64 * 1024, fs::File::create(&temp)?);
         let mut reader = resp.body_mut().as_reader().take(MAX_UPDATE_BYTES + 1);
         let mut buf = [0u8; 32 * 1024];
         use sha2::Digest;
@@ -309,6 +309,7 @@ fn download_asset(
                 last_emit = std::time::Instant::now();
             }
         }
+        file.flush()?;
         ensure!(
             written == info.asset_size && total_bytes == Some(written),
             "Incomplete update package"
@@ -338,7 +339,7 @@ fn download_asset(
             fraction: Some(0.90),
         });
         file.flush()?;
-        file.sync_all()?;
+        file.get_ref().sync_all()?;
         drop(file);
         crate::cache::rename_replacing(&temp, &target)?;
         Ok(())

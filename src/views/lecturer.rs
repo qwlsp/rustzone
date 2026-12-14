@@ -572,7 +572,7 @@ fn popover_option(
     )
 }
 
-fn anchored_popover(
+pub(super) fn anchored_popover(
     anchor_key: &str,
     menu_key: &str,
     label: &str,

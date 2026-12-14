@@ -139,18 +139,26 @@ impl Tool {
                 "/d2l/api/lp/{}/{c}/groups/selfEnrollmentAvailable",
                 client.lp
             );
-            let available =
-                crate::lecturer_manage::collect_pages(&available_path, &available_path, |p| {
-                    client.json(p)
-                })
-                .unwrap_or_default();
-            let me = client.whoami_user_id();
             let root = format!("/d2l/api/le/{}/{c}/classlist/", client.le);
-            let people =
-                crate::lecturer_manage::collect_pages(&format!("{root}paged/"), &root, |p| {
+            let paged = format!("{root}paged/");
+            let (available, me, people) = std::thread::scope(|s| {
+                let avail_h = s.spawn(|| {
+                    crate::lecturer_manage::collect_pages(&available_path, &available_path, |p| {
+                        client.json(p)
+                    })
+                    .unwrap_or_default()
+                });
+                let me_h = s.spawn(|| client.whoami_user_id());
+                let people = crate::lecturer_manage::collect_pages(&paged, &root, |p| {
                     client.json(p)
                 })
                 .unwrap_or_default();
+                (
+                    avail_h.join().unwrap_or_default(),
+                    me_h.join().ok().flatten(),
+                    people,
+                )
+            });
             let names_by_id: std::collections::HashMap<_, _> = people
                 .iter()
                 .filter_map(|p| {

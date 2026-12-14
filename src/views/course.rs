@@ -6,16 +6,24 @@ use crate::{
     motion,
     theme::palette,
     ui::{
-        button, button_icon, caption, contrast_text, divider_subtle, font_mono, font_ui,
-        glass_circle_button, glass_pill_button, glass_tokens, icon, icon_button, icon_control,
-        pill, r_lg, r_md, r_pill, r_sm, rgb, scroll_spec, tint,
+        button, button_icon, caption, divider_subtle, font_mono, font_ui, glass_circle_button,
+        glass_pill_button, icon, icon_button, icon_control, pill, r_lg, r_md, r_pill, r_sm, rgb,
+        scroll_spec, tint,
     },
-    views::{
-        display_file_title, feeds::format_compact_due, kind_icon_and_color, topic_icon_and_color,
-    },
+    views::{display_file_title, feeds::format_compact_due, kind_icon_and_color},
 };
 use rune::{Cursor, El, SurfaceFit, col, el, row, text};
 use std::sync::Arc;
+
+pub(super) fn kind_label(kind: &str) -> &str {
+    match kind {
+        "ASSIGNMENT" => "Assignment",
+        "QUIZ" => "Quiz",
+        "ASSESSMENTS" => "Assessments",
+        "LINK" => "Link",
+        other => other,
+    }
+}
 
 fn file_stripe(ix: usize) -> rune::Color {
     let p = palette();
@@ -187,90 +195,162 @@ impl RustZone {
         )
     }
 
+    pub(super) fn course_search_bar(&self, count: usize, mobile: bool) -> El {
+        let p = palette();
+        let active = !self.course_search.edit.text.is_empty();
+        let mut bar = row()
+            .w_full()
+            .h(38.)
+            .px(11.)
+            .gap(8.)
+            .items_center()
+            .radius(r_md())
+            .continuous_corners()
+            .fill(rgb(p.panel))
+            .border(
+                1.,
+                if active {
+                    tint(p.accent, 0x80)
+                } else {
+                    divider_subtle()
+                },
+            )
+            .child(icon(
+                "search",
+                15.,
+                rgb(if active { p.accent } else { p.muted }),
+            ))
+            .child(
+                rune::text_input(&self.course_search.edit, font_ui(13., 400.))
+                    .key("course/search")
+                    .label("Search course files")
+                    .single_line()
+                    .grow(1.)
+                    .min_w(0.)
+                    .color(rgb(p.foreground))
+                    .placeholder("Search files", rgb(p.muted))
+                    .on_edit(|s: &mut RustZone| &mut s.course_search.edit)
+                    .on_submit(|_: &mut RustZone, tx| tx.blur()),
+            );
+        if active {
+            bar = bar.child(caption(count.to_string())).child(
+                icon_button("course/search-clear", "close", "Clear search").on_press_tx(
+                    |s: &mut RustZone, tx: &mut rune::Tx| {
+                        s.course_search.edit.clear();
+                        tx.focus("course/search", false);
+                    },
+                ),
+            );
+        } else if !mobile {
+            bar = bar.child(caption("/"));
+        }
+        col()
+            .w_full()
+            .px(if mobile { 12. } else { 16. })
+            .pt(12.)
+            .child(bar)
+    }
+
+    pub(crate) fn file_type_menu(&self) -> El {
+        self.type_menu(
+            "files/filter",
+            "All types",
+            &self.available_kinds,
+            self.resource_filter.as_ref(),
+            |s, selection| {
+                s.resource_filters_open = false;
+                s.resource_filter = selection;
+                s.rebuild_rows();
+            },
+            |s| s.resource_filters_open = false,
+        )
+    }
+
+    pub(super) fn type_menu(
+        &self,
+        anchor: &'static str,
+        all_label: &'static str,
+        kinds: &[String],
+        current: Option<&String>,
+        select: fn(&mut RustZone, Option<String>),
+        close: fn(&mut RustZone),
+    ) -> El {
+        let p = palette();
+        let mut items = col().w_full().gap(2.0);
+        for selection in std::iter::once(None).chain(kinds.iter().map(Some)) {
+            let active = current == selection;
+            let kind = selection.map(String::as_str);
+            let label = kind.map(kind_label).unwrap_or(all_label);
+            let selection = selection.cloned();
+            let mut option = row()
+                .key(format!("{anchor}-{}", kind.unwrap_or("all")))
+                .role("menuitem")
+                .label(label)
+                .focusable(true)
+                .w_full()
+                .h(34.0)
+                .shrink_by(0.0)
+                .px(10.0)
+                .items_center()
+                .justify_between()
+                .radius(r_sm())
+                .continuous_corners()
+                .hover_fill(rgb(p.raised))
+                .focus_highlight(tint(p.accent, 0x28))
+                .cursor(Cursor::Pointer)
+                .child(text(label).font(font_ui(13., 500.)).color(rgb(if active {
+                    p.accent
+                } else {
+                    p.foreground
+                })))
+                .on_press(move |s: &mut RustZone| {
+                    select(s, selection.clone());
+                });
+            if active {
+                option = option
+                    .fill(tint(p.accent, 0x1c))
+                    .child(icon("check", 14., rgb(p.accent)));
+            }
+            items = items.child(option);
+        }
+        super::lecturer::anchored_popover(
+            anchor,
+            &format!("{anchor}-menu"),
+            "Content type",
+            rune::Side::Bottom,
+            rune::Align::Start,
+            180.,
+            col()
+                .key(format!("{anchor}-scroll"))
+                .w_full()
+                .min_h(0.)
+                .max_h(344.)
+                .scroll(scroll_spec())
+                .child(items),
+            close,
+        )
+    }
+
     fn course_files_view(&self, course_id: u64, is_mobile: bool, viewport_w: f32) -> El {
         let p = palette();
 
-        let kind_label = |k: &str| -> String {
-            match k {
-                "ASSIGNMENT" => "Assignment".to_owned(),
-                "LINK" => "Link".to_owned(),
-                other => other.to_owned(),
-            }
-        };
         let display_title = |r: &crate::ResourceRow| -> String {
             display_file_title(&r.title, &r.kind, r.topic.file())
         };
 
-        let mut filters = row().items_center().gap(6.0).flex_wrap();
-        let all_on = self.resource_filter.is_none();
-        filters = filters.child(motion::interactive(
-            el().key("files/filter-all")
-                .px(11.0)
-                .py(5.0)
-                .radius(r_pill())
-                .continuous_corners()
-                .fill(if all_on { rgb(p.accent) } else { rgb(p.panel) })
-                .border(
-                    1.0,
-                    if all_on {
-                        rgb(p.accent)
-                    } else {
-                        divider_subtle()
-                    },
-                )
-                .hover_fill(if all_on { rgb(p.accent) } else { rgb(p.raised) })
-                .motion(motion::SNAPPY)
-                .cursor(Cursor::Pointer)
-                .on_press(|s: &mut RustZone| {
-                    s.resource_filter = None;
-                    s.rebuild_rows();
-                })
-                .child(
-                    text("All")
-                        .font(font_ui(11.5, if all_on { 600.0 } else { 500.0 }))
-                        .color(if all_on {
-                            contrast_text(p.accent)
-                        } else {
-                            rgb(p.muted)
-                        }),
-                ),
-        ));
-        for kind in &self.available_kinds {
-            let active = self.resource_filter.as_deref() == Some(kind.as_str());
-            let k = kind.clone();
-            filters = filters.child(motion::interactive(
-                el().key(format!("files/filter-{kind}"))
-                    .px(11.0)
-                    .py(5.0)
-                    .radius(r_pill())
-                    .continuous_corners()
-                    .fill(if active { rgb(p.accent) } else { rgb(p.panel) })
-                    .border(
-                        1.0,
-                        if active {
-                            rgb(p.accent)
-                        } else {
-                            divider_subtle()
-                        },
-                    )
-                    .hover_fill(if active { rgb(p.accent) } else { rgb(p.raised) })
-                    .motion(motion::SNAPPY)
-                    .cursor(Cursor::Pointer)
-                    .on_press(move |s: &mut RustZone| {
-                        s.resource_filter = Some(k.clone());
-                        s.rebuild_rows();
-                    })
-                    .child(
-                        text(kind_label(kind))
-                            .font(font_ui(11.5, if active { 600.0 } else { 500.0 }))
-                            .color(if active {
-                                contrast_text(p.accent)
-                            } else {
-                                rgb(p.muted)
-                            }),
-                    ),
-            ));
-        }
+        let filters = super::lecturer::compact_dropdown_trigger(
+            "files/filter",
+            "filter",
+            self.resource_filter
+                .as_deref()
+                .map(kind_label)
+                .unwrap_or("All types"),
+            self.resource_filters_open,
+        )
+        .focusable(true)
+        .min_w(0.0)
+        .shrink()
+        .on_press(|s: &mut RustZone| s.resource_filters_open = !s.resource_filters_open);
 
         let mode_btn = |key: &str, ic: &str, hint: &str, target: ResourceViewMode| {
             let active = self.state.resource_view_mode == target;
@@ -354,74 +434,8 @@ impl RustZone {
             );
 
         let controls = if is_mobile {
-            let (glass_fill, glass_rim, glass_shadow) = glass_tokens();
-            let filter_label = self.resource_filter.as_deref().unwrap_or("All").to_owned();
             let control_w = ((viewport_w - 32.0 - 36.0 - 16.0) / 2.0).max(64.0);
-            let filter_active = self.resource_filter.is_some();
-            let filter_pill = motion::interactive(
-                row()
-                    .key("files/filter-cycle")
-                    .h(36.0)
-                    .px(12.0)
-                    .items_center()
-                    .gap(6.0)
-                    .radius(18.0)
-                    .continuous_corners()
-                    .fill(if filter_active {
-                        tint(p.accent, 0x24)
-                    } else {
-                        glass_fill
-                    })
-                    .border(
-                        1.0,
-                        if filter_active {
-                            tint(p.accent, 0x52)
-                        } else {
-                            glass_rim
-                        },
-                    )
-                    .shadow(4.0, 14.0, glass_shadow)
-                    .motion(motion::SNAPPY)
-                    .cursor(Cursor::Pointer)
-                    .on_press(|s: &mut RustZone| {
-                        if s.available_kinds.is_empty() {
-                            s.resource_filter = None;
-                        } else {
-                            let next = match s.resource_filter.as_deref() {
-                                None => s.available_kinds.first().cloned(),
-                                Some(cur) => s
-                                    .available_kinds
-                                    .iter()
-                                    .position(|k| k == cur)
-                                    .and_then(|i| s.available_kinds.get(i + 1).cloned()),
-                            };
-                            s.resource_filter = next;
-                        }
-                        s.rebuild_rows();
-                    })
-                    .child(icon(
-                        "filter",
-                        13.5,
-                        if filter_active {
-                            rgb(p.accent)
-                        } else {
-                            rgb(p.muted)
-                        },
-                    ))
-                    .child(
-                        text(filter_label)
-                            .min_w(0.0)
-                            .truncate()
-                            .font(font_ui(12.0, 600.0))
-                            .color(if filter_active {
-                                rgb(p.accent)
-                            } else {
-                                rgb(p.foreground)
-                            }),
-                    ),
-            );
-
-            let filter_pill = filter_pill.max_w(control_w).min_w(0.0).shrink();
+            let filter_pill = filters.max_w(control_w);
             let sort_pill =
                 glass_pill_button("files/sort", "sort", self.state.resource_sort.label())
                     .max_w(control_w)
@@ -466,7 +480,7 @@ impl RustZone {
                 return el();
             };
             let p = palette();
-            let (ic, color) = topic_icon_and_color(&r.topic, &r.kind);
+            let (file_icon, color) = state.topic_icon(&r.topic, &r.kind, 28.0);
             let topic_open = Arc::clone(&r.topic);
             let topic_dl = Arc::clone(&r.topic);
             let tid = r.topic.topic_id;
@@ -540,15 +554,7 @@ impl RustZone {
                 .hover_fill(rgb(p.raised))
                 .cursor(Cursor::Pointer)
                 .on_press(move |s: &mut RustZone| s.open_topic(Arc::clone(&topic_open)))
-                .child(
-                    el().size(28.0, 28.0)
-                        .radius(r_sm())
-                        .continuous_corners()
-                        .fill(tint(color, 0x1e))
-                        .center()
-                        .shrink_by(0.0)
-                        .child(icon(ic, 14.0, rgb(color))),
-                )
+                .child(file_icon)
                 .child(
                     text(display_title(r))
                         .font(font_ui(13.0, 500.0))
@@ -596,13 +602,19 @@ impl RustZone {
                             .child(pin_btn)
                             .child(note_btn)
                             .child(copy_btn)
-                            .child(dl_btn),
+                            .child(if r.topic.assessment_key().is_some() {
+                                el().size(34., 34.)
+                            } else {
+                                dl_btn
+                            }),
                     ),
             )
         };
 
         let mut body = col().w_full().gap(if is_mobile { 14.0 } else { 6.0 });
-        if self.rows.is_empty() {
+        let indices = self.course_search.file_indices(&self.rows);
+        let search = self.course_search_bar(indices.len(), is_mobile);
+        if indices.is_empty() {
             body = body.child(
                 col()
                     .w_full()
@@ -610,11 +622,12 @@ impl RustZone {
                     .center()
                     .gap(8.0)
                     .child(icon("folder", 28.0, rgb(p.muted)))
-                    .child(caption("No files match the current filter.")),
+                    .child(caption("No matching files")),
             );
         } else if is_mobile {
             let mut folder_groups: Vec<(String, Vec<usize>)> = Vec::new();
-            for (row_ix, r) in self.rows.iter().enumerate() {
+            for &row_ix in indices.iter() {
+                let r = &self.rows[row_ix];
                 let folder_label = r
                     .folder
                     .rsplit('/')
@@ -661,7 +674,7 @@ impl RustZone {
                             return el();
                         };
                         let p = palette();
-                        let (ic, color) = topic_icon_and_color(&r.topic, &r.kind);
+                        let (file_icon, _) = state.topic_icon(&r.topic, &r.kind, 32.0);
                         let topic_open = Arc::clone(&r.topic);
                         let topic_dl = Arc::clone(&r.topic);
                         let tid = r.topic.topic_id;
@@ -707,15 +720,7 @@ impl RustZone {
                                     .gap(10.0)
                                     .grow(1.0)
                                     .min_w(0.0)
-                                    .child(
-                                        el().size(32.0, 32.0)
-                                            .radius(r_sm())
-                                            .continuous_corners()
-                                            .fill(tint(color, 0x20))
-                                            .center()
-                                            .shrink_by(0.0)
-                                            .child(icon(ic, 15.0, rgb(color))),
-                                    )
+                                    .child(file_icon)
                                     .child(
                                         text(r.title.as_str())
                                             .font(font_ui(13.5, 500.0))
@@ -737,7 +742,11 @@ impl RustZone {
                                             .font(font_mono(10.5, 600.0))
                                             .color(rgb(if is_cached { p.green } else { p.muted }))
                                     })
-                                    .child(dl_btn),
+                                    .child(if r.topic.assessment_key().is_some() {
+                                        el()
+                                    } else {
+                                        dl_btn
+                                    }),
                             );
                         motion::interactive(item_row)
                     },
@@ -749,7 +758,7 @@ impl RustZone {
             let grid = self.windowed_rows(
                 col().w_full().gap(8.0),
                 format!("files/grid/{course_id}/{cols}"),
-                (0..self.rows.len()).step_by(cols).collect(),
+                (0..indices.len()).step_by(cols).collect(),
                 136.0,
                 |_, _, start| format!("file-grid-row/{start}"),
                 move |state, _, &start| {
@@ -757,11 +766,11 @@ impl RustZone {
                     let mut line = row().w_full().gap(8.0);
                     for ix in start..start + cols {
                         let cell = col().w(0.0).grow(1.0).min_w(0.0).h(128.0);
-                        let Some(r) = state.rows.get(ix) else {
+                        let Some(r) = indices.get(ix).and_then(|&i| state.rows.get(i)) else {
                             line = line.child(cell);
                             continue;
                         };
-                        let (ic, color) = topic_icon_and_color(&r.topic, &r.kind);
+                        let (file_icon, _) = state.topic_icon(&r.topic, &r.kind, 48.0);
                         let topic = Arc::clone(&r.topic);
                         let title = display_title(r);
                         let tile = cell
@@ -783,7 +792,7 @@ impl RustZone {
                             .pt(10.0)
                             .px(6.0)
                             .gap(9.0)
-                            .child(icon(ic, 48.0, rgb(color)))
+                            .child(file_icon)
                             .child(
                                 text(crate::ui::breakable_name(&title))
                                     .w_full()
@@ -809,7 +818,7 @@ impl RustZone {
             card = self.windowed_rows(
                 card,
                 format!("files/compact/{course_id}"),
-                (0..self.rows.len()).collect(),
+                indices.as_ref().clone(),
                 46.0,
                 |state, ix, &row_ix| {
                     state
@@ -826,7 +835,8 @@ impl RustZone {
             // show breadcrumb context once in each section header, and keep rows crisp and single-line.
             let mut folder_groups: Vec<(String, String, String, Vec<usize>)> = Vec::new();
             let mut positions = std::collections::HashMap::<&str, usize>::new();
-            for (row_ix, r) in self.rows.iter().enumerate() {
+            for &row_ix in indices.iter() {
+                let r = &self.rows[row_ix];
                 let folder = r.folder.trim();
                 if let Some(&pos) = positions.get(folder) {
                     folder_groups[pos].3.push(row_ix);
@@ -904,7 +914,7 @@ impl RustZone {
             body = body.child(groups_col);
         }
 
-        self.attach_pull_to_refresh(
+        let list = self.attach_pull_to_refresh(
             col()
                 .key("scroll/resources")
                 .w_full()
@@ -921,7 +931,8 @@ impl RustZone {
                         .child(controls)
                         .child(body),
                 ),
-        )
+        );
+        col().w_full().grow(1.).min_h(0.).child(search).child(list)
     }
 
     fn activity_row(&self, course_id: u64, ix: usize, is_mobile: bool, today_iso: &str) -> El {
@@ -1015,20 +1026,22 @@ impl RustZone {
             .unwrap_or(&date)
             .to_owned();
         let read_title = format!("{} — {}", post.author, date);
-        let read_html = post.html.clone();
-        let read_url = format!("/d2l/home/{course_id}");
-        let body_text = post.text.clone();
         let comment = icon_button(
             format!("activity/comment/{ix}"),
             "discussion",
             "Comments in Brightspace",
         )
-        .on_press({
-            let target = body_text.clone();
-            move |s: &mut RustZone| s.activity_window(course_id, Some(&target))
+        .on_press(move |s: &mut RustZone| {
+            let target = s
+                .activity_cache
+                .get(&course_id)
+                .and_then(|list| list.get(ix))
+                .map(|p| p.text.clone());
+            s.activity_window(course_id, target.as_deref());
         });
         if is_mobile {
-            let compact_body = body_text
+            let compact_body = post
+                .text
                 .split("\n\n")
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
@@ -1045,7 +1058,13 @@ impl RustZone {
                 .hover_fill(rgb(p.raised))
                 .cursor(Cursor::Pointer)
                 .on_press(move |s: &mut RustZone| {
-                    s.read_announcement(read_title.clone(), read_html.clone(), read_url.clone());
+                    let html = s
+                        .activity_cache
+                        .get(&course_id)
+                        .and_then(|list| list.get(ix))
+                        .map(|p| p.html.clone())
+                        .unwrap_or_default();
+                    s.read_announcement(read_title.clone(), html, format!("/d2l/home/{course_id}"));
                 })
                 .child(
                     row()
@@ -1174,10 +1193,16 @@ impl RustZone {
                             .hover_fill(tint(p.foreground, 0x14))
                             .cursor(Cursor::Pointer)
                             .on_press(move |s: &mut RustZone| {
+                                let html = s
+                                    .activity_cache
+                                    .get(&course_id)
+                                    .and_then(|list| list.get(ix))
+                                    .map(|p| p.html.clone())
+                                    .unwrap_or_default();
                                 s.read_announcement(
                                     read_title.clone(),
-                                    read_html.clone(),
-                                    read_url.clone(),
+                                    html,
+                                    format!("/d2l/home/{course_id}"),
                                 );
                             })
                             .child(icon("book", 12.5, rgb(p.muted)))
@@ -1185,7 +1210,8 @@ impl RustZone {
                     )),
             );
 
-        let paras: Vec<&str> = body_text
+        let paras: Vec<&str> = post
+            .text
             .split("\n\n")
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -1388,9 +1414,7 @@ impl RustZone {
                     .map(format_compact_due)
                     .map(|s| s.split(',').next().unwrap_or(&s).trim().to_owned())
                     .unwrap_or_default();
-                let title = item.title.clone();
-                let html = item.body.html.clone();
-                let url = format!("/d2l/home/{course_id}");
+                let item_id = item.id;
 
                 let mut item_row = row()
                     .key(format!("course-news/{ix}"))
@@ -1404,7 +1428,15 @@ impl RustZone {
                     .cursor(Cursor::Pointer)
                     .help("Read announcement")
                     .on_press(move |s: &mut RustZone| {
-                        s.read_announcement(title.clone(), html.clone(), url.clone());
+                        if let Some(n) = s
+                            .news_cache
+                            .get(&course_id)
+                            .and_then(|list| list.iter().find(|n| n.id == item_id))
+                        {
+                            let title = n.title.clone();
+                            let html = n.body.html.clone();
+                            s.read_announcement(title, html, format!("/d2l/home/{course_id}"));
+                        }
                     })
                     .child(
                         col()
@@ -1468,28 +1500,26 @@ impl RustZone {
 
     fn course_deadlines_card(&self, course_id: u64, link_to_grades: bool) -> Option<El> {
         let p = palette();
-        let deadlines = self
-            .deadlines_cache
+        let index = self.feed_index();
+        let deadlines = index
+            .records
             .get(&course_id)
             .map(Vec::as_slice)
             .unwrap_or_default();
         let now = now_unix_secs();
 
-        // Partition deadlines into upcoming vs past/done
+        // Submission status is a badge, not a change to the due date.
         let mut active_dls = Vec::new();
         let mut done_dls = Vec::new();
-        let index = self.feed_index();
         for &(_, ix) in index.deadlines.iter().filter(|(cid, _)| *cid == course_id) {
             let dl = &deadlines[ix];
-            let (submitted, score) = self.deadline_status(course_id, dl);
-            let is_done = submitted == Some(true) || score.is_some();
-            let is_past = dl.urgency(now) == DeadlineUrgency::Overdue;
-            if is_done || is_past {
+            if dl.urgency(now) == DeadlineUrgency::Overdue {
                 done_dls.push(dl);
             } else {
                 active_dls.push(dl);
             }
         }
+        active_dls.sort_by_key(|d| d.due_date.is_none());
         done_dls.reverse();
 
         if active_dls.is_empty() && done_dls.is_empty() && link_to_grades {

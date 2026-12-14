@@ -1,6 +1,10 @@
 -dontobfuscate
--dontoptimize
 -keepattributes *Annotation*,InnerClasses,EnclosingMethod,Signature
--keep class io.github.qwlp.rustzone.** { *; }
+-keep class io.github.qwlp.rustzone.RustZoneActivity { *; }
+-keep class io.github.qwlp.rustzone.WebLoginActivity { *; }
+-keep class io.github.qwlp.rustzone.RustZoneFileProvider { *; }
+-keep class io.github.qwlp.rustzone.RustZoneBridge { *; }
+-keep class io.github.qwlp.rustzone.RustZoneBridge$* { *; }
+-keep class io.github.qwlp.rustzone.PdfRendererHelper { *; }
 -keep class dev.rune.** { *; }
 -dontwarn org.jetbrains.annotations.**

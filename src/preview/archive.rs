@@ -56,7 +56,7 @@ fn unpack(file: fs::File, kind: &str, dir: &Path, selected: Option<usize>) -> Re
         Ok(())
     };
     if kind == "ZIP" {
-        let mut archive = zip::ZipArchive::new(file)?;
+        let mut archive = zip::ZipArchive::new(std::io::BufReader::new(file))?;
         ensure!(archive.len() <= 10000, "Too many entries");
         for i in 0..archive.len() {
             if selected.is_some_and(|index| index != i) {
@@ -75,9 +75,9 @@ fn unpack(file: fs::File, kind: &str, dir: &Path, selected: Option<usize>) -> Re
         }
     } else {
         let reader: Box<dyn Read> = if kind == "TAR" {
-            Box::new(file)
+            Box::new(std::io::BufReader::new(file))
         } else {
-            Box::new(flate2::read::GzDecoder::new(file))
+            Box::new(flate2::read::GzDecoder::new(std::io::BufReader::new(file)))
         };
         let mut archive = tar::Archive::new(reader.take(LIMIT + 16 * 1024 * 1024));
         for (i, entry) in archive.entries()?.enumerate() {
@@ -175,7 +175,7 @@ pub enum Entry {
 }
 
 pub fn list(path: &Path) -> Result<Listing> {
-    let mut archive = zip::ZipArchive::new(fs::File::open(path)?)?;
+    let mut archive = zip::ZipArchive::new(std::io::BufReader::new(fs::File::open(path)?))?;
     ensure!(archive.len() <= 10000, "Too many entries");
     let mut groups = std::collections::BTreeMap::<PathBuf, Vec<Entry>>::new();
     let mut files = 0;
@@ -264,7 +264,7 @@ pub fn preview_member(
     dir: &Path,
     limit: u64,
 ) -> Result<PathBuf> {
-    let mut archive = zip::ZipArchive::new(fs::File::open(path)?)?;
+    let mut archive = zip::ZipArchive::new(std::io::BufReader::new(fs::File::open(path)?))?;
     let mut entry = archive.by_index(index)?;
     let enclosed = entry.enclosed_name().context("Invalid ZIP path")?;
     checked_path(&enclosed)?;

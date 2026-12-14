@@ -132,16 +132,23 @@ pub fn save_cookie_atomic(path: &Path, raw: &str) -> Result<()> {
 }
 
 pub(crate) fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        private_dir(parent)?;
-    }
     let temp = unique_temp_path(path);
     let result = (|| -> Result<()> {
         let mut opts = fs::OpenOptions::new();
         opts.write(true).create(true).truncate(true);
         #[cfg(unix)]
         opts.mode(0o600);
-        let mut file = std::io::BufWriter::new(opts.open(&temp)?);
+        let file = match opts.open(&temp) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if let Some(parent) = path.parent() {
+                    private_dir(parent)?;
+                }
+                opts.open(&temp)?
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let mut file = std::io::BufWriter::with_capacity(32 * 1024, file);
         serde_json::to_writer(&mut file, value)?;
         file.flush()?;
         drop(file);
@@ -155,8 +162,20 @@ pub(crate) fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<
 }
 
 pub(crate) fn read_json<T: DeserializeOwned>(path: &Path) -> Option<T> {
-    let file = fs::File::open(path).ok()?;
-    serde_json::from_reader(std::io::BufReader::new(file)).ok()
+    let bytes = fs::read(path).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+pub(crate) fn read_json_with_mtime<T: DeserializeOwned>(
+    path: &Path,
+) -> Option<(T, Option<SystemTime>)> {
+    let mut file = fs::File::open(path).ok()?;
+    let meta = file.metadata().ok();
+    let mtime = meta.as_ref().and_then(|m| m.modified().ok());
+    let mut bytes = Vec::with_capacity(meta.map_or(0, |m| m.len().min(64 * 1024 * 1024) as usize));
+    std::io::Read::read_to_end(&mut file, &mut bytes).ok()?;
+    let value = serde_json::from_slice(&bytes).ok()?;
+    Some((value, mtime))
 }
 
 // One pending snapshot per file. A barrier drains preceding writes on normal exit.
@@ -179,9 +198,25 @@ pub(crate) fn queue_write(path: PathBuf, task: impl FnOnce() + Send + 'static) {
     let writer = WRITER.get_or_init(|| {
         let pending: Pending = Default::default();
         let tasks = pending.clone();
-        let (signal, rx) = std::sync::mpsc::sync_channel::<Option<std::sync::mpsc::Sender<()>>>(1);
+        let (signal, rx) = std::sync::mpsc::sync_channel::<Option<std::sync::mpsc::Sender<()>>>(4);
         std::thread::spawn(move || {
-            while let Ok(barrier) = rx.recv() {
+            const DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(500);
+            while let Ok(mut barrier) = rx.recv() {
+                if barrier.is_none() {
+                    let deadline = std::time::Instant::now() + DEBOUNCE;
+                    while let Some(rem) =
+                        deadline.checked_duration_since(std::time::Instant::now())
+                    {
+                        match rx.recv_timeout(rem) {
+                            Ok(Some(done)) => {
+                                barrier = Some(done);
+                                break;
+                            }
+                            Ok(None) => continue,
+                            Err(_) => break,
+                        }
+                    }
+                }
                 let batch = std::mem::take(&mut *tasks.lock().unwrap());
                 for task in batch.into_values() {
                     if std::panic::catch_unwind(std::panic::AssertUnwindSafe(task)).is_err() {
@@ -226,22 +261,19 @@ pub(crate) fn revalidate<T: Serialize + DeserializeOwned + Clone + Send + 'stati
     let sidecar = file.with_extension("etag");
     let validator = read_json::<Validator>(&sidecar).filter(|v| {
         v.route == route
-            && file
-                .metadata()
-                .is_ok_and(|m| m.len() == v.length && m.modified().ok() == Some(v.modified))
+            && file.metadata().is_ok_and(|m| {
+                m.len() == v.length && m.modified().ok().is_some_and(|t| t >= v.modified)
+            })
     });
     let had_validator = validator.is_some();
     let response = get(validator.as_ref().map(|v| v.tag.as_str()))?;
     let (value, tag) = if let Some(data) = response {
         data
-    } else if let Some(v) = validator
+    } else if validator.is_some()
         && let Some(value) = read_json(file)
     {
-        if let Ok(f) = fs::OpenOptions::new().write(true).open(file)
-            && f.set_modified(std::time::SystemTime::now()).is_ok()
-            && let Ok(modified) = f.metadata().and_then(|m| m.modified())
-        {
-            let _ = write_json_atomic(&sidecar, &Validator { modified, ..v });
+        if let Ok(f) = fs::OpenOptions::new().write(true).open(file) {
+            let _ = f.set_modified(std::time::SystemTime::now());
         }
         return Ok(value);
     } else {
@@ -277,7 +309,53 @@ pub fn load_courses() -> Option<Vec<Course>> {
 }
 
 pub fn save_courses(courses: &[Course]) {
-    let _ = write_json_atomic(&cache_dir().join("courses.json"), &courses);
+    save_snapshot(cache_dir().join("courses.json"), courses.to_vec());
+}
+
+pub(crate) fn load_toc_with_mtime(course_id: u64) -> Option<(Toc, Option<SystemTime>)> {
+    read_json_with_mtime(
+        &cache_dir()
+            .join("meta")
+            .join(format!("toc-{course_id}.json")),
+    )
+    .map(|(toc, mtime): (Toc, _)| (toc.with_course(course_id), mtime))
+}
+
+pub(crate) fn load_news_with_mtime(course_id: u64) -> Option<(Vec<NewsItem>, Option<SystemTime>)> {
+    let (mut items, mtime): (Vec<NewsItem>, _) = read_json_with_mtime(
+        &cache_dir()
+            .join("meta")
+            .join(format!("news-{course_id}.json")),
+    )?;
+    items.retain(|n| !n.is_hidden);
+    items.sort_by(|a, b| b.start_date.cmp(&a.start_date));
+    Some((items, mtime))
+}
+
+pub(crate) fn load_grades_with_mtime(
+    course_id: u64,
+) -> Option<(Vec<GradeValue>, Option<SystemTime>)> {
+    read_json_with_mtime(
+        &cache_dir()
+            .join("meta")
+            .join(format!("grades-{course_id}.json")),
+    )
+}
+
+pub(crate) fn load_deadlines_with_mtime(
+    course_id: u64,
+) -> Option<(Vec<Deadline>, Option<SystemTime>)> {
+    read_json_with_mtime(
+        &cache_dir()
+            .join("meta")
+            .join(format!("deadlines-{course_id}.json")),
+    )
+}
+
+pub(crate) fn cached_course_image_with_mtime(course_id: u64) -> Option<(PathBuf, Option<SystemTime>)> {
+    let target = cache_dir().join(format!("course-{course_id}.image"));
+    let meta = fs::metadata(&target).ok()?;
+    meta.is_file().then(|| (target, meta.modified().ok()))
 }
 
 pub fn load_toc(course_id: u64) -> Option<Toc> {
@@ -286,6 +364,7 @@ pub fn load_toc(course_id: u64) -> Option<Toc> {
             .join("meta")
             .join(format!("toc-{course_id}.json")),
     )
+    .map(|toc: Toc| toc.with_course(course_id))
 }
 
 pub fn load_news(course_id: u64) -> Option<Vec<NewsItem>> {
@@ -572,10 +651,13 @@ pub fn library_target_path(
         .ok()?
         .join(&topic.url)
         .ok()?;
-    let raw_name = url
-        .path_segments()
-        .and_then(|mut s| s.next_back())
-        .unwrap_or("resource");
+    let raw_name = if topic.hosted_video() {
+        topic.title.as_str()
+    } else {
+        url.path_segments()
+            .and_then(|mut s| s.next_back())
+            .unwrap_or("resource")
+    };
     let component = if cfg!(windows) { 28 } else { 60 };
     let course_dir = sanitize_name(course_title, "Course", component);
     let module_dir = sanitize_name(module_title, "Resources", component);
@@ -611,6 +693,18 @@ pub fn resource_target_path(cache_root: &Path, topic: &Topic) -> Option<PathBuf>
         .path_segments()
         .and_then(|mut s| s.next_back())
         .unwrap_or("resource");
+    let video_name;
+    let encoded = if topic.hosted_video() {
+        let title = topic.title.trim();
+        video_name = if title.to_ascii_lowercase().ends_with(".mp4") {
+            title.to_owned()
+        } else {
+            format!("{title}.mp4")
+        };
+        &video_name
+    } else {
+        encoded
+    };
     let mapped: String = encoded
         .chars()
         .map(|c| {
@@ -702,10 +796,17 @@ pub fn cache_stats() -> CacheStats {
             }
         }
     }
-    let resources_bytes = ["resources", "feedback", "lecturer-attachments"]
-        .iter()
-        .map(|name| dir_size(&cache_dir().join(name)).0)
-        .sum();
+    let resources_bytes: u64 = [
+        "resources",
+        "feedback",
+        "lecturer-attachments",
+        "page-images",
+        "avatars",
+        "actors",
+    ]
+    .iter()
+    .map(|name| dir_size(&cache_dir().join(name)).0)
+    .sum();
     let (downloads_bytes, downloads_count) = dir_size(&downloads_dir());
     CacheStats {
         previews_bytes,
@@ -718,11 +819,31 @@ pub fn cache_stats() -> CacheStats {
 
 pub fn clear_file_cache(root: &Path) -> Result<u64> {
     let mut bytes = 0;
-    for name in ["previews", "resources", "feedback", "lecturer-attachments"] {
+    for name in [
+        "previews",
+        "resources",
+        "feedback",
+        "lecturer-attachments",
+        "page-images",
+        "avatars",
+        "actors",
+    ] {
         let dir = root.join(name);
         if dir.is_dir() {
             bytes += dir_size(&dir).0;
             fs::remove_dir_all(dir)?;
+        }
+    }
+    if let Ok(entries) = fs::read_dir(root) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if name.to_string_lossy().starts_with("page-image-")
+                && let Ok(meta) = entry.metadata()
+                && meta.is_file()
+                && fs::remove_file(entry.path()).is_ok()
+            {
+                bytes += meta.len();
+            }
         }
     }
     Ok(bytes)
@@ -942,6 +1063,8 @@ fn default_true() -> bool {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppState {
+    #[serde(skip)]
+    pub transient: bool,
     pub pinned_courses: Vec<u64>,
     pub pinned_topics: Vec<(u64, u64)>,
     pub recent_topics: Vec<RecentTopic>,
@@ -986,6 +1109,7 @@ pub struct AppState {
 impl Default for AppState {
     fn default() -> Self {
         Self {
+            transient: false,
             pinned_courses: Vec::new(),
             pinned_topics: Vec::new(),
             recent_topics: Vec::new(),
@@ -1031,13 +1155,44 @@ impl AppState {
         {
             state.completed_topics = done;
         }
+        let demo_removed = state.remove_demo_history();
         state.compact();
         let layout_changed = state.upgrade_content_layout();
         let text_changed = state.upgrade_text_sizes();
-        if layout_changed || text_changed {
+        if layout_changed || text_changed || demo_removed {
             state.save();
         }
         state
+    }
+
+    pub(crate) fn remove_demo_history(&mut self) -> bool {
+        let before = self.recent_topics.len();
+        self.recent_topics.retain(|r| {
+            !matches!(
+                (
+                    r.course_id,
+                    r.topic_id,
+                    r.course_title.as_str(),
+                    r.title.as_str()
+                ),
+                (
+                    101,
+                    1001,
+                    "COMP3401 Operating Systems",
+                    "Lecture 1 Slides — Kernel Threads.pdf"
+                        | "Week 4 — Virtual Memory & Page Tables"
+                ) | (
+                    102,
+                    2001,
+                    "COMP3402 Distributed Systems",
+                    "Raft Consensus Walkthrough"
+                )
+            )
+        });
+        if self.recent_topics.len() != before && self.pinned_courses == [101] {
+            self.pinned_courses.clear();
+        }
+        self.recent_topics.len() != before
     }
 
     fn upgrade_text_sizes(&mut self) -> bool {
@@ -1075,8 +1230,12 @@ impl AppState {
         trim_ids(&mut self.completed_topics, 100000);
         trim_ids(&mut self.seen_announcements, 20000);
         // Obsolete per-course snapshots are no longer consulted for unread indicators.
-        self.seen_topics.clear();
-        self.seen_grades.clear();
+        if !self.seen_topics.is_empty() {
+            self.seen_topics.clear();
+        }
+        if !self.seen_grades.is_empty() {
+            self.seen_grades.clear();
+        }
         if self.grade_updates.len() > 10000 {
             let mut times = self.grade_updates.values().copied().collect::<Vec<_>>();
             times.sort_unstable();
@@ -1098,6 +1257,9 @@ impl AppState {
         }
     }
     pub fn save(&mut self) {
+        if self.transient || cfg!(test) {
+            return;
+        }
         self.compact();
         save_snapshot(state_dir().join("state.json"), self.clone());
     }
@@ -1136,7 +1298,7 @@ impl AppState {
     fn save_completion(&mut self) {
         trim_ids(&mut self.completed_topics, 100000);
         self.save();
-        if study_dir() != state_dir() {
+        if !self.transient && !cfg!(test) && study_dir() != state_dir() {
             save_snapshot(
                 study_dir().join("completion.json"),
                 self.completed_topics.clone(),
@@ -1165,7 +1327,7 @@ impl AppState {
         self.recent_topics
             .retain(|r| !(r.course_id == item.course_id && r.topic_id == item.topic_id));
         self.recent_topics.insert(0, item);
-        self.recent_topics.truncate(8);
+        self.recent_topics.truncate(50);
         self.save();
     }
 
@@ -1334,6 +1496,7 @@ mod tests {
             "Week 1 Lecture 1.pptx"
         );
         let topic = Topic {
+            media_course: 0,
             topic_id: 99,
             title: "Slides".into(),
             url: "/content/enforced/1/week%201/Lecture%201.pdf".into(),
@@ -1387,6 +1550,7 @@ mod tests {
     #[test]
     fn resource_target_path_matches_expected_format() {
         let topic = Topic {
+            media_course: 0,
             topic_id: 99,
             title: "Slides".into(),
             url: "/content/enforced/1/week%201/slides.pdf".into(),
@@ -1460,6 +1624,7 @@ mod tests {
     fn resource_target_path_truncates_long_names_preserving_ext_and_no_trailing_dot() {
         let long_name = format!("{}.pptx", "Lecture_5_Normalization_".repeat(10));
         let topic = Topic {
+            media_course: 0,
             topic_id: 123456,
             title: "Lecture 5".into(),
             url: format!("/content/enforced/1/{long_name}"),
@@ -1547,34 +1712,28 @@ pub(crate) fn maintain_previews(dir: &Path, mb: u64) {
     let _ = fs::remove_file(touch);
     static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-    if mb != 0 && last.is_none_or(|t| t.elapsed().as_secs() >= 30) {
+    if mb != 0 && last.is_none_or(|t| t.elapsed().as_secs() >= 300) {
         *last = Some(std::time::Instant::now());
-        enforce_preview_cache_limit(mb.saturating_mul(1024 * 1024));
+        drop(last);
+        let limit = mb.saturating_mul(1024 * 1024);
+        let _ = std::thread::Builder::new()
+            .name("rz-preview-gc".into())
+            .spawn(move || {
+                enforce_preview_cache_limit(limit);
+            });
     }
 }
-pub(crate) fn touch_download(root: &Path, target: &Path) {
+
+fn evict_dir_lru(dirs: &[PathBuf], skip: Option<&Path>, limit_bytes: u64) {
     let now = SystemTime::now();
-    if let Ok(file) = fs::File::options().write(true).open(target) {
-        let _ = file.set_modified(now);
-    }
-    static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
-    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-    if last.is_some_and(|t| t.elapsed().as_secs() < 30) {
-        return;
-    }
-    *last = Some(std::time::Instant::now());
     let mut files = Vec::new();
     let mut bytes = 0u64;
-    let mut dirs = vec![
-        root.join("resources"),
-        root.join("feedback"),
-        root.join("lecturer-attachments"),
-    ];
-    while let Some(dir) = dirs.pop() {
+    let mut stack: Vec<PathBuf> = dirs.to_vec();
+    while let Some(dir) = stack.pop() {
         for e in fs::read_dir(dir).into_iter().flatten().flatten() {
             if let Ok(meta) = e.metadata() {
                 if meta.is_dir() {
-                    dirs.push(e.path());
+                    stack.push(e.path());
                 } else if meta.is_file() && !e.file_name().to_string_lossy().contains(".part-") {
                     bytes += meta.len();
                     files.push((meta.modified().unwrap_or(now), meta.len(), e.path()));
@@ -1582,16 +1741,55 @@ pub(crate) fn touch_download(root: &Path, target: &Path) {
             }
         }
     }
+    if bytes <= limit_bytes {
+        return;
+    }
     files.sort_unstable();
     for (_, size, path) in files {
-        if bytes <= 2 * 1024 * 1024 * 1024 {
+        if bytes <= limit_bytes {
             break;
         }
-        if path != target
-            && !path.starts_with(root.join("lecturer-attachments"))
-            && fs::remove_file(&path).is_ok()
-        {
+        if skip != Some(path.as_path()) && fs::remove_file(&path).is_ok() {
             bytes -= size;
         }
     }
+}
+
+pub(crate) fn touch_download(root: &Path, target: &Path) {
+    let now = SystemTime::now();
+    if let Ok(file) = fs::File::options().write(true).open(target) {
+        let _ = file.set_modified(now);
+    }
+    static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if last.is_some_and(|t| t.elapsed().as_secs() < 300) {
+        return;
+    }
+    *last = Some(std::time::Instant::now());
+    drop(last);
+    let root = root.to_path_buf();
+    let target = target.to_path_buf();
+    let _ = std::thread::Builder::new()
+        .name("rz-cache-gc".into())
+        .spawn(move || {
+            #[cfg(target_os = "android")]
+            const DOWNLOAD_CAP: u64 = 512 * 1024 * 1024;
+            #[cfg(not(target_os = "android"))]
+            const DOWNLOAD_CAP: u64 = 2 * 1024 * 1024 * 1024;
+            #[cfg(target_os = "android")]
+            const MEDIA_CAP: u64 = 128 * 1024 * 1024;
+            #[cfg(not(target_os = "android"))]
+            const MEDIA_CAP: u64 = 256 * 1024 * 1024;
+
+            evict_dir_lru(
+                &[root.join("resources"), root.join("feedback")],
+                Some(&target),
+                DOWNLOAD_CAP,
+            );
+            evict_dir_lru(
+                &[root.join("page-images"), root.join("avatars")],
+                None,
+                MEDIA_CAP,
+            );
+        });
 }

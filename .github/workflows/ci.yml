@@ -32,6 +32,7 @@ jobs:
             libxcb1-dev \
             libxkbcommon-dev \
             libxkbcommon-x11-dev \
+            libgstreamer-plugins-base1.0-dev \
             libfontconfig1-dev \
             libvulkan-dev \
             libwayland-dev \

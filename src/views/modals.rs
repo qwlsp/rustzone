@@ -655,51 +655,60 @@ impl RustZone {
                         ));
                     }
 
-                    for (ix, fname) in self
+                    let matching_fonts: Vec<String> = self
                         .available_fonts
                         .iter()
                         .filter(|f| q.is_empty() || f.to_lowercase().contains(&q))
                         .take(80)
-                        .enumerate()
-                    {
-                        let active = cur == Some(fname.as_str());
-                        let target = fname.clone();
-                        opts = opts.child(motion::interactive(
-                            row()
-                                .key(format!("font-opt/sys/{ix}"))
-                                .w_full()
-                                .px(10.0)
-                                .py(6.5)
-                                .items_center()
-                                .justify_between()
-                                .radius(r_sm())
-                                .fill(if active {
-                                    tint(p.accent, 0x22)
-                                } else {
-                                    Color::TRANSPARENT
-                                })
-                                .hover_fill(rgb(p.raised))
-                                .cursor(Cursor::Pointer)
-                                .on_press(move |s: &mut RustZone| {
-                                    s.set_ui_font_override(Some(target.clone()));
-                                })
-                                .child(
-                                    text(fname.as_str())
-                                        .font(font_ui(12.5, if active { 600.0 } else { 400.0 }))
-                                        .color(if active {
-                                            rgb(p.accent)
-                                        } else {
-                                            rgb(p.foreground)
-                                        })
-                                        .truncate(),
-                                )
-                                .child(if active {
-                                    icon("check", 12.5, rgb(p.accent))
-                                } else {
-                                    el()
-                                }),
-                        ));
-                    }
+                        .cloned()
+                        .collect();
+                    opts = self.windowed_rows(
+                        opts,
+                        "font-opt/list".into(),
+                        matching_fonts,
+                        30.0,
+                        |_, ix, _| format!("font-opt/sys/{ix}"),
+                        move |s, ix, fname| {
+                            let p = palette();
+                            let active = s.state.ui_font_override.as_deref() == Some(fname.as_str());
+                            let target = fname.clone();
+                            motion::interactive(
+                                row()
+                                    .key(format!("font-opt/sys/{ix}"))
+                                    .w_full()
+                                    .px(10.0)
+                                    .py(6.5)
+                                    .items_center()
+                                    .justify_between()
+                                    .radius(r_sm())
+                                    .fill(if active {
+                                        tint(p.accent, 0x22)
+                                    } else {
+                                        Color::TRANSPARENT
+                                    })
+                                    .hover_fill(rgb(p.raised))
+                                    .cursor(Cursor::Pointer)
+                                    .on_press(move |s: &mut RustZone| {
+                                        s.set_ui_font_override(Some(target.clone()));
+                                    })
+                                    .child(
+                                        text(fname.as_str())
+                                            .font(font_ui(12.5, if active { 600.0 } else { 400.0 }))
+                                            .color(if active {
+                                                rgb(p.accent)
+                                            } else {
+                                                rgb(p.foreground)
+                                            })
+                                            .truncate(),
+                                    )
+                                    .child(if active {
+                                        icon("check", 12.5, rgb(p.accent))
+                                    } else {
+                                        el()
+                                    }),
+                            )
+                        },
+                    );
 
                     font_section = font_section.child(
                         col()

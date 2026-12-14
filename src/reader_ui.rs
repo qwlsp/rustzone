@@ -2,7 +2,7 @@
 use crate::{
     AppMsg, RustZone,
     api::{BASE, Topic},
-    cache, motion, office, preview,
+    motion, office, preview,
     reader::{Block, Document, Span},
     theme::palette,
     ui::{
@@ -15,7 +15,24 @@ use rune::{Cursor, El, SurfaceFit, Tx, col, el, row, text};
 use std::sync::Arc;
 use url::Url;
 
+pub(crate) fn parse_page(path: &std::path::Path, url: &str) -> anyhow::Result<Arc<Document>> {
+    use std::io::Read;
+    const MAX_HTML_BYTES: u64 = 8 * 1024 * 1024;
+    let file = std::fs::File::open(path)?;
+    let cap = file
+        .metadata()
+        .map(|m| m.len().min(MAX_HTML_BYTES) as usize)
+        .unwrap_or(0);
+    let mut bytes = Vec::with_capacity(cap);
+    file.take(MAX_HTML_BYTES).read_to_end(&mut bytes)?;
+    let html = String::from_utf8_lossy(&bytes);
+    let origin = Url::parse(crate::instance::origin())?;
+    let base = origin.join(url).unwrap_or(origin);
+    Ok(Arc::new(Document::parse(&html, base)))
+}
+
 pub struct Reader {
+    pub course_id: Option<u64>,
     pub topic: Arc<Topic>,
     pub document: Option<Arc<Document>>,
     pub loading: bool,
@@ -42,8 +59,13 @@ impl RustZone {
             self.open_url(url);
             return;
         }
+        let reader_course_id = self
+            .reader
+            .as_ref()
+            .and_then(|r| r.course_id)
+            .or_else(|| self.course.as_ref().map(|c| c.id));
         if url.contains("quizzing")
-            && let Some(course) = &self.course
+            && let Some(cid) = reader_course_id
             && let Some(qid) = url.split("qi=").nth(1).and_then(|s| {
                 s.chars()
                     .take_while(|c| c.is_ascii_digit())
@@ -52,7 +74,7 @@ impl RustZone {
                     .ok()
             })
         {
-            self.open_quiz(course.id, qid);
+            self.open_quiz(cid, qid);
             return;
         }
         let kind = link_file_kind(url);
@@ -76,6 +98,7 @@ impl RustZone {
             link_filename(url)
         };
         let topic = Arc::new(Topic {
+            media_course: 0,
             topic_id,
             title,
             url: url.to_owned(),
@@ -88,20 +111,22 @@ impl RustZone {
             unread: None,
         });
         if preview::is_previewable(&kind) || office::is_native_office(&kind) {
-            self.open_doc_preview(topic);
+            self.open_doc_preview_in_course(reader_course_id, topic);
         } else if kind == "HTML" || kind == "HTM" {
-            self.read_page(topic);
+            self.read_page_in_course(reader_course_id, topic, true);
         } else {
             self.resource(topic, true, false);
         }
     }
 
     pub fn read_announcement(&mut self, title: String, html: String, url: String) {
+        self.clear_active_scroll();
         let base = Url::parse(crate::instance::origin())
             .and_then(|b| b.join(&url))
             .unwrap_or_else(|_| Url::parse(crate::instance::origin()).unwrap());
 
         let topic = Arc::new(Topic {
+            media_course: 0,
             topic_id: 0,
             title,
             url,
@@ -114,6 +139,7 @@ impl RustZone {
             unread: None,
         });
         self.reader = Some(Reader {
+            course_id: self.course.as_ref().map(|c| c.id),
             topic,
             document: None,
             loading: true,
@@ -142,6 +168,19 @@ impl RustZone {
     }
 
     pub fn read_page_inner(&mut self, topic: Arc<Topic>, record_history: bool) {
+        self.read_page_in_course(None, topic, record_history);
+    }
+
+    pub(crate) fn read_page_in_course(
+        &mut self,
+        course_id: Option<u64>,
+        topic: Arc<Topic>,
+        record_history: bool,
+    ) {
+        self.clear_active_scroll();
+        let course_id = course_id
+            .or_else(|| self.reader.as_ref().and_then(|r| r.course_id))
+            .or_else(|| self.course.as_ref().map(|c| c.id));
         if record_history
             && let Some(prev) = self.reader.as_ref().filter(|r| !r.is_announcement)
             && prev.topic.topic_id != topic.topic_id
@@ -153,14 +192,8 @@ impl RustZone {
             self.reader_forward.clear();
         }
         self.lightbox_image = None;
-        if let Some(course) = &self.course {
-            self.state.record_recent(cache::RecentTopic {
-                course_id: course.id,
-                course_title: course.title().to_owned(),
-                topic_id: topic.topic_id,
-                title: topic.title.clone(),
-                kind: topic.kind(),
-            });
+        if let Some(cid) = course_id {
+            self.remember_course_item(cid, topic.topic_id);
             self.new_topics.remove(&topic.topic_id);
         }
         let key = format!(
@@ -168,7 +201,12 @@ impl RustZone {
             topic.url,
             topic.last_modified_date.as_deref().unwrap_or("")
         );
-        let cached = self.page_cache.get(&key).cloned();
+        let cached = self.page_cache.get(&key).cloned().or_else(|| {
+            match self.content_previews.get(&topic.topic_id) {
+                Some(crate::ContentPreview::Html(doc)) => Some(doc.clone()),
+                _ => None,
+            }
+        });
         let has_doc = cached.is_some();
         if let Some(doc) = &cached {
             let paths: Vec<_> = doc
@@ -186,6 +224,7 @@ impl RustZone {
         self.navigation += 1;
         let nav = self.navigation;
         self.reader = Some(Reader {
+            course_id,
             topic: Arc::clone(&topic),
             document: cached,
             loading: !has_doc,
@@ -209,13 +248,7 @@ impl RustZone {
         self.spawn_bg(move |tx, waker| {
             let res = client
                 .download(&topic)
-                .and_then(|path| {
-                    let html = std::fs::read_to_string(&path)?;
-                    let base = Url::parse(crate::instance::origin())
-                        .and_then(|b| b.join(&url_str))
-                        .unwrap_or_else(|_| Url::parse(crate::instance::origin()).unwrap());
-                    Ok(Arc::new(Document::parse(&html, base)))
-                })
+                .and_then(|path| parse_page(&path, &url_str))
                 .map_err(|e| e.to_string());
             let _ = tx.send_blocking(AppMsg::ReaderPageLoaded {
                 nav,
@@ -389,7 +422,6 @@ impl RustZone {
                     );
                 }
                 Block::Code(code) => {
-                    let code_copy = code.clone();
                     let copied = self
                         .reader
                         .as_ref()
@@ -417,7 +449,14 @@ impl RustZone {
                                                 if copied { "Copied!" } else { "Copy" },
                                             )
                                             .on_press_tx(move |s: &mut RustZone, tx: &mut Tx| {
-                                                tx.copy(code_copy.clone());
+                                                if let Some(Block::Code(text)) = s
+                                                    .reader
+                                                    .as_ref()
+                                                    .and_then(|r| r.document.as_ref())
+                                                    .and_then(|d| d.blocks.get(ix))
+                                                {
+                                                    tx.copy(text.clone());
+                                                }
                                                 if let Some(r) = &mut s.reader {
                                                     r.copied_block = Some(ix);
                                                 }
@@ -561,7 +600,7 @@ impl RustZone {
         };
         let topic = Arc::clone(&reader.topic);
         let url_open = topic.url.clone();
-        let course_id = self.course.as_ref().map_or(0, |c| c.id);
+        let course_id = reader.course_id.unwrap_or(0);
         let tid = topic.topic_id;
         let title_note = topic.title.clone();
 
@@ -616,7 +655,10 @@ impl RustZone {
                 )
                 .child(glass_capsule(actions))
         } else {
-            let course_sub = self.course.as_ref().map(|c| c.title().to_owned());
+            let course_sub = reader
+                .course_id
+                .and_then(|cid| self.courses.iter().find(|c| c.id == cid))
+                .map(|c| c.title().to_owned());
             let mut title_block = col().grow(1.0).min_w(0.0).gap(1.0).child(
                 text(topic.title.as_str())
                     .font(font_ui(13.5, 600.0))

@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="io.github.qwlp.rustzone"
-    android:versionCode="807"
-    android:versionName="0.8.7">
+    android:versionCode="808"
+    android:versionName="0.8.8">
 
     <uses-sdk
         android:minSdkVersion="26"
@@ -11,6 +11,17 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:scheme="content" android:mimeType="*/*" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:scheme="https" />
+        </intent>
+    </queries>
 
     <application android:allowBackup="false" android:usesCleartextTraffic="false"
         android:extractNativeLibs="false"

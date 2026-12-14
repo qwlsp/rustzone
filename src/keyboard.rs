@@ -204,6 +204,14 @@ impl RustZone {
                 self.navigate_back();
                 return true;
             }
+            if self.course_search_visible()
+                && (tx.focused() == Some("course/search")
+                    || !self.course_search.edit.text.is_empty())
+            {
+                self.course_search.edit.clear();
+                tx.blur();
+                return true;
+            }
             if self.onboarding_open {
                 self.finish_onboarding();
                 return true;
@@ -366,6 +374,30 @@ impl RustZone {
             }
         }
 
+        if !modal_open
+            && !event.mods.alt
+            && self
+                .doc_preview
+                .as_ref()
+                .is_some_and(|p| p.player.is_some())
+        {
+            match &event.key {
+                Key::Text(k) if k == " " => {
+                    self.media_toggle();
+                    return true;
+                }
+                Key::Left => {
+                    self.media_seek(-10.);
+                    return true;
+                }
+                Key::Right => {
+                    self.media_seek(10.);
+                    return true;
+                }
+                _ => {}
+            }
+        }
+
         // PDF preview scroll & zoom shortcuts (j/k, arrows, Space/PgUp/PgDn, Shift+K/J, +, -, 0)
         if let Some(prev) = &self.doc_preview {
             let scroll_key = if prev.text_mode {
@@ -445,6 +477,10 @@ impl RustZone {
 
         match &event.key {
             Key::Text(t) if t == "/" => {
+                if self.course_search_visible() {
+                    tx.focus("course/search", false);
+                    return true;
+                }
                 self.searching = true;
                 tx.focus("topbar/search", false);
                 true

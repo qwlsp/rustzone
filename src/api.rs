@@ -17,6 +17,7 @@ pub(crate) use calendar::CalendarBatch;
 mod network;
 mod ranges;
 mod transfer;
+pub(crate) mod video;
 
 pub struct InstanceOrigin;
 pub const BASE: InstanceOrigin = InstanceOrigin;
@@ -254,6 +255,8 @@ impl Toc {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct Topic {
+    #[serde(skip)]
+    pub(crate) media_course: u64,
     pub topic_id: u64,
     pub title: String,
     #[serde(default)]
@@ -277,6 +280,18 @@ impl Topic {
     pub fn is_completed(&self) -> bool {
         self.unread == Some(false)
     }
+    pub(crate) fn quiz_id(&self) -> Option<u64> {
+        if !self.url.contains("quizzing") && self.type_identifier != "Quiz" { return None; }
+        self.tool_item_id.or_else(|| {
+            self.url.split_once("qi=")?.1.split(['&', '#']).next()?.parse().ok()
+        })
+    }
+
+    pub(crate) fn assessment_key(&self) -> Option<(DeadlineKind, u64)> {
+        self.dropbox_folder_id().map(|id| (DeadlineKind::Assignment, id))
+            .or_else(|| self.quiz_id().map(|id| (DeadlineKind::Quiz, id)))
+    }
+
     pub fn dropbox_folder_id(&self) -> Option<u64> {
         if self.activity_type == Some(3) || self.url.contains("type=dropbox") {
             self.tool_item_id
@@ -285,13 +300,20 @@ impl Topic {
         }
     }
     pub fn file(&self) -> bool {
-        self.type_identifier == "File"
-            && (self.url.starts_with("/content/")
-                || self.url.starts_with(&format!("{BASE}/content/")))
+        self.hosted_video()
+            || self.type_identifier == "File"
+                && (self.url.starts_with("/content/")
+                    || self.url.starts_with(&format!("{BASE}/content/")))
     }
     pub fn kind(&self) -> String {
         if self.dropbox_folder_id().is_some() {
             return "ASSIGNMENT".into();
+        }
+        if self.quiz_id().is_some() && !self.file() {
+            return "QUIZ".into();
+        }
+        if self.hosted_video() {
+            return "MP4".into();
         }
         if !self.file() {
             return "LINK".into();
@@ -622,7 +644,7 @@ impl GradeValue {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Deserialize, Serialize)]
 pub enum DeadlineKind {
     Event,
     Assignment,
@@ -641,6 +663,8 @@ impl DeadlineKind {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Deadline {
+    #[serde(default)]
+    pub start_date: Option<String>,
     #[serde(default)]
     pub end_date: Option<String>,
     pub id: u64,
@@ -701,12 +725,21 @@ impl DeadlineUpdate {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "PascalCase")]
+struct DropboxAvailability {
+    #[serde(default)]
+    start_date: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
 struct DropboxFolder {
     id: u64,
     #[serde(default)]
     name: String,
     #[serde(default)]
     due_date: Option<String>,
+    #[serde(default)]
+    availability: Option<DropboxAvailability>,
     #[serde(default)]
     is_hidden: bool,
 }
@@ -717,6 +750,8 @@ struct QuizItem {
     quiz_id: u64,
     #[serde(default)]
     name: String,
+    #[serde(default)]
+    start_date: Option<String>,
     #[serde(default)]
     due_date: Option<String>,
     #[serde(default)]
@@ -1272,7 +1307,7 @@ impl Client {
         }
         let cache = crate::cache::cache_dir();
         private_dir(&cache)?;
-        let agent = network::agent();
+        let agent = network::shared_agent().clone();
         let mut client = Self {
             agent,
             cookie: cookie.into(),
@@ -1490,16 +1525,26 @@ impl Client {
                         "Your LearningZone session expired. Sign in in your browser, paste your cookie and press Refresh."
                     );
                 }
-                401 => bail!(
-                    "Your LearningZone session expired or requires sign-in. Sign in in your browser, paste your cookie and press Refresh."
-                ),
+                401 => {
+                    drain(response);
+                    bail!(
+                        "Your LearningZone session expired or requires sign-in. Sign in in your browser, paste your cookie and press Refresh."
+                    )
+                }
                 403 => {
+                    drain(response);
                     bail!(
                         "LearningZone denied access (HTTP 403). Refresh your session cookie and try again."
                     )
                 }
-                404 => bail!("This course resource is not available (HTTP 404)."),
-                code => bail!("LearningZone returned HTTP {code}. Try again shortly."),
+                404 => {
+                    drain(response);
+                    bail!("This course resource is not available (HTTP 404).")
+                }
+                code => {
+                    drain(response);
+                    bail!("LearningZone returned HTTP {code}. Try again shortly.")
+                }
             }
         }
         bail!("LearningZone redirected too many times. Refresh your session and try again.")
@@ -1641,7 +1686,8 @@ impl Client {
     }
 
     pub fn toc(&self, id: u64) -> Result<Toc> {
-        self.metadata("toc", id, "content/toc")
+        self.metadata::<Toc>("toc", id, "content/toc")
+            .map(|toc| toc.with_course(id))
     }
 
     pub fn news(&self, course_id: u64) -> Result<Vec<NewsItem>> {
@@ -1859,6 +1905,7 @@ impl Client {
                     if delay > Duration::from_secs(30) {
                         return Ok(resp);
                     }
+                    drain(resp);
                     delay
                 }
                 Err(e) if attempt == 2 || !transient(&e) => return Err(e.into()),
@@ -1923,6 +1970,12 @@ impl Client {
                 }
             });
         }
+        let actors_snapshot: HashMap<String, (String, Option<PathBuf>)> = self
+            .caches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .actors
+            .clone();
         let mut posts = Vec::new();
         for item in items {
             let id = item
@@ -1935,11 +1988,7 @@ impl Client {
                 .and_then(|v| v.as_str())
                 .map(ToOwned::to_owned);
             let actor_url = item.get("actor").and_then(|v| v.as_str()).unwrap_or("");
-            let (author, author_image) = self
-                .caches
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .actors
+            let (author, author_image) = actors_snapshot
                 .get(actor_url)
                 .cloned()
                 .unwrap_or_else(|| ("Course Update".into(), None));
@@ -2077,18 +2126,20 @@ impl Client {
                     .is_some_and(|value| value.starts_with("image/")),
             "Profile image unavailable"
         );
-        let data = response
-            .body_mut()
-            .with_config()
-            .limit(2 * 1024 * 1024)
-            .read_to_vec()?;
         let temporary = crate::cache::unique_temp_path(&target);
         let mut opts = fs::OpenOptions::new();
         opts.write(true).create(true).truncate(true);
         let write_res = (|| -> Result<()> {
-            let mut file = open_with_mode(&mut opts, 0o600).open(&temporary)?;
-            file.write_all(&data)?;
-            drop(file);
+            let file = open_with_mode(&mut opts, 0o600).open(&temporary)?;
+            let mut writer = std::io::BufWriter::with_capacity(32 * 1024, file);
+            let limit = 2 * 1024 * 1024u64;
+            let written = std::io::copy(
+                &mut response.body_mut().as_reader().take(limit + 1),
+                &mut writer,
+            )?;
+            ensure!(written <= limit, "Profile image exceeded size limit");
+            writer.flush()?;
+            drop(writer);
             crate::cache::rename_replacing(&temporary, &target)?;
             Ok(())
         })();
@@ -2153,15 +2204,18 @@ impl Client {
                 });
                 let list = scope.spawn(|| {
                     let list = self.folder_list(course_id);
-                    let page = list
-                        .as_ref()
-                        .ok()
-                        .and_then(|list| feedback_link_dom(&folder_dom(list), course_id, folder_id))
-                        .map(|path| {
-                            let html = self.get_text(&path);
-                            (path, html)
-                        });
-                    (list, page)
+                    match list {
+                        Ok(html) => {
+                            let dom = folder_dom(&html);
+                            let status = folder_status(&dom).remove(&folder_id);
+                            let page = feedback_link_dom(&dom, course_id, folder_id).map(|path| {
+                                let body = self.get_text(&path);
+                                (path, body)
+                            });
+                            Some((status, page))
+                        }
+                        Err(_) => None,
+                    }
                 });
                 (
                     self.json::<serde_json::Value>(&root),
@@ -2322,10 +2376,8 @@ impl Client {
         let mut feedback_page = None;
         let mut feedback_date = None;
         // Feedback may be the only page that includes a submission table.
-        let (list, page) = list;
-        if let Ok(list) = list {
-            let dom = folder_dom(&list);
-            if let Some((sent, score)) = folder_status(&dom).remove(&folder_id) {
+        if let Some((status, page)) = list {
+            if let Some((sent, score)) = status {
                 submitted |= sent;
                 feedback.score = feedback.score.or(score);
             }
@@ -2564,6 +2616,7 @@ impl Client {
                         id: folder.id,
                         course_id,
                         kind: DeadlineKind::Assignment,
+                        start_date: folder.availability.and_then(|a| a.start_date),
                         end_date: None,
                         title: folder.name,
                         due_date: folder.due_date,
@@ -2604,6 +2657,7 @@ impl Client {
                         id: quiz.quiz_id,
                         course_id,
                         kind: DeadlineKind::Quiz,
+                        start_date: quiz.start_date,
                         end_date: None,
                         title: quiz.name,
                         due_date: quiz.due_date,
@@ -2684,18 +2738,20 @@ impl Client {
                 .is_some_and(|t| t.starts_with("image/")),
             "Course thumbnail unavailable"
         );
-        let bytes = response
-            .body_mut()
-            .with_config()
-            .limit(10 * 1024 * 1024)
-            .read_to_vec()?;
         let temp = crate::cache::unique_temp_path(&target);
         let mut opts = fs::OpenOptions::new();
         opts.write(true).create(true).truncate(true);
         let write_res = (|| -> Result<()> {
-            let mut file = open_with_mode(&mut opts, 0o600).open(&temp)?;
-            file.write_all(&bytes)?;
-            drop(file);
+            let file = open_with_mode(&mut opts, 0o600).open(&temp)?;
+            let mut writer = std::io::BufWriter::with_capacity(64 * 1024, file);
+            let limit = 10 * 1024 * 1024u64;
+            let written = std::io::copy(
+                &mut response.body_mut().as_reader().take(limit + 1),
+                &mut writer,
+            )?;
+            ensure!(written <= limit, "Course thumbnail exceeded size limit");
+            writer.flush()?;
+            drop(writer);
             let _ = fs::remove_file(&validator_path);
             crate::cache::rename_replacing(&temp, &target)?;
             if let Some(tag) = etag {
@@ -2745,7 +2801,7 @@ impl Client {
                 Ok(target)
             };
         }
-        if !has_revision {
+        if !has_revision && !topic.hosted_video() {
             let meta = fs::metadata(&target).and_then(|m| m.modified()).ok();
             let cached = self
                 .caches
@@ -2803,8 +2859,15 @@ impl Client {
         on_progress: impl FnMut(u64, Option<u64>),
     ) -> Result<()> {
         ensure!(topic.file(), "This resource should open in your browser.");
+        let signed;
+        let source = if topic.hosted_video() {
+            signed = self.video_url(topic)?;
+            signed.as_str()
+        } else {
+            &topic.url
+        };
         self.download_url_to_with_progress(
-            &topic.url,
+            source,
             target,
             mode,
             matches!(topic.kind().as_str(), "HTML" | "HTM"),
@@ -2994,7 +3057,7 @@ impl Client {
         }
         let started = std::time::Instant::now();
         let (mut response, mut resolved) =
-            self.request(url.as_str(), true, Some((ranges::PROBE, "")), validator)?;
+            self.file_request(url.as_str(), Some((ranges::PROBE, "")), validator)?;
         if response.status() == 304 && target.is_file() {
             if let Ok(meta) = fs::metadata(target) {
                 on_progress(meta.len(), Some(meta.len()));
@@ -3005,7 +3068,7 @@ impl Client {
         let probe = ranges::parse(&response);
         if response.status() != 200 && probe.is_none() && cancel.is_none() {
             drain(response);
-            (response, resolved) = self.request(url.as_str(), true, None, None)?;
+            (response, resolved) = self.file_request(url.as_str(), None, None)?;
         }
         if cancel.is_some() {
             ensure!(
@@ -3068,7 +3131,7 @@ impl Client {
                     cancel,
                     move |bytes, tag| {
                         client
-                            .request(download.as_str(), true, Some((bytes, tag)), None)
+                            .file_request(download.as_str(), Some((bytes, tag)), None)
                             .map(|(part, _)| part)
                     },
                 );
@@ -3082,7 +3145,7 @@ impl Client {
                         use std::io::Seek;
                         file.set_len(0)?;
                         file.rewind()?;
-                        let (full, _) = self.request(url.as_str(), true, None, None)?;
+                        let (full, _) = self.file_request(url.as_str(), None, None)?;
                         ensure!(
                             full.status() == 200
                                 && (allow_html
@@ -3138,7 +3201,9 @@ impl Client {
 
     pub fn page_image(&self, url: &str) -> Result<PathBuf> {
         let hash = crate::cache::assignment_file_id(url);
-        let target = self.cache.join(format!("page-image-{:x}.image", hash));
+        let dir = self.cache.join("page-images");
+        private_dir(&dir)?;
+        let target = dir.join(format!("page-image-{:x}.image", hash));
         let lock = lock_download_target(&target);
         let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         if target.is_file() {
@@ -3153,18 +3218,20 @@ impl Client {
                 .is_some_and(|t| t.starts_with("image/")),
             "Image unavailable"
         );
-        let data = response
-            .body_mut()
-            .with_config()
-            .limit(20 * 1024 * 1024)
-            .read_to_vec()?;
         let temp = crate::cache::unique_temp_path(&target);
         let mut opts = fs::OpenOptions::new();
         opts.write(true).create(true).truncate(true);
         let write_res = (|| -> Result<()> {
-            let mut file = open_with_mode(&mut opts, 0o600).open(&temp)?;
-            file.write_all(&data)?;
-            drop(file);
+            let file = open_with_mode(&mut opts, 0o600).open(&temp)?;
+            let mut writer = std::io::BufWriter::with_capacity(64 * 1024, file);
+            let limit = 20 * 1024 * 1024u64;
+            let written = std::io::copy(
+                &mut response.body_mut().as_reader().take(limit + 1),
+                &mut writer,
+            )?;
+            ensure!(written <= limit, "Image exceeded size limit");
+            writer.flush()?;
+            drop(writer);
             crate::cache::rename_replacing(&temp, &target)?;
             Ok(())
         })();
@@ -3176,7 +3243,7 @@ impl Client {
     }
 }
 
-fn percent_decode(s: &str) -> String {
+pub(crate) fn percent_decode(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -3940,6 +4007,7 @@ mod tests {
             title: "Lab".into(),
             submitted: Some(true),
             score: Some("90%".into()),
+            start_date: None,
             due_date: None,
             end_date: None,
             url: String::new(),
@@ -4014,16 +4082,27 @@ mod tests {
         assert!((grades[0].ratio().unwrap() - 0.85).abs() < 0.001);
 
         let folders: Vec<DropboxFolder> = serde_json::from_str(
-            r#"[{"Id":77,"Name":"Lab Report","DueDate":"2026-12-10T23:59:00.000Z","IsHidden":false}]"#,
+            r#"[{"Id":77,"Name":"Lab Report","DueDate":"2026-12-10T23:59:00.000Z","Availability":{"StartDate":"2026-12-01T09:00:00.000Z","EndDate":null},"IsHidden":false}]"#,
         )
         .unwrap();
         assert_eq!(folders[0].name, "Lab Report");
+        assert_eq!(
+            folders[0]
+                .availability
+                .as_ref()
+                .and_then(|a| a.start_date.as_deref()),
+            Some("2026-12-01T09:00:00.000Z")
+        );
 
         let quizzes: QuizPage = serde_json::from_str(
-            r#"{"Objects":[{"QuizId":88,"Name":"Midterm Quiz","DueDate":"2026-12-05T17:00:00.000Z","IsActive":true}]}"#,
+            r#"{"Objects":[{"QuizId":88,"Name":"Midterm Quiz","StartDate":"2026-12-02T08:00:00.000Z","DueDate":"2026-12-05T17:00:00.000Z","IsActive":true}]}"#,
         )
         .unwrap();
         assert_eq!(quizzes.objects[0].quiz_id, 88);
+        assert_eq!(
+            quizzes.objects[0].start_date.as_deref(),
+            Some("2026-12-02T08:00:00.000Z")
+        );
     }
 
     #[test]
@@ -4033,6 +4112,7 @@ mod tests {
             id,
             course_id: 1,
             kind: DeadlineKind::Assignment,
+            start_date: None,
             end_date: None,
             title: title.into(),
             due_date: due.map(str::to_owned),

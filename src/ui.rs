@@ -701,25 +701,35 @@ pub fn progress_card(
         }
     });
 
+    let spinner_box = if compact { 26.0 } else { 30.0 };
     let mut header = row()
         .w_full()
         .items_center()
         .justify_between()
-        .gap(8.0)
+        .gap(10.0)
         .child(
             row()
                 .items_center()
-                .gap(8.0)
+                .gap(10.0)
                 .grow(1.0)
                 .min_w(0.0)
                 .child(
-                    icon("loader", if compact { 14.0 } else { 16.0 }, rgb(p.accent))
-                        .key(format!("{k}/spin"))
-                        .looping(rune::LoopSpec::rotation(0.9)),
+                    el().size(spinner_box, spinner_box)
+                        .radius(if compact { r_sm() } else { 9.0 })
+                        .continuous_corners()
+                        .fill(tint(p.accent, 0x18))
+                        .border(1.0, tint(p.accent, 0x2c))
+                        .center()
+                        .shrink_by(0.0)
+                        .child(
+                            icon("loader", if compact { 13.0 } else { 15.0 }, rgb(p.accent))
+                                .key(format!("{k}/spin"))
+                                .looping(rune::LoopSpec::rotation(0.9)),
+                        ),
                 )
                 .child(
                     text(label)
-                        .font(font_ui(if compact { 12.0 } else { 13.0 }, 600.0))
+                        .font(font_ui(if compact { 12.5 } else { 13.5 }, 600.0))
                         .color(rgb(p.foreground))
                         .grow(1.0)
                         .min_w(0.0)
@@ -729,15 +739,16 @@ pub fn progress_card(
 
     if let Some(pct) = pct_text {
         header = header.child(
-            el().px(7.0)
-                .py(2.0)
+            el().px(8.0)
+                .py(3.0)
                 .radius(r_pill())
                 .continuous_corners()
-                .fill(tint(p.accent, 0x20))
+                .fill(tint(p.accent, 0x1e))
+                .border(1.0, tint(p.accent, 0x32))
                 .shrink_by(0.0)
                 .child(
                     text(pct)
-                        .font(font_mono(if compact { 10.5 } else { 11.0 }, 600.0))
+                        .font(font_mono(if compact { 10.5 } else { 11.5 }, 600.0))
                         .color(rgb(p.accent)),
                 ),
         );
@@ -746,9 +757,9 @@ pub fn progress_card(
     let mut card = rune::col()
         .key(format!("{k}/card"))
         .w_full()
-        .padding(if compact { 12.0 } else { 18.0 })
-        .gap(if compact { 8.0 } else { 10.0 })
-        .radius(if compact { r_sm() } else { r_md() })
+        .padding(if compact { 14.0 } else { 20.0 })
+        .gap(if compact { 10.0 } else { 14.0 })
+        .radius(if compact { r_md() } else { r_lg() })
         .continuous_corners()
         .fill(if compact {
             tint(p.foreground, 0x06)
@@ -760,19 +771,65 @@ pub fn progress_card(
         .child(progress_bar(
             format!("{k}/bar"),
             fraction,
-            if compact { 6.0 } else { 7.0 },
+            if compact { 6.0 } else { 8.0 },
         ));
 
     if let Some(d) = detail
         && !d.is_empty()
     {
-        card = card.child(
-            text(d)
-                .key(format!("{k}/detail"))
-                .wrap()
-                .font(font_ui(if compact { 11.0 } else { 11.5 }, 400.0))
-                .color(rgb(p.muted)),
-        );
+        let parts: Vec<&str> = d
+            .split("   ")
+            .flat_map(|seg| seg.split(" · "))
+            .map(str::trim)
+            .filter(|seg| !seg.is_empty())
+            .collect();
+        let chip_bg = if compact {
+            tint(p.foreground, 0x08)
+        } else {
+            rgb(p.raised)
+        };
+        let chip_font_size = if compact { 10.5 } else { 11.0 };
+        let mut chips = row()
+            .key(format!("{k}/detail"))
+            .w_full()
+            .items_center()
+            .gap(6.0)
+            .flex_wrap();
+        for part in parts {
+            let is_speed = part.ends_with("/s");
+            let is_eta = part.ends_with("left");
+            let (bg, border, fg) = if is_speed {
+                (
+                    tint(p.accent, 0x14),
+                    tint(p.accent, 0x28),
+                    rgb(p.accent),
+                )
+            } else if is_eta {
+                (chip_bg, divider_subtle(), rgb(p.muted))
+            } else {
+                (chip_bg, divider_subtle(), rgb(p.foreground))
+            };
+            let mut chip = row()
+                .px(if compact { 7.0 } else { 9.0 })
+                .py(if compact { 3.0 } else { 4.0 })
+                .items_center()
+                .gap(5.0)
+                .radius(r_sm())
+                .continuous_corners()
+                .fill(bg)
+                .border(1.0, border)
+                .shrink_by(0.0);
+            if is_eta {
+                chip = chip.child(icon("clock", 11.0, fg));
+            }
+            chip = chip.child(
+                text(part)
+                    .font(font_mono(chip_font_size, 500.0))
+                    .color(fg),
+            );
+            chips = chips.child(chip);
+        }
+        card = card.child(chips);
     }
 
     if compact {
@@ -783,7 +840,7 @@ pub fn progress_card(
             .grow(1.0)
             .center()
             .px(24.0)
-            .child(card.max_w(340.0).shadow(8.0, 24.0, tint(0x000000, 0x24)))
+            .child(card.max_w(380.0).shadow(8.0, 24.0, tint(0x000000, 0x24)))
     }
 }
 

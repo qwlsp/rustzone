@@ -728,9 +728,9 @@ fn html_escape(text: &str) -> String {
     out
 }
 
-fn base64_encode(bytes: &[u8]) -> String {
+fn base64_encode_into(bytes: &[u8], out: &mut String) {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    out.reserve(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
         let b0 = chunk[0] as u32;
         let b1 = *chunk.get(1).unwrap_or(&0) as u32;
@@ -749,7 +749,6 @@ fn base64_encode(bytes: &[u8]) -> String {
             '='
         });
     }
-    out
 }
 
 fn image_data(path: &std::path::Path) -> Result<String> {
@@ -767,10 +766,12 @@ fn image_data(path: &std::path::Path) -> Result<String> {
         path.metadata()?.len() <= 8 * 1024 * 1024,
         "Image exceeds 8 MiB"
     );
-    Ok(format!(
-        "data:image/{mime};base64,{}",
-        base64_encode(&std::fs::read(path)?)
-    ))
+    let bytes = std::fs::read(path)?;
+    let prefix = format!("data:image/{mime};base64,");
+    let mut out = String::with_capacity(prefix.len() + bytes.len().div_ceil(3) * 4);
+    out.push_str(&prefix);
+    base64_encode_into(&bytes, &mut out);
+    Ok(out)
 }
 
 pub fn has_rich_markup(text: &str) -> bool {

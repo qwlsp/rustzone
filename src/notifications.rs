@@ -34,8 +34,6 @@ struct Notice {
     glyph: &'static str,
     score: Option<String>,
     time: i64,
-    html: String,
-    plain: String,
     cid: u64,
     news: Option<u64>,
     target: Option<(CourseTab, String)>,
@@ -151,8 +149,6 @@ impl RustZone {
                         url: d.url.clone(),
                         when,
                     }),
-                    html: String::new(),
-                    plain: String::new(),
                     news: None,
                 });
             }
@@ -178,8 +174,6 @@ impl RustZone {
                     score: None,
                     time,
                     target: Some((CourseTab::Activity, format!("activity/{}", a.id))),
-                    html: String::new(),
-                    plain: String::new(),
                     news: None,
                 });
             }
@@ -204,8 +198,6 @@ impl RustZone {
                         .as_deref()
                         .and_then(api::parse_iso_unix)
                         .unwrap_or_default(),
-                    html: n.body.html.clone(),
-                    plain: n.body.text.clone(),
                     news: Some(n.id),
                     target: None,
                 });
@@ -232,8 +224,6 @@ impl RustZone {
                     glyph: "award",
                     target: Some((CourseTab::Grades, format!("cgrade/{cid}/{ix}"))),
                     time,
-                    html: String::new(),
-                    plain: String::new(),
                     news: None,
                 });
             }
@@ -254,23 +244,95 @@ impl RustZone {
         }
     }
     pub(crate) fn has_notifications(&self) -> bool {
+        let now = api::now_unix_secs();
         let since = self.state.notifications_seen;
         let seen = self.state.seen_announcements.len();
         let read = self.state.read_notifications.len();
         if let Some(summary) = self.notification_cache.get()
             && summary.revision == self.data_rev
-            && summary.expires > api::now_unix_secs()
+            && summary.expires > now
             && summary.since == since
             && summary.announcements == seen
             && summary.read == read
         {
             return summary.unread;
         }
-        let value = self.notices().iter().any(|n| self.unread_notice(n));
+        // Short-circuit scan without building or sorting NoticeCache.
+        let mut expires = i64::MAX;
+        let mut value = false;
+        'scan: for course in &self.courses {
+            let cid = course.id;
+            for n in self
+                .news_cache
+                .get(&cid)
+                .into_iter()
+                .flatten()
+                .filter(|n| !n.is_hidden)
+            {
+                if !self.state.seen_announcements.contains(&n.id) {
+                    value = true;
+                    break 'scan;
+                }
+            }
+            for d in self.deadlines_cache.get(&cid).into_iter().flatten() {
+                let Some(due) = d.due_date.as_deref().and_then(api::parse_iso_unix) else {
+                    continue;
+                };
+                if due <= now {
+                    continue;
+                }
+                let time = due - REMINDER_LEAD;
+                if time > now {
+                    expires = expires.min(time);
+                    continue;
+                }
+                expires = expires.min(due);
+                if time > since
+                    && !self.state.read_notifications.contains(&format!(
+                        "deadline/{cid}/{}/{}/{due}",
+                        d.kind.label(),
+                        d.id
+                    ))
+                {
+                    value = true;
+                    break 'scan;
+                }
+            }
+            for a in self.activity_cache.get(&cid).into_iter().flatten() {
+                let time = a
+                    .published
+                    .as_deref()
+                    .and_then(api::parse_iso_unix)
+                    .unwrap_or_default();
+                if time > since
+                    && !self
+                        .state
+                        .read_notifications
+                        .contains(&format!("post/{cid}/{}/{time}", a.id))
+                {
+                    value = true;
+                    break 'scan;
+                }
+            }
+            for g in self.grades_cache.get(&cid).into_iter().flatten() {
+                let Some(time) = self.grade_notice_time(cid, g) else {
+                    continue;
+                };
+                if time > since
+                    && !self.state.read_notifications.contains(&format!(
+                        "grade/{cid}/{}/{time}",
+                        g.grade_object_identifier
+                    ))
+                {
+                    value = true;
+                    break 'scan;
+                }
+            }
+        }
         self.notification_cache
             .set(Some(crate::NotificationSummary {
                 revision: self.data_rev,
-                expires: self.notice_cache.borrow().expires,
+                expires,
                 since,
                 announcements: seen,
                 read,
@@ -360,14 +422,6 @@ impl RustZone {
             let target = n.target.clone();
             let key = n.key.clone();
             let title = n.title.split_whitespace().collect::<Vec<_>>().join(" ");
-            let html = if n.html.is_empty() {
-                n.plain
-                    .replace('&', "&amp;")
-                    .replace('<', "&lt;")
-                    .replace('\n', "<br>")
-            } else {
-                n.html.to_owned()
-            };
             let preview = if n.glyph == "discussion" {
                 title
                     .split_once(',')
@@ -450,10 +504,26 @@ impl RustZone {
                                 s.open_course_at(course, *tab);
                                 tx.scroll_into_view(anchor.clone());
                             }
-                        } else {
+                        } else if let Some(id) = news {
+                            let html = s
+                                .news_cache
+                                .get(&cid)
+                                .and_then(|list| list.iter().find(|n| n.id == id))
+                                .map(|n| {
+                                    if n.body.html.is_empty() {
+                                        n.body
+                                            .text
+                                            .replace('&', "&amp;")
+                                            .replace('<', "&lt;")
+                                            .replace('\n', "<br>")
+                                    } else {
+                                        n.body.html.clone()
+                                    }
+                                })
+                                .unwrap_or_default();
                             s.read_announcement(
                                 title.clone(),
-                                html.clone(),
+                                html,
                                 format!("/d2l/home/{cid}"),
                             );
                         }

@@ -1,6 +1,6 @@
 [package]
 name = "rustzone"
-version = "0.8.7"
+version = "0.8.8"
 edition = "2024"
 description = "A native Rune student client for DMU LearningZone"
 license = "MIT"
@@ -29,8 +29,7 @@ deckcraft-ppt = { git = "https://github.com/storytold/deckcraft", rev = "1f21578
 deckcraft-pptx = { git = "https://github.com/storytold/deckcraft", rev = "1f21578774cb07454c7ab069ce5e1fdf27ebbeb9" }
 deckcraft-render = { git = "https://github.com/storytold/deckcraft", rev = "1f21578774cb07454c7ab069ce5e1fdf27ebbeb9" }
 rune = { git = "https://github.com/anomalyco/rune", rev = "29ae84f4eb1dff7ffb27ec4bc4f7e371614b82d2", default-features = false, features = [
-    "accessibility", "audio-decode", "dbus", "metal-backend", "ogg-audio",
-    "png", "svg", "wayland-csd-title", "web-video", "x11",
+    "accessibility", "svg",
 ] }
 rune-kit = { git = "https://github.com/anomalyco/rune", rev = "29ae84f4eb1dff7ffb27ec4bc4f7e371614b82d2", default-features = false, features = ["syntax"] }
 html5ever = "0.27"
@@ -46,6 +45,7 @@ wordcraft-formats = { git = "https://github.com/storytold/wordcraft", rev = "5d5
 wordcraft-pdf = { git = "https://github.com/storytold/wordcraft", rev = "5d509d1b720fdb8043f3fda2073e83ef1e3d204c" }
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
+base64 = "0.22"
 mupdf = { git = "https://github.com/messense/mupdf-rs", rev = "8827c940e321b42a489313f974938bc74394b7dd", default-features = false, features = ["base14-fonts"] }
 rune = { git = "https://github.com/anomalyco/rune", rev = "29ae84f4eb1dff7ffb27ec4bc4f7e371614b82d2", features = ["native-file-dialog"], default-features = false }
 
@@ -78,6 +78,7 @@ windows-sys = { version = "0.59", features = [
 winresource = "0.1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
+rune = { git = "https://github.com/anomalyco/rune", rev = "29ae84f4eb1dff7ffb27ec4bc4f7e371614b82d2", default-features = false, features = ["metal-backend", "ogg-audio"] }
 objc2 = "0.6"
 block2 = "0.6"
 objc2-user-notifications = { version = "0.3", default-features = false, features = ["std", "UNNotification","UNNotificationContent", "UNNotificationRequest", "UNNotificationTrigger", "UNUserNotificationCenter", "block2"] }
@@ -94,12 +95,12 @@ debug = 0
 opt-level = 3
 
 [profile.release]
-panic = "unwind"
+panic = "abort"
 opt-level = 3
 debug = 0
-lto = "thin"
+lto = "fat"
 strip = "symbols"
-codegen-units = 4
+codegen-units = 1
 
 [patch.crates-io]
 # Rune's required workspace patches (must match the exact Rune rev above).
@@ -117,3 +118,8 @@ accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "29ae84f4eb1
 krilla = { git = "https://github.com/storytold/craft-libs", rev = "9949e08d6f29b6c4462f14af1d5007acac163dbf" }
 epaint_default_fonts = { git = "https://github.com/storytold/egui.git", rev = "14c39fed181756be6f357c284354e0ab55b64443" }
 
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rune = { git = "https://github.com/anomalyco/rune", rev = "29ae84f4eb1dff7ffb27ec4bc4f7e371614b82d2", default-features = false, features = ["dbus", "x11"] }
+gstreamer = "0.24"
+gstreamer-app = "0.24"

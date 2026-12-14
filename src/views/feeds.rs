@@ -2,8 +2,8 @@
 use crate::{
     DeadlineFilter, RustZone,
     api::{
-        Deadline, DeadlineKind, DeadlineUrgency, format_iso_short, now_unix_secs, parse_iso_unix,
-        strip_html_plain, today_local_ymd,
+        Deadline, DeadlineKind, DeadlineUrgency, Module, Topic, format_iso_short, now_unix_secs,
+        parse_iso_unix, strip_html_plain, today_local_ymd,
     },
     motion,
     theme::palette,
@@ -124,6 +124,10 @@ pub(crate) struct FeedIndex {
     scores: HashMap<u64, HashMap<String, String>>,
     news: Vec<(u64, usize)>,
     pub(super) deadlines: Vec<(u64, usize)>,
+    pub(super) records: HashMap<u64, Vec<Deadline>>,
+    pub(crate) assessment_ids: HashMap<(u64, DeadlineKind, u64), u64>,
+    pub(crate) assessment_dates: HashMap<(u64, DeadlineKind, u64), i64>,
+    pub(crate) standalone: HashMap<u64, Vec<Arc<Topic>>>,
     pub calendar: HashMap<String, CalendarMonth>,
     pub course_stats: HashMap<u64, ((usize, usize), Option<f64>)>,
     pub grades: std::collections::HashMap<u64, Vec<GradeInfo>>,
@@ -145,6 +149,16 @@ fn normalize_assessment_key(s: &str) -> String {
         .collect()
 }
 
+fn titles_match_pre(a: &str, na: &str, b: &str, nb: &str) -> bool {
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    if a.contains(b) || b.contains(a) {
+        return true;
+    }
+    !na.is_empty() && !nb.is_empty() && (na.contains(nb) || nb.contains(na))
+}
+
 fn titles_match(a: &str, b: &str) -> bool {
     if a.is_empty() || b.is_empty() {
         return false;
@@ -159,10 +173,12 @@ fn titles_match(a: &str, b: &str) -> bool {
 
 struct DeadlineInfo {
     title: String,
+    norm: String,
     due: Option<i64>,
 }
 pub(crate) struct GradeInfo {
     name: String,
+    norm: String,
     pub comment: Option<String>,
     assignment: Option<u64>,
 }
@@ -188,6 +204,136 @@ impl GradeInfo {
                 }),
         )
     }
+}
+
+// A Brightspace assessment can be linked in a module, listed by its tool, or both.
+// Keep the server caches intact and join the two lists by course, tool and ID.
+fn collect_links<'a>(modules: &'a [Module], out: &mut Vec<&'a Topic>) {
+    for m in modules.iter().filter(|m| !m.is_hidden) {
+        out.extend(
+            m.topics
+                .iter()
+                .filter(|t| !t.is_hidden && t.assessment_key().is_some()),
+        );
+        collect_links(&m.modules, out);
+    }
+}
+
+fn compute_effective_dates(
+    deadlines: &[Deadline],
+    grades: &[crate::api::GradeValue],
+    now: i64,
+) -> Vec<Option<i64>> {
+    const DAY: i64 = 86_400;
+    const WEEK: i64 = 7 * DAY;
+    let grade_dates: Vec<(String, i64)> = grades
+        .iter()
+        .filter_map(|g| {
+            let ts = g.last_modified.as_deref().and_then(parse_iso_unix)?;
+            let title = g.grade_object_name.trim().to_lowercase();
+            (!title.is_empty()).then_some((title, ts))
+        })
+        .collect();
+
+    // 1. Real timestamps: explicit start_date (Availability.StartDate, quiz StartDate,
+    //    or linked module Topic.last_modified_date) or a matching grade's LastModified.
+    let mut dates: Vec<Option<i64>> = deadlines
+        .iter()
+        .map(|d| {
+            d.start_date
+                .as_deref()
+                .and_then(parse_iso_unix)
+                .or_else(|| {
+                    let title = d.title.trim().to_lowercase();
+                    (!title.is_empty()).then(|| {
+                        grade_dates
+                            .iter()
+                            .find(|(gt, _)| titles_match(gt, &title))
+                            .map(|(_, ts)| *ts)
+                    })?
+                })
+        })
+        .collect();
+
+    // 2. Propagate a real timestamp across siblings created for the same due date
+    //    (e.g. a batch of assignments where one has a start or grade timestamp).
+    for (i, d) in deadlines.iter().enumerate() {
+        if dates[i].is_some() || d.kind == DeadlineKind::Event {
+            continue;
+        }
+        let Some(due) = d.due_date.as_deref() else {
+            continue;
+        };
+        dates[i] = deadlines
+            .iter()
+            .zip(&dates)
+            .filter(|(other, ts)| {
+                other.kind == d.kind && other.due_date.as_deref() == Some(due) && ts.is_some()
+            })
+            .filter_map(|(_, ts)| *ts)
+            .min();
+    }
+
+    // 3. Fallback for remaining dated assessments without a start or grade timestamp:
+    //    past due dates land in their own week; upcoming ones land in the recent week
+    //    without jumping above today's uploads.
+    for (i, d) in deadlines.iter().enumerate() {
+        if dates[i].is_some() || d.kind == DeadlineKind::Event {
+            continue;
+        }
+        if let Some(due) = d.due_date.as_deref().and_then(parse_iso_unix) {
+            dates[i] = Some(if due <= now {
+                due
+            } else {
+                (due - WEEK).min(now - DAY)
+            });
+        }
+    }
+
+    // 4. Undated assessments inherit the latest date of a lower-ID sibling of the
+    //    same kind (Brightspace IDs grow monotonically with creation).
+    for (i, d) in deadlines.iter().enumerate() {
+        if dates[i].is_some() || d.kind == DeadlineKind::Event {
+            continue;
+        }
+        dates[i] = deadlines
+            .iter()
+            .zip(&dates)
+            .filter(|(other, ts)| other.kind == d.kind && other.id < d.id && ts.is_some())
+            .max_by_key(|(other, _)| other.id)
+            .and_then(|(_, ts)| *ts);
+    }
+    dates
+}
+
+fn standalone_topic(d: &Deadline, effective_ts: Option<i64>) -> Arc<Topic> {
+    // Keep local row, note and pin IDs separate from Brightspace topic IDs.
+    let namespace = if d.kind == DeadlineKind::Assignment {
+        1
+    } else {
+        2
+    };
+    Arc::new(Topic {
+        media_course: 0,
+        topic_id: (namespace << 62) | d.id,
+        title: d.title.clone(),
+        url: d.url.clone(),
+        type_identifier: if d.kind == DeadlineKind::Quiz {
+            "Quiz"
+        } else {
+            "Link"
+        }
+        .into(),
+        is_locked: false,
+        is_hidden: false,
+        last_modified_date: d
+            .start_date
+            .clone()
+            .or_else(|| effective_ts.map(crate::api::utc_iso)),
+        tool_item_id: Some(d.id),
+        activity_type: (d.kind == DeadlineKind::Assignment).then_some(3),
+        unread: None,
+    })
 }
 
 impl RustZone {
@@ -241,14 +387,78 @@ impl RustZone {
                 .start_date
                 .cmp(&self.news_cache[&a][i].start_date)
         });
-        for (&cid, deadlines) in &self.deadlines_cache {
+        index.records = self.deadlines_cache.clone();
+        for (&cid, toc) in &self.content_cache {
+            let mut links = Vec::new();
+            collect_links(&toc.modules, &mut links);
+            let records = index.records.entry(cid).or_default();
+            let mut known: HashMap<_, usize> = records
+                .iter()
+                .enumerate()
+                .map(|(i, d)| ((d.kind, d.id), i))
+                .collect();
+            for t in links {
+                let Some((kind, id)) = t.assessment_key() else {
+                    continue;
+                };
+                index.assessment_ids.insert((cid, kind, id), t.topic_id);
+                if let Some(&ix) = known.get(&(kind, id)) {
+                    if records[ix].start_date.is_none() {
+                        records[ix].start_date = t.last_modified_date.clone();
+                    }
+                } else if !t.is_locked {
+                    known.insert((kind, id), records.len());
+                    records.push(Deadline {
+                        course_id: cid,
+                        kind,
+                        id,
+                        title: t.title.clone(),
+                        url: t.url.clone(),
+                        start_date: t.last_modified_date.clone(),
+                        due_date: None,
+                        end_date: None,
+                        submitted: None,
+                        score: None,
+                    });
+                }
+            }
+        }
+        let now = now_unix_secs();
+        for (&cid, deadlines) in &index.records {
+            let grades = self
+                .grades_cache
+                .get(&cid)
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            let effective = compute_effective_dates(deadlines, grades, now);
+            for (d, &ts) in deadlines
+                .iter()
+                .zip(&effective)
+                .filter(|(d, _)| d.kind != DeadlineKind::Event)
+            {
+                if let Some(ts) = ts {
+                    index.assessment_dates.insert((cid, d.kind, d.id), ts);
+                }
+                if let std::collections::hash_map::Entry::Vacant(entry) =
+                    index.assessment_ids.entry((cid, d.kind, d.id))
+                {
+                    let t = standalone_topic(d, ts);
+                    entry.insert(t.topic_id);
+                    index.standalone.entry(cid).or_default().push(t);
+                }
+            }
             index.deadline_info.insert(
                 cid,
                 deadlines
                     .iter()
-                    .map(|d| DeadlineInfo {
-                        title: d.title.trim().to_lowercase(),
-                        due: d.due_date.as_deref().and_then(crate::api::parse_iso_unix),
+                    .map(|d| {
+                        let title = d.title.trim().to_lowercase();
+                        let norm = normalize_assessment_key(&title);
+                        DeadlineInfo {
+                            title,
+                            norm,
+                            due: d.due_date.as_deref().and_then(crate::api::parse_iso_unix),
+                        }
                     })
                     .collect(),
             );
@@ -257,12 +467,12 @@ impl RustZone {
                 .extend((0..deadlines.len()).map(|ix| (cid, ix)));
         }
         index.deadlines.sort_by(|&(a, i), &(b, j)| {
-            self.deadlines_cache[&a][i]
+            index.records[&a][i]
                 .due_date
-                .cmp(&self.deadlines_cache[&b][j].due_date)
+                .cmp(&index.records[&b][j].due_date)
         });
         for &(cid, ix) in &index.deadlines {
-            if let Some(iso) = &self.deadlines_cache[&cid][ix].due_date {
+            if let Some(iso) = &index.records[&cid][ix].due_date {
                 let date = format_iso_short(iso);
                 if let (Some(month), Some(day)) =
                     (date.get(..8), date.get(8..10).and_then(|d| d.parse().ok()))
@@ -276,14 +486,17 @@ impl RustZone {
             }
         }
         for (&cid, grades) in &self.grades_cache {
-            let assignments: Vec<_> = self
-                .deadlines_cache
+            let assignments: Vec<_> = index
+                .records
                 .get(&cid)
                 .into_iter()
                 .flatten()
                 .enumerate()
                 .filter(|(_, d)| d.kind == DeadlineKind::Assignment)
-                .map(|(pos, d)| (d.id, &index.deadline_info[&cid][pos].title))
+                .map(|(pos, d)| {
+                    let info = &index.deadline_info[&cid][pos];
+                    (d.id, info.title.as_str(), info.norm.as_str())
+                })
                 .collect();
             index.grades.insert(
                 cid,
@@ -302,19 +515,21 @@ impl RustZone {
                             })
                             .filter(|s| !s.is_empty());
                         let name = g.grade_object_name.trim().to_lowercase();
+                        let norm = normalize_assessment_key(&name);
                         let assignment = assignments
                             .iter()
-                            .find(|(_, t)| titles_match(&name, t))
+                            .find(|(_, t, tn)| titles_match_pre(&name, &norm, t, tn))
                             .map(|x| x.0);
                         GradeInfo {
                             name,
+                            norm,
                             comment,
                             assignment,
                         }
                     })
                     .collect(),
             );
-            if let Some(deadlines) = self.deadlines_cache.get(&cid) {
+            if let Some(deadlines) = index.records.get(&cid) {
                 let mut scores = HashMap::new();
                 for (d, info) in deadlines.iter().zip(&index.deadline_info[&cid]) {
                     if d.score.is_some() || d.kind == DeadlineKind::Event || info.title.is_empty() {
@@ -322,7 +537,7 @@ impl RustZone {
                     }
                     if let Some((g, _)) =
                         grades.iter().zip(&index.grades[&cid]).find(|(g, grade)| {
-                            titles_match(&grade.name, &info.title)
+                            titles_match_pre(&grade.name, &grade.norm, &info.title, &info.norm)
                                 && (g.points_numerator.is_some()
                                     || g.displayed_grade
                                         .as_deref()
@@ -643,7 +858,8 @@ impl RustZone {
             72.0,
             move |_, ix, (cid, _, _)| format!("deadline/{key_prefix}/{cid}/{ix}"),
             move |s, ix, (cid, cname, pos)| {
-                let Some(d) = s.deadlines_cache.get(cid).and_then(|v| v.get(*pos)) else {
+                let index = s.feed_index();
+                let Some(d) = index.records.get(cid).and_then(|v| v.get(*pos)) else {
                     return el();
                 };
                 s.deadline_row(&prefix, ix, *cid, cname, d, now, mobile)
@@ -662,7 +878,7 @@ impl RustZone {
 
         let index = self.feed_index();
         for (cid, ix) in &index.deadlines {
-            let d = &self.deadlines_cache[cid][*ix];
+            let d = &index.records[cid][*ix];
             let course = index.courses.get(cid);
             let info = &index.deadline_info[cid][*ix];
             let is_academic_module = course.is_some_and(|c| c.academic);
@@ -699,9 +915,9 @@ impl RustZone {
         past.reverse();
         other.sort_by(|a, b| {
             a.1.cmp(&b.1).then_with(|| {
-                self.deadlines_cache[&a.0][a.2]
+                index.records[&a.0][a.2]
                     .title
-                    .cmp(&self.deadlines_cache[&b.0][b.2].title)
+                    .cmp(&index.records[&b.0][b.2].title)
             })
         });
 
@@ -952,7 +1168,7 @@ impl RustZone {
             let today = today_local_ymd();
             let mut groups: Vec<DeadlineDayGroup> = Vec::new();
             for (cid, cname, pos) in upcoming {
-                let d = &self.deadlines_cache[&cid][pos];
+                let d = &index.records[&cid][pos];
                 let (label, is_today) = d
                     .due_date
                     .as_deref()
@@ -1068,7 +1284,7 @@ impl RustZone {
                     )
                     .child(icon("layers", 13.5, rgb(p.muted)))
                     .child(
-                        text(format!("Other ({})", other.len()))
+                        text(format!("Undated & other ({})", other.len()))
                             .font(font_ui(12.5, 600.0))
                             .color(rgb(p.muted)),
                     ),
@@ -2419,6 +2635,7 @@ mod deadline_layout_tests {
                         id: 42,
                         course_id: 101,
                         kind: DeadlineKind::Assignment,
+                        start_date: None,
                         end_date: None,
                         title: "The Back Button".into(),
                         due_date: Some("2026-12-15T23:59:00Z".into()),
@@ -2469,5 +2686,140 @@ mod deadline_layout_tests {
         ));
         assert!(titles_match("portfolio", "assessment 1 - portfolio"));
         assert!(!titles_match("sap", "assessment 1 - portfolio"));
+    }
+
+    #[test]
+    fn deadlines_view_keeps_submitted_future_work_in_upcoming_and_merges_module_links() {
+        let mut app = RustZone::from_state(
+            crate::cli::CliOptions {
+                cookie: "/tmp/rustzone-deadlines-view-no-cookie".into(),
+                initial_course: None,
+                initial_page: None,
+                benchmark: false,
+                scroll_check: false,
+                onboarding: false,
+            },
+            crate::cache::AppState {
+                onboarded: true,
+                ..Default::default()
+            },
+        );
+        crate::demo_scene_populate(&mut app);
+        app.deadlines_cache.clear();
+        app.deadlines_cache.insert(
+            101,
+            vec![
+                Deadline {
+                    id: 601,
+                    course_id: 101,
+                    kind: DeadlineKind::Assignment,
+                    title: "Submitted Future Work".into(),
+                    start_date: None,
+                    due_date: Some("2099-01-15T23:59:00Z".into()),
+                    end_date: None,
+                    url: String::new(),
+                    submitted: Some(true),
+                    score: Some("99 / 100".into()),
+                },
+                Deadline {
+                    id: 602,
+                    course_id: 101,
+                    kind: DeadlineKind::Assignment,
+                    title: "Past Work".into(),
+                    start_date: None,
+                    due_date: Some("2020-01-15T23:59:00Z".into()),
+                    end_date: None,
+                    url: String::new(),
+                    submitted: Some(false),
+                    score: None,
+                },
+                Deadline {
+                    id: 603,
+                    course_id: 101,
+                    kind: DeadlineKind::Assignment,
+                    title: "Undated Work".into(),
+                    start_date: None,
+                    due_date: None,
+                    end_date: None,
+                    url: String::new(),
+                    submitted: None,
+                    score: None,
+                },
+            ],
+        );
+        app.view = crate::View::Deadlines;
+        app.show_past_deadlines = true;
+        app.show_other_deadlines = true;
+        app.bump_data_rev();
+
+        let mut rt = rune::Runtime::new(app, crate::view, (1240.0, 900.0), rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+
+        // Submitted work with a future due date stays in Upcoming (index 0).
+        assert!(rt.find("deadline/up/101/0").is_some());
+        assert!(rt.find("deadline/up/101/1").is_none());
+        // Only the overdue item goes into Past (index 0).
+        assert!(rt.find("dl/toggle-past").is_some());
+        assert!(rt.find("deadline/past/101/0").is_some());
+        assert!(rt.find("deadline/past/101/1").is_none());
+        // Undated standalone item + module-linked assignment from demo_scene (501) appear in Undated & other.
+        assert!(rt.find("dl/toggle-other").is_some());
+        assert!(rt.find("deadline/other/101/0").is_some());
+        assert!(rt.find("deadline/other/101/1").is_some());
+    }
+
+    #[test]
+    fn effective_dates_fall_back_from_start_to_clamped_due_and_sibling_id() {
+        let now = parse_iso_unix("2026-12-14T12:00:00Z").unwrap();
+        let make = |id, title: &str, start: Option<&str>, due: Option<&str>| Deadline {
+            id,
+            course_id: 101,
+            kind: DeadlineKind::Assignment,
+            title: title.into(),
+            start_date: start.map(str::to_owned),
+            due_date: due.map(str::to_owned),
+            end_date: None,
+            url: String::new(),
+            submitted: None,
+            score: None,
+        };
+        let grades = vec![crate::api::GradeValue {
+            last_modified: Some("2026-12-10T04:23:33Z".into()),
+            released_date: None,
+            grade_object_identifier: "1".into(),
+            grade_object_name: "The Back Button".into(),
+            displayed_grade: Some("99 %".into()),
+            points_numerator: Some(99.0),
+            points_denominator: Some(100.0),
+            weighted_numerator: None,
+            weighted_denominator: None,
+            comments: None,
+        }];
+        let items = vec![
+            make(10, "Early Undated", None, None),
+            make(
+                20,
+                "Mock Test 1",
+                Some("2026-12-05T17:00:00Z"),
+                Some("2026-12-07T16:59:59Z"),
+            ),
+            make(30, "Group Project", None, Some("2026-12-11T16:59:59Z")),
+            make(40, "The Emergency Room", None, Some("2026-12-15T16:59:59Z")),
+            make(41, "The Back Button", None, Some("2026-12-15T16:59:59Z")),
+            make(42, "Who Gets the Next Ride", None, None),
+            make(50, "Future Ungraded", None, Some("2026-12-20T16:59:59Z")),
+        ];
+        let dates = compute_effective_dates(&items, &grades, now);
+        assert_eq!(dates[0], None);
+        assert_eq!(dates[1], parse_iso_unix("2026-12-05T17:00:00Z"));
+        assert_eq!(dates[2], parse_iso_unix("2026-12-11T16:59:59Z"));
+        // Batch shares The Back Button's Dec 10 grade timestamp rather than jumping to `now`.
+        let dec10 = parse_iso_unix("2026-12-10T04:23:33Z");
+        assert_eq!(dates[3], dec10);
+        assert_eq!(dates[4], dec10);
+        // Undated sibling inherits Dec 10 from its lower-ID sibling.
+        assert_eq!(dates[5], dec10);
+        // Ungraded future item lands in the recent week without jumping above today's uploads.
+        assert_eq!(dates[6], Some(now - 86_400));
     }
 }

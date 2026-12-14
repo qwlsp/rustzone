@@ -223,15 +223,23 @@ impl Client {
                 }
             }
             401 | 302 | 303 => {
+                crate::api::drain(response);
                 bail!("Your LearningZone session expired. Sign in again before publishing.")
             }
-            403 => bail!(
-                "LearningZone denied publishing permission for this course (HTTP 403). Your account's course permissions must allow this action."
-            ),
-            404 | 405 => bail!(
-                "This authoring endpoint is unavailable on LearningZone (HTTP {}).",
-                response.status()
-            ),
+            403 => {
+                crate::api::drain(response);
+                bail!(
+                    "LearningZone denied publishing permission for this course (HTTP 403). Your account's course permissions must allow this action."
+                )
+            }
+            404 | 405 => {
+                let status = response.status();
+                crate::api::drain(response);
+                bail!(
+                    "This authoring endpoint is unavailable on LearningZone (HTTP {}).",
+                    status
+                )
+            }
             code => {
                 let detail = response
                     .body_mut()

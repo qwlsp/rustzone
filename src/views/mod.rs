@@ -15,16 +15,27 @@ pub(crate) mod release_conditions;
 
 use crate::theme::palette;
 
+fn contains_ascii_ignore_case(haystack: &str, needle: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() || h.len() < n.len() {
+        return false;
+    }
+    h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
+}
+
 pub(super) fn topic_icon_and_color(topic: &crate::api::Topic, kind: &str) -> (&'static str, u32) {
     let p = palette();
     if topic.is_locked {
         return ("lock", p.muted);
     }
-    let title_lower = topic.title.to_lowercase();
+    if kind == "QUIZ" {
+        return ("clipboard-check", p.accent);
+    }
     if matches!(kind, "MP4" | "MOV" | "WEBM" | "MKV")
-        || title_lower.contains("panopto")
-        || title_lower.contains("recording")
-        || title_lower.contains("video")
+        || contains_ascii_ignore_case(&topic.title, "panopto")
+        || contains_ascii_ignore_case(&topic.title, "recording")
+        || contains_ascii_ignore_case(&topic.title, "video")
     {
         return ("video", p.purple);
     }
@@ -47,9 +58,17 @@ pub(super) fn topic_icon_and_color(topic: &crate::api::Topic, kind: &str) -> (&'
 
 pub(super) fn display_file_title(title: &str, kind: &str, is_file: bool) -> String {
     if is_file && !matches!(kind, "FILE" | "LINK" | "ASSIGNMENT" | "QUIZ") {
-        let ext = format!(".{}", kind.to_ascii_lowercase());
-        if !title.to_ascii_lowercase().ends_with(&ext) {
-            return format!("{title}{ext}");
+        let already_has_ext = title.len() > kind.len()
+            && title.as_bytes()[title.len() - kind.len() - 1] == b'.'
+            && title.as_bytes()[title.len() - kind.len()..].eq_ignore_ascii_case(kind.as_bytes());
+        if !already_has_ext {
+            let mut out = String::with_capacity(title.len() + 1 + kind.len());
+            out.push_str(title);
+            out.push('.');
+            for b in kind.bytes() {
+                out.push(b.to_ascii_lowercase() as char);
+            }
+            return out;
         }
     }
     title.to_owned()
@@ -65,8 +84,23 @@ pub(super) fn kind_icon_and_color(kind: &str) -> (&'static str, u32) {
         "ZIP" | "TAR" | "GZ" | "7Z" | "RAR" => ("file-zip", p.purple),
         "DOCX" | "DOC" | "TXT" | "MD" => ("file_text", p.blue),
         "LINK" => ("link", p.blue),
-        "ASSIGNMENT" => ("clipboard-check", p.accent),
+        "ASSIGNMENT" | "QUIZ" => ("clipboard-check", p.accent),
         _ => ("file", p.accent),
+    }
+}
+
+impl crate::RustZone {
+    fn topic_icon(&self, topic: &crate::api::Topic, kind: &str, size: f32) -> (rune::El, u32) {
+        let (glyph, color) = topic_icon_and_color(topic, kind);
+        let slot = rune::el().size(size, size).center().shrink_by(0.);
+        let icon = if !topic.is_locked
+            && let Some(app) = self.app_icon(kind, size - 4.)
+        {
+            app
+        } else {
+            crate::ui::icon(glyph, size * 0.65, crate::ui::rgb(color))
+        };
+        (slot.child(icon), color)
     }
 }
 

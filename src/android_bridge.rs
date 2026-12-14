@@ -262,7 +262,7 @@ fn with_bridge<T>(f: impl FnOnce(&mut JNIEnv<'_>, &JObject<'_>) -> Result<T>) ->
     // SAFETY: `vm_ptr` comes from the live process-wide `JavaVM` stored in `BRIDGE`.
     let vm = unsafe { JavaVM::from_raw(vm_ptr) }.context("Failed to acquire JavaVM handle")?;
     let mut env = vm
-        .attach_current_thread_permanently()
+        .attach_current_thread()
         .context("Failed to attach thread to Android JVM")?;
     let result = env.with_local_frame(32, |env| f(env, bridge_ref.as_obj()));
     if env.exception_check().unwrap_or(false) {
@@ -565,4 +565,26 @@ pub fn pdf_render_page(
         let rgba = std::sync::Arc::from(&bytes[8..8 + expected]);
         Ok((width, height, rgba))
     })
+}
+
+pub fn app_icon(ext: &str) -> Option<Vec<u8>> {
+    with_bridge(|env, obj| {
+        let ext = env.new_string(ext)?;
+        let bytes = env
+            .call_method(
+                obj,
+                "appIcon",
+                "(Ljava/lang/String;)[B",
+                &[JValue::Object(&ext)],
+            )?
+            .l()?;
+        if bytes.is_null() {
+            return Ok(None);
+        }
+        Ok(Some(env.convert_byte_array(
+            jni::objects::JByteArray::from(bytes),
+        )?))
+    })
+    .ok()
+    .flatten()
 }

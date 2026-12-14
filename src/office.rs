@@ -11,7 +11,8 @@ pub struct Sheet {
     pub name: String,
     pub rows: Arc<Vec<Vec<String>>>,
     pub loaded: bool,
-    reader: ReaderHandle,
+    loading: bool,
+    reader: Option<ReaderHandle>,
 }
 
 #[derive(Clone)]
@@ -48,7 +49,8 @@ fn parse_workbook_file(source: &Path) -> Result<Vec<Sheet>> {
             name,
             rows: Default::default(),
             loaded: false,
-            reader: reader.clone(),
+            loading: false,
+            reader: Some(reader.clone()),
         })
         .collect();
     let first = sheets
@@ -62,8 +64,10 @@ impl Sheet {
         if self.loaded {
             return Ok(());
         }
-        let range = self
-            .reader
+        let Some(reader) = self.reader.as_ref() else {
+            return Ok(());
+        };
+        let range = reader
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .worksheet_range(&self.name)
@@ -72,7 +76,7 @@ impl Sheet {
         for r in range.rows().take(500) {
             let cells: Vec<String> = r
                 .iter()
-                .take(50)
+                .take(24)
                 .map(|c| match c {
                     Data::Empty => String::new(),
                     Data::String(s) => s.clone(),
@@ -95,6 +99,8 @@ impl Sheet {
 
         self.rows = Arc::new(rows);
         self.loaded = true;
+        self.loading = false;
+        self.reader = None;
         Ok(())
     }
 }
@@ -103,16 +109,18 @@ impl crate::RustZone {
         let Some(pr) = self.doc_preview.as_mut() else {
             return;
         };
-        let Some(NativeOfficeDoc::Workbook(sheets)) = &pr.office else {
+        let Some(NativeOfficeDoc::Workbook(sheets)) = &mut pr.office else {
             return;
         };
-        let Some(mut sheet) = sheets.get(ix).cloned() else {
+        let Some(slot) = sheets.get_mut(ix) else {
             return;
         };
         pr.active_sheet = ix;
-        if sheet.loaded {
+        if slot.loaded || slot.loading {
             return;
         }
+        slot.loading = true;
+        let mut sheet = slot.clone();
         let nav = self.navigation;
         self.bulk_result(
             move || sheet.load().map(|_| sheet),
@@ -130,10 +138,15 @@ impl crate::RustZone {
                         }
                     }
                     Err(e) => {
-                        if let Some(p) = s.doc_preview.as_mut()
-                            && p.active_sheet == ix
-                        {
-                            p.active_sheet = 0;
+                        if let Some(p) = s.doc_preview.as_mut() {
+                            if let Some(NativeOfficeDoc::Workbook(sheets)) = p.office.as_mut()
+                                && let Some(slot) = sheets.get_mut(ix)
+                            {
+                                slot.loading = false;
+                            }
+                            if p.active_sheet == ix {
+                                p.active_sheet = 0;
+                            }
                         }
                         s.push_toast(e.to_string());
                     }

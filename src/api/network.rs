@@ -1,4 +1,6 @@
 use super::*;
+use std::collections::HashSet;
+use std::sync::Condvar;
 use std::time::Instant;
 use ureq::unversioned::{
     resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver},
@@ -6,7 +8,14 @@ use ureq::unversioned::{
 };
 
 #[derive(Debug, Default)]
-struct Dns(Mutex<HashMap<String, (Instant, ResolvedSocketAddrs)>>);
+struct DnsState {
+    entries: HashMap<String, (Instant, ResolvedSocketAddrs)>,
+    in_flight: HashSet<String>,
+}
+
+#[derive(Debug, Default)]
+struct Dns(Mutex<DnsState>, Condvar);
+
 impl Resolver for Dns {
     fn resolve(
         &self,
@@ -19,24 +28,50 @@ impl Resolver for Dns {
             uri.scheme_str().unwrap_or(""),
             uri.authority().map_or("", |a| a.as_str())
         );
-        if let Some((_, a)) = self
-            .0
-            .lock()
-            .unwrap()
-            .get(&key)
-            .filter(|(t, _)| t.elapsed() < Duration::from_secs(120))
+        let ttl = Duration::from_secs(120);
         {
-            return Ok(a.clone());
+            let mut st = self.0.lock().unwrap();
+            loop {
+                if let Some((t, addrs)) = st.entries.get(&key)
+                    && t.elapsed() < ttl
+                {
+                    return Ok(addrs.clone());
+                }
+                if !st.in_flight.contains(&key) {
+                    st.in_flight.insert(key.clone());
+                    break;
+                }
+                st = self.1.wait(st).unwrap();
+            }
         }
-        let result = DefaultResolver::default().resolve(uri, config, timeout)?;
-        let mut map = self.0.lock().unwrap();
-        if map.len() >= 32 {
-            map.clear();
+        let result = DefaultResolver::default().resolve(uri, config, timeout);
+        let mut st = self.0.lock().unwrap();
+        st.in_flight.remove(&key);
+        if let Ok(ref addrs) = result {
+            if st.entries.len() >= 32 {
+                st.entries.retain(|_, (t, _)| t.elapsed() < ttl);
+                if st.entries.len() >= 32
+                    && let Some(oldest) = st
+                        .entries
+                        .iter()
+                        .min_by_key(|(_, (t, _))| *t)
+                        .map(|(k, _)| k.clone())
+                {
+                    st.entries.remove(&oldest);
+                }
+            }
+            st.entries.insert(key, (Instant::now(), addrs.clone()));
         }
-        map.insert(key, (Instant::now(), result.clone()));
-        Ok(result)
+        self.1.notify_all();
+        result
     }
 }
+
+pub(crate) fn shared_agent() -> &'static ureq::Agent {
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    AGENT.get_or_init(agent)
+}
+
 pub(super) fn agent() -> ureq::Agent {
     let config = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(45)))
@@ -48,11 +83,12 @@ pub(super) fn agent() -> ureq::Agent {
         .build();
     ureq::Agent::with_parts(config, DefaultConnector::default(), Dns::default())
 }
+
 impl Client {
     pub(crate) fn warm_connections(&self) {
         static POOL: OnceLock<crate::fetch::Pool> = OnceLock::new();
-        let pool = POOL.get_or_init(|| crate::fetch::Pool::new(14));
-        for i in 0..14 {
+        let pool = POOL.get_or_init(|| crate::fetch::Pool::io(8));
+        for i in 0..8 {
             let client = self.clone();
             pool.submit(move || {
                 if i == 0 {

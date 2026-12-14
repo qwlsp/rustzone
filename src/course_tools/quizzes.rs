@@ -99,8 +99,13 @@ impl RustZone {
                     }
                     Access(_)=>{
                         let id=user.trim().parse::<u64>().context("Enter a learner ID.")?;
-                        let latest=tool.load(&client,course)?.into_iter().find(|v|v["UserId"]==id);
-                        ensure!(latest==original,"Access changed or already exists. Reload before editing.");
+                        let latest:Option<Value>=client.json::<Value>(&format!("{}{id}",tool.path(&client,course))).ok().map(|sa|json!({"UserId":id,"SpecialAccess":sa}));
+                        let latest_matches = match (&latest, &original) {
+                            (Some(a), Some(b)) => a["SpecialAccess"] == b["SpecialAccess"],
+                            (None, None) => true,
+                            _ => false,
+                        };
+                        ensure!(latest_matches,"Access changed or already exists. Reload before editing.");
                         let mut data=original.map(|v|v["SpecialAccess"].clone()).unwrap_or_else(||json!({"StartDate":null,"EndDate":null,"DueDate":null,"AttemptsAllowed":null}));
                         if !delete{
                             let minutes=minutes.trim().parse::<u32>().context("Enter a time limit in minutes.")?;

@@ -17,7 +17,8 @@ pub(super) fn resources_for_tab(tab: CourseTab) -> &'static [Resource] {
     match tab {
         CourseTab::Activity => &[Activity, News, Deadlines],
         CourseTab::Grades => &[Grades, Deadlines],
-        CourseTab::Files | CourseTab::Content | CourseTab::Teaching(_) => &[Content],
+        CourseTab::Files => &[Content, Deadlines],
+        CourseTab::Content | CourseTab::Teaching(_) => &[Content],
         CourseTab::Quizzes | CourseTab::Tools => &[],
     }
 }
@@ -58,24 +59,95 @@ impl CachedCourseHydration {
 }
 
 type Task = Box<dyn FnOnce() + Send>;
-pub(super) struct Pool(async_channel::Sender<Task>);
+
+struct PoolState {
+    queue: VecDeque<Task>,
+    workers: usize,
+    idle: usize,
+}
+
+pub(super) struct Pool {
+    state: Arc<(Mutex<PoolState>, std::sync::Condvar)>,
+    max_workers: usize,
+    stack_size: Option<usize>,
+}
+
 impl Pool {
     pub(super) fn new(size: usize) -> Self {
-        let (tx, rx) = async_channel::unbounded::<Task>();
-        for _ in 0..size {
-            let rx = rx.clone();
-            std::thread::spawn(move || {
-                while let Ok(task) = rx.recv_blocking() {
-                    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(task)).is_err() {
-                        eprintln!("Background task panicked");
-                    }
-                }
-            });
-        }
-        Self(tx)
+        Self::with_stack(size, None)
     }
+
+    pub(super) fn io(size: usize) -> Self {
+        Self::with_stack(size, Some(512 * 1024))
+    }
+
+    fn with_stack(size: usize, stack_size: Option<usize>) -> Self {
+        Self {
+            state: Arc::new((
+                Mutex::new(PoolState {
+                    queue: VecDeque::new(),
+                    workers: 0,
+                    idle: 0,
+                }),
+                std::sync::Condvar::new(),
+            )),
+            max_workers: size.max(1),
+            stack_size,
+        }
+    }
+
     pub(super) fn submit(&self, task: impl FnOnce() + Send + 'static) {
-        let _ = self.0.try_send(Box::new(task));
+        let mut g = self.state.0.lock().unwrap();
+        g.queue.push_back(Box::new(task));
+        if g.idle > 0 {
+            self.state.1.notify_one();
+        } else if g.workers < self.max_workers {
+            g.workers += 1;
+            let state = self.state.clone();
+            let stack_size = self.stack_size;
+            drop(g);
+            let mut builder = std::thread::Builder::new().name("rz-worker".into());
+            if let Some(sz) = stack_size {
+                builder = builder.stack_size(sz);
+            }
+            if builder
+                .spawn(move || {
+                    const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+                    loop {
+                        let task = {
+                            let mut g = state.0.lock().unwrap();
+                            loop {
+                                if let Some(task) = g.queue.pop_front() {
+                                    break Some(task);
+                                }
+                                g.idle += 1;
+                                let (guard, timeout) =
+                                    state.1.wait_timeout(g, IDLE_TIMEOUT).unwrap();
+                                g = guard;
+                                g.idle = g.idle.saturating_sub(1);
+                                if let Some(task) = g.queue.pop_front() {
+                                    break Some(task);
+                                }
+                                if timeout.timed_out() {
+                                    g.workers = g.workers.saturating_sub(1);
+                                    break None;
+                                }
+                            }
+                        };
+                        let Some(task) = task else {
+                            return;
+                        };
+                        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(task)).is_err() {
+                            eprintln!("Background task panicked");
+                        }
+                    }
+                })
+                .is_err()
+            {
+                let mut g = self.state.0.lock().unwrap();
+                g.workers = g.workers.saturating_sub(1);
+            }
+        }
     }
 }
 
@@ -418,7 +490,9 @@ impl RustZone {
             };
             let overlap_statuses = kind == Deadlines
                 && self.deadlines_cache.get(&id).is_none_or(|items| {
-                    items.iter().any(|d| d.kind == api::DeadlineKind::Assignment)
+                    items
+                        .iter()
+                        .any(|d| d.kind == api::DeadlineKind::Assignment)
                 });
             if !self.fetches.pending.iter().any(|job| job.1 == Deadlines) {
                 self.fetches.calendar = None;
@@ -496,13 +570,13 @@ mod tests {
         let mut queue = Queue::default();
         queue.select(1, resources_for_tab(CourseTab::Files));
         assert_eq!(queue.start(), Some((1, Content)));
+        assert_eq!(queue.start(), Some((1, Deadlines)));
         assert!(queue.pending.is_empty());
         queue.finish((1, Content), true);
         queue.select(1, resources_for_tab(CourseTab::Content));
         assert!(queue.pending.is_empty());
         queue.select(1, resources_for_tab(CourseTab::Grades));
         assert_eq!(queue.start(), Some((1, Grades)));
-        assert_eq!(queue.start(), Some((1, Deadlines)));
         assert!(queue.pending.is_empty());
     }
 
@@ -550,11 +624,12 @@ mod tests {
         assert_eq!(queue.start(), None);
         queue.select(4, resources_for_tab(CourseTab::Files));
         assert_eq!(queue.start(), Some((4, Content)));
+        assert_eq!(queue.start(), Some((4, Deadlines)));
         queue.enqueue((4, Activity), true);
         assert_eq!(queue.start(), Some((4, Activity)));
         queue.enqueue((3, Activity), true);
         assert_eq!(queue.start(), None);
-        assert_eq!(queue.active.len(), WORKERS);
+        assert_eq!(queue.active.len(), WORKERS + 1); // Deadlines use a separate worker.
     }
 
     #[test]

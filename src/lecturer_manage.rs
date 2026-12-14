@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use std::collections::HashSet;
 mod files;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum ManageTab {
     #[default]
     Create,

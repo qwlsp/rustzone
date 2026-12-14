@@ -3,6 +3,57 @@ use super::*;
 impl RustZone {
     pub(super) fn poll(&mut self, now_secs: f64, tx: &mut Tx) -> bool {
         let mut changed = false;
+        if self.course_search.previous != self.course_search.edit.text {
+            self.course_search
+                .previous
+                .clone_from(&self.course_search.edit.text);
+            self.content_selected = 0;
+            if let Some(cid) = self.course.as_ref().map(|c| c.id)
+                && let Ok(mut mem) = self.scroll_memory.lock()
+            {
+                mem.offsets.remove(&Destination::Course(cid, CourseTab::Content));
+                mem.offsets.remove(&Destination::Course(cid, CourseTab::Files));
+                mem.pending_restore = None;
+            }
+            tx.scroll_to("scroll/content-list", 0., 0.);
+            tx.scroll_to("scroll/resources", 0., 0.);
+            changed = true;
+        }
+        let has_subview = self.doc_preview.is_some()
+            || self.reader.is_some()
+            || self.assignment.is_some()
+            || self.quiz.is_some();
+        if let Ok(mut mem) = self.scroll_memory.lock() {
+            if has_subview {
+                mem.active = None;
+                mem.pending_restore = None;
+            } else {
+                let dest = self.destination();
+                if mem.active != Some(dest) {
+                    mem.active = Some(dest);
+                    if let Some(key) = dest.scroll_key()
+                        && let Some(&offset) = mem.offsets.get(&dest)
+                        && (offset[0] > 0.5 || offset[1] > 0.5)
+                    {
+                        mem.pending_restore = Some((dest, offset, 2));
+                        tx.scroll_to_instant(key, offset[0], offset[1]);
+                        changed = true;
+                    } else {
+                        mem.pending_restore = None;
+                    }
+                } else if let Some((d, offset, retries)) = mem.pending_restore {
+                    if d == dest && retries > 0 {
+                        mem.pending_restore = Some((d, offset, retries - 1));
+                        if let Some(key) = dest.scroll_key() {
+                            tx.scroll_to_instant(key, offset[0], offset[1]);
+                            changed = true;
+                        }
+                    } else {
+                        mem.pending_restore = None;
+                    }
+                }
+            }
+        }
         if let Some(benchmark) = &mut self.benchmark {
             let target = if self.reader.is_some() {
                 "scroll/reader"
@@ -21,13 +72,19 @@ impl RustZone {
             changed = true;
         }
         if let Some(prev) = &mut self.doc_preview
-            && let Some(player) = &prev.player
+            && let Some(player) = &mut prev.player
         {
+            #[cfg(target_os = "linux")]
+            {
+                changed |= player.poll();
+            }
             let playing = player.is_playing();
             if playing {
-                tx.wake_after(Duration::from_millis(250));
+                tx.wake_after(Duration::from_millis(150));
+                if player.is_audio() || !cfg!(target_os = "linux") {
+                    changed = true;
+                }
             }
-            prev.page_label.set(preview::media::timestamp(player));
             changed |= prev.media_playing != playing;
             prev.media_playing = playing;
         }
@@ -61,6 +118,7 @@ impl RustZone {
 
         self.poll_hover_interest(tx);
 
+        changed |= self.app_icons.poll();
         // Re-render as soon as async ImageCache decodes finish (thumbnails, avatars, inline images)
         if !self.pending_image_decodes.is_empty() {
             let before = self.pending_image_decodes.len();
@@ -89,23 +147,35 @@ impl RustZone {
             changed = true;
         }
 
-        // Poll system theme changes every ~2s using lightweight ThemeStamp (zero subprocesses on Linux)
+        // Poll system theme changes every ~2s on desktop (Android delivers them reactively via JNI).
+        #[cfg(not(target_os = "android"))]
         if now_secs - self.last_theme_poll >= 2.0 {
             self.last_theme_poll = now_secs;
             if self.state.theme_override.is_none() {
-                let stamp = theme::ThemeStamp::current(&theme::theme_source_path());
-                if stamp != self.theme_stamp {
-                    self.theme_stamp = stamp;
-                    let loaded = theme::Theme::load_with_overrides(
-                        None,
-                        self.state.ui_font_override.as_deref(),
-                        self.state.ui_font_size,
-                    );
-                    if *palette() != loaded {
-                        theme::apply(loaded);
-                        changed = true;
+                let prev_stamp = self.theme_stamp.clone();
+                let ui_font = self.state.ui_font_override.clone();
+                let ui_size = self.state.ui_font_size;
+                self.spawn_bg(move |tx, waker| {
+                    let stamp = theme::ThemeStamp::current(&theme::theme_source_path());
+                    if stamp != prev_stamp {
+                        let loaded = theme::Theme::load_with_overrides(
+                            None,
+                            ui_font.as_deref(),
+                            ui_size,
+                        );
+                        let _ = tx.send_blocking(AppMsg::Ui(Box::new(move |s| {
+                            if s.state.theme_override.is_none() {
+                                s.theme_stamp = stamp;
+                                if *palette() != loaded {
+                                    theme::apply(loaded);
+                                }
+                            }
+                        })));
+                        if let Some(w) = waker {
+                            w();
+                        }
                     }
-                }
+                });
             }
         }
 
@@ -131,6 +201,25 @@ impl RustZone {
                 AppMsg::TrimMemory => {
                     self.clear_inline_previews();
                     self.page_cache.clear();
+                    self.notification_cache.set(None);
+                    *self.notice_cache.borrow_mut() = Default::default();
+                    self.rich_cache.borrow_mut().clear();
+                    self.note_previews.clear();
+                    self.course_quizzes.clear();
+                    *self.feed_index.borrow_mut() = None;
+                    *self.dashboard_cache.borrow_mut() = None;
+                    self.app_icons.clear();
+                    let keep_course = self.course.as_ref().map(|c| c.id);
+                    let visible_ids: HashSet<u64> =
+                        self.visible_courses_cache.iter().map(|c| c.id).collect();
+                    let keep = |cid: &u64| {
+                        visible_ids.contains(cid) || keep_course == Some(*cid)
+                    };
+                    self.content_cache.retain(|cid, _| keep(cid));
+                    self.news_cache.retain(|cid, _| keep(cid));
+                    self.activity_cache.retain(|cid, _| keep(cid));
+                    self.grades_cache.retain(|cid, _| keep(cid));
+                    self.deadlines_cache.retain(|cid, _| keep(cid));
                     self.decoded_images.retain(|path, _| {
                         self.visible_courses_cache
                             .iter()
@@ -222,8 +311,8 @@ impl RustZone {
                     if let Some(cid) = self.course.as_ref().map(|c| c.id) {
                         if self.toc.is_none() {
                             self.toc = self.content_cache.get(&cid).cloned();
-                            self.rebuild_rows();
                         }
+                        self.rebuild_rows();
                         if let Some(posts) = self.activity_cache.get(&cid) {
                             let avatar_paths: Vec<PathBuf> = posts
                                 .iter()
@@ -299,6 +388,11 @@ impl RustZone {
                         self.queue_refresh();
                     }
                 }
+                AppMsg::AppIcons(icons) => {
+                    if let Some(cache) = &self.image_cache {
+                        self.app_icons.load(cache, icons);
+                    }
+                }
                 AppMsg::CourseImage(id, path) => {
                     self.images.insert(id, path.clone());
                     self.ensure_course_image_loaded(path);
@@ -343,12 +437,18 @@ impl RustZone {
                     self.observe_grades(id, &grades);
                     self.grades_cache.insert(id, grades);
                     self.bump_data_rev();
+                    if self.course.as_ref().is_some_and(|c| c.id == id) {
+                        self.rebuild_rows();
+                    }
                 }
                 AppMsg::DeadlinesLoaded(id, update) => {
                     let deadlines =
                         update.merge(self.deadlines_cache.get(&id).map_or(&[], Vec::as_slice));
                     self.deadlines_cache.insert(id, deadlines);
                     self.bump_data_rev();
+                    if self.course.as_ref().is_some_and(|c| c.id == id) {
+                        self.rebuild_rows();
+                    }
                 }
                 AppMsg::AuthFinished {
                     silent,
@@ -569,6 +669,24 @@ impl RustZone {
                         prev.source = Some(source);
                     }
                 }
+                AppMsg::VideoStream { nav, stream } => {
+                    if nav == self.navigation
+                        && let Some(prev) = &mut self.doc_preview
+                    {
+                        prev.loading = false;
+                        prev.progress = None;
+                        prev.loading_more = false;
+                        match preview::media::start_stream(*stream, self.waker.clone()) {
+                            Ok(player) => {
+                                prev.player = Some(player);
+                                tx.wake_after(Duration::from_millis(100));
+                                let tid = prev.topic.topic_id;
+                                self.record_file_read(tid);
+                            }
+                            Err(e) => prev.error = Some(e.to_string()),
+                        }
+                    }
+                }
                 AppMsg::ZipReady { nav, listing } => {
                     if nav == self.navigation
                         && let Some(prev) = &mut self.doc_preview
@@ -583,7 +701,7 @@ impl RustZone {
                     office,
                     total_pages,
                     layouts,
-                    error,
+                    mut error,
                 } => {
                     if nav == self.navigation
                         && let Some(prev) = &mut self.doc_preview
@@ -595,23 +713,35 @@ impl RustZone {
                                     .record(prev.topic.topic_id, local_path.clone(), rev);
                             }
                             if preview::archive::image_kind(&prev.kind) {
+                                let max_logical = if cfg!(target_os = "android") {
+                                    1024.0
+                                } else {
+                                    1536.0
+                                };
+                                let scale = self
+                                    .preview_display
+                                    .lock()
+                                    .map(|d| d.1.clamp(1.0, 2.0))
+                                    .unwrap_or(1.0);
                                 prev.image = self
                                     .image_cache
                                     .as_ref()
-                                    .map(|cache| cache.file_scaled(&local_path, 1536., 2.));
+                                    .map(|cache| cache.file_scaled(&local_path, max_logical, scale));
                             }
                             if preview::media::supported(&prev.kind) {
-                                let player = if preview::media::audio(&prev.kind) {
-                                    rune::Player::audio(local_path.clone())
-                                } else {
-                                    rune::Player::file(local_path.clone())
-                                };
-                                if let Some(w) = self.waker.clone() {
-                                    player.set_waker(w)
+                                let result = url::Url::from_file_path(&local_path)
+                                    .map_err(|_| anyhow::anyhow!("Invalid media path"))
+                                    .and_then(|uri| {
+                                        preview::media::start(
+                                            uri.as_str(),
+                                            preview::media::audio(&prev.kind),
+                                            self.waker.clone(),
+                                        )
+                                    });
+                                match result {
+                                    Ok(player) => prev.player = Some(player),
+                                    Err(e) => error = Some(e.to_string()),
                                 }
-                                player.set_muted(false);
-                                player.preload();
-                                prev.player = Some(player);
                             }
                             prev.local_path = Some(local_path);
                         }
@@ -778,6 +908,21 @@ impl RustZone {
                     }
                     self.content_preview_progress.remove(&topic_id);
                     let ready = !matches!(preview, ContentPreview::Error(_));
+                    if let ContentPreview::Html(doc) = &preview
+                        && self.reader.is_none()
+                    {
+                        let urls = doc
+                            .blocks
+                            .iter()
+                            .filter_map(|block| match block {
+                                reader::Block::Image { url, .. } => Some(url.clone()),
+                                _ => None,
+                            })
+                            .collect::<Vec<_>>();
+                        if !urls.is_empty() {
+                            self.fetch_reader_images(urls);
+                        }
+                    }
                     self.content_previews.insert(topic_id, preview);
                     if ready && self.course_tab == CourseTab::Content {
                         self.prefetch_course_files();
@@ -1066,10 +1211,13 @@ impl RustZone {
                 }
                 AppMsg::ReadsSynced(done, failed) => {
                     self.read_sending = false;
+                    let removed = !done.is_empty();
                     for item in done {
                         self.state.pending_reads.remove(&item);
                     }
-                    self.state.save();
+                    if removed {
+                        self.state.save();
+                    }
                     if failed {
                         self.push_toast("Read status queued. RustZone will retry on refresh.");
                     } else {
@@ -1089,6 +1237,12 @@ impl RustZone {
                     self.downloading.remove(&topic_id);
                     match result {
                         Ok(path) => {
+                            if let Some(prev) = &mut self.doc_preview
+                                && prev.topic.topic_id == topic_id
+                                && prev.player.is_some()
+                            {
+                                prev.local_path = Some(path.clone());
+                            }
                             self.downloads.record(topic_id, path.clone(), revision);
                             if !reveal {
                                 self.record_file_read(topic_id);
@@ -1145,9 +1299,7 @@ impl RustZone {
                     }
                     let count = saved.len();
                     for (id, path, revision) in saved {
-                        if path.is_file() {
-                            self.downloads.record_unsaved(id, path, revision);
-                        }
+                        self.downloads.record_unsaved(id, path, revision);
                     }
                     self.downloads.save();
                     self.rebuild_rows();

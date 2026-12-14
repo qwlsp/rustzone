@@ -20,13 +20,36 @@ pub(super) struct Events {
     rows: Vec<Value>,
     series: bool,
 }
+struct SeenEvents {
+    events: std::collections::HashSet<(i64, u64)>,
+    titles: std::collections::HashSet<(i64, String)>,
+}
+
+impl SeenEvents {
+    fn from_items(items: &[Deadline]) -> Self {
+        let mut events = std::collections::HashSet::with_capacity(items.len());
+        let mut titles = std::collections::HashSet::with_capacity(items.len());
+        for d in items {
+            if let Some(time) = d.due_date.as_deref().and_then(parse_iso_unix) {
+                if d.kind == DeadlineKind::Event {
+                    events.insert((time, d.id));
+                } else {
+                    titles.insert((time, d.title.trim().to_ascii_lowercase()));
+                }
+            }
+        }
+        Self { events, titles }
+    }
+}
+
 impl Events {
     pub fn merge(&self, course: u64, items: &mut Vec<Deadline>) {
+        let mut seen = SeenEvents::from_items(items);
         for row in &self.rows {
             if self.series {
-                merge_series(items, course, row);
+                merge_series(items, &mut seen, course, row);
             } else {
-                merge_event(items, course, row, row);
+                merge_event(items, &mut seen, course, row, row);
             }
         }
     }
@@ -142,21 +165,27 @@ fn batch_requires_unambiguous_course_ids() {
     );
 }
 
-fn merge_series(items: &mut Vec<Deadline>, course: u64, series: &Value) {
+fn merge_series(items: &mut Vec<Deadline>, seen: &mut SeenEvents, course: u64, series: &Value) {
     let event = &series["EventDataInfo"];
     if let Some(rows) = series["Occurrences"]
         .as_array()
         .filter(|rows| !rows.is_empty())
     {
         for occurrence in rows {
-            merge_event(items, course, event, occurrence);
+            merge_event(items, seen, course, event, occurrence);
         }
     } else {
-        merge_event(items, course, event, event)
+        merge_event(items, seen, course, event, event)
     }
 }
 
-fn merge_event(items: &mut Vec<Deadline>, course: u64, event: &Value, occurrence: &Value) {
+fn merge_event(
+    items: &mut Vec<Deadline>,
+    seen: &mut SeenEvents,
+    course: u64,
+    event: &Value,
+    occurrence: &Value,
+) {
     let (Some(id), Some(title)) = (event["CalendarEventId"].as_u64(), event["Title"].as_str())
     else {
         return;
@@ -172,21 +201,18 @@ fn merge_event(items: &mut Vec<Deadline>, course: u64, event: &Value, occurrence
     let Some(time) = parse_iso_unix(start) else {
         return;
     };
-    if items.iter().any(|d| {
-        d.due_date.as_deref().and_then(parse_iso_unix) == Some(time)
-            && if d.kind == DeadlineKind::Event {
-                d.id == id
-            } else {
-                d.title.trim().eq_ignore_ascii_case(title.trim())
-            }
-    }) {
+    if seen.events.contains(&(time, id))
+        || seen.titles.contains(&(time, title.trim().to_ascii_lowercase()))
+    {
         return;
     }
+    seen.events.insert((time, id));
     items.push(Deadline {
         id,
         course_id: course,
         kind: DeadlineKind::Event,
         title: title.into(),
+        start_date: None,
         due_date: Some(start.into()),
         end_date: date("EndDateTime", "EndDay")
             .filter(|s| parse_iso_unix(s) > Some(time))
@@ -200,9 +226,11 @@ fn merge_event(items: &mut Vec<Deadline>, course: u64, event: &Value, occurrence
 #[test]
 fn event_duration_and_duplicates() {
     let mut list = vec![];
+    let mut seen = SeenEvents::from_items(&list);
     for _ in 0..2 {
         merge_series(
             &mut list,
+            &mut seen,
             7,
             &serde_json::json!({"EventDataInfo":{"CalendarEventId":3,"Title":"Lab"},"Occurrences":[{"StartDateTime":"2026-10-12T08:00:00Z","EndDateTime":"2026-10-12T09:00:00Z"},{"StartDay":"2026-10-14","EndDay":"2026-10-15"}]}),
         );

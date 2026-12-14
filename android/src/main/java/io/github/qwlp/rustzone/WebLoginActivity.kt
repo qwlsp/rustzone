@@ -306,6 +306,9 @@ class WebLoginActivity : Activity() {
         mainHandler.removeCallbacks(autofillPoller)
         if (this::webView.isInitialized) {
             webView.stopLoading()
+            webView.webViewClient = WebViewClient()
+            webView.webChromeClient = null
+            webView.loadUrl("about:blank")
             (webView.parent as? ViewGroup)?.removeView(webView)
             webView.destroy()
         }

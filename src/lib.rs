@@ -3,6 +3,7 @@
 #[cfg(target_os = "android")]
 pub mod android_bridge;
 mod api;
+mod app_icons;
 mod assets;
 mod attachment_input;
 mod auth;
@@ -11,6 +12,7 @@ mod author_resources;
 mod cache;
 mod cli;
 mod context_menu;
+mod course_search;
 mod course_tools;
 mod dispatch;
 mod feedback_files;
@@ -79,7 +81,7 @@ fn looks_like_auth_error(error: &str) -> bool {
         || error.contains("Cookie")
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum View {
     Courses,
     Deadlines,
@@ -88,10 +90,35 @@ pub enum View {
     Course,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Destination {
     Page(View),
     Course(u64, CourseTab),
+}
+
+impl Destination {
+    fn scroll_key(self) -> Option<&'static str> {
+        match self {
+            Destination::Page(View::Courses) => Some("scroll/courses"),
+            Destination::Page(View::Deadlines) => Some("scroll/deadlines"),
+            Destination::Page(View::Announcements) => Some("scroll/announcements"),
+            Destination::Page(View::Grades) => Some("scroll/grades"),
+            Destination::Page(View::Course) => None,
+            Destination::Course(_, CourseTab::Files) => Some("scroll/resources"),
+            Destination::Course(_, CourseTab::Content) => Some("scroll/content-list"),
+            Destination::Course(_, CourseTab::Activity) => Some("scroll/activity"),
+            Destination::Course(_, CourseTab::Grades) => Some("scroll/course-grades"),
+            Destination::Course(_, CourseTab::Quizzes) => Some("scroll/course-quizzes"),
+            Destination::Course(_, CourseTab::Tools | CourseTab::Teaching(_)) => None,
+        }
+    }
+}
+
+#[derive(Default)]
+struct ScrollMemory {
+    offsets: HashMap<Destination, [f32; 2]>,
+    active: Option<Destination>,
+    pending_restore: Option<(Destination, [f32; 2], u8)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -102,7 +129,7 @@ pub enum DeadlineFilter {
     Quizzes,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CourseTab {
     Tools,
     Teaching(lecturer_manage::ManageTab),
@@ -275,6 +302,8 @@ fn assessment_progress_reporter(
 }
 
 pub enum ContentPreview {
+    Html(Arc<reader::Document>),
+    Archive(preview::archive::Listing),
     Source(preview::listing::Source),
     Pages {
         revision: String,
@@ -423,11 +452,13 @@ impl Drop for PageRenderWorker {
 
 pub struct DocPreview {
     pending_nav: Option<u64>,
+    pub course_id: Option<u64>,
     source: Option<preview::listing::Source>,
     image: Option<Image>,
     archive_parent: Option<(Box<DocPreview>, usize, u32)>,
     pub zip: Option<preview::archive::Listing>,
-    pub player: Option<rune::Player>,
+    pub player: Option<preview::media::Player>,
+    pub scrub: Option<f32>,
     pub topic: Arc<Topic>,
     pub kind: String,
     pub local_path: Option<PathBuf>,
@@ -565,6 +596,7 @@ pub enum AppMsg {
         course_id: u64,
         result: Result<lecturer_api::Published, String>,
     },
+    AppIcons(Vec<(String, Vec<u8>)>),
     CourseImage(u64, PathBuf),
     ContentLoaded(u64, Arc<Toc>),
     NewsLoaded(u64, Vec<NewsItem>),
@@ -598,6 +630,10 @@ pub enum AppMsg {
     SourceReady {
         nav: u64,
         source: preview::listing::Source,
+    },
+    VideoStream {
+        nav: u64,
+        stream: Box<api::video::Stream>,
     },
     ZipReady {
         nav: u64,
@@ -766,14 +802,22 @@ pub enum AppMsg {
     Error(String),
 }
 
+enum DashboardItem {
+    Topic(Arc<Topic>),
+    Assessment(Deadline),
+}
+
 pub struct DashboardDerived {
     pub rev: u64,
     pub minute: i64,
     pub files_tab: usize,
+    pub content_filter: Option<String>,
+    pub content_types: Vec<String>,
     pub upcoming_deadlines: Vec<(u64, String, Deadline)>,
     pub recent_graded: Vec<(u64, String, Deadline)>,
-    pub recent_uploads: Vec<(u64, String, Arc<Topic>)>,
-    pub pinned_files: Vec<(u64, String, Arc<Topic>)>,
+    content_page: usize,
+    content_total: usize,
+    content_items: Vec<(u64, String, DashboardItem)>,
     pub recent_news: Vec<(u64, String, NewsItem)>,
 }
 
@@ -784,7 +828,9 @@ pub struct RustZone {
     pub rx_msg: async_channel::Receiver<AppMsg>,
     pub waker: Option<Waker>,
     pub pull_refresh_armed: Arc<std::sync::atomic::AtomicBool>,
+    scroll_memory: Arc<Mutex<ScrollMemory>>,
     pub image_cache: Option<ImageCache>,
+    app_icons: app_icons::AppIcons,
     decoded_images: HashMap<PathBuf, CachedImage>,
     image_clock: std::cell::Cell<u64>,
     notification_cache: std::cell::Cell<Option<NotificationSummary>>,
@@ -861,6 +907,7 @@ pub struct RustZone {
     pub available_kinds: Vec<String>,
     pub hidden_html_count: usize,
 
+    course_search: course_search::CourseSearch,
     pub search_edit: TextEdit,
     pub searching: bool,
     pub palette_open: bool,
@@ -885,6 +932,9 @@ pub struct RustZone {
     pub news_unread_only: bool,
     pub grades_year: Option<u32>,
     pub dashboard_files_tab: usize,
+    dashboard_filter: Option<String>,
+    dashboard_filter_open: bool,
+    dashboard_page: usize,
     pub show_past_deadlines: bool,
     pub show_other_deadlines: bool,
     pub show_course_done_deadlines: bool,
@@ -982,7 +1032,7 @@ impl RustZone {
         let available_themes = Vec::new();
         let has_cookie = options.cookie.is_file();
         let has_saved_credentials = false;
-        let keyring_available = auth::keyring_available();
+        let keyring_available = cfg!(not(target_os = "linux"));
         let first_run_onboarding = !state.onboarded && !has_cookie;
 
         let mut app = Self {
@@ -991,7 +1041,9 @@ impl RustZone {
             rx_msg,
             waker: None,
             pull_refresh_armed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            scroll_memory: Arc::new(Mutex::new(ScrollMemory::default())),
             image_cache: None,
+            app_icons: Default::default(),
             decoded_images: HashMap::new(),
             image_clock: Default::default(),
             notification_cache: Default::default(),
@@ -1064,6 +1116,7 @@ impl RustZone {
             resource_filters_open: false,
             available_kinds: Vec::new(),
             hidden_html_count: 0,
+            course_search: Default::default(),
             search_edit: TextEdit::default(),
             searching: false,
             palette_open: false,
@@ -1088,6 +1141,9 @@ impl RustZone {
             news_unread_only: false,
             grades_year: None,
             dashboard_files_tab: 0,
+            dashboard_filter: None,
+            dashboard_filter_open: false,
+            dashboard_page: 0,
             show_past_deadlines: false,
             show_other_deadlines: false,
             show_course_done_deadlines: false,
@@ -1282,9 +1338,14 @@ impl RustZone {
             return;
         }
         if let Some(cache) = &self.image_cache {
+            let scale = self
+                .preview_display
+                .lock()
+                .map(|d| d.1.clamp(1.0, 2.0))
+                .unwrap_or(2.0);
             // Reserve the worst-case square RGBA raster including its mip chain
             // even while Rune is still decoding the file.
-            let bytes = ((max_logical * 2.).ceil() as usize).pow(2) * 16 / 3;
+            let bytes = ((max_logical * scale).ceil() as usize).pow(2) * 16 / 3;
             let budget = if cfg!(target_os = "android") { 24 } else { 64 } * 1024 * 1024;
             let mut total = self.decoded_images.values().map(|e| e.bytes).sum::<usize>() + bytes;
             while total > budget || self.decoded_images.len() >= 128 {
@@ -1299,7 +1360,7 @@ impl RustZone {
                 self.pending_image_decodes.remove(&evict);
                 total -= self.decoded_images.remove(&evict).unwrap().bytes;
             }
-            let img = cache.file_scaled(&path, max_logical, 2.0);
+            let img = cache.file_scaled(&path, max_logical, scale);
             if !img.is_ready() {
                 self.pending_image_decodes.insert(path.clone());
             }
@@ -1315,6 +1376,103 @@ impl RustZone {
         }
     }
 
+    fn hydrate_courses_from_disk(&self, course_ids: Vec<u64>, mark_fresh: bool) {
+        if course_ids.is_empty() {
+            return;
+        }
+        self.spawn_bulk(move |tx, waker| {
+            let now = std::time::SystemTime::now();
+            let is_fresh = |mtime: Option<std::time::SystemTime>, secs: u64| {
+                mtime
+                    .and_then(|t| now.duration_since(t).ok())
+                    .is_some_and(|d| d.as_secs() < secs)
+            };
+            let workers = course_ids.len().clamp(1, 4);
+            let chunk_size = course_ids.len().div_ceil(workers);
+            let partials: Vec<CachedCourseHydration> = std::thread::scope(|s| {
+                let handles: Vec<_> = course_ids
+                    .chunks(chunk_size)
+                    .map(|chunk| {
+                        s.spawn(move || {
+                            let mut h = CachedCourseHydration {
+                                images: HashMap::new(),
+                                content: HashMap::new(),
+                                news: HashMap::new(),
+                                activity: HashMap::new(),
+                                grades: HashMap::new(),
+                                deadlines: HashMap::new(),
+                                fresh: HashSet::new(),
+                            };
+                            for &cid in chunk {
+                                if let Some((img, mtime)) =
+                                    cache::cached_course_image_with_mtime(cid)
+                                {
+                                    if mark_fresh && is_fresh(mtime, 86400) {
+                                        h.fresh.insert((cid, fetch::Resource::Image));
+                                    }
+                                    h.images.insert(cid, img);
+                                }
+                                if let Some((toc, mtime)) = cache::load_toc_with_mtime(cid) {
+                                    if mark_fresh && is_fresh(mtime, 3600) {
+                                        h.fresh.insert((cid, fetch::Resource::Content));
+                                    }
+                                    h.content.insert(cid, Arc::new(toc));
+                                }
+                                if let Some((news, mtime)) = cache::load_news_with_mtime(cid) {
+                                    if mark_fresh && is_fresh(mtime, 600) {
+                                        h.fresh.insert((cid, fetch::Resource::News));
+                                    }
+                                    h.news.insert(cid, news);
+                                }
+                                if let Some(act) = cache::load_activity_feed(cid) {
+                                    h.activity.insert(cid, act);
+                                }
+                                if let Some((grades, mtime)) = cache::load_grades_with_mtime(cid) {
+                                    if mark_fresh && is_fresh(mtime, 1800) {
+                                        h.fresh.insert((cid, fetch::Resource::Grades));
+                                    }
+                                    h.grades.insert(cid, grades);
+                                }
+                                if let Some((deadlines, mtime)) =
+                                    cache::load_deadlines_with_mtime(cid)
+                                {
+                                    if mark_fresh && is_fresh(mtime, 600) {
+                                        h.fresh.insert((cid, fetch::Resource::Deadlines));
+                                    }
+                                    h.deadlines.insert(cid, deadlines);
+                                }
+                            }
+                            h
+                        })
+                    })
+                    .collect();
+                handles.into_iter().filter_map(|h| h.join().ok()).collect()
+            });
+            let mut hydration = CachedCourseHydration {
+                images: HashMap::new(),
+                content: HashMap::new(),
+                news: HashMap::new(),
+                activity: HashMap::new(),
+                grades: HashMap::new(),
+                deadlines: HashMap::new(),
+                fresh: HashSet::new(),
+            };
+            for part in partials {
+                hydration.images.extend(part.images);
+                hydration.content.extend(part.content);
+                hydration.news.extend(part.news);
+                hydration.activity.extend(part.activity);
+                hydration.grades.extend(part.grades);
+                hydration.deadlines.extend(part.deadlines);
+                hydration.fresh.extend(part.fresh);
+            }
+            let _ = tx.send_blocking(AppMsg::StartupHydrated(hydration));
+            if let Some(w) = &waker {
+                w();
+            }
+        });
+    }
+
     fn setup(&mut self, waker: Waker) {
         self.waker = Some(waker.clone());
         #[cfg(target_os = "android")]
@@ -1323,9 +1481,31 @@ impl RustZone {
         if !self.is_demo_scene && !self.started_data_load {
             self.started_data_load = true;
             startup::record("setup");
-            self.spawn_bulk(|_, _| preview::warm_slide_fonts());
+            // Prioritize visible course hydration before background font warming.
+            let active: Vec<u64> = self.visible_courses_cache.iter().map(|c| c.id).collect();
+            if active.is_empty() {
+                self.fetches.awaiting_cache = false;
+            } else {
+                self.fetches.awaiting_cache = true;
+                self.hydrate_courses_from_disk(active, true);
+            }
+            self.fetches.startup = true;
+            self.spawn_bulk(|tx, w| {
+                let downloads = cache::DownloadManifest::load();
+                let _ = tx.send_blocking(AppMsg::StartupDownloads(downloads));
+                if let Some(w) = w {
+                    w();
+                }
+            });
             #[cfg(target_os = "linux")]
             self.spawn_bulk(|tx, w| {
+                let available = auth::keyring_available();
+                let _ = tx.send_blocking(AppMsg::Ui(Box::new(move |s| {
+                    s.keyring_available = available;
+                    if available && s.onboarding_open {
+                        s.onboarding_remember_creds = true;
+                    }
+                })));
                 theme::resolve_system_fonts();
                 let _ = tx.send_blocking(AppMsg::SystemFontsReady);
                 if let Some(w) = w {
@@ -1346,65 +1526,7 @@ impl RustZone {
                     }
                 });
             }
-            self.spawn_bulk(|tx, w| {
-                let mut downloads = cache::DownloadManifest::load();
-                downloads.entries.retain(|_, e| e.path.is_file());
-                let _ = tx.send_blocking(AppMsg::StartupDownloads(downloads));
-                if let Some(w) = w {
-                    w();
-                }
-            });
-            let visible: HashSet<_> = self.visible_courses_cache.iter().map(|c| c.id).collect();
-            let (active, archived): (Vec<_>, Vec<_>) = self
-                .courses
-                .iter()
-                .map(|c| c.id)
-                .partition(|id| visible.contains(id));
-            self.spawn_bulk(move |tx, waker| {
-                for (ix, course_ids) in [active, archived].into_iter().enumerate() {
-                    if ix > 0 && course_ids.is_empty() {
-                        continue;
-                    }
-                    let mut hydration = CachedCourseHydration {
-                        images: HashMap::new(),
-                        content: HashMap::new(),
-                        news: HashMap::new(),
-                        activity: HashMap::new(),
-                        grades: HashMap::new(),
-                        deadlines: HashMap::new(),
-                        fresh: HashSet::new(),
-                    };
-                    for cid in course_ids {
-                        if let Some(img) = cache::cached_course_image(cid) {
-                            hydration.images.insert(cid, img);
-                        }
-                        if let Some(toc) = cache::load_toc(cid) {
-                            hydration.content.insert(cid, Arc::new(toc));
-                        }
-                        if let Some(news) = cache::load_news(cid) {
-                            hydration.news.insert(cid, news);
-                        }
-                        if let Some(act) = cache::load_activity_feed(cid) {
-                            hydration.activity.insert(cid, act);
-                        }
-                        if let Some(grades) = cache::load_grades(cid) {
-                            hydration.grades.insert(cid, grades);
-                        }
-                        if let Some(deadlines) = cache::load_deadlines(cid) {
-                            hydration.deadlines.insert(cid, deadlines);
-                        }
-                    }
-                    if ix == 0 {
-                        hydration.collect_fresh();
-                    }
-                    let _ = tx.send_blocking(AppMsg::StartupHydrated(hydration));
-                    if let Some(w) = &waker {
-                        w();
-                    }
-                }
-            });
-            self.fetches.awaiting_cache = true;
-            self.fetches.startup = true;
+            self.spawn_bulk(|_, _| preview::warm_slide_fonts());
             self.refresh();
             if self.state.auto_update_check {
                 self.check_for_updates(false);
@@ -1873,22 +1995,29 @@ impl RustZone {
             self.cookie_modal_error = Some("Clipboard does not contain text.".into());
             return;
         };
-        let trimmed = raw.trim();
+        let trimmed = raw.trim().to_owned();
         if trimmed.is_empty() {
             self.cookie_modal_error = Some("Clipboard is empty.".into());
             return;
         }
-        match cache::save_cookie_atomic(&self.cookie_file, trimmed) {
-            Ok(()) => {
-                self.cookie_modal = false;
-                self.cookie_modal_error = None;
-                self.push_toast("Session cookie saved. Refreshing…");
-                self.refresh();
+        let cookie_file = self.cookie_file.clone();
+        self.spawn_bg(move |tx, waker| {
+            let res = cache::save_cookie_atomic(&cookie_file, &trimmed).map_err(|e| e.to_string());
+            let _ = tx.send_blocking(AppMsg::Ui(Box::new(move |s| match res {
+                Ok(()) => {
+                    s.cookie_modal = false;
+                    s.cookie_modal_error = None;
+                    s.push_toast("Session cookie saved. Refreshing…");
+                    s.refresh();
+                }
+                Err(e) => {
+                    s.cookie_modal_error = Some(format!("Could not save cookie: {e}"));
+                }
+            })));
+            if let Some(w) = waker {
+                w();
             }
-            Err(e) => {
-                self.cookie_modal_error = Some(format!("Could not save cookie: {e}"));
-            }
-        }
+        });
     }
 
     fn destination(&self) -> Destination {
@@ -1947,15 +2076,6 @@ impl RustZone {
         self.back_history.clear();
         self.forward_history.clear();
         self.show_view(View::Courses);
-    }
-
-    fn is_mobile_viewport(&self) -> bool {
-        let width = self
-            .preview_display
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .0;
-        width > 0.0 && width < 720.0
     }
 
     fn can_restore_destination(&self, target: Destination) -> bool {
@@ -2026,12 +2146,14 @@ impl RustZone {
                 return;
             }
             self.return_to_content();
+        } else if self.course_search_visible() && !self.course_search.edit.text.is_empty() {
+            self.course_search.edit.clear();
+            self.content_selected = 0;
         } else if self.view == View::Course
             && self.course_tab == CourseTab::Content
-            && self.is_mobile_viewport()
-            && self.module.is_some()
+            && let Some(id) = self.module
         {
-            self.select_module(None);
+            self.parent_module(id);
         } else if self.view == View::Course && self.lecturer_navigate_back() {
             // Handled nested lecturer subpage navigation.
         } else if self.view == View::Course
@@ -2327,16 +2449,22 @@ impl RustZone {
             return;
         }
         let ics = api::export_deadlines_ics(&all, &self.courses);
-        let dir = cache::downloads_dir();
-        let _ = std::fs::create_dir_all(&dir);
-        let path = dir.join("rustzone-deadlines.ics");
-        match std::fs::write(&path, ics) {
-            Ok(()) => {
-                self.push_toast(format!("Exported deadlines to {}", path.display()));
+        self.spawn_bg(move |tx, waker| {
+            let dir = cache::downloads_dir();
+            let _ = std::fs::create_dir_all(&dir);
+            let path = dir.join("rustzone-deadlines.ics");
+            let res = std::fs::write(&path, ics).map_err(|e| e.to_string());
+            if res.is_ok() {
                 let _ = platform::show_in_folder(&path);
             }
-            Err(e) => self.push_toast(format!("Export failed: {e}")),
-        }
+            let _ = tx.send_blocking(AppMsg::Ui(Box::new(move |s| match res {
+                Ok(()) => s.push_toast(format!("Exported deadlines to {}", path.display())),
+                Err(e) => s.push_toast(format!("Export failed: {e}")),
+            })));
+            if let Some(w) = waker {
+                w();
+            }
+        });
     }
 
     pub fn open_note_editor(&mut self, course_id: u64, topic_id: u64, title: String) {
@@ -2426,7 +2554,7 @@ impl RustZone {
         self.course_tab = CourseTab::Activity;
         self.last_student_tab = CourseTab::Activity;
         self.last_teaching_tab = lecturer_manage::ManageTab::Create;
-        self.reader = None;
+        self.close_reader();
         self.close_doc_preview();
         self.clear_inline_previews();
         self.assignment = None;
@@ -2435,8 +2563,10 @@ impl RustZone {
         self.content_selected = 0;
         self.selected_index = 0;
         self.resource_filter = None;
+        self.resource_filters_open = false;
         self.searching = false;
         self.search_edit.clear();
+        self.course_search.edit.clear();
         self.toc = self.content_cache.get(&id).cloned();
         if let Some(posts) = self.activity_cache.get(&id) {
             let avatar_paths: Vec<PathBuf> = posts
@@ -2466,51 +2596,83 @@ impl RustZone {
                 self.close_doc_preview();
                 self.assignment = None;
             }
-            if let Some(toc) = self.toc.clone()
-                && let Some(topic) = toc
-                    .modules
-                    .iter()
-                    .find_map(|m| m.find_topic(topic_id))
-                    .cloned()
-            {
-                self.open_topic(Arc::new(topic));
+            if let Some(topic) = self.course_topic(course_id, topic_id) {
+                self.open_topic(topic);
             }
         }
     }
 
+    fn course_topic(&self, cid: u64, tid: u64) -> Option<Arc<Topic>> {
+        self.content_cache.get(&cid)
+            .and_then(|toc| toc.modules.iter().find_map(|m| m.find_topic(tid)))
+            .cloned().map(Arc::new)
+            .or_else(|| self.feed_index().standalone.get(&cid)?.iter().find(|t| t.topic_id == tid).cloned())
+    }
+
+    fn remember_course_item(&mut self, cid: u64, tid: u64) {
+        if let Some(course) = self.courses.iter().find(|c| c.id == cid)
+            && let Some(topic) = self.course_topic(cid, tid)
+        {
+            self.state.record_recent(cache::RecentTopic {
+                course_id: cid,
+                course_title: course.title().to_owned(),
+                topic_id: tid,
+                title: topic.title.clone(),
+                kind: topic.kind(),
+            });
+            self.dashboard_cache.get_mut().take();
+        }
+    }
+
+    fn remember_assessment(&mut self, cid: u64, kind: api::DeadlineKind, id: u64) {
+        if let Some(&tid) = self.feed_index().assessment_ids.get(&(cid, kind, id)) {
+            self.remember_course_item(cid, tid);
+        }
+    }
+
+    pub fn open_course_topic(&mut self, course_id: u64, topic_id: u64) {
+        if let Some(topic) = self.course_topic(course_id, topic_id) {
+            self.open_topic_in_course(Some(course_id), topic);
+        }
+    }
+
     pub fn open_topic(&mut self, topic: Arc<Topic>) {
+        let course_id = self.course.as_ref().map(|c| c.id);
+        self.open_topic_in_course(course_id, topic);
+    }
+
+    pub(crate) fn open_topic_in_course(&mut self, course_id: Option<u64>, topic: Arc<Topic>) {
         if topic.is_locked {
             self.push_toast("This item is locked");
             return;
         }
         if let Some(folder_id) = topic.dropbox_folder_id()
-            && let Some(course) = &self.course
+            && let Some(cid) = course_id
         {
-            self.open_assignment(course.id, folder_id, Some(topic));
+            self.open_assignment(cid, folder_id, Some(topic));
             return;
         }
-        if topic.url.contains("quizzing")
-            && let Some(course) = &self.course
-            && let Some(qid) = topic.tool_item_id.or_else(|| {
-                topic.url.split("qi=").nth(1).and_then(|s| {
-                    s.chars()
-                        .take_while(|c| c.is_ascii_digit())
-                        .collect::<String>()
-                        .parse::<u64>()
-                        .ok()
-                })
-            })
+        if let Some(qid) = topic.quiz_id()
+            && let Some(cid) = course_id
         {
-            self.open_quiz(course.id, qid);
+            self.open_quiz(cid, qid);
             return;
         }
         let kind = topic.kind();
+        // The reader and preview also record direct opens outside this route.
+        if !topic.file()
+            || (!preview::is_previewable(&kind) && !matches!(kind.as_str(), "HTML" | "HTM"))
+        {
+            if let Some(cid) = course_id {
+                self.remember_course_item(cid, topic.topic_id);
+            }
+        }
         if kind == "HTML" || kind == "HTM" {
-            self.read_page(topic);
+            self.read_page_in_course(course_id, topic, true);
         } else if !topic.file() && !topic.url.is_empty() {
             self.open_url(&topic.url.clone());
         } else if preview::is_previewable(&kind) {
-            self.open_doc_preview(topic);
+            self.open_doc_preview_in_course(course_id, topic);
         } else {
             self.resource(topic, true, false);
         }
@@ -2542,6 +2704,7 @@ impl RustZone {
                 h.finish()
             };
             let topic = Arc::new(Topic {
+                media_course: 0,
                 topic_id,
                 title: att.name,
                 url: att.url,
@@ -2626,6 +2789,7 @@ impl RustZone {
         });
         self.fetches.prioritize(&list);
         self.visible_courses_cache = list;
+        self.dashboard_page = 0;
         self.bump_data_rev();
         let visible_img_paths: Vec<PathBuf> = self
             .visible_courses_cache
@@ -2635,40 +2799,64 @@ impl RustZone {
         for p in visible_img_paths {
             self.ensure_course_image_loaded(p);
         }
+        if self.started_data_load && !self.is_demo_scene {
+            let unhydrated: Vec<u64> = self
+                .visible_courses_cache
+                .iter()
+                .map(|c| c.id)
+                .filter(|id| {
+                    !self.content_cache.contains_key(id)
+                        && !self.news_cache.contains_key(id)
+                        && !self.deadlines_cache.contains_key(id)
+                })
+                .collect();
+            if !unhydrated.is_empty() {
+                self.hydrate_courses_from_disk(unhydrated, false);
+            }
+        }
     }
 
     pub fn rebuild_rows(&mut self) {
+        self.course_search.reset_index();
+        self.content_index.get_mut().take();
         self.rows.clear();
         self.available_kinds.clear();
         self.hidden_html_count = 0;
 
-        let Some(toc) = self.toc.clone() else {
-            return;
-        };
         let q = self.query().trim().to_lowercase();
         let mut kinds_set = HashSet::new();
         let mut collected = Vec::new();
 
-        fn walk(modules: &[Module], prefix: &str, out: &mut Vec<(Arc<Topic>, String)>) {
+        fn walk(modules: &[Module], prefix: &str, out: &mut Vec<(Arc<Topic>, Arc<str>)>) {
             for m in modules {
                 let folder = if prefix.is_empty() {
                     m.title.clone()
                 } else {
                     format!("{prefix} / {}", m.title)
                 };
+                let folder: Arc<str> = folder.into();
                 for t in &m.topics {
                     out.push((Arc::new(t.clone()), folder.clone()));
                 }
                 walk(&m.modules, &folder, out);
             }
         }
-        walk(&toc.modules, "", &mut collected);
+        if let Some(toc) = &self.toc {
+            walk(&toc.modules, "", &mut collected);
+        }
+        if let Some(course) = &self.course
+            && let Some(extra) = self.feed_index().standalone.get(&course.id)
+        {
+            let folder: Arc<str> = "Assessments".into();
+            collected.extend(extra.iter().map(|t| (t.clone(), folder.clone())));
+        }
 
         for (topic, folder) in collected {
             let kind = topic.kind();
             if kind == "HTML" || kind == "HTM" {
                 self.hidden_html_count += 1;
             }
+            self.course_search.add(topic.clone(), folder.clone(), &kind);
             kinds_set.insert(kind.clone());
             if let Some(ref filter) = self.resource_filter
                 && &kind != filter
@@ -2686,7 +2874,7 @@ impl RustZone {
             let is_cached = self.downloads.get_recorded(topic.topic_id, &rev).is_some();
             self.rows.push(ResourceRow {
                 title: topic.title.clone(),
-                folder,
+                folder: folder.to_string(),
                 kind,
                 is_cached,
                 topic,
@@ -2695,6 +2883,7 @@ impl RustZone {
 
         let mut kinds: Vec<String> = kinds_set.into_iter().collect();
         kinds.sort();
+        self.request_app_icons(&kinds);
         self.available_kinds = kinds;
 
         match self.state.resource_sort {
@@ -2705,40 +2894,77 @@ impl RustZone {
                     .sort_by(|a, b| a.kind.cmp(&b.kind).then_with(|| a.title.cmp(&b.title)));
             }
             cache::ResourceSort::Modified => {
-                self.rows
-                    .sort_by(|a, b| b.topic.last_modified_date.cmp(&a.topic.last_modified_date));
+                self.rows.sort_by(|a, b| {
+                    let ts = |r: &ResourceRow| {
+                        r.topic
+                            .last_modified_date
+                            .as_deref()
+                            .and_then(api::parse_iso_unix)
+                    };
+                    ts(b).cmp(&ts(a)).then_with(|| a.title.cmp(&b.title))
+                });
             }
         }
+        self.course_search.set_file_order(&self.rows);
+    }
+
+    fn parent_module(&mut self, id: u64) {
+        fn parent(modules: &[Module], id: u64) -> Option<u64> {
+            modules.iter().find_map(|m| {
+                if m.modules.iter().any(|child| child.module_id == id) {
+                    Some(m.module_id)
+                } else {
+                    parent(&m.modules, id)
+                }
+            })
+        }
+        self.select_module(self.toc.as_ref().and_then(|toc| parent(&toc.modules, id)));
     }
 
     pub fn select_module(&mut self, id: Option<u64>) {
+        self.course_search.edit.clear();
         self.module = id;
         self.content_selected = 0;
         self.ensure_content_preview_for_selected();
     }
 
     pub fn open_doc_preview(&mut self, topic: Arc<Topic>) {
-        self.begin_preview(topic, None);
+        self.begin_preview(topic, None, None);
+    }
+
+    pub(crate) fn open_doc_preview_in_course(
+        &mut self,
+        course_id: Option<u64>,
+        topic: Arc<Topic>,
+    ) {
+        self.begin_preview(topic, course_id, None);
     }
 
     fn preview_member(&mut self, index: usize, crc: u32, name: String) {
         let Some(parent) = self.doc_preview.take() else {
             return;
         };
+        let course_id = parent.course_id;
         let mut topic = (*parent.topic).clone();
         topic.url = format!("zip:{}/{index}/{crc}/{name}", topic.topic_id);
         topic.topic_id = cache::assignment_file_id(&topic.url);
         topic.title = name;
         topic.activity_type = None;
         topic.tool_item_id = None;
-        self.begin_preview(Arc::new(topic), Some((Box::new(parent), index, crc)));
+        self.begin_preview(
+            Arc::new(topic),
+            course_id,
+            Some((Box::new(parent), index, crc)),
+        );
     }
 
     fn begin_preview(
         &mut self,
         topic: Arc<Topic>,
+        course_id: Option<u64>,
         archive_parent: Option<(Box<DocPreview>, usize, u32)>,
     ) {
+        let course_id = course_id.or_else(|| self.course.as_ref().map(|c| c.id));
         let mut kind = topic.kind();
         if (kind == "FILE" || kind == "LINK")
             && let Some(ext) = topic.title.rsplit('.').next()
@@ -2748,6 +2974,7 @@ impl RustZone {
         {
             kind = ext.to_ascii_uppercase();
         }
+        self.clear_active_scroll();
         self.navigation += 1;
         let nav = self.navigation;
         // Stop any competing inline content preview renders or previous DocPreview worker jobs
@@ -2769,15 +2996,9 @@ impl RustZone {
         }
         self.page_worker = None;
         if archive_parent.is_none()
-            && let Some(course) = &self.course
+            && let Some(cid) = course_id
         {
-            self.state.record_recent(cache::RecentTopic {
-                course_id: course.id,
-                course_title: course.title().to_owned(),
-                topic_id: topic.topic_id,
-                title: topic.title.clone(),
-                kind: kind.clone(),
-            });
+            self.remember_course_item(cid, topic.topic_id);
         }
         let (viewport_w, display_scale) = *self
             .preview_display
@@ -2787,6 +3008,7 @@ impl RustZone {
         let active_render_gen = Arc::new(AtomicU64::new(1));
         self.doc_preview = Some(DocPreview {
             pending_nav: Some(nav),
+            course_id,
             source: None,
             image: None,
             archive_parent,
@@ -2795,6 +3017,7 @@ impl RustZone {
             kind: kind.clone(),
             local_path: None,
             player: None,
+            scrub: None,
             document: promoted_slides,
             office: promoted,
             active_sheet: 0,
@@ -2917,6 +3140,23 @@ impl RustZone {
             };
             if active_render_gen.load(Ordering::Relaxed) == 0 {
                 return;
+            }
+            if kind == "MP4"
+                && topic.file()
+                && existing.is_none()
+                && member.is_none()
+                && let Some(c) = &client
+            {
+                send_prog("Starting video…".into(), None, None);
+                if let Ok(stream) = c.video_stream(&topic) {
+                    if active_render_gen.load(Ordering::Relaxed) != 0 {
+                        send(AppMsg::VideoStream {
+                            nav,
+                            stream: Box::new(stream),
+                        });
+                    }
+                    return;
+                }
             }
             let local = if let Some((path, index, crc)) = member {
                 path.ok_or_else(|| anyhow::anyhow!("Missing ZIP file"))
@@ -3283,14 +3523,45 @@ impl RustZone {
     }
 
     /// Attaches pull-to-refresh on top-edge overscroll for touch / trackpad scroll containers.
+    pub(crate) fn clear_active_scroll(&self) {
+        if let Ok(mut mem) = self.scroll_memory.lock() {
+            mem.active = None;
+            mem.pending_restore = None;
+        }
+    }
+
     pub fn attach_pull_to_refresh(&self, target: El) -> El {
         let armed = Arc::clone(&self.pull_refresh_armed);
         let tx = self.tx_msg.clone();
         let waker = self.waker.clone();
         let observer = self.benchmark_scroll();
+        let dest = self.destination();
+        let scroll_memory = Arc::clone(&self.scroll_memory);
         target.on_scroll_offset(move |pos: rune::ScrollPos| {
             if let Some(peak) = &observer {
                 peak.fetch_max(pos.offset[1].max(0.).to_bits(), Ordering::Relaxed);
+            }
+            if let Ok(mut mem) = scroll_memory.lock()
+                && mem.active == Some(dest)
+            {
+                let clamped = [pos.offset[0].max(0.0), pos.offset[1].max(0.0)];
+                let accept = match mem.pending_restore {
+                    Some((d, target, _)) if d == dest => {
+                        if pos.source == rune::ScrollSource::Direct
+                            || ((clamped[0] - target[0]).abs() < 1.0
+                                && (clamped[1] - target[1]).abs() < 1.0)
+                        {
+                            mem.pending_restore = None;
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    _ => true,
+                };
+                if accept {
+                    mem.offsets.insert(dest, clamped);
+                }
             }
             if pos.source == rune::ScrollSource::Direct && pos.offset[1] < -52.0 {
                 if !armed.swap(true, std::sync::atomic::Ordering::SeqCst) {
@@ -3606,13 +3877,12 @@ impl RustZone {
 
     pub fn toggle_pin_topic_ui(&mut self, course_id: u64, topic_id: u64) {
         self.state.toggle_pin_topic(course_id, topic_id);
-        self.state.save();
         self.bump_data_rev();
         let pinned = self.state.is_topic_pinned(course_id, topic_id);
         self.push_toast(if pinned {
-            "Pinned file to dashboard"
+            "Pinned item to dashboard"
         } else {
-            "Unpinned file"
+            "Unpinned item"
         });
     }
 
@@ -3695,6 +3965,8 @@ impl RustZone {
     }
 
     pub fn open_assignment(&mut self, course_id: u64, folder_id: u64, topic: Option<Arc<Topic>>) {
+        self.clear_active_scroll();
+        self.remember_assessment(course_id, api::DeadlineKind::Assignment, folder_id);
         self.navigation += 1;
         let nav = self.navigation;
         self.assessment_load_progress = None;
@@ -3769,6 +4041,7 @@ impl RustZone {
         {
             let topic_id = cache::assignment_file_id(&url);
             let topic = Arc::new(Topic {
+                media_course: 0,
                 topic_id,
                 title: name,
                 url,
@@ -3936,6 +4209,8 @@ impl RustZone {
     }
 
     pub fn open_quiz(&mut self, course_id: u64, quiz_id: u64) {
+        self.clear_active_scroll();
+        self.remember_assessment(course_id, api::DeadlineKind::Quiz, quiz_id);
         self.navigation += 1;
         let nav = self.navigation;
         self.assessment_load_progress = None;
@@ -4403,8 +4678,10 @@ impl RustZone {
             return;
         };
         let topics: Vec<Arc<Topic>> = self
-            .rows
+            .course_search
+            .file_indices(&self.rows)
             .iter()
+            .map(|&i| &self.rows[i])
             .filter(|r| r.topic.file() && !r.is_cached && self.downloading.insert(r.topic.topic_id))
             .map(|r| Arc::clone(&r.topic))
             .collect();
@@ -6064,6 +6341,15 @@ impl RustZone {
         if let Some(menu) = self.content_add_menu() {
             shell = shell.child(menu);
         }
+        if self.dashboard_filter_open && self.view == View::Courses {
+            shell = shell.child(self.dashboard_type_menu());
+        }
+        if self.resource_filters_open
+            && self.view == View::Course
+            && self.course_tab == CourseTab::Files
+        {
+            shell = shell.child(self.file_type_menu());
+        }
         if let Some(popover) = self.lecturer_popover_layer() {
             shell = shell.child(popover);
         }
@@ -6091,6 +6377,7 @@ impl RustZone {
 
 fn demo_scene_populate(s: &mut RustZone) {
     s.is_demo_scene = true;
+    s.state.transient = true;
     s.loading = false;
     s.offline = false;
     s.courses = vec![
@@ -6150,6 +6437,7 @@ fn demo_scene_populate(s: &mut RustZone) {
                     modules: vec![],
                     topics: vec![
                         Topic {
+                            media_course: 0,
                             topic_id: 1001,
                             title: "Lecture 1 Slides — Kernel Threads.pdf".into(),
                             url: "/d2l/file/1001.pdf".into(),
@@ -6162,6 +6450,7 @@ fn demo_scene_populate(s: &mut RustZone) {
                             unread: Some(false),
                         },
                         Topic {
+                            media_course: 0,
                             topic_id: 1002,
                             title: "Lab 1 — Process Scheduler Overview".into(),
                             url: "/d2l/page/1002.html".into(),
@@ -6183,6 +6472,7 @@ fn demo_scene_populate(s: &mut RustZone) {
                     description: Default::default(),
                     modules: vec![],
                     topics: vec![Topic {
+                        media_course: 0,
                         topic_id: 1003,
                         title: "Coursework 1 — Memory Allocator".into(),
                         url: "/d2l/lms/dropbox/user/folder_submit_files.d2l?db=501".into(),
@@ -6580,6 +6870,7 @@ mod assignment_submission_tests {
                 id: 42,
                 course_id: 101,
                 kind: api::DeadlineKind::Assignment,
+                start_date: None,
                 end_date: None,
                 title: "Assignment".into(),
                 due_date: None,
@@ -6690,6 +6981,191 @@ mod assignment_submission_tests {
         rt.frame(0.1);
         let (_, opacity) = rt.presented("app/mobile-course-nav").unwrap();
         assert_eq!(opacity, 1.0);
+    }
+
+    #[test]
+    fn dashboard_topic_returns_to_dashboard_not_course() {
+        let mut rt = runtime();
+        let s = &mut rt.state;
+        s.home();
+        assert_eq!(s.view, View::Courses);
+        let course_id = s.courses[0].id;
+        let pdf_topic = Topic {
+            media_course: 0,
+            topic_id: 9001,
+            title: "Lecture_Notes.pdf".into(),
+            url: "/content/enforced/101/Lecture_Notes.pdf".into(),
+            type_identifier: "File".into(),
+            is_locked: false,
+            is_hidden: false,
+            last_modified_date: None,
+            tool_item_id: None,
+            activity_type: None,
+            unread: None,
+        };
+        let html_topic = Topic {
+            media_course: 0,
+            topic_id: 9002,
+            title: "Overview.html".into(),
+            url: "/content/enforced/101/Overview.html".into(),
+            type_identifier: "File".into(),
+            is_locked: false,
+            is_hidden: false,
+            last_modified_date: None,
+            tool_item_id: None,
+            activity_type: None,
+            unread: None,
+        };
+        s.content_cache.insert(
+            course_id,
+            Arc::new(Toc {
+                modules: vec![Module {
+                    module_id: 1,
+                    title: "Week 1".into(),
+                    is_hidden: false,
+                    is_locked: false,
+                    description: Default::default(),
+                    modules: Vec::new(),
+                    topics: vec![pdf_topic, html_topic],
+                }],
+            }),
+        );
+
+        s.open_course_topic(course_id, 9001);
+        assert_eq!(s.view, View::Courses);
+        assert!(s.course.is_none());
+        let prev = s
+            .doc_preview
+            .as_ref()
+            .expect("PDF topic should open in doc_preview");
+        assert_eq!(prev.course_id, Some(course_id));
+        assert!(
+            s.state
+                .recent_topics
+                .iter()
+                .any(|r| r.course_id == course_id && r.topic_id == 9001)
+        );
+        s.navigate_back();
+        assert_eq!(s.view, View::Courses);
+        assert!(s.course.is_none());
+        assert!(s.doc_preview.is_none());
+
+        s.open_course_topic(course_id, 9002);
+        assert_eq!(s.view, View::Courses);
+        assert!(s.course.is_none());
+        let reader = s
+            .reader
+            .as_ref()
+            .expect("HTML topic should open in reader");
+        assert_eq!(reader.course_id, Some(course_id));
+        s.navigate_back();
+        assert_eq!(s.view, View::Courses);
+        assert!(s.course.is_none());
+        assert!(s.reader.is_none());
+    }
+
+    #[test]
+    fn files_scroll_position_is_restored_after_opening_topic() {
+        let mut rt = runtime();
+        rt.set_viewport((1280.0, 740.0), 1.0);
+        let course = rt.state.courses[0].clone();
+        let course_id = course.id;
+        let topics: Vec<Topic> = (0..60)
+            .map(|i| Topic {
+                media_course: 0,
+                topic_id: 20_000 + i,
+                title: format!("Lecture_{i:02}.pdf"),
+                url: format!("/content/enforced/{course_id}/Lecture_{i:02}.pdf"),
+                type_identifier: "File".into(),
+                is_locked: false,
+                is_hidden: false,
+                last_modified_date: None,
+                tool_item_id: None,
+                activity_type: None,
+                unread: None,
+            })
+            .collect();
+        rt.update(|s, _| {
+            s.state.resource_view_mode = cache::ResourceViewMode::Compact;
+            s.content_cache.insert(
+                course_id,
+                Arc::new(Toc {
+                    modules: vec![Module {
+                        module_id: 1,
+                        title: "All".into(),
+                        is_hidden: false,
+                        is_locked: false,
+                        description: Default::default(),
+                        modules: Vec::new(),
+                        topics: topics.clone(),
+                    }],
+                }),
+            );
+            s.open_course_at(course.clone(), CourseTab::Files);
+        });
+        rt.frame(0.0);
+        rt.update(|s, tx| {
+            s.poll(0.1, tx);
+            tx.scroll_to_instant("scroll/resources", 0.0, 600.0);
+        });
+        rt.frame(0.1);
+        rt.update(|s, tx| {
+            s.poll(0.2, tx);
+        });
+        rt.frame(0.2);
+
+        let dest = Destination::Course(course_id, CourseTab::Files);
+        let saved_before = rt
+            .state
+            .scroll_memory
+            .lock()
+            .unwrap()
+            .offsets
+            .get(&dest)
+            .copied()
+            .unwrap_or([0.0, 0.0]);
+        assert!(
+            (saved_before[1] - 600.0).abs() < 2.0,
+            "expected saved scroll y ~600, got {saved_before:?}"
+        );
+
+        // Open a file partway down the list, then navigate back.
+        rt.update(|s, tx| {
+            s.open_topic(Arc::new(topics[20].clone()));
+            s.poll(0.3, tx);
+        });
+        rt.frame(0.3);
+        assert!(rt.state.doc_preview.is_some());
+
+        rt.update(|s, tx| {
+            s.navigate_back();
+            s.poll(0.4, tx);
+        });
+        rt.frame(0.4);
+        rt.update(|s, tx| {
+            s.poll(0.5, tx);
+        });
+        rt.frame(0.5);
+
+        assert!(rt.state.doc_preview.is_none());
+        let saved_after = rt
+            .state
+            .scroll_memory
+            .lock()
+            .unwrap()
+            .offsets
+            .get(&dest)
+            .copied()
+            .unwrap_or([0.0, 0.0]);
+        assert!(
+            (saved_after[1] - 600.0).abs() < 2.0,
+            "expected restored scroll y ~600 after back, got {saved_after:?}"
+        );
+        // Row 20 should be visible in the viewport around y=600, whereas row 0 should be scrolled off.
+        assert!(
+            rt.find("file-row/20020").is_some(),
+            "expected file-row/20020 to be mounted at restored scroll position"
+        );
     }
 
     #[test]
@@ -6854,6 +7330,47 @@ mod assignment_submission_tests {
         assert_eq!(rt.state.view, View::Course);
         assert_eq!(rt.state.course_tab, CourseTab::Content);
         assert_eq!(rt.state.module, None);
+    }
+
+    #[test]
+    fn desktop_content_back_and_escape_walk_parents_before_tab_history() {
+        let mut rt = runtime();
+        rt.set_viewport((1280., 740.), 1.);
+        rt.update(|s, tx| {
+            s.open_course_at(s.courses[0].clone(), CourseTab::Files);
+            s.set_course_tab(CourseTab::Content);
+            s.toc = Some(Arc::new(
+                serde_json::from_str(
+                    r#"{"Modules":[
+                {"ModuleId":1,"Title":"Module","Modules":[
+                    {"ModuleId":2,"Title":"Week","Modules":[{"ModuleId":3,"Title":"Labs"}]}
+                ]}
+            ]}"#,
+                )
+                .unwrap(),
+            ));
+            s.rebuild_rows();
+            s.select_module(Some(3));
+            tx.instant();
+        });
+        rt.frame(0.1);
+        rt.click("header/back");
+        assert_eq!(rt.state.module, Some(2));
+        for expected in [Some(1), None] {
+            rt.update(|s, tx| {
+                assert!(s.on_key(
+                    &rune::KeyEvent {
+                        key: rune::Key::Escape,
+                        mods: Default::default(),
+                    },
+                    tx
+                ));
+            });
+            assert_eq!(rt.state.module, expected);
+            assert_eq!(rt.state.course_tab, CourseTab::Content);
+        }
+        rt.state.navigate_back();
+        assert_eq!(rt.state.course_tab, CourseTab::Files);
     }
 
     #[test]
@@ -7078,7 +7595,7 @@ mod assignment_submission_tests {
         s.ensure_image_loaded_sized(path.clone(), 16.);
         let image = s.cached_image(&path).unwrap();
         image.wait().unwrap();
-        assert_eq!(image.size(), Some([32, 32]));
+        assert_eq!(image.size(), Some([16, 16]));
         // Reserve the budget without loading large fixture files.
         let image = image.clone();
         for id in 0..2 {

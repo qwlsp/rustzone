@@ -78,7 +78,7 @@ pub(super) fn render(source: &Path, kind: &str) -> Result<Vec<u8>> {
     };
     match kind {
         "ZIP" => {
-            let mut archive = zip::ZipArchive::new(file)?;
+            let mut archive = zip::ZipArchive::new(std::io::BufReader::new(file))?;
             for i in 0..archive.len() {
                 let entry = archive.by_index_raw(i)?;
                 if !add(&entry.name()?, entry.size()) {
@@ -88,9 +88,9 @@ pub(super) fn render(source: &Path, kind: &str) -> Result<Vec<u8>> {
         }
         "TGZ" | "TAR.GZ" | "TAR" => {
             let input: Box<dyn Read> = if kind == "TAR" {
-                Box::new(file)
+                Box::new(std::io::BufReader::new(file))
             } else {
-                Box::new(flate2::read::GzDecoder::new(file))
+                Box::new(flate2::read::GzDecoder::new(std::io::BufReader::new(file)))
             };
             let mut archive = tar::Archive::new(input.take(64 * 1024 * 1024));
             for entry in archive.entries()? {

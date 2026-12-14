@@ -93,7 +93,7 @@ fn bounded_raster_width(target: f32, aspect: f32) -> f32 {
     let max_pixels: f32 = if cfg!(target_os = "android") {
         5_000_000.0
     } else {
-        24_000_000.0
+        18_000_000.0
     };
     target
         .clamp(1.0, max_side)
@@ -419,29 +419,41 @@ impl PageDocument {
         match self {
             Self::Pdf(path) => stream_pdf_page_indices(path, indices, width, active, on_page),
             Self::Slides(s) => {
-                // Render the opening window in parallel but deliver pages in
-                // request order. Keep scrolling and single-page renders cheap.
-                if indices.len() > 1 && indices.len() <= INITIAL_RENDER_PAGES && active() {
-                    return std::thread::scope(|scope| {
-                        let tasks: Vec<_> = indices
-                            .iter()
-                            .copied()
-                            .filter(|&i| i < s.len())
-                            .map(|i| (i, scope.spawn(move || s.render(i, width))))
-                            .collect();
-                        for (i, task) in tasks {
-                            if !active() {
-                                break;
+                // Render the opening window in bounded parallel chunks (1 on Android, 2 on desktop)
+                // to cap peak RGBA slide memory while keeping initial slides responsive.
+                let max_parallel = if cfg!(target_os = "android") { 1 } else { 2 };
+                if max_parallel > 1 && indices.len() > 1 && indices.len() <= INITIAL_RENDER_PAGES && active() {
+                    let valid: Vec<usize> = indices
+                        .iter()
+                        .copied()
+                        .filter(|&i| i < s.len())
+                        .collect();
+                    for chunk in valid.chunks(max_parallel) {
+                        if !active() {
+                            break;
+                        }
+                        let results: Result<Vec<(usize, Pixels)>> = std::thread::scope(|scope| {
+                            let tasks: Vec<_> = chunk
+                                .iter()
+                                .copied()
+                                .map(|i| (i, scope.spawn(move || s.render(i, width))))
+                                .collect();
+                            let mut out = Vec::with_capacity(tasks.len());
+                            for (i, task) in tasks {
+                                let px = task
+                                    .join()
+                                    .map_err(|_| anyhow::anyhow!("Slide renderer failed"))??;
+                                out.push((i, px));
                             }
-                            let px = task
-                                .join()
-                                .map_err(|_| anyhow::anyhow!("Slide renderer failed"))??;
-                            if !on_page(i, px, s.aspect) {
-                                break;
+                            Ok(out)
+                        });
+                        for (i, px) in results? {
+                            if !active() || !on_page(i, px, s.aspect) {
+                                return Ok(());
                             }
                         }
-                        Ok(())
-                    });
+                    }
+                    return Ok(());
                 }
                 for &i in indices {
                     if !active() || (i < s.len() && !on_page(i, s.render(i, width)?, s.aspect)) {
