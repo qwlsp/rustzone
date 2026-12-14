@@ -8,9 +8,6 @@ pub(crate) struct CalendarBatch {
 }
 
 impl CalendarBatch {
-    pub fn ready(&self) -> bool {
-        self.events.get().is_some() || self.ids.len() < 2
-    }
     pub fn new(ids: Vec<u64>) -> Self {
         Self {
             ids,
@@ -62,6 +59,10 @@ fn group_events(ids: &[u64], rows: Vec<Value>) -> Option<HashMap<u64, Vec<Value>
 }
 
 impl Client {
+    pub(crate) fn remember_calendar(&self, batch: Arc<CalendarBatch>) {
+        self.caches.lock().unwrap().calendar = Some((std::time::Instant::now(), batch));
+    }
+
     pub(super) fn calendar_events(
         &self,
         course: u64,
@@ -71,8 +72,8 @@ impl Client {
         let root = format!("/d2l/api/le/{}/", self.le);
         let range = format!(
             "startDateTime={}&endDateTime={}",
-            utc_iso(now - 30 * 86400),
-            utc_iso(now + 365 * 86400)
+            calendar_timestamp(now - 30 * 86400),
+            calendar_timestamp(now + 365 * 86400)
         );
         let get = |route: &str| {
             crate::lecturer_manage::collect_pages(&format!("{root}{route}{range}"), &root, |path| {
@@ -90,7 +91,7 @@ impl Client {
             .and_then(|v| v.parse::<u32>().ok())
             .is_some_and(|v| v >= 94)
         {
-            if let Some(batch) = batch.filter(|b| b.ids.len() > 1 && b.ids.contains(&course))
+            if let Some(batch) = batch.filter(|b| b.ids.contains(&course))
                 && let Some(groups) = batch.events.get_or_init(|| {
                     let csv = batch
                         .ids
@@ -209,4 +210,14 @@ fn event_duration_and_duplicates() {
     assert_eq!(list.len(), 2);
     assert!(export_deadlines_ics(&list, &[]).contains("DTSTART;VALUE=DATE:20261014"));
     assert!(export_deadlines_ics(&list, &[]).contains("DTEND:20261012T090000Z"));
+}
+
+// Brightspace rejects whole-second timestamps without a fractional part.
+fn calendar_timestamp(seconds: i64) -> String {
+    utc_iso(seconds).replace('Z', ".000Z")
+}
+
+#[test]
+fn calendar_query_uses_milliseconds() {
+    assert_eq!(calendar_timestamp(1), "1970-01-01T00:00:01.000Z");
 }

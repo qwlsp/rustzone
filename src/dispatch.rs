@@ -59,6 +59,8 @@ impl RustZone {
             changed = true;
         }
 
+        self.poll_hover_interest(tx);
+
         // Re-render as soon as async ImageCache decodes finish (thumbnails, avatars, inline images)
         if !self.pending_image_decodes.is_empty() {
             let before = self.pending_image_decodes.len();
@@ -213,6 +215,7 @@ impl RustZone {
                         self.deadlines_cache.entry(cid).or_insert(deadlines);
                     }
                     self.bump_data_rev();
+                    self.start_cached_fetches();
                     if self.fetches.startup && self.client.is_some() && !self.fetches.listing {
                         self.queue_refresh();
                     }
@@ -290,6 +293,7 @@ impl RustZone {
                     {
                         self.open_course(c);
                     }
+                    self.fetches.startup_client = None;
                     self.fetches.listing = false;
                     if !self.fetches.startup || !self.fetches.awaiting_cache {
                         self.queue_refresh();
@@ -306,6 +310,7 @@ impl RustZone {
                         self.toc = Some(Arc::clone(&toc));
                         self.rebuild_rows();
                         self.ensure_content_preview_for_selected();
+                        self.prefetch_course_files();
                         if let Some(pid) = self.initial_page.take()
                             && let Some(t) =
                                 toc.modules.iter().find_map(|m| m.find_topic(pid)).cloned()
@@ -339,7 +344,9 @@ impl RustZone {
                     self.grades_cache.insert(id, grades);
                     self.bump_data_rev();
                 }
-                AppMsg::DeadlinesLoaded(id, deadlines) => {
+                AppMsg::DeadlinesLoaded(id, update) => {
+                    let deadlines =
+                        update.merge(self.deadlines_cache.get(&id).map_or(&[], Vec::as_slice));
                     self.deadlines_cache.insert(id, deadlines);
                     self.bump_data_rev();
                 }
@@ -770,7 +777,11 @@ impl RustZone {
                         }
                     }
                     self.content_preview_progress.remove(&topic_id);
+                    let ready = !matches!(preview, ContentPreview::Error(_));
                     self.content_previews.insert(topic_id, preview);
+                    if ready && self.course_tab == CourseTab::Content {
+                        self.prefetch_course_files();
+                    }
                 }
                 AppMsg::InspectorVisibilityChanged => {
                     self.ensure_content_preview_for_selected();
@@ -1310,6 +1321,7 @@ impl RustZone {
                     }
                 }
                 AppMsg::Error(e) => {
+                    self.fetches.startup_client = None;
                     self.fetches.listing = false;
                     self.loading = false;
                     self.offline = true;

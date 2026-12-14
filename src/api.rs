@@ -14,6 +14,8 @@ use url::Url;
 
 mod calendar;
 pub(crate) use calendar::CalendarBatch;
+mod network;
+mod ranges;
 mod transfer;
 
 pub struct InstanceOrigin;
@@ -36,6 +38,14 @@ fn set_read_flag(progress: &mut serde_json::Value, user: u64, topic: u64) -> Res
     }
     progress["IsRead"] = true.into();
     Ok(true)
+}
+
+#[derive(Serialize, Deserialize)]
+struct SessionHint {
+    key: [u8; 32],
+    lp: String,
+    le: String,
+    uid: Option<u64>,
 }
 
 struct Verified {
@@ -645,6 +655,50 @@ pub struct Deadline {
     pub score: Option<String>,
 }
 
+#[derive(Clone)]
+pub struct DeadlineUpdate {
+    pub(crate) items: Vec<Deadline>,
+    missing: Vec<DeadlineKind>,
+    statuses_ok: bool,
+}
+
+impl DeadlineUpdate {
+    pub(crate) fn complete(&self) -> bool {
+        self.missing.is_empty() && self.statuses_ok
+    }
+
+    pub(crate) fn merge(mut self, previous: &[Deadline]) -> Vec<Deadline> {
+        if self.complete() {
+            return self.items;
+        }
+        for old in previous {
+            if self.missing.contains(&old.kind) {
+                self.items.push(old.clone());
+            } else if !self.statuses_ok
+                && old.kind == DeadlineKind::Assignment
+                && let Some(new) = self
+                    .items
+                    .iter_mut()
+                    .find(|d| d.kind == old.kind && d.id == old.id)
+            {
+                new.submitted = old.submitted;
+                new.score.clone_from(&old.score);
+            }
+        }
+        self.sort();
+        self.items
+    }
+
+    fn sort(&mut self) {
+        self.items.sort_by(|a, b| match (&a.due_date, &b.due_date) {
+            (Some(da), Some(db)) => da.cmp(db),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => a.title.cmp(&b.title),
+        });
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct DropboxFolder {
@@ -1086,8 +1140,15 @@ pub fn strip_html_plain(html: &str) -> String {
     out
 }
 
+type FolderHtml = Arc<Mutex<Option<(std::time::Instant, Arc<str>)>>>;
 #[derive(Default)]
 struct ClientCaches {
+    startup_uid: Option<u64>,
+    refreshed_versions: Option<(String, String)>,
+    folders: HashMap<u64, FolderHtml>,
+    calendar: Option<(std::time::Instant, Arc<CalendarBatch>)>,
+    prefetch: Option<Arc<std::sync::atomic::AtomicBool>>,
+    attachments: HashMap<PathBuf, (std::time::Instant, std::time::SystemTime, Option<String>)>,
     csrf: Arc<Mutex<Option<(String, std::time::Instant)>>>,
     oauth_token: Option<(String, std::time::Instant)>,
     identity_lock: Arc<Mutex<()>>,
@@ -1159,6 +1220,11 @@ pub(crate) fn cache_fresh(path: &Path, seconds: u64) -> bool {
         .is_some_and(|age| age < Duration::from_secs(seconds))
 }
 
+fn valid_version(s: &str) -> bool {
+    s.split_once('.')
+        .is_some_and(|(a, b)| a.parse::<u16>().is_ok() && b.parse::<u16>().is_ok())
+}
+
 impl Client {
     pub(crate) fn remember_verified(cookie: &str, lp: String, le: String, uid: Option<u64>) {
         use sha2::Digest;
@@ -1206,13 +1272,7 @@ impl Client {
         }
         let cache = crate::cache::cache_dir();
         private_dir(&cache)?;
-        let agent = ureq::Agent::config_builder()
-            .timeout_global(Some(Duration::from_secs(45)))
-            .max_idle_connections_per_host(16)
-            .max_redirects(0)
-            .http_status_as_error(false)
-            .build()
-            .into();
+        let agent = network::agent();
         let mut client = Self {
             agent,
             cookie: cookie.into(),
@@ -1238,25 +1298,80 @@ impl Client {
                 .whoami_id = v.uid;
             return Ok(client);
         }
+        let hint_path = client.cache.join("api-session.json");
+        if cache_fresh(&hint_path, 86400)
+            && let Some(hint) = crate::cache::read_json::<SessionHint>(&hint_path)
+            && hint.key == key
+            && valid_version(&hint.lp)
+            && valid_version(&hint.le)
+        {
+            client.lp = hint.lp;
+            client.le = hint.le;
+            client.caches.lock().unwrap().startup_uid = hint.uid;
+            let mut check = client.clone();
+            std::thread::spawn(move || {
+                if check.load_versions().is_ok() {
+                    let uid = {
+                        let mut state = check.caches.lock().unwrap();
+                        state.refreshed_versions = Some((check.lp.clone(), check.le.clone()));
+                        state.whoami_id.or(hint.uid)
+                    };
+                    check.save_hint(uid);
+                }
+            });
+            return Ok(client);
+        }
+        client.load_versions()?;
+        Ok(client)
+    }
+
+    pub(crate) fn startup_uid(&self) -> Option<u64> {
+        self.caches.lock().unwrap().startup_uid
+    }
+
+    pub(crate) fn save_hint(&self, uid: Option<u64>) {
+        use sha2::Digest;
+        let (lp, le) = self
+            .caches
+            .lock()
+            .unwrap()
+            .refreshed_versions
+            .clone()
+            .unwrap_or_else(|| (self.lp.clone(), self.le.clone()));
+        let hint = SessionHint {
+            key: sha2::Sha256::digest(self.cookie.as_bytes()).into(),
+            lp,
+            le,
+            uid,
+        };
+        let path = self.cache.join("api-session.json");
+        crate::cache::queue_write(path.clone(), move || {
+            let _ = crate::cache::write_json_atomic(&path, &hint);
+        });
+    }
+
+    fn load_versions(&mut self) -> Result<()> {
         #[derive(Deserialize)]
         #[serde(rename_all = "PascalCase")]
         struct Version {
             product_code: String,
             latest_version: String,
         }
-        let versions: Vec<Version> = client.json("/d2l/api/versions/")?;
+        let versions: Vec<Version> = self.json("/d2l/api/versions/")?;
+        self.le.clear();
+        self.lp.clear();
         for version in versions {
             match version.product_code.as_str() {
-                "lp" => client.lp = version.latest_version,
-                "le" => client.le = version.latest_version,
+                "lp" => self.lp = version.latest_version,
+                "le" => self.le = version.latest_version,
                 _ => {}
             }
         }
         ensure!(
-            !client.lp.is_empty() && !client.le.is_empty(),
+            !self.lp.is_empty() && !self.le.is_empty(),
             "LearningZone did not report its API versions."
         );
-        Ok(client)
+        Ok(())
     }
 
     fn response(&self, path: &str) -> Result<ureq::http::Response<ureq::Body>> {
@@ -1292,19 +1407,27 @@ impl Client {
                     request = request.header("If-None-Match", etag);
                 }
                 if download {
+                    let (recv, read) = if range.is_some() {
+                        (Duration::from_secs(20), Duration::from_secs(15))
+                    } else {
+                        (Duration::from_secs(45), Duration::from_secs(45))
+                    };
                     request = request
                         .header("Accept-Encoding", "identity")
                         .config()
                         .timeout_global(None)
                         .timeout_resolve(Some(Duration::from_secs(45)))
                         .timeout_per_write(Some(Duration::from_secs(45)))
-                        .timeout_recv_response(Some(Duration::from_secs(45)))
+                        .timeout_recv_response(Some(recv))
                         .timeout_connect(Some(Duration::from_secs(45)))
-                        .timeout_per_read(Some(Duration::from_secs(45)))
+                        .timeout_per_read(Some(read))
                         .build();
                 }
                 if let Some((bytes, tag)) = range {
-                    request = request.header("Range", bytes).header("If-Range", tag);
+                    request = request.header("Range", bytes);
+                    if !tag.is_empty() {
+                        request = request.header("If-Range", tag);
+                    }
                 }
                 match request.call() {
                     Ok(resp) => {
@@ -1345,6 +1468,9 @@ impl Client {
             };
             match response.status().as_u16() {
                 200..=299 => return Ok((response, url)),
+                400 | 416 if range.is_some_and(|(_, tag)| tag.is_empty()) => {
+                    return Ok((response, url));
+                }
                 304 if validator.is_some() => return Ok((response, url)),
                 301..=399 => {
                     let location = response
@@ -1492,7 +1618,7 @@ impl Client {
             .contains(&course_id)
     }
 
-    fn metadata<T: Serialize + DeserializeOwned>(
+    fn metadata<T: Serialize + DeserializeOwned + Clone + Send + 'static>(
         &self,
         name: &str,
         id: u64,
@@ -1778,7 +1904,7 @@ impl Client {
         {
             let work = Mutex::new(unknown.iter().copied());
             std::thread::scope(|scope| {
-                for _ in 0..unknown.len().min(2) {
+                for _ in 0..unknown.len().min(6) {
                     scope.spawn(|| {
                         loop {
                             let Some(url) = work.lock().unwrap_or_else(|e| e.into_inner()).next()
@@ -2026,9 +2152,7 @@ impl Client {
                     ))
                 });
                 let list = scope.spawn(|| {
-                    let list = self.get_text(&format!(
-                        "/d2l/lms/dropbox/user/folders_list.d2l?ou={course_id}"
-                    ));
+                    let list = self.folder_list(course_id);
                     let page = list
                         .as_ref()
                         .ok()
@@ -2359,45 +2483,83 @@ impl Client {
             (200..=299).contains(&status),
             "LearningZone rejected the submission (HTTP {status})."
         );
+        self.caches.lock().unwrap().folders.remove(&course_id);
         Ok(())
     }
 
+    fn folder_list(&self, course_id: u64) -> Result<Arc<str>> {
+        let slot = self
+            .caches
+            .lock()
+            .unwrap()
+            .folders
+            .entry(course_id)
+            .or_default()
+            .clone();
+        let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((at, html)) = &*slot
+            && at.elapsed() < Duration::from_secs(60)
+        {
+            return Ok(html.clone());
+        }
+        let html: Arc<str> = self
+            .get_text(&format!(
+                "/d2l/lms/dropbox/user/folders_list.d2l?ou={course_id}"
+            ))?
+            .into();
+        *slot = Some((std::time::Instant::now(), html.clone()));
+        Ok(html)
+    }
+
     pub fn deadlines(&self, course_id: u64) -> Vec<Deadline> {
-        self.deadlines_batch(course_id, None).0
+        self.deadlines_batch(course_id, None).items
     }
 
     pub(crate) fn deadlines_batch(
         &self,
         course_id: u64,
         batch: Option<&CalendarBatch>,
-    ) -> (Vec<Deadline>, bool) {
-        let (mut items, folders_ok, quizzes, calendar) = std::thread::scope(|scope| {
+    ) -> DeadlineUpdate {
+        self.progressive_deadlines(course_id, batch, true, |_| {})
+    }
+
+    pub(crate) fn progressive_deadlines(
+        &self,
+        course_id: u64,
+        batch: Option<&CalendarBatch>,
+        overlap_statuses: bool,
+        early: impl FnOnce(DeadlineUpdate),
+    ) -> DeadlineUpdate {
+        let cached = self.caches.lock().unwrap().calendar.clone();
+        let batch = batch.or_else(|| {
+            cached
+                .as_ref()
+                .filter(|(at, b)| {
+                    at.elapsed() < Duration::from_secs(60) && b.ids.contains(&course_id)
+                })
+                .map(|(_, b)| b.as_ref())
+        });
+        // Start the slow HTML status scrape alongside dropbox/folders when the
+        // course may have assignments; detach cleanly if none exist.
+        let mut statuses = overlap_statuses.then(|| {
+            let client = self.clone();
+            std::thread::spawn(move || {
+                client
+                    .folder_list(course_id)
+                    .map(|html| parse_folders_list_status_html(&html))
+            })
+        });
+        std::thread::scope(|scope| {
             let quizzes = scope.spawn(|| self.quiz_list::<QuizPage>(course_id));
             let calendar = scope.spawn(|| self.calendar_events(course_id, batch));
-            let statuses = scope.spawn(|| {
-                self.get_text(&format!(
-                    "/d2l/lms/dropbox/user/folders_list.d2l?ou={course_id}"
-                ))
-                .map(|html| parse_folders_list_status_html(&html))
-            });
             let mut items = Vec::new();
             let folders = self.json::<Vec<DropboxFolder>>(&format!(
                 "/d2l/api/le/{}/{course_id}/dropbox/folders/",
                 self.le
             ));
-            let mut folders_ok = folders.is_ok();
-            if let Ok(folders) = folders
-                && folders.iter().any(|f| !f.is_hidden)
-            {
-                let status_map = statuses.join().unwrap().unwrap_or_else(|_| {
-                    folders_ok = false;
-                    Default::default()
-                });
+            let folders_ok = folders.is_ok();
+            if let Ok(folders) = folders {
                 for folder in folders.into_iter().filter(|f| !f.is_hidden) {
-                    let (submitted, score) = status_map
-                        .get(&folder.id)
-                        .map(|(s, sc)| (Some(*s), sc.clone()))
-                        .unwrap_or((None, None));
                     items.push(Deadline {
                         id: folder.id,
                         course_id,
@@ -2409,47 +2571,78 @@ impl Client {
                             "/d2l/lms/dropbox/user/folder_submit_files.d2l?db={}&ou={course_id}",
                             folder.id
                         ),
-                        submitted,
-                        score,
+                        submitted: None,
+                        score: None,
                     });
                 }
             }
-            (
-                items,
-                folders_ok,
-                quizzes.join().unwrap(),
-                calendar.join().unwrap(),
-            )
-        });
-        let complete = folders_ok && quizzes.is_ok() && calendar.is_some();
-        if let Ok(page) = quizzes {
-            for quiz in page.objects.into_iter().filter(|q| q.is_active) {
-                items.push(Deadline {
-                    id: quiz.quiz_id,
-                    course_id,
-                    kind: DeadlineKind::Quiz,
-                    end_date: None,
-                    title: quiz.name,
-                    due_date: quiz.due_date,
-                    url: format!(
-                        "/d2l/lms/quizzing/user/quiz_summary.d2l?qi={}&ou={course_id}",
-                        quiz.quiz_id
-                    ),
-                    submitted: None,
-                    score: None,
-                });
+            if items.is_empty() {
+                statuses = None;
+            } else if statuses.is_none() {
+                let client = self.clone();
+                statuses = Some(std::thread::spawn(move || {
+                    client
+                        .folder_list(course_id)
+                        .map(|html| parse_folders_list_status_html(&html))
+                }));
             }
-        }
-        if let Some(calendar) = calendar {
-            calendar.merge(course_id, &mut items);
-        }
-        items.sort_by(|a, b| match (&a.due_date, &b.due_date) {
-            (Some(da), Some(db)) => da.cmp(db),
-            (Some(_), None) => std::cmp::Ordering::Less,
-            (None, Some(_)) => std::cmp::Ordering::Greater,
-            (None, None) => a.title.cmp(&b.title),
-        });
-        (items, complete)
+            let quizzes = quizzes.join().unwrap();
+            let calendar = calendar.join().unwrap();
+            let mut missing = Vec::new();
+            if !folders_ok {
+                missing.push(DeadlineKind::Assignment);
+            }
+            if quizzes.is_err() {
+                missing.push(DeadlineKind::Quiz);
+            }
+            if calendar.is_none() {
+                missing.push(DeadlineKind::Event);
+            }
+            if let Ok(page) = quizzes {
+                for quiz in page.objects.into_iter().filter(|q| q.is_active) {
+                    items.push(Deadline {
+                        id: quiz.quiz_id,
+                        course_id,
+                        kind: DeadlineKind::Quiz,
+                        end_date: None,
+                        title: quiz.name,
+                        due_date: quiz.due_date,
+                        url: format!(
+                            "/d2l/lms/quizzing/user/quiz_summary.d2l?qi={}&ou={course_id}",
+                            quiz.quiz_id
+                        ),
+                        submitted: None,
+                        score: None,
+                    });
+                }
+            }
+            if let Some(calendar) = calendar {
+                calendar.merge(course_id, &mut items);
+            }
+            let mut update = DeadlineUpdate {
+                items,
+                missing,
+                statuses_ok: statuses.is_none(),
+            };
+            update.sort();
+            if let Some(task) = statuses {
+                if !task.is_finished() {
+                    early(update.clone());
+                }
+                if let Ok(Ok(mut map)) = task.join() {
+                    update.statuses_ok = true;
+                    for item in &mut update.items {
+                        if item.kind == DeadlineKind::Assignment
+                            && let Some((sent, score)) = map.remove(&item.id)
+                        {
+                            item.submitted = Some(sent);
+                            item.score = score;
+                        }
+                    }
+                }
+            }
+            update
+        })
     }
 
     pub fn image(&self, course: &Course) -> Result<PathBuf> {
@@ -2552,11 +2745,48 @@ impl Client {
                 Ok(target)
             };
         }
-        self.download_to_with_progress(topic, &target, 0o600, on_progress)?;
-        {
+        if !has_revision {
+            let meta = fs::metadata(&target).and_then(|m| m.modified()).ok();
+            let cached = self
+                .caches
+                .lock()
+                .unwrap()
+                .attachments
+                .get(&target)
+                .filter(|(_, mtime, _)| Some(*mtime) == meta)
+                .cloned();
+            if cached
+                .as_ref()
+                .is_none_or(|(at, _, _)| at.elapsed() >= Duration::from_secs(60))
+            {
+                let tag = cached.and_then(|(_, _, tag)| tag);
+                let tag = self.transfer_file(
+                    &topic.url,
+                    &target,
+                    0o600,
+                    matches!(topic.kind().as_str(), "HTML" | "HTM"),
+                    on_progress,
+                    None,
+                    tag.as_deref(),
+                )?;
+                crate::cache::touch_download(&self.cache, &target);
+                if let Ok(mtime) = fs::metadata(&target).and_then(|m| m.modified()) {
+                    let mut caches = self.caches.lock().unwrap();
+                    caches
+                        .attachments
+                        .retain(|_, (at, _, _)| at.elapsed() < Duration::from_secs(300));
+                    caches
+                        .attachments
+                        .insert(target.clone(), (std::time::Instant::now(), mtime, tag));
+                }
+            } else if let Ok(m) = fs::metadata(&target) {
+                on_progress(m.len(), Some(m.len()));
+            }
+        } else {
+            self.download_to_with_progress(topic, &target, 0o600, on_progress)?;
             crate::cache::touch_download(&self.cache, &target);
-            Ok(target)
         }
+        Ok(target)
     }
 
     /// Downloads a topic atomically to a user-facing destination path (e.g.
@@ -2671,8 +2901,91 @@ impl Client {
         target: &Path,
         mode: u32,
         allow_html: bool,
-        mut on_progress: impl FnMut(u64, Option<u64>),
+        on_progress: impl FnMut(u64, Option<u64>),
     ) -> Result<()> {
+        self.transfer_file(source, target, mode, allow_html, on_progress, None, None)
+            .map(|_| ())
+    }
+
+    pub(crate) fn cancel_prefetch(&self) {
+        if let Some(token) = self.caches.lock().unwrap().prefetch.take() {
+            token.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+    pub(crate) fn prefetch_topics(&self, topics: Vec<Arc<Topic>>) {
+        self.cancel_prefetch();
+        if topics.is_empty() {
+            return;
+        }
+        let token = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.caches.lock().unwrap().prefetch = Some(token.clone());
+        let client = self.clone();
+        static POOL: OnceLock<crate::fetch::Pool> = OnceLock::new();
+        POOL.get_or_init(|| crate::fetch::Pool::new(1))
+            .submit(move || {
+                for _ in 0..7 {
+                    if token.load(std::sync::atomic::Ordering::Acquire) {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                if token.load(std::sync::atomic::Ordering::Acquire)
+                    || private_dir(&client.cache.join("resources")).is_err()
+                {
+                    return;
+                }
+                let mut remaining = 2;
+                let mut attempts = 0;
+                for topic in topics {
+                    if token.load(std::sync::atomic::Ordering::Acquire) || attempts >= 6 {
+                        break;
+                    }
+                    let Some(path) = crate::cache::resource_target_path(&client.cache, &topic)
+                    else {
+                        continue;
+                    };
+                    if path.exists() || crate::cache::topic_revision(&topic).is_empty() {
+                        continue;
+                    }
+                    // Isolated temporary file, no foreground lock during network I/O.
+                    attempts += 1;
+                    if client
+                        .transfer_file(
+                            &topic.url,
+                            &path,
+                            0o600,
+                            false,
+                            |_, _| {},
+                            Some(&token),
+                            None,
+                        )
+                        .is_ok()
+                    {
+                        crate::cache::touch_download(&client.cache, &path);
+                        remaining -= 1;
+                        if remaining == 0 {
+                            break;
+                        }
+                    }
+                }
+            });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn transfer_file(
+        &self,
+        source: &str,
+        target: &Path,
+        mode: u32,
+        allow_html: bool,
+        mut on_progress: impl FnMut(u64, Option<u64>),
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+        validator: Option<&str>,
+    ) -> Result<Option<String>> {
+        if cancel.is_none() {
+            self.cancel_prefetch();
+        }
+        let cancelled = || cancel.is_some_and(|t| t.load(std::sync::atomic::Ordering::Acquire));
         let url = Url::parse(crate::instance::origin())?.join(source)?;
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent).with_context(|| {
@@ -2680,7 +2993,31 @@ impl Client {
             })?;
         }
         let started = std::time::Instant::now();
-        let (mut response, resolved) = self.request(url.as_str(), true, None, None)?;
+        let (mut response, mut resolved) =
+            self.request(url.as_str(), true, Some((ranges::PROBE, "")), validator)?;
+        if response.status() == 304 && target.is_file() {
+            if let Ok(meta) = fs::metadata(target) {
+                on_progress(meta.len(), Some(meta.len()));
+            }
+            return Ok(validator.map(str::to_owned));
+        }
+        ensure!(!cancelled(), "Prefetch cancelled");
+        let probe = ranges::parse(&response);
+        if response.status() != 200 && probe.is_none() && cancel.is_none() {
+            drain(response);
+            (response, resolved) = self.request(url.as_str(), true, None, None)?;
+        }
+        if cancel.is_some() {
+            ensure!(
+                probe.as_ref().is_some_and(|p| p.size <= 8 * 1024 * 1024),
+                "Skipping unbounded prefetch"
+            );
+        }
+        let mut etag = response
+            .headers()
+            .get("etag")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
         if transfer::diagnostics() {
             eprintln!(
                 "Download headers in {:?}, redirected={}",
@@ -2689,7 +3026,7 @@ impl Client {
             );
         }
         ensure!(
-            response.status() == 200,
+            response.status() == 200 || probe.is_some(),
             "Expected a complete file response"
         );
         let is_html = response
@@ -2701,12 +3038,14 @@ impl Client {
             !is_html || allow_html,
             "LearningZone returned a sign-in page instead of the file. Refresh your session cookie."
         );
-        let total_bytes = response
-            .headers()
-            .get("content-length")
-            .and_then(|h| h.to_str().ok())
-            .and_then(|s| s.trim().parse::<u64>().ok())
-            .filter(|&n| n > 0);
+        let total_bytes = probe.as_ref().map(|p| p.size).or_else(|| {
+            response
+                .headers()
+                .get("content-length")
+                .and_then(|h| h.to_str().ok())
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .filter(|&n| n > 0)
+        });
         ensure!(
             total_bytes.unwrap_or_default() <= transfer::LIMIT,
             "This file exceeds the 512 MB download limit. Open it in LearningZone instead."
@@ -2719,17 +3058,72 @@ impl Client {
             let mut file = open_with_mode(&mut opts, mode)
                 .open(&temp)
                 .with_context(|| format!("Could not create temporary file {}", temp.display()))?;
-            transfer::save(
-                &mut response,
-                total_bytes,
-                &mut file,
-                &temp,
-                |bytes, tag| {
-                    self.request(resolved.as_str(), true, Some((bytes, tag)), None)
-                        .map(|(part, _)| part)
-                },
-                on_progress,
-            )?;
+            let whole = if let Some(p) = probe {
+                let client = self.clone();
+                let download = resolved.clone();
+                let ranged = p.save(
+                    response,
+                    &mut file,
+                    &mut on_progress,
+                    cancel,
+                    move |bytes, tag| {
+                        client
+                            .request(download.as_str(), true, Some((bytes, tag)), None)
+                            .map(|(part, _)| part)
+                    },
+                );
+                match ranged {
+                    Ok(()) => None,
+                    Err(e) if cancel.is_some() => return Err(e),
+                    Err(e) => {
+                        if transfer::diagnostics() {
+                            eprintln!("Range fallback: {e}");
+                        }
+                        use std::io::Seek;
+                        file.set_len(0)?;
+                        file.rewind()?;
+                        let (full, _) = self.request(url.as_str(), true, None, None)?;
+                        ensure!(
+                            full.status() == 200
+                                && (allow_html
+                                    || !full
+                                        .headers()
+                                        .get("content-type")
+                                        .and_then(|v| v.to_str().ok())
+                                        .is_some_and(|v| v.contains("text/html"))),
+                            "Invalid fallback response"
+                        );
+                        etag = None;
+                        Some(full)
+                    }
+                }
+            } else {
+                Some(response)
+            };
+            if let Some(mut full) = whole {
+                let length = full
+                    .headers()
+                    .get("content-length")
+                    .and_then(|v| v.to_str().ok()?.parse().ok());
+                ensure!(
+                    length.unwrap_or_default() <= transfer::LIMIT,
+                    "File too large"
+                );
+                // A server that ignored the probe must not be sent more ranges.
+                transfer::save_whole(&mut full, length, &mut file, on_progress)?;
+            }
+            let lock = cancel.map(|_| lock_download_target(target));
+            let _guard = match &lock {
+                Some(lock) => Some(
+                    lock.try_lock()
+                        .map_err(|_| anyhow::anyhow!("Foreground transfer in progress"))?,
+                ),
+                None => None,
+            };
+            ensure!(
+                !cancelled() && (cancel.is_none() || !target.exists()),
+                "Prefetch cancelled"
+            );
             file.flush()?;
             drop(file);
             crate::cache::rename_replacing(&temp, target)
@@ -2739,7 +3133,7 @@ impl Client {
         if result.is_err() {
             let _ = fs::remove_file(&temp);
         }
-        result
+        result.map(|_| etag)
     }
 
     pub fn page_image(&self, url: &str) -> Result<PathBuf> {
@@ -3535,6 +3929,57 @@ mod tests {
         assert_eq!(client.clone().csrf_token().unwrap(), "current");
         client.check_session_status(403, "current");
         assert!(slot.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn partial_deadlines_preserve_only_failed_sources() {
+        let assignment = Deadline {
+            kind: DeadlineKind::Assignment,
+            id: 42,
+            course_id: 9,
+            title: "Lab".into(),
+            submitted: Some(true),
+            score: Some("90%".into()),
+            due_date: None,
+            end_date: None,
+            url: String::new(),
+        };
+        let previous = [
+            assignment.clone(),
+            Deadline {
+                kind: DeadlineKind::Event,
+                title: "Class".into(),
+                ..assignment.clone()
+            },
+            Deadline {
+                kind: DeadlineKind::Quiz,
+                title: "Quiz".into(),
+                ..assignment.clone()
+            },
+        ];
+        let update = DeadlineUpdate {
+            items: vec![Deadline {
+                title: "New lab".into(),
+                submitted: None,
+                score: None,
+                ..assignment
+            }],
+            missing: vec![DeadlineKind::Event],
+            statuses_ok: false,
+        };
+        assert!(!update.complete());
+        let merged = update.merge(&previous);
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].kind, DeadlineKind::Event);
+        assert_eq!(merged[1].title, "New lab");
+        assert_eq!(merged[1].submitted, Some(true));
+        assert_eq!(merged[1].score.as_deref(), Some("90%"));
+        let empty = DeadlineUpdate {
+            items: vec![],
+            missing: vec![],
+            statuses_ok: true,
+        };
+        assert!(empty.merge(&previous).is_empty());
     }
 
     #[test]

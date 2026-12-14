@@ -218,7 +218,7 @@ struct Validator {
     length: u64,
 }
 
-pub(crate) fn revalidate<T: Serialize + DeserializeOwned>(
+pub(crate) fn revalidate<T: Serialize + DeserializeOwned + Clone + Send + 'static>(
     file: &Path,
     route: &str,
     get: impl Fn(Option<&str>) -> Result<Option<(T, Option<String>)>>,
@@ -247,6 +247,10 @@ pub(crate) fn revalidate<T: Serialize + DeserializeOwned>(
     } else {
         get(None)?.ok_or_else(|| anyhow::anyhow!("Missing data for unchanged resource"))?
     };
+    if tag.is_none() && !had_validator {
+        save_snapshot(file.to_owned(), value.clone());
+        return Ok(value);
+    }
     if write_json_atomic(file, &value).is_ok() {
         if let Some(tag) = tag
             && let Ok(meta) = file.metadata()
@@ -305,11 +309,11 @@ pub fn load_activity_feed(course_id: u64) -> Option<Vec<ActivityPost>> {
 }
 
 pub fn save_activity_feed(course_id: u64, items: &[ActivityPost]) {
-    let _ = write_json_atomic(
-        &cache_dir()
+    save_snapshot(
+        cache_dir()
             .join("meta")
             .join(format!("activity-{course_id}.json")),
-        &items,
+        items.to_vec(),
     );
 }
 

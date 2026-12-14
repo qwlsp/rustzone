@@ -232,8 +232,7 @@ impl RustZone {
                     .cursor(Cursor::Pointer)
                     .help(hint)
                     .on_press(move |s: &mut RustZone| {
-                        s.open_course(c_tab.clone());
-                        s.set_course_tab(tab);
+                        s.open_course_at(c_tab.clone(), tab);
                     })
                     .child(icon(ic, 13.5, rgb(p.muted))),
             )
@@ -402,6 +401,12 @@ impl RustZone {
                 .hover_border(tint(p.accent, 0x66))
                 .motion(motion::SNAPPY)
                 .cursor(Cursor::Pointer)
+                .on_hover_change(move |s: &mut RustZone, inside, tx: &mut rune::Tx| {
+                    s.course_interest(id, inside, tx)
+                })
+                .on_focus_change(move |s: &mut RustZone, inside, tx: &mut rune::Tx| {
+                    s.course_interest(id, inside, tx)
+                })
                 .on_press(move |s: &mut RustZone| s.open_course(course_open.clone()))
                 .child(
                     row()
@@ -455,6 +460,12 @@ impl RustZone {
                 .box_shadow(card_shadow())
                 .motion(motion::SNAPPY)
                 .cursor(Cursor::Pointer)
+                .on_hover_change(move |s: &mut RustZone, inside, tx: &mut rune::Tx| {
+                    s.course_interest(id, inside, tx)
+                })
+                .on_focus_change(move |s: &mut RustZone, inside, tx: &mut rune::Tx| {
+                    s.course_interest(id, inside, tx)
+                })
                 .on_press(move |s: &mut RustZone| s.open_course(course_open.clone()))
                 .child(
                     row()
@@ -526,6 +537,12 @@ impl RustZone {
                 .hover_fill(rgb(p.raised))
                 .hover_border(tint(p.accent, 0x55))
                 .cursor(Cursor::Pointer)
+                .on_hover_change(move |s: &mut RustZone, inside, tx: &mut rune::Tx| {
+                    s.course_interest(id, inside, tx)
+                })
+                .on_focus_change(move |s: &mut RustZone, inside, tx: &mut rune::Tx| {
+                    s.course_interest(id, inside, tx)
+                })
                 .on_press(move |s: &mut RustZone| s.open_course(course_open.clone()))
                 .child(
                     row()

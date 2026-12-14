@@ -227,7 +227,7 @@ impl RustZone {
                         let detail = meter.detail(dl, total);
                         let frac = total
                             .filter(|&t| t > 0)
-                            .map(|t| (dl as f32 / t as f32).clamp(0.0, 1.0) * 0.65);
+                            .map(|t| (dl as f32 / t as f32).clamp(0.0, 1.0));
                         send_prog(format!("Downloading {k}…"), detail, frac);
                     }) {
                         Ok(p) => {
@@ -258,7 +258,7 @@ impl RustZone {
                     Err(err) => ContentPreview::Error(err.to_string()),
                 }
             } else if office::is_native_office(&kind) {
-                send_prog(format!("Parsing {} spreadsheet…", kind), None, Some(0.85));
+                send_prog(format!("Parsing {} spreadsheet…", kind), None, None);
                 match office::parse_office_file(&local_path, tid, &rev, &kind) {
                     Ok(wb) => ContentPreview::Workbook(wb),
                     Err(e) => ContentPreview::Error(e.to_string()),
@@ -268,10 +268,10 @@ impl RustZone {
                     send_prog(
                         format!("Preparing {kind}…"),
                         Some("Preparing document layout".into()),
-                        Some(0.75),
+                        None,
                     );
                 } else {
-                    send_prog("Preparing PDF…".into(), None, Some(0.75));
+                    send_prog("Preparing PDF…".into(), None, None);
                 }
                 let load = || -> anyhow::Result<ContentPreview> {
                     let source =
@@ -282,6 +282,7 @@ impl RustZone {
                     let (total, aspects) = doc.aspects()?;
                     anyhow::ensure!(total > 0, "Empty document");
                     Ok(ContentPreview::Pages {
+                        revision: rev.clone(),
                         source: doc,
                         aspects,
                         pages: Default::default(),

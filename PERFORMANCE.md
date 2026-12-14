@@ -56,3 +56,26 @@ The startup queue test uses 20 courses with four active courses and one older pi
 The arm64 debug APK passed signing and 16 KiB ZIP alignment verification. Its uncompressed native library had 0x4000 alignment on every LOAD segment. Android x86_64 passed a Rust library check. The platform, authentication and theme modules passed isolated macOS arm64 and Windows x86_64 GNU Rust checks with stubs for the rest of the app.
 
 Full Windows and macOS builds, notarization, Android runtime behavior and live Brightspace were unavailable for verification. Further device checks would cover presentation timing, request counts, peak and retained memory after large-document navigation, Android memory pressure, macOS Keychain access and Windows browser cleanup and notification delivery.
+
+## LearningZone network measurements, 14 December 2026
+
+These measurements used an authenticated Linux development build, an isolated cache and one 883,281-byte PowerPoint. The transfer timer ran from the first request through the atomic rename. A SHA-256 check after each run matched the original file. Warm runs reused one client and still fetched the entire file over the network.
+
+| Check | Result |
+| --- | --- |
+| First transfer after warm-up on a new client | 2.57 s |
+| Five warm transfers | 2.05, 2.06, 2.19, 2.25, 2.63 s (2.19 s median) |
+| Earlier eight-connection build, separate session | 4.38 s median |
+| Original single-connection build | 14.30 s median |
+| Deadline rows available, five refreshes | 393 ms median (374–394 ms) |
+| Submission details complete, same refreshes (overlapped) | 1.25 s median (682 ms best) |
+| Repeat deadline refresh with cached lists | 439 ms |
+| Cached deck through rendering four slides at 900 px | 66 ms |
+
+The deck preview measurement excludes display presentation. The deadline test used 26 rows and cleared the submission list cache between samples. The two transfer builds were tested at different times. Network conditions varied, so the comparison is indicative.
+
+### Checking a transfer
+
+Run `RUSTZONE_DOWNLOAD_DEBUG=1 cargo run` and open an uncached document. The terminal reports header latency, range count and the number of duplicate requests sent for slow ranges. Validate downloaded bytes separately from timing. Opening a prefetched revision may produce no network request.
+
+Course cards request metadata after 220 ms of hover or focus. Course navigation can fetch up to two eligible documents in the background, each at most 8 MiB. A foreground transfer cancels speculative work. Cancellation cannot recover bytes already in transit. The background transfer uses four workers at most and skips servers without verifiable ranges.

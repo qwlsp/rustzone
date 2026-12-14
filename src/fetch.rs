@@ -13,6 +13,18 @@ pub enum Resource {
 
 use self::Resource::{Activity, Content, Deadlines, Grades, Image, News};
 
+pub(super) fn resources_for_tab(tab: CourseTab) -> &'static [Resource] {
+    match tab {
+        CourseTab::Activity => &[Activity, News, Deadlines],
+        CourseTab::Grades => &[Grades, Deadlines],
+        CourseTab::Files | CourseTab::Content | CourseTab::Teaching(_) => &[Content],
+        CourseTab::Quizzes | CourseTab::Tools => &[],
+    }
+}
+
+const WORKERS: usize = 5;
+const DEADLINE_WORKERS: usize = 2;
+
 type Job = (u64, Resource);
 
 // Atomic replacement makes the file modification time the last successful fetch.
@@ -84,6 +96,8 @@ impl Resource {
         client: &Client,
         course: &Course,
         batch: Option<&api::CalendarBatch>,
+        overlap_statuses: bool,
+        early: impl FnOnce(api::DeadlineUpdate),
     ) -> Option<AppMsg> {
         let id = course.id;
         Some(match self {
@@ -98,16 +112,14 @@ impl Resource {
                 AppMsg::NewsLoaded(id, news)
             }
             Deadlines => {
-                let (items, complete) = client.deadlines_batch(id, batch);
+                let update = client.progressive_deadlines(id, batch, overlap_statuses, early);
                 // A successful empty result clears removed deadlines and gets
                 // the normal TTL. A partial response must not overwrite a
                 // complete snapshot or mark a failed endpoint fresh on disk.
-                if complete {
-                    cache::save_deadlines(id, &items);
-                } else if items.is_empty() {
-                    return None;
+                if update.complete() {
+                    cache::save_deadlines(id, &update.items);
                 }
-                AppMsg::DeadlinesLoaded(id, items)
+                AppMsg::DeadlinesLoaded(id, update)
             }
             Grades => {
                 let grades = client.grades(id).ok()?;
@@ -126,10 +138,13 @@ pub(super) struct Queue {
     pub listing: bool,
     pub startup: bool,
     pub awaiting_cache: bool,
+    pub(super) startup_client: Option<Client>,
     calendar: Option<Arc<api::CalendarBatch>>,
     pub fresh: HashSet<Job>,
     pub refreshing: bool,
     pending: VecDeque<Job>,
+    selected: Option<Job>,
+    hover: Option<(u64, Instant, bool)>,
     active: Vec<Job>,
     recent: HashMap<Job, Instant>,
     done: usize,
@@ -159,6 +174,16 @@ impl Queue {
         }
     }
 
+    fn select(&mut self, id: u64, kinds: &[Resource]) {
+        for &kind in kinds.iter().rev() {
+            self.enqueue((id, kind), true);
+        }
+        self.selected = kinds
+            .iter()
+            .map(|&kind| (id, kind))
+            .find(|job| !matches!(job.1, Activity | Deadlines) && self.pending.contains(job));
+    }
+
     pub fn prioritize(&mut self, visible: &[Course]) {
         let ids: HashSet<_> = visible.iter().map(|c| c.id).collect();
         self.pending
@@ -167,21 +192,30 @@ impl Queue {
     }
 
     fn start(&mut self) -> Option<Job> {
-        // Reserve a separate lane for the feed when background transfers are busy.
-        let index = self.pending.iter().position(|(_, kind)| {
-            if *kind == Deadlines
-                && self.calendar.as_ref().is_some_and(|b| !b.ready())
-                && self.active.iter().any(|j| j.1 == Deadlines)
-            {
+        // Keep one worker available for Activity. The selected tab can borrow
+        // the other feed worker when all three background workers are busy.
+        let deadlines = self.active.iter().filter(|j| j.1 == Deadlines).count();
+        let regular = self.active.len() - deadlines;
+        let feeds = self.active.iter().filter(|j| j.1 == Activity).count();
+        let index = self.pending.iter().position(|&(id, kind)| {
+            // Deadline jobs fan out to several endpoints. Bound them separately
+            // so a slow calendar cannot occupy the workers for tab navigation.
+            if kind == Deadlines {
+                return deadlines < DEADLINE_WORKERS;
+            }
+            if regular >= WORKERS {
                 return false;
             }
-            if *kind == Activity {
-                self.active.iter().filter(|j| j.1 == Activity).count() < 2
+            if kind == Activity {
+                feeds < 2
             } else {
-                self.active.iter().filter(|j| j.1 != Activity).count() < 3
+                regular - feeds < 3 || (self.selected == Some((id, kind)) && regular < WORKERS - 1)
             }
         })?;
         let job = self.pending.remove(index)?;
+        if self.selected == Some(job) {
+            self.selected = None;
+        }
         self.active.push(job);
         Some(job)
     }
@@ -190,6 +224,8 @@ impl Queue {
         self.active.retain(|j| *j != job);
         if success {
             self.recent.insert(job, Instant::now());
+        } else {
+            self.recent.remove(&job);
         }
         self.done = if self.active.is_empty() && self.pending.is_empty() {
             self.refreshing = false;
@@ -201,12 +237,80 @@ impl Queue {
 }
 
 impl RustZone {
+    pub(crate) fn course_interest(&mut self, id: u64, inside: bool, tx: &mut Tx) {
+        if !inside {
+            if self.fetches.hover.is_some_and(|(h, _, _)| h == id) {
+                self.fetches.hover = None;
+            }
+            return;
+        }
+        if self.client.is_none()
+            || self.offline
+            || self.is_demo_scene
+            || self.fetches.hover.is_some_and(|(h, _, _)| h == id)
+        {
+            return;
+        }
+        self.fetches.hover = Some((id, Instant::now(), false));
+        tx.wake_after(Duration::from_millis(220));
+    }
+
+    pub(super) fn poll_hover_interest(&mut self, tx: &mut Tx) {
+        let Some((id, at, fired)) = self.fetches.hover else {
+            return;
+        };
+        if fired {
+            return;
+        }
+        if self.view != View::Courses || self.offline || self.client.is_none() {
+            self.fetches.hover = None;
+            return;
+        }
+        let delay = Duration::from_millis(220);
+        let elapsed = at.elapsed();
+        if elapsed >= delay {
+            self.fetches.hover = Some((id, at, true));
+            self.request_resources(id, &[Content, Activity]);
+        } else {
+            tx.wake_after(delay - elapsed);
+        }
+    }
+
+    pub(super) fn start_cached_fetches(&mut self) {
+        if self.fetches.awaiting_cache {
+            return;
+        }
+        let Some(client) = self.fetches.startup_client.take() else {
+            return;
+        };
+        // Start only as many jobs as can run immediately. The remaining jobs
+        // will use the updated enrollment list when the main refresh starts.
+        let mut available = 3;
+        'resources: for kind in [News, Content, Grades] {
+            for c in &self.visible_courses_cache {
+                if !self.fetches.fresh.contains(&(c.id, kind))
+                    && (kind != Grades || c.year().is_some())
+                {
+                    self.fetches.enqueue((c.id, kind), false);
+                    available -= 1;
+                    if available == 0 {
+                        break 'resources;
+                    }
+                }
+            }
+        }
+        self.run_with_client(client);
+    }
+
     pub(super) fn queue_refresh(&mut self) {
         let startup = std::mem::take(&mut self.fetches.startup);
         // Populate visible cards across courses before fetching deeper content.
         for kind in [Image, News, Deadlines, Grades, Content] {
             for c in &self.visible_courses_cache {
-                if startup && self.fetches.fresh.contains(&(c.id, kind)) {
+                if startup
+                    && (self.fetches.fresh.contains(&(c.id, kind))
+                        || self.fetches.recent.contains_key(&(c.id, kind)))
+                {
                     continue;
                 }
                 match kind {
@@ -216,17 +320,30 @@ impl RustZone {
                 }
             }
         }
-        self.fetches.fresh.clear();
         self.fetches.prioritize(&self.visible_courses_cache);
         if self.view == View::Course
             && let Some(c) = &self.course
         {
-            self.fetches.enqueue((c.id, Activity), false);
-            self.fetches
-                .pending
-                .make_contiguous()
-                .sort_by_key(|j| (j.0 != c.id, j.1 != Activity));
+            let requested = resources_for_tab(self.course_tab);
+            for &kind in requested {
+                if !startup
+                    || !(self.fetches.fresh.contains(&(c.id, kind))
+                        || self.fetches.recent.contains_key(&(c.id, kind)))
+                {
+                    self.fetches.enqueue((c.id, kind), false);
+                }
+            }
+            self.fetches.pending.make_contiguous().sort_by_key(|j| {
+                (
+                    j.0 != c.id,
+                    requested
+                        .iter()
+                        .position(|k| *k == j.1)
+                        .unwrap_or(usize::MAX),
+                )
+            });
         }
+        self.fetches.fresh.clear();
         let ids = self
             .fetches
             .pending
@@ -234,7 +351,13 @@ impl RustZone {
             .filter(|job| job.1 == Deadlines)
             .map(|job| job.0)
             .collect();
-        self.fetches.calendar = Some(Arc::new(api::CalendarBatch::new(ids)));
+        let batch = Arc::new(api::CalendarBatch::new(ids));
+        if let Some(client) = &self.client
+            && !batch.ids.is_empty()
+        {
+            client.remember_calendar(batch.clone());
+        }
+        self.fetches.calendar = Some(batch);
         self.fetches.refreshing =
             !self.fetches.pending.is_empty() || !self.fetches.active.is_empty();
         self.run_fetches();
@@ -244,9 +367,7 @@ impl RustZone {
         if self.client.is_none() {
             return;
         }
-        for &kind in kinds.iter().rev() {
-            self.fetches.enqueue((id, kind), true);
-        }
+        self.fetches.select(id, kinds);
         self.run_fetches();
     }
 
@@ -279,6 +400,9 @@ impl RustZone {
         let Some(client) = self.client.clone() else {
             return;
         };
+        self.run_with_client(client);
+    }
+    fn run_with_client(&mut self, client: Client) {
         while let Some(job @ (id, kind)) = self.fetches.start() {
             let Some(course) = self.courses.iter().find(|c| c.id == id).cloned() else {
                 self.fetches.finish(job, false);
@@ -292,20 +416,35 @@ impl RustZone {
             } else {
                 None
             };
+            let overlap_statuses = kind == Deadlines
+                && self.deadlines_cache.get(&id).is_none_or(|items| {
+                    items.iter().any(|d| d.kind == api::DeadlineKind::Assignment)
+                });
             if !self.fetches.pending.iter().any(|job| job.1 == Deadlines) {
                 self.fetches.calendar = None;
             }
             static POOL: std::sync::OnceLock<Pool> = std::sync::OnceLock::new();
-            POOL.get_or_init(|| Pool::new(5)).submit(move || {
+            POOL.get_or_init(|| Pool::new(WORKERS + DEADLINE_WORKERS)).submit(move || {
                 if tx.is_closed() {
                     return;
                 }
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    kind.fetch(&client, &course, batch.as_deref())
+                    kind.fetch(
+                        &client,
+                        &course,
+                        batch.as_deref(),
+                        overlap_statuses,
+                        |update| {
+                            let _ = tx.try_send(AppMsg::DeadlinesLoaded(id, update));
+                            if let Some(w) = &waker {
+                                w();
+                            }
+                        },
+                    )
                 }))
                 .ok()
                 .flatten();
-                let success = result.is_some();
+                let success = result.is_some() && !matches!(&result, Some(AppMsg::DeadlinesLoaded(_, update)) if !update.complete());
                 if let Some(msg) = result {
                     let _ = tx.send_blocking(msg);
                 }
@@ -351,6 +490,72 @@ impl RustZone {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shortcuts_only_request_resources_used_by_the_tab() {
+        let mut queue = Queue::default();
+        queue.select(1, resources_for_tab(CourseTab::Files));
+        assert_eq!(queue.start(), Some((1, Content)));
+        assert!(queue.pending.is_empty());
+        queue.finish((1, Content), true);
+        queue.select(1, resources_for_tab(CourseTab::Content));
+        assert!(queue.pending.is_empty());
+        queue.select(1, resources_for_tab(CourseTab::Grades));
+        assert_eq!(queue.start(), Some((1, Grades)));
+        assert_eq!(queue.start(), Some((1, Deadlines)));
+        assert!(queue.pending.is_empty());
+    }
+
+    #[test]
+    fn courses_can_fetch_while_the_shared_calendar_is_pending() {
+        let mut queue = Queue {
+            calendar: Some(Arc::new(api::CalendarBatch::new(vec![1, 2]))),
+            ..Default::default()
+        };
+        for id in [1, 2] {
+            queue.enqueue((id, Deadlines), false);
+        }
+        assert_eq!(queue.start(), Some((1, Deadlines)));
+        assert_eq!(queue.start(), Some((2, Deadlines)));
+    }
+
+    #[test]
+    fn slow_deadlines_do_not_consume_navigation_workers() {
+        let mut queue = Queue::default();
+        for id in 1..=3 {
+            queue.enqueue((id, Deadlines), false);
+        }
+        assert_eq!(queue.start(), Some((1, Deadlines)));
+        assert_eq!(queue.start(), Some((2, Deadlines)));
+        assert_eq!(queue.start(), None);
+        for id in 1..=3 {
+            queue.enqueue((id, News), false);
+            assert_eq!(queue.start(), Some((id, News)));
+        }
+        queue.select(4, resources_for_tab(CourseTab::Grades));
+        assert_eq!(queue.start(), Some((4, Grades)));
+        queue.finish((1, Deadlines), false);
+        assert_eq!(queue.start(), Some((4, Deadlines)));
+    }
+
+    #[test]
+    fn direct_navigation_can_use_idle_worker_during_refresh() {
+        let mut queue = Queue::default();
+        for id in 1..=4 {
+            queue.enqueue((id, News), false);
+        }
+        for _ in 0..3 {
+            queue.start().unwrap();
+        }
+        assert_eq!(queue.start(), None);
+        queue.select(4, resources_for_tab(CourseTab::Files));
+        assert_eq!(queue.start(), Some((4, Content)));
+        queue.enqueue((4, Activity), true);
+        assert_eq!(queue.start(), Some((4, Activity)));
+        queue.enqueue((3, Activity), true);
+        assert_eq!(queue.start(), None);
+        assert_eq!(queue.active.len(), WORKERS);
+    }
 
     #[test]
     fn busy_refresh_reserves_capacity_for_activity() {

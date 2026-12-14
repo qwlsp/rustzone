@@ -659,7 +659,7 @@ pub fn progress_bar(key: impl Into<String>, fraction: Option<f32>, height: f32) 
         let fill_frac = if clamped <= 0.0 {
             0.0
         } else {
-            clamped.max(0.04)
+            clamped.max(0.005)
         };
         track.child(
             el().key(format!("{k}/fill"))
@@ -691,7 +691,15 @@ pub fn progress_card(
     let p = palette();
     let k = key.into();
     let label = label.into();
-    let pct_text = fraction.map(|f| format!("{}%", (f.clamp(0.0, 1.0) * 100.0).round() as u32));
+    let pct_text = fraction.map(|f| {
+        if f > 0. && f < 0.01 {
+            "<1%".to_owned()
+        } else if (0.995..1.).contains(&f) {
+            "99%".to_owned()
+        } else {
+            format!("{}%", (f.clamp(0.0, 1.0) * 100.0).round() as u32)
+        }
+    });
 
     let mut header = row()
         .w_full()

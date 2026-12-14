@@ -376,7 +376,7 @@ impl RustZone {
                 }
                 let _ = tx.send_blocking(crate::AppMsg::DeadlinesLoaded(
                     course_id,
-                    client.deadlines(course_id),
+                    client.deadlines_batch(course_id, None),
                 ));
                 if let Some(w) = waker {
                     w();

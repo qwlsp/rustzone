@@ -327,7 +327,7 @@ pub fn preview_target_dir(topic_id: u64, revision: &str) -> PathBuf {
 
 mod slides;
 
-/// Inline cards retain only the source, so cached cards don't pin large decks.
+/// Paths used to open a document before rendering its pages.
 #[derive(Clone)]
 pub enum PageSource {
     Pdf(PathBuf),
@@ -341,13 +341,17 @@ pub enum PageDocument {
     Slides(Arc<slides::Slides>),
 }
 
+pub(crate) fn warm_slide_fonts() {
+    static SCAN: std::sync::Once = std::sync::Once::new();
+    SCAN.call_once(|| {
+        deckcraft_fonts::FontDb::global().scan_in_background();
+    });
+}
+
 impl PageSource {
     pub fn open(&self) -> Result<PageDocument> {
         if !matches!(self, Self::Pdf(_)) {
-            static SCAN: std::sync::Once = std::sync::Once::new();
-            SCAN.call_once(|| {
-                deckcraft_fonts::FontDb::global().scan_in_background();
-            });
+            warm_slide_fonts();
         }
         let deck = match self {
             Self::Pdf(path) => return Ok(PageDocument::Pdf(path.clone())),
@@ -415,11 +419,32 @@ impl PageDocument {
         match self {
             Self::Pdf(path) => stream_pdf_page_indices(path, indices, width, active, on_page),
             Self::Slides(s) => {
+                // Render the opening window in parallel but deliver pages in
+                // request order. Keep scrolling and single-page renders cheap.
+                if indices.len() > 1 && indices.len() <= INITIAL_RENDER_PAGES && active() {
+                    return std::thread::scope(|scope| {
+                        let tasks: Vec<_> = indices
+                            .iter()
+                            .copied()
+                            .filter(|&i| i < s.len())
+                            .map(|i| (i, scope.spawn(move || s.render(i, width))))
+                            .collect();
+                        for (i, task) in tasks {
+                            if !active() {
+                                break;
+                            }
+                            let px = task
+                                .join()
+                                .map_err(|_| anyhow::anyhow!("Slide renderer failed"))??;
+                            if !on_page(i, px, s.aspect) {
+                                break;
+                            }
+                        }
+                        Ok(())
+                    });
+                }
                 for &i in indices {
-                    if !active() {
-                        break;
-                    }
-                    if i < s.len() && !on_page(i, s.render(i, width)?, s.aspect) {
+                    if !active() || (i < s.len() && !on_page(i, s.render(i, width)?, s.aspect)) {
                         break;
                     }
                 }
@@ -540,7 +565,7 @@ pub fn prepare_pages(
     }
 
     if active() && cache_limit_mb > 0 {
-        let _ = cache::maintain_previews(&target_dir, cache_limit_mb);
+        cache::maintain_previews(&target_dir, cache_limit_mb);
     }
     Ok(PageSource::Pdf(converted_pdf))
 }

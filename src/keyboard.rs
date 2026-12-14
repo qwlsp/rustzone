@@ -200,32 +200,16 @@ impl RustZone {
                 self.navigate_back();
                 return true;
             }
-            if self.reader.is_some() {
-                self.close_reader();
-                return true;
-            }
-            if let Some(qs) = &mut self.quiz {
-                if qs.confirm_submit {
-                    qs.confirm_submit = false;
-                } else {
-                    self.close_quiz();
-                }
-                return true;
-            }
-            if self.assignment.is_some() {
-                self.close_assignment();
+            if self.reader.is_some() || self.quiz.is_some() || self.assignment.is_some() {
+                self.navigate_back();
                 return true;
             }
             if self.onboarding_open {
                 self.finish_onboarding();
                 return true;
             }
-            if self.view == View::Course {
-                self.navigate_back();
-                return true;
-            }
             if self.view != View::Courses {
-                self.set_view(View::Courses);
+                self.navigate_back();
                 return true;
             }
             return false;
@@ -302,6 +286,27 @@ impl RustZone {
         // Ignore single-key shortcuts while typing in a text field
         if tx.text_focused() {
             return false;
+        }
+
+        let modal_open = self.settings_modal
+            || self.cookie_modal
+            || self.help_open
+            || self.onboarding_open
+            || self.lightbox_image.is_some()
+            || self.note_editor.is_some();
+        if !modal_open {
+            if (event.mods.alt && event.key == Key::Left) || event.is_command('[') {
+                if self.can_navigate_back() {
+                    self.navigate_back();
+                    return true;
+                }
+            }
+            if (event.mods.alt && event.key == Key::Right) || event.is_command(']') {
+                if self.can_navigate_forward() {
+                    self.navigate_forward();
+                    return true;
+                }
+            }
         }
 
         // Quiz keyboard-first navigation (j/k, a-e / 1-9 to pick option, f to flag)
@@ -506,22 +511,9 @@ impl RustZone {
                 true
             }
             Key::Text(t) if t == "y" => self.yank_selected_file(),
-            Key::Backspace => {
-                if self.doc_preview.is_some() {
-                    self.navigate_back();
-                    true
-                } else if self.reader.is_some() {
-                    self.close_reader();
-                    true
-                } else if self.assignment.is_some() {
-                    self.close_assignment();
-                    true
-                } else if self.view == View::Course {
-                    self.home();
-                    true
-                } else {
-                    false
-                }
+            Key::Backspace if !modal_open && self.can_navigate_back() => {
+                self.navigate_back();
+                true
             }
             _ => false,
         }

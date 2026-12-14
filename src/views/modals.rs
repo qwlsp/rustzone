@@ -1733,7 +1733,7 @@ impl RustZone {
             ("f".into(), "Flag quiz question"),
             (
                 "Esc / Backspace".into(),
-                "Close modal, viewer, or return home",
+                "Close a viewer or go back one step",
             ),
             ("?".into(), "Toggle this shortcuts panel"),
         ];

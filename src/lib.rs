@@ -89,6 +89,12 @@ pub enum View {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Destination {
+    Page(View),
+    Course(u64, CourseTab),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeadlineFilter {
     Events,
     All,
@@ -168,6 +174,7 @@ pub struct LoadProgress {
 
 #[derive(Default)]
 struct DownloadMeter {
+    started: Option<Instant>,
     sample: Option<(Instant, u64)>,
     speed: f64,
 }
@@ -175,9 +182,17 @@ struct DownloadMeter {
 impl DownloadMeter {
     fn detail(&mut self, done: u64, total: Option<u64>) -> Option<String> {
         let now = Instant::now();
+        if self.sample.is_some_and(|(_, bytes)| done < bytes) {
+            *self = Self::default();
+        }
+        let age = now.duration_since(*self.started.get_or_insert(now));
         let (last, bytes) = *self.sample.get_or_insert((now, done));
         let elapsed = now.duration_since(last).as_secs_f64();
-        if elapsed >= 0.5 {
+        let large = total.is_some_and(|n| n >= 1024 * 1024);
+        if large && done <= 48 * 1024 {
+            self.sample = Some((now, done));
+            self.speed = 0.0;
+        } else if elapsed >= 0.5 {
             let rate = done.saturating_sub(bytes) as f64 / elapsed;
             self.speed = if self.speed == 0.0 {
                 rate
@@ -190,7 +205,10 @@ impl DownloadMeter {
         if let Some(size) = total {
             text.push_str(&format!(" / {}", cache::format_bytes(size)));
         }
-        if self.speed >= 1.0 && total != Some(done) {
+        // The initial 48 KiB probe can finish before any other socket
+        // has started. Avoid projecting that rate across a large file.
+        let warming = large && (age < Duration::from_secs(2) || done <= 48 * 1024);
+        if !warming && self.speed >= 1.0 && total != Some(done) {
             text.push_str(&format!("   {}/s", cache::format_bytes(self.speed as u64)));
             if let Some(size) = total {
                 let seconds = (size.saturating_sub(done) as f64 / self.speed).ceil() as u64;
@@ -206,8 +224,22 @@ impl DownloadMeter {
 }
 
 #[test]
+fn large_download_estimate_waits_for_parallel_data() {
+    let mut meter = DownloadMeter::default();
+    let size = Some(84_083_229);
+    meter.detail(0, size);
+    meter.sample = Some((Instant::now() - Duration::from_secs(1), 0));
+    assert_eq!(meter.detail(49152, size).unwrap(), "48 KB / 80.2 MB");
+    assert_eq!(meter.speed, 0.0);
+    meter.started = Some(Instant::now() - Duration::from_secs(3));
+    meter.sample = Some((Instant::now() - Duration::from_secs(1), 49152));
+    assert!(meter.detail(900000, size).unwrap().contains("left"));
+}
+
+#[test]
 fn download_meter_estimates_only_remaining_transfer_time() {
     let mut meter = DownloadMeter {
+        started: None,
         sample: None,
         speed: 1024.0,
     };
@@ -245,6 +277,7 @@ fn assessment_progress_reporter(
 pub enum ContentPreview {
     Source(preview::listing::Source),
     Pages {
+        revision: String,
         source: preview::PageDocument,
         aspects: Vec<f32>,
         pages: HashMap<usize, Option<Pixels>>,
@@ -537,7 +570,7 @@ pub enum AppMsg {
     NewsLoaded(u64, Vec<NewsItem>),
     ActivityLoaded(u64, Vec<ActivityPost>),
     GradesLoaded(u64, Vec<GradeValue>),
-    DeadlinesLoaded(u64, Vec<Deadline>),
+    DeadlinesLoaded(u64, api::DeadlineUpdate),
     SilentReauthCheckResult {
         saved_credentials: bool,
         can_reauth: bool,
@@ -772,8 +805,8 @@ pub struct RustZone {
     pub course_tab: CourseTab,
     last_student_tab: CourseTab,
     last_teaching_tab: lecturer_manage::ManageTab,
-    course_tab_history: Vec<CourseTab>,
-    course_forward: Vec<(u64, CourseTab)>,
+    back_history: Vec<Destination>,
+    forward_history: Vec<Destination>,
     pub toc: Option<Arc<Toc>>,
     pub content_cache: HashMap<u64, Arc<Toc>>,
     pub news_cache: HashMap<u64, Vec<NewsItem>>,
@@ -899,7 +932,7 @@ pub struct RustZone {
     #[cfg(debug_assertions)]
     pub lecturer_ui: bool,
     note_previews: HashMap<(u64, u64), Option<String>>,
-    notice_cache: std::cell::RefCell<(u64, Vec<notifications::Notice>)>,
+    notice_cache: std::cell::RefCell<notifications::NoticeCache>,
     rich_cache: std::cell::RefCell<HashMap<String, Arc<reader::Document>>>,
     palette_cache: std::cell::RefCell<(u64, String, Arc<Vec<PaletteItem>>)>,
     content_index: std::cell::RefCell<Option<views::content::ContentIndex>>,
@@ -916,6 +949,7 @@ struct PageGeometry {
 
 #[derive(Clone, Copy)]
 struct NotificationSummary {
+    expires: i64,
     revision: u64,
     since: i64,
     announcements: usize,
@@ -977,8 +1011,8 @@ impl RustZone {
             course_tab: CourseTab::Activity,
             last_student_tab: CourseTab::Activity,
             last_teaching_tab: lecturer_manage::ManageTab::Create,
-            course_tab_history: Vec::new(),
-            course_forward: Vec::new(),
+            back_history: Vec::new(),
+            forward_history: Vec::new(),
             toc: None,
             content_cache: HashMap::new(),
             news_cache: HashMap::new(),
@@ -1289,6 +1323,7 @@ impl RustZone {
         if !self.is_demo_scene && !self.started_data_load {
             self.started_data_load = true;
             startup::record("setup");
+            self.spawn_bulk(|_, _| preview::warm_slide_fonts());
             #[cfg(target_os = "linux")]
             self.spawn_bulk(|tx, w| {
                 theme::resolve_system_fonts();
@@ -1448,6 +1483,7 @@ impl RustZone {
         self.error = None;
         let cookie_file = self.cookie_file.clone();
         let previous = self.client.clone();
+        let startup = self.fetches.startup;
         self.spawn_bg(move |tx, waker| {
             let send = |m: AppMsg| {
                 let _ = tx.send_blocking(m);
@@ -1457,6 +1493,20 @@ impl RustZone {
             };
             match Client::connect_reusing(&cookie_file, previous) {
                 Ok(client) => std::thread::scope(|scope| {
+                    if startup {
+                        client.warm_connections();
+                        if let Some(uid) = client.startup_uid() {
+                            let early = client.clone();
+                            send(AppMsg::Ui(Box::new(move |s| {
+                                // Use a cookie-bound hint only to start read-only course fetches.
+                                // Identity and access still come from the live responses below.
+                                if s.fetches.listing && s.state.read_user == Some(uid) {
+                                    s.fetches.startup_client = Some(early);
+                                    s.start_cached_fetches();
+                                }
+                            })));
+                        }
+                    }
                     let user = scope.spawn(|| client.whoami_user_id());
                     let courses = client.courses();
                     let user = user.join().unwrap_or(None);
@@ -1465,6 +1515,7 @@ impl RustZone {
                             if tx.is_closed() {
                                 return;
                             }
+                            client.save_hint(user);
                             cache::save_courses(&courses);
                             send(AppMsg::CoursesLoaded(client.clone(), courses, user));
                         }
@@ -1724,6 +1775,9 @@ impl RustZone {
     }
 
     fn reset_session(&mut self) {
+        if let Some(c) = &self.client {
+            c.cancel_prefetch();
+        }
         self.cancel_browser_login();
         self.cancel_course_offline_sync();
         if let Some(p) = &self.doc_preview {
@@ -1837,8 +1891,40 @@ impl RustZone {
         }
     }
 
+    fn destination(&self) -> Destination {
+        if self.view == View::Course {
+            if let Some(course) = &self.course {
+                return Destination::Course(course.id, self.course_tab);
+            }
+            return Destination::Page(View::Courses);
+        }
+        Destination::Page(self.view)
+    }
+
+    fn record_departure(&mut self, previous: Destination) {
+        if previous != self.destination() {
+            self.forward_history.clear();
+            self.back_history.push(previous);
+            if self.back_history.len() > 50 {
+                self.back_history.remove(0);
+            }
+        }
+    }
+
     pub fn set_view(&mut self, view: View) {
-        self.course_forward.clear();
+        let previous = self.destination();
+        self.show_view(view);
+        self.record_departure(previous);
+    }
+
+    fn show_view(&mut self, view: View) {
+        if let Some(c) = &self.client {
+            c.cancel_prefetch();
+        }
+        if view != View::Course {
+            self.course_tools.reset();
+            self.course = None;
+        }
         self.view = view;
         self.reader = None;
         self.close_doc_preview();
@@ -1858,14 +1944,52 @@ impl RustZone {
     }
 
     pub fn home(&mut self) {
-        self.course_tools.reset();
-        self.course_tab_history.clear();
-        self.course = None;
-        self.set_view(View::Courses);
+        self.back_history.clear();
+        self.forward_history.clear();
+        self.show_view(View::Courses);
     }
 
-    /// Steps back one navigation level (matching Escape): closes the active sub-view
-    /// (document preview, reader, quiz, or assignment) before leaving the current course.
+    fn is_mobile_viewport(&self) -> bool {
+        let width = self
+            .preview_display
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .0;
+        width > 0.0 && width < 720.0
+    }
+
+    fn can_restore_destination(&self, target: Destination) -> bool {
+        if self.destination() == target {
+            return false;
+        }
+        match target {
+            Destination::Page(_) => true,
+            Destination::Course(id, tab) => {
+                (!matches!(tab, CourseTab::Teaching(_)) || self.has_teaching_access(id))
+                    && self.courses.iter().any(|c| c.id == id)
+            }
+        }
+    }
+
+    pub(crate) fn can_navigate_back(&self) -> bool {
+        self.doc_preview.is_some()
+            || self.reader.is_some()
+            || self.quiz.is_some()
+            || self.assignment.is_some()
+            || self.view != View::Courses
+            || self
+                .back_history
+                .iter()
+                .any(|&target| self.can_restore_destination(target))
+    }
+
+    pub(crate) fn can_navigate_forward(&self) -> bool {
+        self.forward_history
+            .iter()
+            .any(|&target| self.can_restore_destination(target))
+    }
+
+    /// Dismiss nested views before stepping through page and course history.
     pub fn navigate_back(&mut self) {
         if self.doc_preview.is_some() {
             let parent = self
@@ -1879,6 +2003,8 @@ impl RustZone {
             }
         } else if self.reader.is_some() {
             self.close_reader();
+        } else if let Some(quiz) = self.quiz.as_mut().filter(|q| q.confirm_submit) {
+            quiz.confirm_submit = false;
         } else if self
             .quiz
             .as_ref()
@@ -1900,6 +2026,12 @@ impl RustZone {
                 return;
             }
             self.return_to_content();
+        } else if self.view == View::Course
+            && self.course_tab == CourseTab::Content
+            && self.is_mobile_viewport()
+            && self.module.is_some()
+        {
+            self.select_module(None);
         } else if self.view == View::Course && self.lecturer_navigate_back() {
             // Handled nested lecturer subpage navigation.
         } else if self.view == View::Course
@@ -1907,46 +2039,52 @@ impl RustZone {
             && self.tool_back()
         {
             // Handled nested course tool navigation.
-        } else if self.view == View::Course {
-            let leaving = self.course.as_ref().map(|c| (c.id, self.course_tab));
-            if let Some(prev_tab) = self.course_tab_history.pop() {
-                self.set_course_tab_inner(prev_tab, false);
-                if self.course_tab != prev_tab {
+        } else {
+            let previous = self.destination();
+            while let Some(target) = self.back_history.pop() {
+                if self.restore_destination(target) {
+                    self.forward_history.push(previous);
                     return;
                 }
-            } else {
-                let forward = std::mem::take(&mut self.course_forward);
-                self.home();
-                self.course_forward = forward;
             }
-            self.course_forward.extend(leaving);
+            if self.view != View::Courses {
+                self.show_view(View::Courses);
+                self.forward_history.push(previous);
+            }
         }
     }
 
-    fn navigate_forward(&mut self) {
-        let Some((course_id, tab)) = self.course_forward.pop() else {
-            return;
-        };
-        // Normal course and tab opens start a new branch. Preserve the rest on replay.
-        let remaining = std::mem::take(&mut self.course_forward);
-        if self.view == View::Courses {
-            let Some(course) = self.courses.iter().find(|c| c.id == course_id).cloned() else {
+    pub(crate) fn navigate_forward(&mut self) {
+        let previous = self.destination();
+        while let Some(target) = self.forward_history.pop() {
+            if self.restore_destination(target) {
+                self.back_history.push(previous);
                 return;
-            };
-            self.open_course(course);
-            if self.course_tab != tab {
-                self.set_course_tab_inner(tab, false);
             }
-        } else if self.view == View::Course
-            && self.course.as_ref().is_some_and(|c| c.id == course_id)
-        {
-            self.set_course_tab(tab);
-        } else {
-            return;
         }
-        if self.course_tab == tab {
-            self.course_forward = remaining;
+    }
+
+    fn restore_destination(&mut self, target: Destination) -> bool {
+        if self.destination() == target {
+            return false;
         }
+        match target {
+            Destination::Page(view) => self.show_view(view),
+            Destination::Course(id, tab) => {
+                if matches!(tab, CourseTab::Teaching(_)) && !self.has_teaching_access(id) {
+                    return false;
+                }
+                if self.view != View::Course || self.course.as_ref().map(|c| c.id) != Some(id) {
+                    let Some(course) = self.courses.iter().find(|c| c.id == id).cloned() else {
+                        return false;
+                    };
+                    self.show_course(course, tab);
+                } else if self.course_tab != tab {
+                    self.set_course_tab_inner(tab, false);
+                }
+            }
+        }
+        self.destination() == target
     }
 
     fn quiz_navigate_back(&mut self) -> bool {
@@ -2021,10 +2159,7 @@ impl RustZone {
                     self.lecturer.new_draft();
                     return true;
                 }
-                if self.lecturer.kind == lecturer::Kind::Quiz && self.quiz_navigate_back() {
-                    return true;
-                }
-                false
+                self.lecturer.kind == lecturer::Kind::Quiz && self.quiz_navigate_back()
             }
             lecturer_manage::ManageTab::Classlist => false,
         }
@@ -2035,6 +2170,7 @@ impl RustZone {
     }
 
     fn set_course_tab_inner(&mut self, tab: CourseTab, record_history: bool) {
+        let previous = self.destination();
         let previous_tab = self.course_tab;
         self.lecturer.teach_menu_open = false;
         self.lecturer.active_dropdown = None;
@@ -2070,18 +2206,12 @@ impl RustZone {
             }
         }
         if previous_tab != tab {
-            if record_history {
-                self.course_forward.clear();
-            }
-            if record_history && self.course_tab_history.last().copied() != Some(previous_tab) {
-                self.course_tab_history.push(previous_tab);
-                if self.course_tab_history.len() > 24 {
-                    self.course_tab_history.remove(0);
-                }
-            }
             self.clear_inline_previews();
         }
         self.course_tab = tab;
+        if record_history {
+            self.record_departure(previous);
+        }
         match tab {
             CourseTab::Teaching(t) => self.last_teaching_tab = t,
             other => self.last_student_tab = other,
@@ -2093,16 +2223,80 @@ impl RustZone {
         self.selected_index = 0;
         if let Some(course) = &self.course {
             let id = course.id;
+            self.request_resources(id, fetch::resources_for_tab(tab));
             match tab {
-                CourseTab::Teaching(_) | CourseTab::Tools => {}
-                CourseTab::Activity => self.request_resources(id, &[fetch::Resource::Activity]),
                 CourseTab::Quizzes => self.fetch_course_quizzes(id),
-                CourseTab::Grades => self
-                    .request_resources(id, &[fetch::Resource::Grades, fetch::Resource::Deadlines]),
                 CourseTab::Files => self.rebuild_rows(),
                 CourseTab::Content => self.ensure_content_preview_for_selected(),
+                _ => {}
             }
+            self.prefetch_course_files();
         }
+    }
+
+    fn prefetch_course_files(&self) {
+        let Some(c) = &self.client else { return };
+        if self.clearing_file_cache
+            || self.offline
+            || self.is_demo_scene
+            || self.view != View::Course
+            || self.doc_preview.is_some()
+            || !self.content_preview_pending.is_empty()
+            || self.course_sync.is_some()
+            || self.reader.is_some()
+            || self.assignment.is_some()
+            || self.quiz.is_some()
+        {
+            c.cancel_prefetch();
+            return;
+        }
+        if !matches!(
+            self.course_tab,
+            CourseTab::Activity | CourseTab::Content | CourseTab::Files
+        ) {
+            c.cancel_prefetch();
+            return;
+        }
+        let selected = if self.course_tab == CourseTab::Content {
+            self.selected_content_topic().map(|t| t.topic_id)
+        } else {
+            None
+        };
+        let eligible = |r: &&ResourceRow| {
+            !r.is_cached
+                && !r.topic.is_locked
+                && !r.topic.is_hidden
+                && r.topic.file()
+                && matches!(r.kind.as_str(), "PPTX" | "PPT" | "PDF" | "DOCX" | "XLSX")
+        };
+        let topics: Vec<Arc<Topic>> = if let Some(tid) = selected {
+            let start = self
+                .rows
+                .iter()
+                .position(|r| r.topic.topic_id == tid)
+                .map_or(0, |ix| ix + 1);
+            self.rows
+                .iter()
+                .skip(start)
+                .filter(eligible)
+                .take(8)
+                .map(|r| r.topic.clone())
+                .collect()
+        } else {
+            let mut candidates: Vec<_> = self.rows.iter().filter(eligible).enumerate().collect();
+            candidates.sort_by(|(ia, a), (ib, b)| {
+                b.topic
+                    .last_modified_date
+                    .cmp(&a.topic.last_modified_date)
+                    .then_with(|| ia.cmp(ib))
+            });
+            candidates
+                .into_iter()
+                .take(8)
+                .map(|(_, r)| r.topic.clone())
+                .collect()
+        };
+        c.prefetch_topics(topics);
     }
 
     pub fn fetch_course_quizzes(&mut self, course_id: u64) {
@@ -2182,6 +2376,9 @@ impl RustZone {
         if self.clearing_file_cache {
             return;
         }
+        if let Some(client) = &self.client {
+            client.cancel_prefetch();
+        }
         self.clearing_file_cache = true;
         self.clear_inline_previews();
         let entries = self
@@ -2212,7 +2409,16 @@ impl RustZone {
     }
 
     pub fn open_course(&mut self, course: Course) {
-        self.course_forward.clear();
+        self.open_course_at(course, CourseTab::Activity);
+    }
+
+    fn open_course_at(&mut self, course: Course, tab: CourseTab) {
+        let previous = self.destination();
+        self.show_course(course, tab);
+        self.record_departure(previous);
+    }
+
+    fn show_course(&mut self, course: Course, tab: CourseTab) {
         self.course_tools.reset();
         let id = course.id;
         self.course = Some(course);
@@ -2220,7 +2426,6 @@ impl RustZone {
         self.course_tab = CourseTab::Activity;
         self.last_student_tab = CourseTab::Activity;
         self.last_teaching_tab = lecturer_manage::ManageTab::Create;
-        self.course_tab_history.clear();
         self.reader = None;
         self.close_doc_preview();
         self.clear_inline_previews();
@@ -2242,11 +2447,13 @@ impl RustZone {
                 self.ensure_avatar_loaded(p);
             }
         }
-        self.rebuild_rows();
-        self.ensure_content_preview_for_selected();
-
-        use fetch::Resource::{Activity, Content, Deadlines, Grades, News};
-        self.request_resources(id, &[Activity, News, Content, Deadlines, Grades]);
+        if tab != CourseTab::Files {
+            self.rebuild_rows();
+        }
+        self.set_course_tab_inner(tab, false);
+        if self.initial_page.is_some() {
+            self.request_resources(id, &[fetch::Resource::Content]);
+        }
     }
 
     pub fn jump_to_topic(&mut self, course_id: u64, topic_id: u64) {
@@ -2545,9 +2752,16 @@ impl RustZone {
         let nav = self.navigation;
         // Stop any competing inline content preview renders or previous DocPreview worker jobs
         // so PdfRenderer / CPU aren't contended during inspectAspects.
-        let promoted = match self.content_previews.remove(&topic.topic_id) {
-            Some(ContentPreview::Workbook(wb)) => Some(wb),
-            _ => None,
+        let (promoted, promoted_slides) = match self.content_previews.remove(&topic.topic_id) {
+            Some(ContentPreview::Workbook(wb)) => (Some(wb), None),
+            Some(ContentPreview::Pages {
+                source: doc @ preview::PageDocument::Slides(_),
+                revision,
+                ..
+            }) if !revision.is_empty() && revision == cache::topic_revision(&topic) => {
+                (None, Some(doc))
+            }
+            _ => (None, None),
         };
         self.clear_inline_previews();
         if let Some(prev) = &self.doc_preview {
@@ -2581,7 +2795,7 @@ impl RustZone {
             kind: kind.clone(),
             local_path: None,
             player: None,
-            document: None,
+            document: promoted_slides,
             office: promoted,
             active_sheet: 0,
             text_mode: false,
@@ -2638,7 +2852,22 @@ impl RustZone {
             return;
         }
         let rev = cache::topic_revision(&prev.topic);
-        let existing = self.downloads.get_existing(prev.topic.topic_id, &rev);
+        let existing = self
+            .downloads
+            .get_existing(prev.topic.topic_id, &rev)
+            .or_else(|| {
+                // Before startup finishes, a revision-specific cache hit is enough
+                // to open the document without waiting for the manifest or network.
+                if rev.is_empty() || (self.client.is_some() && !self.downloads.loading) {
+                    return None;
+                }
+                let root = self
+                    .client
+                    .as_ref()
+                    .map(|c| c.cache.clone())
+                    .unwrap_or_else(cache::cache_dir);
+                cache::resource_target_path(&root, &prev.topic).filter(|p| p.is_file())
+            });
         let member = prev
             .archive_parent
             .as_ref()
@@ -2662,6 +2891,7 @@ impl RustZone {
         }
         prev.pending_nav = None;
         let promoted = prev.office.take();
+        let promoted_slides = prev.document.take();
         let topic = Arc::clone(&prev.topic);
         let kind = prev.kind.clone();
         let initial_raster_width = prev.raster_width;
@@ -2703,7 +2933,7 @@ impl RustZone {
             } else {
                 match existing {
                     Some(p) => {
-                        send_prog(format!("Reading cached {}…", kind), None, Some(0.62));
+                        send_prog(format!("Reading cached {}…", kind), None, None);
                         Ok(p)
                     }
                     None => match client {
@@ -2718,7 +2948,7 @@ impl RustZone {
                                     let detail = meter.detail(dl, total);
                                     let frac = total
                                         .filter(|&t| t > 0)
-                                        .map(|t| (dl as f32 / t as f32).clamp(0.0, 1.0) * 0.65);
+                                        .map(|t| (dl as f32 / t as f32).clamp(0.0, 1.0));
                                     send_prog(format!("Downloading {k}…"), detail, frac);
                                 },
                             )
@@ -2730,7 +2960,7 @@ impl RustZone {
                                 let detail = meter.detail(dl, total);
                                 let frac = total
                                     .filter(|&t| t > 0)
-                                    .map(|t| (dl as f32 / t as f32).clamp(0.0, 1.0) * 0.65);
+                                    .map(|t| (dl as f32 / t as f32).clamp(0.0, 1.0));
                                 send_prog(format!("Downloading {k}…"), detail, frac);
                             })
                         }
@@ -2795,7 +3025,7 @@ impl RustZone {
                 return;
             }
             if office::is_native_office(&kind) {
-                send_prog(format!("Parsing {} spreadsheet…", kind), None, Some(0.85));
+                send_prog(format!("Parsing {} spreadsheet…", kind), None, None);
                 match promoted.map_or_else(
                     || office::parse_office_file(&local_path, topic.topic_id, &rev, &kind),
                     Ok,
@@ -2830,24 +3060,28 @@ impl RustZone {
                 send_prog(
                     format!("Preparing {kind}…"),
                     Some("Preparing document layout".into()),
-                    Some(0.76),
+                    None,
                 );
             } else {
-                send_prog("Preparing PDF…".into(), None, Some(0.78));
+                send_prog("Preparing PDF…".into(), None, None);
             }
             if active_render_gen.load(Ordering::Relaxed) == 0 {
                 return;
             }
-            let document = match preview::prepare_pages(
-                &local_path,
-                topic.topic_id,
-                &rev,
-                &kind,
-                cache_limit,
-                || active_render_gen.load(Ordering::Relaxed) != 0,
-            )
-            .and_then(|source| source.open())
-            {
+            let document = match promoted_slides.map_or_else(
+                || {
+                    preview::prepare_pages(
+                        &local_path,
+                        topic.topic_id,
+                        &rev,
+                        &kind,
+                        cache_limit,
+                        || active_render_gen.load(Ordering::Relaxed) != 0,
+                    )
+                    .and_then(|source| source.open())
+                },
+                Ok,
+            ) {
                 Ok(p) => p,
                 Err(e) => {
                     send(AppMsg::DocPreviewReady {
@@ -2863,7 +3097,7 @@ impl RustZone {
                 }
             };
 
-            send_prog("Inspecting pages…".into(), None, Some(0.90));
+            send_prog("Inspecting pages…".into(), None, None);
             // Fast aspect-only pass first so the document opens immediately without blocking on
             // full text/link extraction across all pages.
             if active_render_gen.load(Ordering::Relaxed) == 0 {
@@ -4180,15 +4414,29 @@ impl RustZone {
         }
         self.push_toast(format!("Downloading {} files…", topics.len()));
         self.spawn_bulk(move |tx, waker| {
-            let mut saved = Vec::new();
-            let mut failed = 0;
-            let ids = topics.iter().map(|t| t.topic_id).collect();
-            for t in topics {
-                match client.download(&t) {
-                    Ok(path) => saved.push((t.topic_id, path, cache::topic_revision(&t))),
-                    Err(_) => failed += 1,
+            let ids: Vec<_> = topics.iter().map(|t| t.topic_id).collect();
+            let work = Mutex::new(topics.into_iter());
+            let saved = Mutex::new(Vec::new());
+            std::thread::scope(|scope| {
+                for _ in 0..ids.len().min(4) {
+                    scope.spawn(|| {
+                        loop {
+                            let Some(t) = work.lock().unwrap().next() else {
+                                break;
+                            };
+                            if let Ok(path) = client.download(&t) {
+                                saved.lock().unwrap().push((
+                                    t.topic_id,
+                                    path,
+                                    cache::topic_revision(&t),
+                                ));
+                            }
+                        }
+                    });
                 }
-            }
+            });
+            let saved = saved.into_inner().unwrap();
+            let failed = ids.len() - saved.len();
             let _ = tx.send_blocking(AppMsg::BatchDownloadDone { ids, saved, failed });
             if let Some(w) = &waker {
                 w();
@@ -4241,7 +4489,7 @@ impl RustZone {
             let work = Mutex::new(topics.into_iter());
             let completed = std::sync::atomic::AtomicUsize::new(0);
             std::thread::scope(|scope| {
-                for _ in 0..total.min(2) {
+                for _ in 0..total.min(4) {
                     scope.spawn(|| {
                         while !cancel.load(Ordering::Relaxed) {
                             let Some(t) = work.lock().unwrap_or_else(|e| e.into_inner()).next()
@@ -4335,45 +4583,75 @@ impl RustZone {
             || self.assignment.is_some();
 
         let navigation_controls = |in_course: bool| {
+            let nav_btn = |key: &str, name: &str, hint: &str| {
+                let btn = icon_button(key, name, hint).size(30.0, 30.0);
+                if is_mobile {
+                    btn.radius(15.0)
+                } else {
+                    btn.radius(ui::r_sm())
+                }
+            };
+            let back = self.can_navigate_back();
+            let forward = self.can_navigate_forward();
+            let mut items = Vec::with_capacity(3);
+            if back || !is_mobile {
+                let hint = if back && self.view != View::Courses {
+                    "Back (Esc)"
+                } else {
+                    "Back"
+                };
+                items.push(
+                    nav_btn("header/back", "back", hint)
+                        .on_press(|s: &mut RustZone| s.navigate_back())
+                        .disabled(!back)
+                        .opacity(if back { 1.0 } else { 0.32 }),
+                );
+            }
+            if forward || !is_mobile {
+                items.push(
+                    nav_btn("header/forward", "arrow", "Forward")
+                        .on_press(|s: &mut RustZone| s.navigate_forward())
+                        .disabled(!forward)
+                        .opacity(if forward { 1.0 } else { 0.32 }),
+                );
+            }
+            if in_course {
+                items.push(
+                    nav_btn("header/home", "home", "Home").on_press(|s: &mut RustZone| s.home()),
+                );
+            }
             let group = row().key("header/navigation");
             let mut controls = if is_mobile {
-                ui::glass_capsule(group)
+                if items.len() <= 1 {
+                    let (fill, rim, shadow) = ui::glass_tokens();
+                    group
+                        .size(36.0, 36.0)
+                        .center()
+                        .radius(18.0)
+                        .continuous_corners()
+                        .fill(fill)
+                        .border(1.0, rim)
+                        .shadow(4.0, 14.0, shadow)
+                        .shrink_by(0.0)
+                } else {
+                    ui::glass_capsule(group)
+                }
             } else {
                 group
+                    .h(34.0)
+                    .padding(2.0)
+                    .gap(2.0)
                     .items_center()
                     .shrink_by(0.0)
                     .radius(r_md())
+                    .continuous_corners()
                     .fill(tint(p.foreground, 0x09))
                     .border(1.0, ui::divider_subtle())
             };
-            if in_course {
-                controls = controls.child(
-                    icon_button("header/home", "home", "Home")
-                        .on_press(|s: &mut RustZone| s.home()),
-                );
+            for item in items {
+                controls = controls.child(item);
             }
-            let forward = !self.course_forward.is_empty();
-            if in_course || !is_mobile {
-                controls = controls.child(
-                    icon_button(
-                        "header/back",
-                        "back",
-                        if in_course { "Back (Esc)" } else { "Back" },
-                    )
-                    .on_press(|s: &mut RustZone| s.navigate_back())
-                    .disabled(!in_course)
-                    .opacity(if in_course { 1.0 } else { 0.32 }),
-                );
-            }
-            if is_mobile && !forward {
-                return controls;
-            }
-            controls.child(
-                icon_button("header/forward", "arrow", "Forward")
-                    .on_press(|s: &mut RustZone| s.navigate_forward())
-                    .disabled(!forward)
-                    .opacity(if forward { 1.0 } else { 0.32 }),
-            )
+            controls
         };
         let mobile_course_title = if is_mobile
             && !has_subview
@@ -4529,7 +4807,9 @@ impl RustZone {
                 ))
         };
 
-        let left = if self.view == View::Courses && !has_subview && !self.course_forward.is_empty()
+        let left = if self.view != View::Course
+            && !has_subview
+            && (!is_mobile || self.can_navigate_back() || self.can_navigate_forward())
         {
             let mut r = row()
                 .items_center()
@@ -4853,7 +5133,11 @@ impl RustZone {
                     row()
                         .w_full()
                         .pt(4.0)
-                        .pb(if mobile_search_row.is_some() { 4.0 } else { 6.0 })
+                        .pb(if mobile_search_row.is_some() {
+                            4.0
+                        } else {
+                            6.0
+                        })
                         .pl(inset + chrome_insets.leading)
                         .pr(inset + chrome_insets.trailing)
                         .child(course_title),
@@ -6274,7 +6558,7 @@ rune::android_main!(android_entry);
 mod assignment_submission_tests {
     use super::*;
 
-    fn runtime() -> rune::Runtime<RustZone> {
+    pub(crate) fn runtime() -> rune::Runtime<RustZone> {
         let mut state = RustZone::from_state(
             cli::CliOptions {
                 cookie: PathBuf::from("/tmp/rustzone-submission-test-no-cookie"),
@@ -6409,6 +6693,60 @@ mod assignment_submission_tests {
     }
 
     #[test]
+    fn direct_course_link_returns_to_source_and_replays_exact_tab() {
+        let mut rt = runtime();
+        let s = &mut rt.state;
+        s.home();
+        s.set_view(View::Grades);
+        let course = s.courses[0].clone();
+        let id = course.id;
+        s.open_course_at(course, CourseTab::Grades);
+        s.navigate_back();
+        assert_eq!(s.view, View::Grades);
+        assert!(s.course.is_none());
+        s.navigate_back();
+        assert_eq!(s.view, View::Courses);
+        s.navigate_forward();
+        assert_eq!(s.view, View::Grades);
+        s.navigate_forward();
+        assert_eq!(s.destination(), Destination::Course(id, CourseTab::Grades));
+        s.navigate_back();
+        s.set_view(View::Grades);
+        assert!(!s.forward_history.is_empty());
+        s.set_view(View::Deadlines);
+        assert!(s.forward_history.is_empty());
+        s.navigate_back();
+        assert_eq!(s.view, View::Grades);
+    }
+
+    #[test]
+    fn course_switch_remembers_tab_and_skips_removed_course() {
+        let mut rt = runtime();
+        let s = &mut rt.state;
+        s.home();
+        let first = s.courses[0].clone();
+        let mut second = first.clone();
+        second.id = 999999;
+        s.courses.push(second.clone());
+        s.open_course_at(first.clone(), CourseTab::Files);
+        s.open_course(second.clone());
+        s.set_view(View::Announcements);
+        s.navigate_back();
+        assert_eq!(
+            s.destination(),
+            Destination::Course(second.id, CourseTab::Activity)
+        );
+        s.navigate_back();
+        assert_eq!(
+            s.destination(),
+            Destination::Course(first.id, CourseTab::Files)
+        );
+        s.courses.pop();
+        s.navigate_forward();
+        assert_eq!(s.view, View::Announcements);
+    }
+
+    #[test]
     fn course_header_back_forward_and_home() {
         let mut rt = runtime();
         rt.set_viewport((1280., 740.), 1.);
@@ -6436,7 +6774,7 @@ mod assignment_submission_tests {
             rt.frame(i as f64 + 1.);
             if expected.is_some() {
                 assert!(rt.presented("header/navigation").is_some());
-            } else if !rt.state.course_forward.is_empty() {
+            } else if !rt.state.forward_history.is_empty() {
                 let (courses, _) = rt.find("nav/courses").unwrap();
                 let (back, _) = rt.find("header/back").unwrap();
                 let (forward, _) = rt.find("header/forward").unwrap();
@@ -6448,7 +6786,103 @@ mod assignment_submission_tests {
             );
         }
         assert_eq!(rt.state.view, View::Courses);
-        assert!(rt.state.course_forward.is_empty());
+        assert!(rt.state.forward_history.is_empty());
+    }
+
+    #[test]
+    fn desktop_back_and_forward_stay_anchored_across_course_transitions() {
+        let mut rt = runtime();
+        rt.set_viewport((1280., 740.), 1.);
+        rt.update(|s, tx| {
+            s.home();
+            tx.instant();
+        });
+        rt.frame(0.1);
+        let (back_home, _) = rt.presented("header/back").unwrap();
+        let (fwd_home, _) = rt.presented("header/forward").unwrap();
+        let (courses_home, _) = rt.presented("nav/courses").unwrap();
+
+        rt.update(|s, tx| {
+            s.set_view(View::Deadlines);
+            tx.instant();
+        });
+        rt.frame(0.2);
+        let (back_deadlines, _) = rt.presented("header/back").unwrap();
+        let (fwd_deadlines, _) = rt.presented("header/forward").unwrap();
+        let (courses_deadlines, _) = rt.presented("nav/courses").unwrap();
+        assert!((back_home[0] - back_deadlines[0]).abs() < 0.1);
+        assert!((fwd_home[0] - fwd_deadlines[0]).abs() < 0.1);
+        assert!((courses_home[0] - courses_deadlines[0]).abs() < 0.1);
+
+        rt.update(|s, tx| {
+            s.open_course(s.courses[0].clone());
+            tx.instant();
+        });
+        rt.frame(0.3);
+        let (back_course, _) = rt.presented("header/back").unwrap();
+        let (fwd_course, _) = rt.presented("header/forward").unwrap();
+        let (home_course, _) = rt.presented("header/home").unwrap();
+        assert!((back_course[0] - back_deadlines[0]).abs() < 0.1);
+        assert!((fwd_course[0] - fwd_deadlines[0]).abs() < 0.1);
+        assert!(back_course[0] < fwd_course[0] && fwd_course[0] < home_course[0]);
+    }
+
+    #[test]
+    fn mobile_single_nav_button_is_circular_and_content_module_steps_back() {
+        let mut rt = runtime();
+        rt.set_viewport((390., 800.), 1.);
+        rt.update(|s, tx| {
+            s.home();
+            s.set_view(View::Deadlines);
+            tx.instant();
+        });
+        rt.frame(0.1);
+        let (nav, _) = rt.presented("header/navigation").unwrap();
+        assert!(
+            (nav[2] - nav[3]).abs() < 0.1,
+            "single mobile nav button should be circular: {nav:?}"
+        );
+
+        rt.update(|s, tx| {
+            s.open_course_at(s.courses[0].clone(), CourseTab::Content);
+            s.module = Some(42);
+            tx.instant();
+        });
+        rt.frame(0.2);
+        rt.click("header/back");
+        rt.frame(0.3);
+        assert_eq!(rt.state.view, View::Course);
+        assert_eq!(rt.state.course_tab, CourseTab::Content);
+        assert_eq!(rt.state.module, None);
+    }
+
+    #[test]
+    fn escape_stops_at_courses_home_while_back_button_uses_history() {
+        let mut rt = runtime();
+        rt.set_viewport((1280., 740.), 1.);
+        rt.update(|s, tx| {
+            s.home();
+            s.set_view(View::Grades);
+            s.set_view(View::Courses);
+            tx.instant();
+        });
+        rt.frame(0.1);
+        let mut handled = false;
+        rt.update(|s, tx| {
+            handled = s.on_key(
+                &rune::KeyEvent {
+                    key: rune::Key::Escape,
+                    mods: Default::default(),
+                },
+                tx,
+            );
+        });
+        assert!(!handled);
+        assert_eq!(rt.state.view, View::Courses);
+
+        rt.click("header/back");
+        rt.frame(0.2);
+        assert_eq!(rt.state.view, View::Grades);
     }
 
     #[test]
@@ -6676,6 +7110,41 @@ mod assignment_submission_tests {
         s.set_view(View::Courses);
         assert!(s.content_previews.is_empty() && s.content_preview_pending.is_empty());
         assert_ne!(s.content_preview_gen.load(Ordering::Relaxed), before);
+    }
+
+    #[test]
+    fn cached_revision_opens_before_manifest_finishes() {
+        let mut rt = runtime();
+        let s = &mut rt.state;
+        let mut client = Client::test_with_teaching_courses(&[]);
+        client.cache = cache::unique_temp_path(&std::env::temp_dir().join("rz-preview-startup"));
+        let mut topic: Topic = serde_json::from_value(serde_json::json!({
+            "TopicId": 871, "Title": "Demo.java", "TypeIdentifier": "File",
+            "Url": "/content/enforced/101/Demo.java", "LastModifiedDate": "2026-01-01T00:00:00Z"
+        }))
+        .unwrap();
+        let path = cache::resource_target_path(&client.cache, &topic).unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "class Demo {}").unwrap();
+        s.started_data_load = true;
+        s.downloads.loading = true;
+        s.client = Some(client.clone());
+        s.open_doc_preview(Arc::new(topic.clone()));
+        assert!(s.doc_preview.as_ref().unwrap().pending_nav.is_none());
+        loop {
+            if let AppMsg::DocPreviewReady {
+                local_path, error, ..
+            } = s.rx_msg.recv_blocking().unwrap()
+            {
+                assert_eq!(local_path, path);
+                assert_eq!(error, None);
+                break;
+            }
+        }
+        topic.last_modified_date = Some("2026-02-01T00:00:00Z".into());
+        s.open_doc_preview(Arc::new(topic));
+        assert!(s.doc_preview.as_ref().unwrap().pending_nav.is_some());
+        std::fs::remove_dir_all(client.cache).unwrap();
     }
 
     #[test]

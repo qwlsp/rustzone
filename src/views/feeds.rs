@@ -1980,8 +1980,7 @@ impl RustZone {
                         .hover_fill(tint(p.foreground, 0x0a))
                         .cursor(Cursor::Pointer)
                         .on_press(move |s: &mut RustZone| {
-                            s.open_course(c_open.clone());
-                            s.set_course_tab(crate::CourseTab::Grades);
+                            s.open_course_at(c_open.clone(), crate::CourseTab::Grades);
                         })
                         .child(
                             col()
@@ -2052,8 +2051,7 @@ impl RustZone {
                         .hover_fill(tint(p.foreground, 0x0e))
                         .cursor(Cursor::Pointer)
                         .on_press(move |s: &mut RustZone| {
-                            s.open_course(c_open.clone());
-                            s.set_course_tab(crate::CourseTab::Grades);
+                            s.open_course_at(c_open.clone(), crate::CourseTab::Grades);
                         })
                         .child(
                             row()

@@ -1,14 +1,32 @@
-//! Local updates from the same data as Activity, News and Grades.
+//! Local updates from the same data as Activity, News, Grades and Deadlines.
 use crate::{
     CourseTab, RustZone,
-    api::{self, GradeValue},
+    api::{self, DeadlineKind, GradeValue},
     theme::palette,
     ui::*,
 };
 use rune::{Cursor, El, col, el, row, text};
 use std::hash::{DefaultHasher, Hash, Hasher};
 
-pub(crate) struct Notice {
+const REMINDER_LEAD: i64 = 48 * 3600;
+
+#[derive(Default)]
+pub(crate) struct NoticeCache {
+    revision: u64,
+    expires: i64,
+    items: Vec<Notice>,
+}
+
+#[derive(Clone)]
+struct Reminder {
+    kind: DeadlineKind,
+    id: u64,
+    url: String,
+    when: String,
+}
+
+struct Notice {
+    reminder: Option<Reminder>,
     key: String,
     course: String,
     title: String,
@@ -81,16 +99,63 @@ impl RustZone {
         }
     }
     fn notices(&self) -> std::cell::Ref<'_, Vec<Notice>> {
-        if self.notice_cache.borrow().0 != self.data_rev {
-            *self.notice_cache.borrow_mut() = (self.data_rev, self.build_notices());
+        let now = api::now_unix_secs();
+        if self.notice_cache.borrow().revision != self.data_rev
+            || self.notice_cache.borrow().expires <= now
+        {
+            *self.notice_cache.borrow_mut() = self.build_notices(now);
         }
-        std::cell::Ref::map(self.notice_cache.borrow(), |cache| &cache.1)
+        std::cell::Ref::map(self.notice_cache.borrow(), |cache| &cache.items)
     }
-    fn build_notices(&self) -> Vec<Notice> {
+    fn build_notices(&self, now: i64) -> NoticeCache {
+        let mut expires = i64::MAX;
         let mut out = Vec::new();
         for course in &self.courses {
             let cid = course.id;
             let course = course.title();
+            for d in self.deadlines_cache.get(&cid).into_iter().flatten() {
+                let Some(iso) = d.due_date.as_deref() else {
+                    continue;
+                };
+                let Some(due) = api::parse_iso_unix(iso) else {
+                    continue;
+                };
+                if due <= now {
+                    continue;
+                }
+                let time = due - REMINDER_LEAD;
+                if time > now {
+                    expires = expires.min(time);
+                    continue;
+                }
+                expires = expires.min(due);
+                let (kind, glyph, prefix) = match d.kind {
+                    DeadlineKind::Assignment => ("Assignment", "file_text", "Due"),
+                    DeadlineKind::Quiz => ("Quiz", "clipboard-check", "Due"),
+                    DeadlineKind::Event => ("Event", "calendar", "Starts"),
+                };
+                let when = format!("{prefix} {}", crate::views::feeds::format_compact_due(iso));
+                out.push(Notice {
+                    key: format!("deadline/{cid}/{}/{}/{due}", d.kind.label(), d.id),
+                    course: course.to_owned(),
+                    cid,
+                    title: d.title.clone(),
+                    kind,
+                    glyph,
+                    score: (d.submitted == Some(true)).then(|| "Submitted".to_owned()),
+                    time,
+                    target: None,
+                    reminder: Some(Reminder {
+                        kind: d.kind,
+                        id: d.id,
+                        url: d.url.clone(),
+                        when,
+                    }),
+                    html: String::new(),
+                    plain: String::new(),
+                    news: None,
+                });
+            }
             for a in self.activity_cache.get(&cid).into_iter().flatten() {
                 let time = a
                     .published
@@ -99,6 +164,7 @@ impl RustZone {
                     .unwrap_or_default();
                 let title = a.text.clone();
                 out.push(Notice {
+                    reminder: None,
                     key: format!("post/{cid}/{}/{time}", a.id),
                     course: course.to_owned(),
                     cid,
@@ -125,6 +191,7 @@ impl RustZone {
                 .filter(|n| !n.is_hidden)
             {
                 out.push(Notice {
+                    reminder: None,
                     key: format!("news/{cid}/{}", n.id),
                     course: course.to_owned(),
                     cid,
@@ -155,6 +222,7 @@ impl RustZone {
                     continue;
                 };
                 out.push(Notice {
+                    reminder: None,
                     key: format!("grade/{key}/{time}"),
                     course: course.to_owned(),
                     cid,
@@ -171,7 +239,11 @@ impl RustZone {
             }
         }
         out.sort_by_key(|n| std::cmp::Reverse(n.time));
-        out
+        NoticeCache {
+            revision: self.data_rev,
+            expires,
+            items: out,
+        }
     }
     fn unread_notice(&self, n: &Notice) -> bool {
         if let Some(id) = n.news {
@@ -187,45 +259,18 @@ impl RustZone {
         let read = self.state.read_notifications.len();
         if let Some(summary) = self.notification_cache.get()
             && summary.revision == self.data_rev
+            && summary.expires > api::now_unix_secs()
             && summary.since == since
             && summary.announcements == seen
             && summary.read == read
         {
             return summary.unread;
         }
-        let value = self.courses.iter().any(|c| {
-            self.news_cache.get(&c.id).is_some_and(|items| {
-                items
-                    .iter()
-                    .any(|n| !n.is_hidden && !self.state.seen_announcements.contains(&n.id))
-            }) || self.activity_cache.get(&c.id).is_some_and(|items| {
-                items.iter().any(|a| {
-                    a.published
-                        .as_deref()
-                        .and_then(api::parse_iso_unix)
-                        .is_some_and(|t| {
-                            t > since
-                                && !self
-                                    .state
-                                    .read_notifications
-                                    .contains(&format!("post/{}/{}/{t}", c.id, a.id))
-                        })
-                })
-            }) || self.grades_cache.get(&c.id).is_some_and(|items| {
-                items.iter().any(|g| {
-                    self.grade_notice_time(c.id, g).is_some_and(|t| {
-                        t > since
-                            && !self.state.read_notifications.contains(&format!(
-                                "grade/{}/{}/{t}",
-                                c.id, g.grade_object_identifier
-                            ))
-                    })
-                })
-            })
-        });
+        let value = self.notices().iter().any(|n| self.unread_notice(n));
         self.notification_cache
             .set(Some(crate::NotificationSummary {
                 revision: self.data_rev,
+                expires: self.notice_cache.borrow().expires,
                 since,
                 announcements: seen,
                 read,
@@ -282,7 +327,14 @@ impl RustZone {
                         .min_w(0.)
                         .truncate(),
                 );
-            if n.time > 0 {
+            let reminder = n.reminder.clone();
+            if let Some(r) = &reminder {
+                metadata = metadata.child(icon("clock", 11., rgb(p.muted))).child(
+                    text(r.when.clone())
+                        .font(font_ui(11.5, 550.))
+                        .color(rgb(p.accent)),
+                );
+            } else if n.time > 0 {
                 let iso = api::utc_iso(n.time);
                 let full = api::format_iso_short(&iso);
                 let date = if now.get(..10) == full.get(..10) {
@@ -339,7 +391,9 @@ impl RustZone {
             }
             let hint = format!(
                 "{}\n{}\n{} {}",
-                n.kind,
+                reminder
+                    .as_ref()
+                    .map_or_else(|| n.kind.to_owned(), |r| format!("{} · {}", n.kind, r.when)),
                 n.course,
                 title,
                 n.score.as_deref().unwrap_or_default()
@@ -384,12 +438,16 @@ impl RustZone {
                         }
                         #[cfg(not(test))]
                         s.state.save();
-                        if let Some((tab, anchor)) = &target {
+                        if let Some(r) = &reminder {
+                            match r.kind {
+                                DeadlineKind::Assignment => s.open_assignment(cid, r.id, None),
+                                DeadlineKind::Quiz => s.open_quiz(cid, r.id),
+                                DeadlineKind::Event if !r.url.is_empty() => s.open_url(&r.url),
+                                DeadlineKind::Event => s.set_view(crate::View::Deadlines),
+                            }
+                        } else if let Some((tab, anchor)) = &target {
                             if let Some(course) = s.courses.iter().find(|c| c.id == cid).cloned() {
-                                s.open_course(course);
-                                if *tab != CourseTab::Activity {
-                                    s.set_course_tab(*tab);
-                                }
+                                s.open_course_at(course, *tab);
                                 tx.scroll_into_view(anchor.clone());
                             }
                         } else {
@@ -527,5 +585,71 @@ impl RustZone {
                 card.pin(None, Some(top), Some(right), None)
                     .modal(true, |s: &mut RustZone| s.notification_limit = 0),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reminder_window_and_read_state() {
+        let mut rt = crate::assignment_submission_tests::runtime();
+        let s = &mut rt.state;
+        s.courses.truncate(1);
+        s.courses[0].id = 101;
+        s.activity_cache.clear();
+        s.grades_cache.clear();
+        s.news_cache.clear();
+        let due = api::now_unix_secs() + 3600;
+        let mut d = s.deadlines_cache[&101][0].clone();
+        d.due_date = Some(api::utc_iso(due));
+        d.submitted = Some(true);
+        let mut quiz = d.clone();
+        quiz.kind = DeadlineKind::Quiz;
+        quiz.submitted = None;
+        let mut event = quiz.clone();
+        event.kind = DeadlineKind::Event;
+        s.deadlines_cache.insert(101, vec![d, quiz, event]);
+        s.bump_data_rev();
+        let early = s.build_notices(due - REMINDER_LEAD - 1);
+        assert!(early.items.is_empty());
+        assert_eq!(early.expires, due - REMINDER_LEAD);
+        let active = s.build_notices(due - REMINDER_LEAD);
+        assert_eq!(active.items.len(), 3);
+        assert_eq!(active.expires, due);
+        assert_eq!(active.items[0].score.as_deref(), Some("Submitted"));
+        assert!(s.build_notices(due).items.is_empty());
+        assert!(s.has_notifications());
+        s.state.notifications_seen = api::now_unix_secs();
+        assert!(!s.has_notifications());
+    }
+
+    #[test]
+    fn clicking_assignment_reminder_marks_it_read_across_refresh() {
+        let mut rt = crate::assignment_submission_tests::runtime();
+        rt.set_viewport((1280., 740.), 1.);
+        let due = api::now_unix_secs() + 3600;
+        rt.update(|s, tx| {
+            s.home();
+            s.client = None;
+            s.courses.truncate(1);
+            s.courses[0].id = 101;
+            s.activity_cache.clear();
+            s.grades_cache.clear();
+            s.news_cache.clear();
+            s.deadlines_cache.get_mut(&101).unwrap()[0].due_date = Some(api::utc_iso(due));
+            s.bump_data_rev();
+            s.notification_limit = 8;
+            tx.instant();
+        });
+        rt.frame(0.1);
+        assert!(rt.state.has_notifications());
+        rt.click(&format!("notifications/deadline/101/ASSIGNMENT/42/{due}"));
+        rt.frame(0.2);
+        let assignment = rt.state.assignment.as_ref().unwrap();
+        assert_eq!((assignment.course_id, assignment.folder_id), (101, 42));
+        rt.state.bump_data_rev();
+        assert!(!rt.state.has_notifications());
     }
 }
