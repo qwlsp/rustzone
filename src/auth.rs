@@ -1222,7 +1222,8 @@ struct CdpCookie {
 #[derive(Default)]
 struct AutofillState {
     clicked_lz_sso: bool,
-    idp_attempts: u8,
+    visited_idp: bool,
+    idp_finished: bool,
     submitted_at: Option<Instant>,
     ms_email_attempts: u8,
     ms_email_last_at: Option<Instant>,
@@ -1521,6 +1522,7 @@ fn handle_page_step(
     }
 
     if host == "idpedir.dmu.ac.uk" {
+        state.visited_idp = true;
         let Some(creds) = creds else {
             if silent {
                 let first = state
@@ -1535,13 +1537,9 @@ fn handle_page_step(
             return PageAction::Continue;
         };
 
-        let should_submit_idp = state.idp_attempts == 0
-            || (state.idp_attempts == 1
-                && state
-                    .submitted_at
-                    .is_some_and(|at| at.elapsed() > Duration::from_millis(2500)));
-
-        if should_submit_idp {
+        // A slow federation redirect can leave the original form visible.
+        // Never submit it twice during the same sign-in.
+        if !state.idp_finished && state.submitted_at.is_none() {
             let short_user = dmu_short_username(&creds.username);
             let Ok(user_json) = serde_json::to_string(&short_user) else {
                 return PageAction::Continue;
@@ -1549,17 +1547,9 @@ fn handle_page_step(
             let Ok(pass_json) = serde_json::to_string(&creds.password) else {
                 return PageAction::Continue;
             };
-            let is_retry = state.idp_attempts > 0;
             let js = format!(
                 r#"(() => {{
                     if (document.readyState !== 'complete') return 'loading';
-                    const text = (document.body && document.body.innerText || '').toLowerCase();
-                    const gm = (document.getElementById('globalMessage')?.innerText || '').toLowerCase();
-                    const hasError = text.includes('failed') || text.includes('invalid') || text.includes('incorrect') || text.includes('denied') || text.includes('locked');
-                    if ({is_retry}) {{
-                        if (hasError) return 'invalid';
-                        if (gm.includes('validating')) return 'waiting';
-                    }}
                     const u = document.querySelector('#Ecom_User_ID, input[name="Ecom_User_ID"]');
                     const p = document.querySelector('#Ecom_Password, input[name="Ecom_Password"]');
                     if (!u || !p) return 'no-form';
@@ -1585,25 +1575,14 @@ fn handle_page_step(
                     return 'no-submit';
                 }})()"#
             );
-            if let Some(val) = eval_on_page(page_ws_url, cached_ws, req_id, &js) {
-                match val.as_str() {
-                    Some("submitted") => {
-                        state.idp_attempts += 1;
-                        state.submitted_at = Some(Instant::now());
-                    }
-                    Some("invalid") => {
-                        // Never resubmit or overwrite manual input after an IdP error.
-                        state.idp_attempts = 2;
-                        state.submitted_ms_pass = true;
-                        if fail_on_invalid_creds {
-                            return PageAction::InvalidCredentials;
-                        }
-                    }
-                    _ => {}
-                }
+            if let Some(val) = eval_on_page(page_ws_url, cached_ws, req_id, &js)
+                && val.as_str() == Some("submitted")
+            {
+                state.submitted_at = Some(Instant::now());
             }
-        } else if let Some(at) = state.submitted_at
-            && at.elapsed() > Duration::from_secs(4)
+        } else if !state.idp_finished
+            && let Some(at) = state.submitted_at
+            && at.elapsed() > Duration::from_millis(2500)
         {
             // Still on idpedir.dmu.ac.uk after submitting: only flag invalid credentials when
             // an actual error message is rendered. Never resubmit to avoid locking out the account.
@@ -1618,7 +1597,7 @@ fn handle_page_step(
             if let Some(val) = eval_on_page(page_ws_url, cached_ws, req_id, js)
                 && val.as_str() == Some("invalid")
             {
-                state.idp_attempts = 2;
+                state.idp_finished = true;
                 state.submitted_ms_pass = true;
                 if fail_on_invalid_creds {
                     return PageAction::InvalidCredentials;
@@ -1633,7 +1612,9 @@ fn handle_page_step(
             attempts < max && last.is_none_or(|t| t.elapsed() > Duration::from_secs(3))
         };
         let click_kmsi = retry_ready(state.kmsi_attempts, 2, state.kmsi_last_at);
-        let click_tile = retry_ready(state.tile_attempts, 2, state.tile_last_at);
+        // After federation, let Microsoft process the DMU response and handle MFA.
+        let creds = creds.filter(|_| !state.visited_idp);
+        let click_tile = !state.visited_idp && retry_ready(state.tile_attempts, 2, state.tile_last_at);
         let fill_email =
             creds.is_some() && retry_ready(state.ms_email_attempts, 2, state.ms_email_last_at);
         let fill_pass = !state.submitted_ms_pass && creds.is_some();
@@ -1675,6 +1656,17 @@ fn handle_page_step(
                 const lower = text.toLowerCase();
                 const yesBtn = document.querySelector('#idSIButton9');
 
+                // Leave visible MFA challenges to the user before trying any clicks.
+                const mfaSelectors = ['#idDiv_SAOTCAS_Title', '#idRichContext_DisplaySign', '#idTxtBx_SAOTCC_OTC', '#idDiv_SAOTCS_Title', '#idDiv_SAOTCC_Description'];
+                const hasVisibleMfaEl = mfaSelectors.some(sel => isVisible(document.querySelector(sel)));
+                const headingText = Array.from(document.querySelectorAll('#loginHeader, h1, [role="heading"]'))
+                    .filter(isVisible)
+                    .map(el => (el.innerText || '').toLowerCase())
+                    .join(' ');
+                if (hasVisibleMfaEl || headingText.includes('approve sign in') || headingText.includes('enter code') || headingText.includes('verify your identity')) {{
+                    return 'mfa';
+                }}
+
                 // 1. "Stay signed in?" (KMSI) prompt — always accept so MFA stays remembered.
                 const kmsiBox = document.querySelector('#KmsiCheckboxField');
                 if ({click_kmsi} && isVisible(yesBtn) && (isVisible(kmsiBox) || lower.includes('stay signed in'))) {{
@@ -1682,6 +1674,8 @@ fn handle_page_step(
                     yesBtn.click();
                     return 'kmsi-clicked';
                 }}
+
+                if ({visited_idp}) return 'waiting';
 
                 // 2. Account picker tile (specific tile selectors only — never bare [data-test-id]).
                 if ({click_tile}) {{
@@ -1721,19 +1715,9 @@ fn handle_page_step(
                     return 'ms-invalid';
                 }}
 
-                // 5. Visible MFA / Authenticator / OTP prompt — requires human approval.
-                const mfaSelectors = ['#idDiv_SAOTCAS_Title', '#idRichContext_DisplaySign', '#idTxtBx_SAOTCC_OTC', '#idDiv_SAOTCS_Title', '#idDiv_SAOTCC_Description'];
-                const hasVisibleMfaEl = mfaSelectors.some(sel => isVisible(document.querySelector(sel)));
-                const headingText = Array.from(document.querySelectorAll('#loginHeader, h1, [role="heading"]'))
-                    .filter(isVisible)
-                    .map(el => (el.innerText || '').toLowerCase())
-                    .join(' ');
-                if (hasVisibleMfaEl || headingText.includes('approve sign in') || headingText.includes('enter code') || headingText.includes('verify your identity')) {{
-                    return 'mfa';
-                }}
-
                 return 'waiting';
-            }})()"#
+            }})()"#,
+            visited_idp = state.visited_idp,
         );
 
         if let Some(val) = eval_on_page(page_ws_url, cached_ws, req_id, &js) {
@@ -1754,7 +1738,7 @@ fn handle_page_step(
                     state.submitted_ms_pass = true;
                 }
                 Some("ms-invalid") if state.submitted_ms_pass => {
-                    state.idp_attempts = 2;
+                    state.idp_finished = true;
                     if fail_on_invalid_creds {
                         return PageAction::InvalidCredentials;
                     }

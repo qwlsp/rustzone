@@ -188,6 +188,8 @@ pub struct AssignmentView {
     pub error: Option<String>,
     pub success: Option<String>,
     pub selected_files: Vec<PathBuf>,
+    pub pending_nav: Option<u64>,
+    pub drop_hover: bool,
     pub show_submission_form: bool,
     pub expanded_rubrics: std::collections::HashSet<(usize, usize)>,
 }
@@ -822,6 +824,8 @@ pub struct DashboardDerived {
 }
 
 pub struct RustZone {
+    course_grade_sort: views::GradeSort,
+    expanded_grade: Option<(u64, String)>,
     course_tools: course_tools::Panel,
     context_menu: Option<context_menu::ContextMenu>,
     pub tx_msg: async_channel::Sender<AppMsg>,
@@ -902,6 +906,7 @@ pub struct RustZone {
     pub content_preview_pending: HashSet<u64>,
     pub content_preview_progress: HashMap<u64, LoadProgress>,
     pub content_preview_gen: Arc<AtomicU64>,
+    selected_downloads: HashSet<u64>,
     pub resource_filter: Option<String>,
     pub resource_filters_open: bool,
     pub available_kinds: Vec<String>,
@@ -953,6 +958,7 @@ pub struct RustZone {
     pub available_themes: Vec<theme::ThemeEntry>,
     pub available_fonts: Vec<String>,
     pub font_dropdown_open: bool,
+    pub font_cursor: Option<usize>,
     pub has_saved_credentials: bool,
     pub saved_username: Option<String>,
     pub keyring_available: bool,
@@ -1112,6 +1118,7 @@ impl RustZone {
             content_preview_pending: HashSet::new(),
             content_preview_progress: HashMap::new(),
             content_preview_gen: Arc::new(AtomicU64::new(1)),
+            selected_downloads: HashSet::new(),
             resource_filter: None,
             resource_filters_open: false,
             available_kinds: Vec::new(),
@@ -1146,6 +1153,8 @@ impl RustZone {
             dashboard_page: 0,
             show_past_deadlines: false,
             show_other_deadlines: false,
+            course_grade_sort: Default::default(),
+            expanded_grade: None,
             show_course_done_deadlines: false,
             note_editor: None,
             note_edit: TextEdit::default(),
@@ -1160,6 +1169,7 @@ impl RustZone {
             available_themes,
             available_fonts: Vec::new(),
             font_dropdown_open: false,
+            font_cursor: None,
             has_saved_credentials,
             saved_username: None,
             keyring_available,
@@ -2146,6 +2156,9 @@ impl RustZone {
                 return;
             }
             self.return_to_content();
+        } else if self.course_search.files_return.is_some() && self.course_search_visible() {
+            // A Files link entered the entire module path in one step.
+            self.step_back_in_history();
         } else if self.course_search_visible() && !self.course_search.edit.text.is_empty() {
             self.course_search.edit.clear();
             self.content_selected = 0;
@@ -2162,17 +2175,21 @@ impl RustZone {
         {
             // Handled nested course tool navigation.
         } else {
-            let previous = self.destination();
-            while let Some(target) = self.back_history.pop() {
-                if self.restore_destination(target) {
-                    self.forward_history.push(previous);
-                    return;
-                }
-            }
-            if self.view != View::Courses {
-                self.show_view(View::Courses);
+            self.step_back_in_history();
+        }
+    }
+
+    fn step_back_in_history(&mut self) {
+        let previous = self.destination();
+        while let Some(target) = self.back_history.pop() {
+            if self.restore_destination(target) {
                 self.forward_history.push(previous);
+                return;
             }
+        }
+        if self.view != View::Courses {
+            self.show_view(View::Courses);
+            self.forward_history.push(previous);
         }
     }
 
@@ -2328,6 +2345,13 @@ impl RustZone {
             }
         }
         if previous_tab != tab {
+            if previous_tab == CourseTab::Content
+                && let Some(edit) = self.course_search.files_return.take()
+                && tab == CourseTab::Files
+            {
+                self.course_search.previous.clone_from(&edit.text);
+                self.course_search.edit = edit;
+            }
             self.clear_inline_previews();
         }
         self.course_tab = tab;
@@ -2347,7 +2371,7 @@ impl RustZone {
             let id = course.id;
             self.request_resources(id, fetch::resources_for_tab(tab));
             match tab {
-                CourseTab::Quizzes => self.fetch_course_quizzes(id),
+                CourseTab::Quizzes | CourseTab::Grades => self.fetch_course_quizzes(id),
                 CourseTab::Files => self.rebuild_rows(),
                 CourseTab::Content => self.ensure_content_preview_for_selected(),
                 _ => {}
@@ -2562,10 +2586,12 @@ impl RustZone {
         self.module = None;
         self.content_selected = 0;
         self.selected_index = 0;
+        self.selected_downloads.clear();
         self.resource_filter = None;
         self.resource_filters_open = false;
         self.searching = false;
         self.search_edit.clear();
+        self.course_search.files_return = None;
         self.course_search.edit.clear();
         self.toc = self.content_cache.get(&id).cloned();
         if let Some(posts) = self.activity_cache.get(&id) {
@@ -2711,6 +2737,7 @@ impl RustZone {
                 type_identifier: "File".into(),
                 is_locked: false,
                 is_hidden: false,
+                created_date: None,
                 last_modified_date: None,
                 tool_item_id: None,
                 activity_type: None,
@@ -2816,6 +2843,10 @@ impl RustZone {
         }
     }
 
+    fn has_creation_dates(&self) -> bool {
+        self.rows.iter().any(|r| r.date(true).is_some())
+    }
+
     pub fn rebuild_rows(&mut self) {
         self.course_search.reset_index();
         self.content_index.get_mut().take();
@@ -2886,24 +2917,28 @@ impl RustZone {
         self.request_app_icons(&kinds);
         self.available_kinds = kinds;
 
-        match self.state.resource_sort {
-            cache::ResourceSort::CourseOrder => {}
-            cache::ResourceSort::Name => self.rows.sort_by(|a, b| a.title.cmp(&b.title)),
-            cache::ResourceSort::Type => {
-                self.rows
-                    .sort_by(|a, b| a.kind.cmp(&b.kind).then_with(|| a.title.cmp(&b.title)));
-            }
-            cache::ResourceSort::Modified => {
-                self.rows.sort_by(|a, b| {
-                    let ts = |r: &ResourceRow| {
-                        r.topic
-                            .last_modified_date
-                            .as_deref()
-                            .and_then(api::parse_iso_unix)
-                    };
-                    ts(b).cmp(&ts(a)).then_with(|| a.title.cmp(&b.title))
+        use cache::ResourceSort::*;
+        let sort = self.state.resource_sort;
+        match sort {
+            CourseOrder => {}
+            Name | NameDesc => self.rows.sort_by_cached_key(|r| r.title.to_lowercase()),
+            Type | TypeDesc => self
+                .rows
+                .sort_by(|a, b| a.kind.cmp(&b.kind).then_with(|| a.title.cmp(&b.title))),
+            Folder | FolderDesc => self
+                .rows
+                .sort_by_cached_key(|r| (r.folder_label().to_lowercase(), r.title.to_lowercase())),
+            Modified | DateNewest | DateOldest => {
+                let created = sort != Modified && self.has_creation_dates();
+                self.rows.sort_by_cached_key(|r| {
+                    let timestamp = r.date(created).and_then(api::parse_iso_unix);
+                    let key = timestamp.map(|t| if sort == DateOldest { t } else { -t });
+                    (key.is_none(), key, r.title.clone())
                 });
             }
+        }
+        if matches!(sort, NameDesc | TypeDesc | FolderDesc) {
+            self.rows.reverse();
         }
         self.course_search.set_file_order(&self.rows);
     }
@@ -3819,17 +3854,31 @@ impl RustZone {
         }
     }
 
-    pub fn yank_file_to_clipboard(&mut self, path: &std::path::Path, label: &str) {
+    fn yank_topic_path(&mut self, path: &std::path::Path, topic: &Arc<Topic>) {
+        self.yank_file_to_clipboard(path, &topic.title, Some(topic.clone()));
+    }
+
+    fn yank_file_to_clipboard(
+        &mut self,
+        path: &std::path::Path,
+        label: &str,
+        topic: Option<Arc<Topic>>,
+    ) {
         let path = path.to_owned();
         let label = label.to_owned();
         let apply = move |s: &mut Self, result: anyhow::Result<()>| match result {
             Ok(()) => s.push_toast(format!("Yanked {label} to clipboard")),
             Err(e) => s.push_toast(format!("Copy failed: {e}")),
         };
+        let prepare = move || match topic {
+            Some(topic) => cache::clipboard_path(&cache::cache_dir(), &path, &topic),
+            None => Ok(path),
+        };
+        let copy = |path: PathBuf| platform::copy_file_to_clipboard(&path);
         #[cfg(target_os = "macos")]
-        apply(self, platform::copy_file_to_clipboard(&path));
+        self.bulk_result(prepare, move |s, result| apply(s, result.and_then(copy)));
         #[cfg(not(target_os = "macos"))]
-        self.bulk_result(move || platform::copy_file_to_clipboard(&path), apply);
+        self.bulk_result(move || prepare().and_then(copy), apply);
     }
 
     pub fn yank_topic_file(&mut self, topic: Arc<Topic>) {
@@ -3839,7 +3888,7 @@ impl RustZone {
         let label = topic.title.clone();
         let rev = cache::topic_revision(&topic);
         if let Some(path) = self.downloads.get_existing(topic.topic_id, &rev) {
-            self.yank_file_to_clipboard(&path, &label);
+            self.yank_topic_path(&path, &topic);
             return;
         }
         let Some(client) = self.client.clone() else {
@@ -3856,7 +3905,7 @@ impl RustZone {
                 Ok(path) => {
                     let _ = tx.try_send(AppMsg::Ui(Box::new(move |s| {
                         s.transfers.finish(transfer_id);
-                        s.yank_file_to_clipboard(&path, &label);
+                        s.yank_topic_path(&path, &topic_bg);
                     })));
                     if let Some(w) = waker {
                         w();
@@ -3888,11 +3937,11 @@ impl RustZone {
 
     pub fn yank_selected_file(&mut self) -> bool {
         if let Some(prev) = &self.doc_preview {
-            let label = prev.topic.title.clone();
+            let topic = prev.topic.clone();
             if let Some(path) = prev.local_path.clone()
                 && path.is_file()
             {
-                self.yank_file_to_clipboard(&path, &label);
+                self.yank_topic_path(&path, &topic);
             } else if prev.loading {
                 self.push_toast("Still loading file…");
             } else {
@@ -3924,43 +3973,7 @@ impl RustZone {
         if !topic.file() {
             return false;
         }
-        let label = topic.title.clone();
-        let rev = cache::topic_revision(&topic);
-        if let Some(path) = self.downloads.get_existing(topic.topic_id, &rev) {
-            self.yank_file_to_clipboard(&path, &label);
-            return true;
-        }
-        let Some(client) = self.client.clone() else {
-            self.push_toast("Offline — file not cached locally");
-            return true;
-        };
-        let transfer_id = self.transfers.begin(label.clone());
-        let topic_bg = Arc::clone(&topic);
-        self.spawn_bulk(move |tx, waker| {
-            let msg = match client.download_with_progress(
-                &topic_bg,
-                transfer::reporter(transfer_id, tx.clone(), waker.clone()),
-            ) {
-                Ok(path) => {
-                    let _ = tx.try_send(AppMsg::Ui(Box::new(move |s| {
-                        s.transfers.finish(transfer_id);
-                        s.yank_file_to_clipboard(&path, &label);
-                    })));
-                    if let Some(w) = waker {
-                        w();
-                    }
-                    return;
-                }
-                Err(e) => format!("Download failed: {e}"),
-            };
-            let _ = tx.send_blocking(AppMsg::TransferFinished {
-                id: transfer_id,
-                message: msg,
-            });
-            if let Some(w) = &waker {
-                w();
-            }
-        });
+        self.yank_topic_file(topic);
         true
     }
 
@@ -3983,15 +3996,30 @@ impl RustZone {
             success: None,
             selected_files: Vec::new(),
             expanded_rubrics: Default::default(),
+            pending_nav: Some(nav),
+            drop_hover: false,
             show_submission_form: false,
         });
+        self.resume_pending_assignment();
+    }
+
+    fn resume_pending_assignment(&mut self) {
+        let Some(a) = &mut self.assignment else { return };
+        let Some(nav) = a.pending_nav else { return };
+        if nav != self.navigation {
+            return;
+        }
         let Some(client) = self.client.clone() else {
-            if let Some(a) = &mut self.assignment {
-                a.loading = false;
-                a.error = Some("Offline. Sign in to view assignment details.".into());
+            if self.fetches.listing || self.auth_in_progress || self.checking_reauth {
+                return;
             }
+            a.pending_nav = None;
+            a.loading = false;
+            a.error = Some("Offline. Sign in to view assignment details.".into());
             return;
         };
+        a.pending_nav = None;
+        let (course_id, folder_id) = (a.course_id, a.folder_id);
         self.spawn_bg(move |tx, waker| {
             let res = client
                 .assignment_detail_with_progress(
@@ -4048,6 +4076,7 @@ impl RustZone {
                 type_identifier: "File".into(),
                 is_locked: false,
                 is_hidden: false,
+                created_date: None,
                 last_modified_date: None,
                 tool_item_id: None,
                 activity_type: None,
@@ -4153,7 +4182,7 @@ impl RustZone {
                             if let Some(id) = transfer_id {
                                 s.transfers.finish(id);
                             }
-                            s.yank_file_to_clipboard(&path, &name);
+                            s.yank_file_to_clipboard(&path, &name, None);
                         })));
                         if let Some(w) = waker {
                             w();
@@ -4503,30 +4532,36 @@ impl RustZone {
     }
 
     pub fn pick_assignment_files(&mut self, tx: &mut Tx) {
+        let nav = self.navigation;
         tx.pick_files(
             rune::FileDialogOptions::default(),
-            |s: &mut RustZone, res, _| {
-                let Ok(Some(handles)) = res else {
-                    return;
-                };
-                if s.assignment.is_none() {
-                    return;
+            move |s: &mut RustZone, res, _| {
+                if nav == s.navigation && let Ok(Some(handles)) = res {
+                    s.add_assignment_files(handles);
                 }
-                let nav = s.navigation;
-                s.spawn_bulk(move |tx, waker| {
-                    let count = handles.len();
-                    let paths: Vec<_> = handles
-                        .iter()
-                        .filter_map(|handle| lecturer_files::materialize_file(handle).ok())
-                        .collect();
-                    let failed = count - paths.len();
-                    let _ = tx.send_blocking(AppMsg::AssignmentFiles(nav, paths, failed));
-                    if let Some(w) = waker {
-                        w();
-                    }
-                });
             },
         );
+    }
+
+    fn add_assignment_files(&mut self, handles: Vec<rune::FileHandle>) {
+        let Some(a) = &mut self.assignment else { return };
+        a.drop_hover = false;
+        if a.submitting || a.loading || a.detail.is_none() {
+            return;
+        }
+        let nav = self.navigation;
+        self.spawn_bulk(move |tx, waker| {
+            let paths: Vec<_> = handles
+                .iter()
+                .filter_map(|handle| lecturer_files::materialize_file(handle).ok())
+                .filter(|path| path.is_file())
+                .collect();
+            let failed = handles.len() - paths.len();
+            let _ = tx.send_blocking(AppMsg::AssignmentFiles(nav, paths, failed));
+            if let Some(w) = waker {
+                w();
+            }
+        });
     }
 
     fn update_assignment_status(
@@ -4673,6 +4708,10 @@ impl RustZone {
     }
 
     pub fn download_visible_resources(&mut self) {
+        self.download_resources(false);
+    }
+
+    fn download_resources(&mut self, selected_only: bool) {
         let Some(client) = self.client.clone() else {
             self.push_toast("Offline — cannot download files");
             return;
@@ -4682,12 +4721,16 @@ impl RustZone {
             .file_indices(&self.rows)
             .iter()
             .map(|&i| &self.rows[i])
+            .filter(|r| !selected_only || self.selected_downloads.contains(&r.topic.topic_id))
             .filter(|r| r.topic.file() && !r.is_cached && self.downloading.insert(r.topic.topic_id))
             .map(|r| Arc::clone(&r.topic))
             .collect();
         if topics.is_empty() {
             self.push_toast("All visible files are already downloaded");
             return;
+        }
+        for topic in &topics {
+            self.selected_downloads.remove(&topic.topic_id);
         }
         self.push_toast(format!("Downloading {} files…", topics.len()));
         self.spawn_bulk(move |tx, waker| {
@@ -6444,6 +6487,7 @@ fn demo_scene_populate(s: &mut RustZone) {
                             type_identifier: "File".into(),
                             is_locked: false,
                             is_hidden: false,
+                            created_date: None,
                             last_modified_date: Some("2026-10-05T10:00:00Z".into()),
                             tool_item_id: None,
                             activity_type: None,
@@ -6457,6 +6501,7 @@ fn demo_scene_populate(s: &mut RustZone) {
                             type_identifier: "File".into(),
                             is_locked: false,
                             is_hidden: false,
+                            created_date: None,
                             last_modified_date: Some("2026-10-06T12:00:00Z".into()),
                             tool_item_id: None,
                             activity_type: None,
@@ -6479,6 +6524,7 @@ fn demo_scene_populate(s: &mut RustZone) {
                         type_identifier: "Link".into(),
                         is_locked: false,
                         is_hidden: false,
+                        created_date: None,
                         last_modified_date: Some("2026-10-12T09:00:00Z".into()),
                         tool_item_id: Some(501),
                         activity_type: Some(3),
@@ -6575,6 +6621,8 @@ fn build_app_spec() -> AppSpec<RustZone> {
                     error: None,
                     success: None,
                     selected_files: vec![],
+                    pending_nav: None,
+                    drop_hover: false,
                     show_submission_form: false,
                     expanded_rubrics: Default::default(),
                 });
@@ -6600,6 +6648,8 @@ fn build_app_spec() -> AppSpec<RustZone> {
                     error: None,
                     success: None,
                     selected_files: vec![],
+                    pending_nav: None,
+                    drop_hover: false,
                     show_submission_form: false,
                     expanded_rubrics: Default::default(),
                 });
@@ -6686,9 +6736,9 @@ fn build_app_spec() -> AppSpec<RustZone> {
                                 prompt_doc: None,
                                 kind: quiz::QuestionKind::SingleChoice,
                                 options: vec![
-                                    quiz::QuizOption { input_name: "t1".into(), value: "o1".into(), label: "O(1)".into() },
-                                    quiz::QuizOption { input_name: "t1".into(), value: "o2".into(), label: "O(log n)".into() },
-                                    quiz::QuizOption { input_name: "t1".into(), value: "o3".into(), label: "O(n)".into() },
+                                    quiz::QuizOption { label_doc: None, input_name: "t1".into(), value: "o1".into(), label: "O(1)".into() },
+                                    quiz::QuizOption { label_doc: None, input_name: "t1".into(), value: "o2".into(), label: "O(log n)".into() },
+                                    quiz::QuizOption { label_doc: None, input_name: "t1".into(), value: "o3".into(), label: "O(n)".into() },
                                 ],
                                 inputs: vec![],
                                 selected_values: vec!["o1".into()],
@@ -6707,9 +6757,9 @@ fn build_app_spec() -> AppSpec<RustZone> {
                                 prompt_doc: None,
                                 kind: quiz::QuestionKind::SingleChoice,
                                 options: vec![
-                                    quiz::QuizOption { input_name: "t2".into(), value: "o1".into(), label: "Queue".into() },
-                                    quiz::QuizOption { input_name: "t2".into(), value: "o2".into(), label: "Stack".into() },
-                                    quiz::QuizOption { input_name: "t2".into(), value: "o3".into(), label: "Hash Map".into() },
+                                    quiz::QuizOption { label_doc: None, input_name: "t2".into(), value: "o1".into(), label: "Queue".into() },
+                                    quiz::QuizOption { label_doc: None, input_name: "t2".into(), value: "o2".into(), label: "Stack".into() },
+                                    quiz::QuizOption { label_doc: None, input_name: "t2".into(), value: "o3".into(), label: "Hash Map".into() },
                                 ],
                                 inputs: vec![],
                                 selected_values: vec![],
@@ -6895,6 +6945,8 @@ mod assignment_submission_tests {
             success: None,
             selected_files: vec![PathBuf::from("work.pdf")],
             expanded_rubrics: Default::default(),
+            pending_nav: None,
+            drop_hover: false,
             show_submission_form: true,
         });
         rune::Runtime::new(
@@ -6903,6 +6955,36 @@ mod assignment_submission_tests {
             (800.0, 600.0),
             rune::Env::new(true, 1.0),
         )
+    }
+
+    #[test]
+    fn assignment_drop_attaches_unique_files_without_submitting() {
+        for y in [210., 500.] {
+            let mut rt = runtime();
+            let a = rt.state.assignment.as_mut().unwrap();
+            a.submitting = false;
+            a.selected_files.clear();
+            let file = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+            let other = file.with_file_name("Cargo.lock");
+            rt.frame(0.);
+            rt.drop_files(
+                vec![file.clone(), file.clone(), other.clone(), file.parent().unwrap().into()],
+                Some((400., y)),
+            );
+            rt.frame(0.1);
+            for i in 1..101 {
+                rt.update(|s, tx| {
+                    s.poll(0.1 + i as f64 * 0.01, tx);
+                });
+                if !rt.state.assignment.as_ref().unwrap().selected_files.is_empty() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let a = rt.state.assignment.as_ref().unwrap();
+            assert_eq!(a.selected_files, vec![file, other]);
+            assert!(!a.submitting);
+        }
     }
 
     #[test]
@@ -6998,6 +7080,7 @@ mod assignment_submission_tests {
             type_identifier: "File".into(),
             is_locked: false,
             is_hidden: false,
+            created_date: None,
             last_modified_date: None,
             tool_item_id: None,
             activity_type: None,
@@ -7011,6 +7094,7 @@ mod assignment_submission_tests {
             type_identifier: "File".into(),
             is_locked: false,
             is_hidden: false,
+            created_date: None,
             last_modified_date: None,
             tool_item_id: None,
             activity_type: None,
@@ -7065,6 +7149,123 @@ mod assignment_submission_tests {
     }
 
     #[test]
+    fn files_folder_selects_standalone_assessment_in_content() {
+        let mut rt = runtime();
+        rt.set_viewport((1280., 740.), 1.);
+        rt.update(|s, _| {
+            s.state.resource_view_mode = cache::ResourceViewMode::Compact;
+            s.open_course_at(s.courses[0].clone(), CourseTab::Files);
+        });
+        rt.frame(0.);
+        rt.frame(0.8);
+        let tid = rt.state.rows.iter().rev()
+            .find(|r| r.folder == "Assessments").unwrap().topic.topic_id;
+        rt.click(&format!("files/folder/{tid}"));
+        rt.frame(1.);
+        assert_eq!(rt.state.course_tab, CourseTab::Content);
+        assert_eq!(rt.state.course_search.query(), "Assessments");
+        assert_eq!(rt.state.selected_content_topic().unwrap().topic_id, tid);
+        assert!(rt.state.assignment.is_none());
+        rt.update(|s, tx| {
+            assert!(s.on_key(&rune::KeyEvent {
+                key: rune::Key::Escape,
+                mods: Default::default(),
+            }, tx));
+        });
+        rt.frame(1.2);
+        assert_eq!(rt.state.course_tab, CourseTab::Files);
+        assert!(rt.state.course_search.query().is_empty());
+    }
+
+    #[test]
+    fn files_folder_opens_content_at_the_selected_topic() {
+        let mut rt = runtime();
+        rt.set_viewport((1280., 740.), 1.);
+        rt.update(|s, _| {
+            s.state.resource_view_mode = cache::ResourceViewMode::Compact;
+            let course = s.courses[0].clone();
+            let toc = serde_json::from_str(r#"{"Modules":[
+                {"ModuleId":1,"Title":"Week","Modules":[
+                    {"ModuleId":2,"Title":"Part 2","Topics":[
+                        {"TopicId":21,"Title":"A.pdf","TypeIdentifier":"File","Url":"/content/a.pdf"},
+                        {"TopicId":22,"Title":"B.pdf","TypeIdentifier":"File","Url":"/content/b.pdf"}
+                    ]}
+                ]}
+            ]}"#).unwrap();
+            s.content_cache.insert(course.id, Arc::new(toc));
+            s.open_course_at(course, CourseTab::Files);
+            s.course_search.edit.text = "B.pdf".into();
+        });
+        rt.frame(0.);
+        rt.frame(0.8);
+        rt.click("files/folder/22");
+        rt.frame(1.);
+        assert_eq!(rt.state.course_tab, CourseTab::Content);
+        assert_eq!(rt.state.module, Some(2));
+        assert_eq!(rt.state.selected_content_topic().unwrap().topic_id, 22);
+        assert!(rt.state.doc_preview.is_none());
+        rt.frame(1.5);
+        rt.click("header/back");
+        rt.frame(1.6);
+        assert_eq!(rt.state.course_tab, CourseTab::Files);
+        assert_eq!(rt.state.course_search.query(), "B.pdf");
+    }
+
+    #[test]
+    fn files_header_sorts_and_keeps_download_selection_by_topic() {
+        let mut rt = runtime();
+        rt.set_viewport((1280., 740.), 1.);
+        rt.update(|s, _| {
+            s.state.resource_view_mode = cache::ResourceViewMode::Compact;
+            s.state.resource_sort = cache::ResourceSort::CourseOrder;
+            let course = s.courses[0].clone();
+            let toc = serde_json::from_str(r#"{"Modules":[
+                {"ModuleId":1,"Title":"A","Topics":[{"TopicId":21,"Title":"Zulu.pdf","CreatedDate":"2026-03-10T00:00:00Z","TypeIdentifier":"File","Url":"/content/21.pdf"}]},
+                {"ModuleId":2,"Title":"B","Topics":[{"TopicId":22,"Title":"alpha.txt","DateCreated":"2026-01-01T00:00:00Z","TypeIdentifier":"File","Url":"/content/22.txt"}]}
+            ]}"#).unwrap();
+            s.content_cache.insert(course.id, Arc::new(toc));
+            s.open_course_at(course, CourseTab::Files);
+        });
+        // The course fixture also includes standalone assessments.
+        let first_file = |rows: &[ResourceRow]| {
+            rows.iter().find(|r| r.topic.file()).unwrap().topic.topic_id
+        };
+        rt.frame(0.);
+        rt.frame(0.8);
+        rt.click("files/select/21");
+        rt.frame(1.);
+        assert!(rt.state.selected_downloads.contains(&21));
+        rt.click("files/sort/Name");
+        rt.frame(1.2);
+        assert_eq!(first_file(&rt.state.rows), 22);
+        rt.click("files/sort/Name");
+        rt.frame(1.4);
+        assert_eq!(first_file(&rt.state.rows), 21);
+        assert!(rt.state.selected_downloads.contains(&21));
+        rt.click("files/select-all");
+        rt.frame(1.6);
+        assert_eq!(rt.state.selected_downloads.len(), 2);
+        rt.click("files/select-all");
+        rt.frame(1.8);
+        assert!(rt.state.selected_downloads.is_empty());
+        for (i, key) in ["files/sort/Folder", "files/sort/Type"].iter().enumerate() {
+            let time = 2. + i as f64;
+            rt.click(key);
+            rt.frame(time);
+            assert_eq!(first_file(&rt.state.rows), 21);
+            rt.click(key);
+            rt.frame(time + 0.2);
+            assert_eq!(first_file(&rt.state.rows), 22);
+        }
+        rt.click("files/sort/Date created");
+        rt.frame(4.);
+        assert_eq!(rt.state.rows[0].topic.topic_id, 21);
+        rt.click("files/sort/Date created");
+        rt.frame(4.2);
+        assert_eq!(rt.state.rows[0].topic.topic_id, 22);
+    }
+
+    #[test]
     fn files_scroll_position_is_restored_after_opening_topic() {
         let mut rt = runtime();
         rt.set_viewport((1280.0, 740.0), 1.0);
@@ -7079,6 +7280,7 @@ mod assignment_submission_tests {
                 type_identifier: "File".into(),
                 is_locked: false,
                 is_hidden: false,
+                created_date: None,
                 last_modified_date: None,
                 tool_item_id: None,
                 activity_type: None,
@@ -7779,6 +7981,55 @@ mod assignment_submission_tests {
     }
 
     #[test]
+    fn assignment_waits_through_startup_and_reauthentication() {
+        let mut rt = runtime();
+        let s = &mut rt.state;
+        s.client = None;
+        s.fetches.listing = true;
+        s.open_assignment(101, 42, None);
+        let nav = s.navigation;
+        s.fetches.listing = false;
+        s.checking_reauth = true;
+        s.resume_pending_assignment();
+        s.checking_reauth = false;
+        s.auth_in_progress = true;
+        s.resume_pending_assignment();
+        let a = s.assignment.as_ref().unwrap();
+        assert!(a.loading && a.error.is_none());
+        assert_eq!(a.pending_nav, Some(nav));
+        s.auth_in_progress = false;
+        s.resume_pending_assignment();
+        let a = s.assignment.as_ref().unwrap();
+        assert!(!a.loading && a.error.is_some() && a.pending_nav.is_none());
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn assignment_resumes_after_connection_unless_closed() {
+        for close in [false, true] {
+            let mut rt = runtime();
+            let s = &mut rt.state;
+            s.lecturer_ui = true; // Suppress live requests in the test.
+            s.client = None;
+            s.fetches.listing = true;
+            s.open_assignment(101, 42, None);
+            if close {
+                s.close_assignment();
+            }
+            s.fetches.listing = false;
+            s.client = Some(Client::test_with_teaching_courses(&[]));
+            s.tx_msg.try_send(AppMsg::Ui(Box::new(|_| {}))).unwrap();
+            rt.update(|s, tx| { s.poll(0.1, tx); });
+            if close {
+                assert!(rt.state.assignment.is_none());
+            } else {
+                let a = rt.state.assignment.as_ref().unwrap();
+                assert!(a.loading && a.error.is_none() && a.pending_nav.is_none());
+            }
+        }
+    }
+
+    #[test]
     fn closing_a_waiting_preview_cancels_it() {
         let mut rt = runtime();
         let s = &mut rt.state;
@@ -8058,5 +8309,22 @@ mod assignment_submission_tests {
         assert_eq!(a.folder_id, 99);
         assert_eq!(a.selected_files.len(), 1);
         assert!(!a.detail.as_ref().unwrap().submitted);
+    }
+}
+
+impl ResourceRow {
+    fn date(&self, created: bool) -> Option<&str> {
+        if created {
+            self.topic.created_date.as_deref()
+        } else {
+            self.topic.last_modified_date.as_deref()
+        }.filter(|s| !s.trim().is_empty())
+    }
+
+    fn folder_label(&self) -> &str {
+        self.folder.rsplit('/').next().unwrap_or_default().trim()
+    }
+    fn selectable(&self, state: &RustZone) -> bool {
+        self.topic.file() && !self.is_cached && !state.downloading.contains(&self.topic.topic_id)
     }
 }

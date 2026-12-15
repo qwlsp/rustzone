@@ -186,13 +186,21 @@ impl RustZone {
                 AppMsg::AssignmentFiles(nav, paths, failed) => {
                     if nav == self.navigation
                         && let Some(a) = &mut self.assignment
+                        && !a.submitting
                     {
+                        let before = a.selected_files.len();
                         for path in paths {
                             if !a.selected_files.contains(&path) {
                                 a.selected_files.push(path);
                             }
                         }
-                        a.show_submission_form = true;
+                        let added = a.selected_files.len() - before;
+                        if added > 0 {
+                            a.show_submission_form = true;
+                            self.push_toast(format!("Attached {added} file{}", if added == 1 { "" } else { "s" }));
+                        } else if failed == 0 {
+                            self.push_toast("Files already attached");
+                        }
                         if failed > 0 {
                             self.push_toast(format!("Could not open {failed} selected file(s)"));
                         }
@@ -366,6 +374,9 @@ impl RustZone {
                         self.course_tab = CourseTab::Activity;
                     }
                     self.client = Some(client);
+                    if self.course_tab == CourseTab::Grades && let Some(course) = &self.course {
+                        self.fetch_course_quizzes(course.id);
+                    }
                     self.courses = courses;
                     self.bump_data_rev();
                     self.loading = false;
@@ -1103,7 +1114,9 @@ impl RustZone {
                                 let imgs: Vec<String> = data
                                     .questions
                                     .iter()
-                                    .filter_map(|q| q.prompt_doc.as_ref())
+                                    .flat_map(|q| q.prompt_doc.iter().chain(
+                                        q.options.iter().filter_map(|opt| opt.label_doc.as_ref())
+                                    ))
                                     .flat_map(|d| d.blocks.iter())
                                     .filter_map(|b| match b {
                                         reader::Block::Image { url, .. } => Some(url.clone()),
@@ -1181,6 +1194,7 @@ impl RustZone {
                 AppMsg::CourseQuizzesLoaded { course_id, items } => {
                     self.course_quizzes_loading.remove(&course_id);
                     self.course_quizzes.insert(course_id, items);
+                    self.bump_data_rev();
                 }
                 AppMsg::QuizAttemptResultLoaded { nav, result } => {
                     if nav == self.navigation
@@ -1192,7 +1206,9 @@ impl RustZone {
                                 let imgs: Vec<String> = res
                                     .questions
                                     .iter()
-                                    .filter_map(|q| q.prompt_doc.as_ref())
+                                    .flat_map(|q| q.prompt_doc.iter().chain(
+                                        q.options.iter().filter_map(|opt| opt.label_doc.as_ref())
+                                    ))
                                     .flat_map(|d| d.blocks.iter())
                                     .filter_map(|b| match b {
                                         reader::Block::Image { url, .. } => Some(url.clone()),
@@ -1249,11 +1265,15 @@ impl RustZone {
                             }
                             self.rebuild_rows();
                             if reveal {
-                                let _ = platform::show_in_folder(&path);
-                                self.push_toast(format!("Showing {title}"));
+                                match platform::show_in_folder(&path) {
+                                    Ok(()) => self.push_toast(format!("Showing {title}")),
+                                    Err(e) => self.push_toast(format!("Could not show file: {e}")),
+                                }
                             } else if open {
-                                let _ = platform::open_target(&path);
-                                self.push_toast(format!("Opened {title}"));
+                                match platform::open_target(&path) {
+                                    Ok(()) => self.push_toast(format!("Opened {title}")),
+                                    Err(e) => self.push_toast(format!("Could not open file: {e}")),
+                                }
                             } else {
                                 self.push_toast(format!("Downloaded {title}"));
                             }
@@ -1510,6 +1530,7 @@ impl RustZone {
             }
         }
         if changed {
+            self.resume_pending_assignment();
             self.resume_pending_preview();
         }
         if let Some((_, at)) = &self.toast {

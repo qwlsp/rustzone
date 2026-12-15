@@ -183,7 +183,7 @@ fn add_months(year: i32, month: u32, offset: i32) -> (i32, u32) {
     (y, m)
 }
 
-fn month_name(m: u32) -> &'static str {
+pub(super) fn month_name(m: u32) -> &'static str {
     match m {
         1 => "January",
         2 => "February",
@@ -1929,40 +1929,44 @@ impl RustZone {
             } else {
                 rgb(p.muted)
             };
+            let tab = row()
+                .key(format!("dash/files-tab/{ix}"))
+                .px(if is_narrow { 6. } else { 9. })
+                .py(if is_narrow { 9. } else { 4. })
+                .items_center()
+                .gap(5.0)
+                .radius(r_pill())
+                .continuous_corners()
+                .fill(if active {
+                    rgb(p.accent)
+                } else {
+                    Color::TRANSPARENT
+                })
+                .hover_fill(if active {
+                    rgb(p.accent)
+                } else {
+                    tint(p.foreground, 0x12)
+                })
+                .motion(motion::SNAPPY)
+                .cursor(Cursor::Pointer)
+                .on_press(move |s: &mut RustZone| {
+                    if s.dashboard_files_tab != ix {
+                        s.dashboard_files_tab = ix;
+                        s.dashboard_filter = None;
+                        s.dashboard_page = 0;
+                    }
+                });
+            let tab = if is_narrow {
+                tab
+            } else {
+                tab.child(icon(ic, 12., fg))
+            };
             motion::interactive(
-                row()
-                    .key(format!("dash/files-tab/{ix}"))
-                    .px(9.0)
-                    .py(4.0)
-                    .items_center()
-                    .gap(5.0)
-                    .radius(r_pill())
-                    .continuous_corners()
-                    .fill(if active {
-                        rgb(p.accent)
-                    } else {
-                        Color::TRANSPARENT
-                    })
-                    .hover_fill(if active {
-                        rgb(p.accent)
-                    } else {
-                        tint(p.foreground, 0x12)
-                    })
-                    .motion(motion::SNAPPY)
-                    .cursor(Cursor::Pointer)
-                    .on_press(move |s: &mut RustZone| {
-                        if s.dashboard_files_tab != ix {
-                            s.dashboard_files_tab = ix;
-                            s.dashboard_filter = None;
-                            s.dashboard_page = 0;
-                        }
-                    })
-                    .child(icon(ic, 12.0, fg))
-                    .child(
-                        text(label)
-                            .font(font_ui(11.5, if active { 600.0 } else { 500.0 }))
-                            .color(fg),
-                    ),
+                tab.child(
+                    text(label)
+                        .font(font_ui(11.5, if active { 600.0 } else { 500.0 }))
+                        .color(fg),
+                ),
             )
         };
 
@@ -2095,21 +2099,22 @@ impl RustZone {
             }));
         }
 
+        let header = row().w_full().items_center().justify_between();
+        let header = if is_narrow {
+            header.gap(4.)
+        } else {
+            header.gap(10.).flex_wrap()
+        };
         let files_panel = col()
             .w_full()
-            .padding(20.0)
+            .padding(if is_narrow { 12. } else { 20. })
             .gap(14.0)
             .radius(r_lg())
             .continuous_corners()
             .fill(rgb(p.panel))
             .border(1.0, divider_subtle())
             .child(
-                row()
-                    .w_full()
-                    .items_center()
-                    .justify_between()
-                    .gap(10.0)
-                    .flex_wrap()
+                header
                     .child(
                         super::lecturer::compact_dropdown_trigger(
                             "dash/filter",
@@ -2117,9 +2122,16 @@ impl RustZone {
                             self.dashboard_filter
                                 .as_deref()
                                 .map(super::course::kind_label)
-                                .unwrap_or("All content"),
+                                .unwrap_or(if viewport_w < 380. {
+                                    "All"
+                                } else {
+                                    "All content"
+                                }),
                             self.dashboard_filter_open,
                         )
+                        .px(if is_narrow { 6. } else { 12. })
+                        .gap(if is_narrow { 4. } else { 8. })
+                        .min_w(0.)
                         .focusable(true)
                         .on_press(|s: &mut RustZone| {
                             s.dashboard_filter_open = !s.dashboard_filter_open
@@ -2128,7 +2140,8 @@ impl RustZone {
                     .child(
                         row()
                             .items_center()
-                            .gap(4.0)
+                            .shrink_by(0.)
+                            .gap(if is_narrow { 2. } else { 4. })
                             .child(files_tab_btn(0, "file_text", "New"))
                             .child(files_tab_btn(1, "clock", "Recent"))
                             .child(files_tab_btn(2, "star", "Pinned")),

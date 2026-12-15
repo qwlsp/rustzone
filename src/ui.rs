@@ -22,7 +22,7 @@ fn intern_font_name(name: &str) -> &'static str {
     leaked
 }
 
-fn resolve_ui_family(font: &str) -> Family {
+pub(crate) fn resolve_ui_family(font: &str) -> Family {
     let t = font.trim();
     if t.is_empty() || t.eq_ignore_ascii_case("monospace") || t.eq_ignore_ascii_case("mono") {
         Family::SystemMono

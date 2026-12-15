@@ -32,6 +32,9 @@ impl RustZone {
             }
             return true;
         }
+        if self.settings_modal && self.font_dropdown_open {
+            return self.font_picker_key(event, tx);
+        }
         if self.lecturer.content_add_open && self.content_add_key(event, tx) {
             return true;
         }
@@ -205,6 +208,7 @@ impl RustZone {
                 return true;
             }
             if self.course_search_visible()
+                && self.course_search.files_return.is_none()
                 && (tx.focused() == Some("course/search")
                     || !self.course_search.edit.text.is_empty())
             {

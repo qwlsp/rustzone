@@ -680,8 +680,7 @@ pub fn library_target_path(
     }
 }
 
-/// Computes the internal cache path for a file topic (used by the HTML reader & checks).
-pub fn resource_target_path(cache_root: &Path, topic: &Topic) -> Option<PathBuf> {
+fn resource_name(topic: &Topic) -> Option<String> {
     if !topic.file() {
         return None;
     }
@@ -693,18 +692,37 @@ pub fn resource_target_path(cache_root: &Path, topic: &Topic) -> Option<PathBuf>
         .path_segments()
         .and_then(|mut s| s.next_back())
         .unwrap_or("resource");
-    let video_name;
-    let encoded = if topic.hosted_video() {
+    Some(if topic.hosted_video() {
         let title = topic.title.trim();
-        video_name = if title.to_ascii_lowercase().ends_with(".mp4") {
+        if title.to_ascii_lowercase().ends_with(".mp4") {
             title.to_owned()
         } else {
             format!("{title}.mp4")
-        };
-        &video_name
+        }
     } else {
-        encoded
-    };
+        encoded.to_owned()
+    })
+}
+
+// Clipboard consumers read the path later, so keep the copy in the managed cache.
+pub fn clipboard_path(root: &Path, path: &Path, topic: &Topic) -> Result<PathBuf> {
+    if resource_target_path(root, topic).as_deref() != Some(path) {
+        return Ok(path.to_owned());
+    }
+    let name = sanitize_name(&resource_name(topic).unwrap_or_default(), "resource", 100);
+    let dir = root
+        .join("resources")
+        .join("clipboard")
+        .join(format!("{:x}", assignment_file_id(&path.to_string_lossy())));
+    private_dir(&dir)?;
+    let target = dir.join(name);
+    fs::copy(path, &target)?;
+    Ok(target)
+}
+
+/// Computes the internal cache path for a file topic (used by the HTML reader & checks).
+pub fn resource_target_path(cache_root: &Path, topic: &Topic) -> Option<PathBuf> {
+    let encoded = resource_name(topic)?;
     let mapped: String = encoded
         .chars()
         .map(|c| {
@@ -1035,15 +1053,21 @@ pub enum ResourceSort {
     Name,
     Type,
     Modified,
+    NameDesc,
+    TypeDesc,
+    Folder,
+    FolderDesc,
+    DateNewest,
+    DateOldest,
 }
 
 impl ResourceSort {
     pub fn next(self) -> Self {
         match self {
             Self::CourseOrder => Self::Name,
-            Self::Name => Self::Type,
-            Self::Type => Self::Modified,
-            Self::Modified => Self::CourseOrder,
+            Self::Name | Self::NameDesc => Self::Type,
+            Self::Type | Self::TypeDesc | Self::Folder | Self::FolderDesc => Self::Modified,
+            Self::Modified | Self::DateNewest | Self::DateOldest => Self::CourseOrder,
         }
     }
     pub fn label(self) -> &'static str {
@@ -1051,7 +1075,13 @@ impl ResourceSort {
             Self::CourseOrder => "Course order",
             Self::Name => "Name A–Z",
             Self::Type => "File type",
+            Self::TypeDesc => "Type Z–A",
+            Self::NameDesc => "Name Z–A",
+            Self::Folder => "Folder A–Z",
+            Self::FolderDesc => "Folder Z–A",
             Self::Modified => "Recent",
+            Self::DateNewest => "Newest first",
+            Self::DateOldest => "Oldest first",
         }
     }
 }
@@ -1503,6 +1533,7 @@ mod tests {
             type_identifier: "File".into(),
             is_locked: false,
             is_hidden: false,
+            created_date: None,
             last_modified_date: Some("2026-10-01T12:00:00Z".into()),
             tool_item_id: None,
             activity_type: None,
@@ -1557,6 +1588,7 @@ mod tests {
             type_identifier: "File".into(),
             is_locked: false,
             is_hidden: false,
+            created_date: None,
             last_modified_date: Some("2026-10-01T12:00:00Z".into()),
             tool_item_id: None,
             activity_type: None,
@@ -1567,6 +1599,33 @@ mod tests {
             path,
             PathBuf::from("/tmp/test-cache/resources/99-20261001T120000Z-slides.pdf")
         );
+    }
+
+    #[test]
+    fn clipboard_preserves_original_name_and_contents() {
+        let root = unique_temp_path(&std::env::temp_dir().join("rz-clipboard"));
+        let topic = Topic {
+            url: "/content/Negative%2060-Minute%20Lesson.pptx".into(),
+            media_course: 0,
+            topic_id: 99,
+            title: "Slides".into(),
+            type_identifier: "File".into(),
+            is_locked: false,
+            is_hidden: false,
+            created_date: None,
+            last_modified_date: Some("2026-10-01T12:00:00Z".into()),
+            tool_item_id: None,
+            activity_type: None,
+            unread: None,
+        };
+        let cached = resource_target_path(&root, &topic).unwrap();
+        private_dir(cached.parent().unwrap()).unwrap();
+        fs::write(&cached, b"slides").unwrap();
+        let copy = clipboard_path(&root, &cached, &topic).unwrap();
+        assert_eq!(copy.file_name().unwrap(), "Negative 60-Minute Lesson.pptx");
+        assert_eq!(fs::read(&copy).unwrap(), b"slides");
+        assert_eq!(clipboard_path(&root, &copy, &topic).unwrap(), copy);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1631,6 +1690,7 @@ mod tests {
             type_identifier: "File".into(),
             is_locked: false,
             is_hidden: false,
+            created_date: None,
             last_modified_date: Some("2026-10-01T12:00:00Z".into()),
             tool_item_id: None,
             activity_type: None,

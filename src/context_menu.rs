@@ -333,7 +333,7 @@ impl RustZone {
                         self.push_toast(format!("Could not show file: {error}"));
                     }
                 }
-                CopyFile => self.yank_file_to_clipboard(&path, "file"),
+                CopyFile => self.yank_file_to_clipboard(&path, "file", None),
                 CopyTitle => {
                     tx.copy(
                         path.file_name()
@@ -807,6 +807,8 @@ mod tests {
             success: None,
             selected_files: Vec::new(),
             expanded_rubrics: Default::default(),
+            pending_nav: None,
+            drop_hover: false,
             show_submission_form: false,
         });
         let mut rt = rune::Runtime::new(
@@ -1001,6 +1003,25 @@ mod tests {
                 let after = bounds(&rt);
                 assert_eq!((rect[0], rect[2]), (after[0], after[2]));
             }
+        }
+    }
+
+    #[test]
+    fn mobile_content_filter_and_tabs_share_one_row() {
+        for width in [320., 360., 390., 412., 480.] {
+            let mut rt = rune::Runtime::new(
+                app(), crate::view, (width, 4000.), rune::Env::new(true, 1.),
+            );
+            rt.frame(0.);
+            let (filter, _) = rt.presented("dash/filter").unwrap();
+            let mut right = filter[0] + filter[2];
+            for ix in 0..3 {
+                let (tab, _) = rt.presented(&format!("dash/files-tab/{ix}")).unwrap();
+                let dy = tab[1] + tab[3] / 2. - filter[1] - filter[3] / 2.;
+                assert!(dy.abs() < 2. && tab[0] >= right, "{width}: {filter:?} {tab:?}");
+                right = tab[0] + tab[2];
+            }
+            assert!(right <= width);
         }
     }
 

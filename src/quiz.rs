@@ -19,6 +19,7 @@ pub enum QuizAvailability {
 
 #[derive(Clone, Debug)]
 pub struct QuizListItem {
+    pub grade_item_id: Option<u64>,
     pub course_id: u64,
     pub quiz_id: u64,
     pub name: String,
@@ -42,6 +43,7 @@ pub struct QuizAttemptRecord {
 
 #[derive(Clone, Debug)]
 pub struct QuizResultOption {
+    pub label_doc: Option<std::sync::Arc<crate::reader::Document>>,
     pub label: String,
     pub selected: bool,
     pub is_multi: bool,
@@ -115,6 +117,7 @@ pub enum QuestionKind {
 
 #[derive(Clone, Debug)]
 pub struct QuizOption {
+    pub label_doc: Option<std::sync::Arc<crate::reader::Document>>,
     pub input_name: String,
     pub value: String,
     pub label: String,
@@ -195,6 +198,8 @@ struct QuizListResponse {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct QuizApiDetail {
+    #[serde(default)]
+    grade_item_id: Option<u64>,
     #[serde(default)]
     quiz_id: u64,
     #[serde(default)]
@@ -278,6 +283,7 @@ impl Client {
                 .map(|a| (a.is_unlimited, a.number_of_attempts_allowed))
                 .unwrap_or((false, Some(1)));
             items.push(QuizListItem {
+                grade_item_id: d.grade_item_id,
                 course_id,
                 quiz_id: d.quiz_id,
                 name: d.name.trim().to_owned(),
@@ -1192,6 +1198,50 @@ pub fn parse_info_page_slots(
         .collect()
 }
 
+// Use the innermost table rows so an outer layout row cannot supply the
+// question prompt as an option or merge two different answer controls.
+fn answer_rows(html: &str) -> impl Iterator<Item = &str> {
+    html.split("</tr>")
+        .filter_map(|part| part.rsplit_once("<tr").map(|(_, row)| row))
+}
+
+fn numbered_choices(html: &str) -> HashMap<String, String> {
+    answer_rows(html)
+        .filter_map(|row| {
+            let (_, strong) = row.split_once("<strong")?;
+            let (_, body) = strong.split_once('>')?;
+            let (number, after) = body.split_once("</strong>")?;
+            let number = number.trim().trim_end_matches('.');
+            number.parse::<usize>().ok()?;
+            Some((number.to_owned(), extract_first_html_block(after)?))
+        })
+        .collect()
+}
+
+fn response_mark(row: &str) -> Option<bool> {
+    if row.contains("Incorrect Response") || row.contains("infIncorrect") {
+        Some(false)
+    } else if row.contains("Correct Response") || row.contains("tier1:check") {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+fn written_answers(html: &str) -> impl Iterator<Item = String> {
+    html.split("<span").skip(1).filter_map(|part| {
+        let (attrs, body) = part.split_once('>')?;
+        if !extract_attr(attrs, "class")?
+            .split_whitespace()
+            .any(|class| class == "ds_d")
+        {
+            return None;
+        }
+        let (value, _) = body.split_once("</span>")?;
+        Some(strip_html_plain(&html_unescape(value)).trim().to_owned())
+    })
+}
+
 fn answer_label(chunk: &str, tag: &str, i: usize) -> String {
     extract_attr(tag, "aria-label")
         .or_else(|| extract_attr(tag, "title"))
@@ -1336,9 +1386,12 @@ pub fn parse_quiz_page_html(
                     }
                     // Next <d2l-html-block> after this input is the option label
                     let next_inp = scan.find("<input").unwrap_or(scan.len());
-                    let label =
-                        extract_first_html_block(&scan[..next_inp]).unwrap_or_else(|| val.clone());
+                    let (mut label, label_doc) = option_content(&scan[..next_inp]);
+                    if label.is_empty() && label_doc.is_none() {
+                        label = val.clone();
+                    }
                     options.push(QuizOption {
+                        label_doc,
                         input_name: name.to_owned(),
                         value: val,
                         label,
@@ -1373,7 +1426,9 @@ pub fn parse_quiz_page_html(
                     });
                 }
             }
-            for part in chunk.split("<select").skip(1) {
+            let numbered = numbered_choices(chunk);
+            for (offset, _) in chunk.match_indices("<select") {
+                let part = &chunk[offset + "<select".len()..];
                 let Some((tag, body)) = part.split_once('>') else {
                     continue;
                 };
@@ -1403,12 +1458,24 @@ pub fn parse_quiz_page_html(
                     {
                         value = v.clone()
                     }
-                    choices.push((v, strip_html_plain(content).trim().into()));
+                    let label = strip_html_plain(content).trim().to_owned();
+                    let label = numbered
+                        .get(label.trim_end_matches('.'))
+                        .map(|description| format!("{label}  {description}"))
+                        .unwrap_or(label);
+                    choices.push((v, label));
                 }
                 if !choices.is_empty() {
+                    let row_label = chunk[..offset].rfind("<tr").and_then(|start| {
+                        if chunk[start..offset].contains("</tr>") {
+                            return None;
+                        }
+                        let (row, _) = chunk[start..].split_once("</tr>")?;
+                        extract_first_html_block(row)
+                    });
                     inputs.push(AnswerField {
                         name: name.into(),
-                        label: answer_label(chunk, tag, inputs.len()),
+                        label: row_label.unwrap_or_else(|| answer_label(chunk, tag, inputs.len())),
                         value,
                         choices,
                     });
@@ -1477,6 +1544,15 @@ fn extract_first_html_block(s: &str) -> Option<String> {
     let plain = strip_html_plain(&raw);
     let trimmed = plain.trim().to_owned();
     (!trimmed.is_empty()).then_some(trimmed)
+}
+
+fn option_content(html: &str) -> (String, Option<std::sync::Arc<crate::reader::Document>>) {
+    let raw = extract_first_html_block_raw(html).unwrap_or_default();
+    let label = strip_html_plain(&raw).trim().to_owned();
+    let rich = ["<table", "<pre", "<img", "<ul", "<ol", "<code"]
+        .iter()
+        .any(|tag| raw.contains(tag));
+    (label, if rich { parse_rich_prompt(&raw) } else { None })
 }
 
 fn parse_rich_prompt(raw_html: &str) -> Option<std::sync::Arc<crate::reader::Document>> {
@@ -1646,33 +1722,23 @@ pub fn parse_attempt_result_html(
         // 1. Parse Multiple-Choice / Multi-Select option rows (d2l-qc-controls-container)
         let mut options = Vec::new();
         if body_chunk.contains("d2l-qc-controls-container") {
-            let mut tr_scan = body_chunk;
-            while let Some(tr_start) = tr_scan.find("<tr") {
-                tr_scan = &tr_scan[tr_start..];
-                let Some(tr_end) = tr_scan.find("</tr>") else {
-                    break;
-                };
-                let tr = &tr_scan[..tr_end];
-                tr_scan = &tr_scan[tr_end + 5..];
+            for tr in answer_rows(body_chunk) {
                 if !tr.contains("d2l-qc-controls-container") {
                     continue;
                 }
                 let selected = tr.contains("alt=\"Selected\"")
+                    || tr.contains("alt='Selected'")
                     || tr.contains("radioChecked")
-                    || (tr.contains("check-box.svg") && !tr.contains("unchecked"));
+                    || (tr.contains("check-box.svg")
+                        && !tr.contains("unchecked")
+                        && !tr.contains("Not Selected"));
                 let is_multi = tr.contains("check-box");
-                let correct_mark = if tr.contains("Correct Response") || tr.contains("tier1:check")
-                {
-                    Some(true)
-                } else if tr.contains("Incorrect Response") || tr.contains("infIncorrect") {
-                    Some(false)
-                } else {
-                    None
-                };
+                let correct_mark = response_mark(tr);
                 let is_expected = tr.contains("infRight");
-                let label = extract_first_html_block(tr).unwrap_or_default();
-                if !label.is_empty() {
+                let (label, label_doc) = option_content(tr);
+                if !label.is_empty() || label_doc.is_some() {
                     options.push(QuizResultOption {
+                        label_doc,
                         label,
                         selected,
                         is_multi,
@@ -1686,85 +1752,30 @@ pub fn parse_attempt_result_html(
         // 2. Parse Matching questions (left rows with ds_d + html-block, right numbered choices <strong>1</strong>.)
         let mut matches = Vec::new();
         let mut answers = Vec::new();
-        if options.is_empty() && body_chunk.contains("class=\"ds_d\"") {
-            // Collect right-hand numbered choices if present: <label><strong>1</strong>.</label> ... <d2l-html-block>
-            let mut choice_map: HashMap<String, String> = HashMap::new();
-            let mut c_scan = body_chunk;
-            while let Some(pos) = c_scan.find("<label><strong>") {
-                let sub = &c_scan[pos + "<label><strong>".len()..];
-                if let Some(end_strong) = sub.find("</strong>.</label>") {
-                    let num = sub[..end_strong].trim().to_owned();
-                    let after = &sub[end_strong..];
-                    let row_end = after.find("</tr>").unwrap_or(after.len());
-                    if let Some(lbl) = extract_first_html_block(&after[..row_end]) {
-                        choice_map.insert(num, lbl);
-                    }
-                }
-                c_scan = &c_scan[pos + 15..];
-            }
-
-            if !choice_map.is_empty() {
-                let mut tr_scan = body_chunk;
-                while let Some(tr_start) = tr_scan.find("<tr") {
-                    tr_scan = &tr_scan[tr_start..];
-                    let Some(tr_end) = tr_scan.find("</tr>") else {
-                        break;
-                    };
-                    let tr = &tr_scan[..tr_end];
-                    tr_scan = &tr_scan[tr_end + 5..];
-                    if !tr.contains("class=\"ds_d\"") {
+        if options.is_empty() && body_chunk.contains("ds_d") {
+            let choices = numbered_choices(body_chunk);
+            if !choices.is_empty() {
+                for row in answer_rows(body_chunk) {
+                    let Some(number) = written_answers(row).next() else {
                         continue;
-                    }
-                    let num = tr
-                        .find("class=\"ds_d\"")
-                        .and_then(|p| {
-                            let sub = &tr[p..];
-                            let gt = sub.find('>')? + 1;
-                            let close = sub[gt..].find("</span>")? + gt;
-                            Some(
-                                strip_html_plain(&html_unescape(&sub[gt..close]))
-                                    .trim()
-                                    .to_owned(),
-                            )
-                        })
-                        .unwrap_or_default();
-                    let row_prompt = extract_first_html_block(tr).unwrap_or_default();
-                    let row_correct =
-                        if tr.contains("Correct Response") || tr.contains("tier1:check") {
-                            Some(true)
-                        } else if tr.contains("Incorrect Response") || tr.contains("infIncorrect") {
-                            Some(false)
+                    };
+                    let Some(prompt) = extract_first_html_block(row) else {
+                        continue;
+                    };
+                    matches.push(QuizResultMatch {
+                        choice_label: choices.get(&number).cloned().unwrap_or_default(),
+                        choice_num: if number.is_empty() {
+                            "—".into()
                         } else {
-                            None
-                        };
-                    if !num.is_empty() && !row_prompt.is_empty() {
-                        let choice_label = choice_map.get(&num).cloned().unwrap_or_default();
-                        matches.push(QuizResultMatch {
-                            choice_num: num,
-                            choice_label,
-                            prompt: row_prompt,
-                            correct: row_correct,
-                        });
-                    }
+                            number
+                        },
+                        prompt,
+                        correct: response_mark(row),
+                    });
                 }
-            } else {
-                // Plain fill-in-the-blank answers (<span class="ds_d">101000</span>)
-                let mut scan = body_chunk;
-                while let Some(p) = scan.find("class=\"ds_d\"") {
-                    let sub = &scan[p..];
-                    if let Some(gt) = sub.find('>') {
-                        let after = &sub[gt + 1..];
-                        if let Some(close) = after.find("</span>") {
-                            let ans = strip_html_plain(&html_unescape(&after[..close]))
-                                .trim()
-                                .to_owned();
-                            if !ans.is_empty() {
-                                answers.push(ans);
-                            }
-                        }
-                    }
-                    scan = &sub["class=\"ds_d\"".len()..];
-                }
+            }
+            if matches.is_empty() {
+                answers.extend(written_answers(body_chunk).filter(|s| !s.is_empty()));
             }
         }
 
@@ -2114,4 +2125,71 @@ fn utf8_multibyte_boundaries_do_not_panic_quiz_parsers() {
         <d2l-icon icon="tier1:check-circle"></d2l-icon>{filler}</div>"#
     );
     let _ = parse_attempt_result_html(&result_html, 1, 1, 1);
+}
+
+#[test]
+fn matching_inputs_and_review_keep_the_numbered_choice_with_its_prompt() {
+    let choices = r#"<tr><td><label class="choice"><strong>2.</strong></label></td>
+        <td><d2l-html-block html="A long second choice"></d2l-html-block></td></tr>"#;
+    let page = parse_quiz_page_html(
+        &format!(
+            r#"<div class="d2l-quiz-question-header-row">Question 1
+        <d2l-html-block html="Match the pairs"></d2l-html-block>
+        <table><tr><td><select name="tAtom7"><option value="b" selected>2</option></select></td>
+        <td><d2l-html-block html="Prompt A"></d2l-html-block></td></tr>{choices}</table></div>"#
+        ),
+        1,
+        2,
+        3,
+        1,
+    );
+    let field = &page.questions[0].inputs[0];
+    assert_eq!(field.label, "Prompt A");
+    assert_eq!(
+        field.choices[0],
+        ("b".into(), "2  A long second choice".into())
+    );
+    assert_eq!(field.value, "b");
+    let result = parse_attempt_result_html(
+        &format!(
+            r#"<div class="updated-submission-question-header">
+        <d2l-html-block html="Match the pairs"></d2l-html-block>
+        <table><tr><td><span class='answer ds_d'>2</span></td>
+        <td><d2l-html-block html="Prompt A"></d2l-html-block></td></tr>{choices}</table></div>"#
+        ),
+        1,
+        2,
+        3,
+    );
+    let pair = &result.questions[0].matches[0];
+    assert_eq!(pair.prompt, "Prompt A");
+    assert_eq!(pair.choice_label, "A long second choice");
+    assert_eq!(pair.correct, None);
+}
+
+#[test]
+fn review_preserves_code_and_image_only_options() {
+    let result = parse_attempt_result_html(
+        r#"
+        <div class="updated-submission-question-header">Question 1
+        <d2l-html-block html="Choose"></d2l-html-block>
+        <tr><td class="d2l-qc-controls-container"><img alt="Selected">
+        <d2l-html-block html="&lt;pre&gt;SELECT 1;&lt;/pre&gt;"></d2l-html-block></td></tr>
+        <tr><td class="d2l-qc-controls-container"><img alt="Not Selected">
+        <d2l-html-block html="&lt;img src='/content/diagram.png'&gt;"></d2l-html-block></td></tr></div>"#,
+        1,
+        2,
+        3,
+    );
+    let opts = &result.questions[0].options;
+    assert_eq!(opts.len(), 2);
+    assert!(opts[0].selected && !opts[1].selected);
+    assert!(matches!(
+        opts[0].label_doc.as_ref().unwrap().blocks[0],
+        crate::reader::Block::Code(_)
+    ));
+    assert!(matches!(
+        opts[1].label_doc.as_ref().unwrap().blocks[0],
+        crate::reader::Block::Image { .. }
+    ));
 }

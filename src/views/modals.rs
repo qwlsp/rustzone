@@ -35,6 +35,39 @@ pub(super) fn modal_backdrop(key: &str, dismiss: impl Fn(&mut RustZone) + 'stati
     )
 }
 
+const BUILTIN_FONTS: [Option<&str>; 3] = [None, Some("sans-serif"), Some("monospace")];
+
+fn font_label(family: Option<&str>) -> &str {
+    match family {
+        None => "System (Default)",
+        Some("sans-serif") => "System Sans",
+        Some("monospace") => "System Mono",
+        Some(name) => name,
+    }
+}
+
+#[derive(Clone, Copy)]
+enum FontChoice {
+    Builtin(usize),
+    Installed(usize),
+}
+
+impl FontChoice {
+    fn family(self, s: &RustZone) -> Option<&str> {
+        match self {
+            Self::Builtin(i) => BUILTIN_FONTS[i],
+            Self::Installed(i) => Some(&s.available_fonts[i]),
+        }
+    }
+
+    fn key(self) -> String {
+        match self {
+            Self::Builtin(i) => format!("font-opt/builtin/{i}"),
+            Self::Installed(i) => format!("font-opt/sys/{i}"),
+        }
+    }
+}
+
 impl RustZone {
     pub fn palette_results(&self) -> std::sync::Arc<Vec<PaletteItem>> {
         let mut cache = self.palette_cache.borrow_mut();
@@ -338,8 +371,293 @@ impl RustZone {
         tx.instant();
     }
 
+    fn font_choices(&self) -> Vec<FontChoice> {
+        let query = self.font_override_edit.text.trim().to_lowercase();
+        let mut choices = Vec::new();
+        for (i, family) in BUILTIN_FONTS.iter().enumerate() {
+            if query.is_empty()
+                || font_label(*family).to_lowercase().contains(&query)
+                || family.is_some_and(|f| f.contains(&query))
+            {
+                choices.push(FontChoice::Builtin(i));
+            }
+        }
+        for (i, name) in self.available_fonts.iter().enumerate() {
+            if !BUILTIN_FONTS.contains(&Some(name.as_str()))
+                && (query.is_empty() || name.to_lowercase().contains(&query))
+            {
+                choices.push(FontChoice::Installed(i));
+            }
+        }
+        if query.is_empty()
+            && self.state.ui_font_override.is_some()
+            && let Some(pos) = choices
+                .iter()
+                .position(|item| item.family(self) == self.state.ui_font_override.as_deref())
+        {
+            choices[..=pos].rotate_right(1);
+        }
+        choices
+    }
+
+    fn close_font_picker(&mut self) {
+        self.font_dropdown_open = false;
+        self.font_override_edit.clear();
+        self.font_cursor = None;
+    }
+
+    pub(crate) fn font_picker_key(&mut self, event: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
+        use rune::Key;
+        if event.key == Key::Escape {
+            self.close_font_picker();
+            tx.blur();
+            return true;
+        }
+        if !matches!(event.key, Key::Up | Key::Down | Key::Enter) {
+            return false;
+        }
+        if event.key == Key::Enter
+            && tx
+                .focused()
+                .is_some_and(|key| key != "settings/font-search")
+        {
+            return false;
+        }
+        let choices = self.font_choices();
+        if choices.is_empty() {
+            return true;
+        }
+        let pos = match event.key {
+            Key::Up => self.font_cursor.unwrap_or(1).saturating_sub(1),
+            Key::Down => self.font_cursor.map_or(0, |i| i + 1),
+            _ => {
+                if let Some(item) = self
+                    .font_cursor
+                    .or_else(|| (!self.font_override_edit.text.trim().is_empty()).then_some(0))
+                    .and_then(|i| choices.get(i))
+                {
+                    self.set_ui_font_override(item.family(self).map(str::to_owned));
+                    tx.blur();
+                }
+                return true;
+            }
+        }
+        .min(choices.len() - 1);
+        self.font_cursor = Some(pos);
+        tx.scroll_into_view(choices[pos].key());
+        true
+    }
+
+    fn font_picker(&self, mobile: bool) -> El {
+        let p = palette();
+        let choices = self.font_choices();
+        let count = choices.len();
+        // A new query should always start at the first match, even after a long scroll.
+        let scroll_key = if self.font_override_edit.text.is_empty() {
+            "scroll/font-list".to_owned()
+        } else {
+            format!("scroll/font-list/{}", self.font_override_edit.text)
+        };
+        let mut search = row()
+            .w_full()
+            .items_center()
+            .gap(10.)
+            .px(12.)
+            .h(if mobile { 46. } else { 40. })
+            .radius(r_md())
+            .fill(rgb(p.background))
+            .border(1., divider_color())
+            .child(icon("search", 15., rgb(p.muted)))
+            .child(
+                text_input(&self.font_override_edit, font_ui(14., 400.))
+                    .key("settings/font-search")
+                    .label("Search fonts")
+                    .single_line()
+                    .min_w(0.)
+                    .grow(1.)
+                    .color(rgb(p.foreground))
+                    .placeholder("Search fonts", rgb(p.muted))
+                    .on_edit(|s: &mut RustZone| {
+                        s.font_cursor = None;
+                        &mut s.font_override_edit
+                    }),
+            );
+        if !self.font_override_edit.text.is_empty() {
+            search = search.child(
+                icon_button("font/clear", "close", "Clear search").on_press_tx(
+                    |s: &mut RustZone, tx: &mut rune::Tx| {
+                        s.font_override_edit.clear();
+                        s.font_cursor = None;
+                        tx.focus("settings/font-search", false);
+                    },
+                ),
+            );
+        }
+        let list = if count == 0 {
+            col()
+                .key("font/empty")
+                .w_full()
+                .py(36.)
+                .center()
+                .gap(10.)
+                .child(caption("No matching fonts"))
+                .child(button("font/reset-search", "Show all fonts").on_press(
+                    |s: &mut RustZone| {
+                        s.font_override_edit.clear();
+                        s.font_cursor = None;
+                    },
+                ))
+        } else {
+            self.windowed_rows(
+                col().w_full().gap(4.),
+                "font-opt/list".into(),
+                choices,
+                if mobile { 76. } else { 58. },
+                |_, _, item| item.key(),
+                move |s, pos, item| {
+                    let p = palette();
+                    let family = item.family(s);
+                    let active = family == s.state.ui_font_override.as_deref();
+                    let label = font_label(family);
+                    let cursor = s.font_cursor == Some(pos);
+                    let preview = if let Some(name) = family {
+                        text("Aa Bb Cc   0123456789")
+                            .font(font_ui(16., 400.).family(crate::ui::resolve_ui_family(name)))
+                    } else {
+                        text("Follow system settings").font(font_ui(12., 400.))
+                    }
+                    .color(tint(p.foreground, 0xc8))
+                    .min_w(0.)
+                    .truncate();
+                    let name = text(label)
+                        .font(font_ui(13., 550.))
+                        .color(rgb(if active { p.accent } else { p.foreground }))
+                        .min_w(0.);
+                    let content = if mobile {
+                        col()
+                            .gap(5.)
+                            .child(name.w_full().wrap())
+                            .child(preview.w_full())
+                    } else {
+                        row()
+                            .items_center()
+                            .gap(16.)
+                            .child(name.w(0.).grow(1.).wrap())
+                            .child(preview.w(0.).grow(1.))
+                    };
+                    let target = family.map(str::to_owned);
+                    row()
+                        .key(item.key())
+                        .role("button")
+                        .label(label)
+                        .focusable(true)
+                        .w_full()
+                        .min_h(if mobile { 72. } else { 54. })
+                        .px(12.)
+                        .py(9.)
+                        .radius(r_md())
+                        .items_center()
+                        .gap(10.)
+                        .fill(if active {
+                            tint(p.accent, 0x1a)
+                        } else {
+                            Color::TRANSPARENT
+                        })
+                        .border(
+                            1.,
+                            if cursor {
+                                rgb(p.accent)
+                            } else {
+                                Color::TRANSPARENT
+                            },
+                        )
+                        .hover_fill(rgb(p.raised))
+                        .cursor(Cursor::Pointer)
+                        .child(content.grow(1.).min_w(0.))
+                        .child(if active {
+                            icon("check", 17., rgb(p.accent))
+                        } else {
+                            el().size(17., 17.)
+                        })
+                        .on_press_tx(move |s: &mut RustZone, tx: &mut rune::Tx| {
+                            tx.blur();
+                            s.set_ui_font_override(target.clone());
+                        })
+                },
+            )
+        };
+        col()
+            .w_full()
+            .grow(1.)
+            .min_h(0.)
+            .child(
+                col()
+                    .w_full()
+                    .padding(14.)
+                    .gap(12.)
+                    .child(
+                        row()
+                            .w_full()
+                            .gap(10.)
+                            .items_center()
+                            .child(
+                                icon_button("font/back", "back", "Back to Appearance")
+                                    .size(42., 42.)
+                                    .on_press_tx(|s: &mut RustZone, tx: &mut rune::Tx| {
+                                        tx.blur();
+                                        s.close_font_picker();
+                                    }),
+                            )
+                            .child(
+                                text("Choose font")
+                                    .font(font_ui(16., 650.))
+                                    .color(rgb(p.foreground))
+                                    .grow(1.),
+                            )
+                            .child(pill(count.to_string(), p.accent)),
+                    )
+                    .child(search),
+            )
+            .child(h_divider())
+            .child(
+                col()
+                    .key(scroll_key)
+                    .w_full()
+                    .min_h(0.)
+                    .grow(1.)
+                    .padding(8.)
+                    .scroll(scroll_spec())
+                    .child(list),
+            )
+    }
+
     pub fn settings_modal(&self, is_mobile: bool) -> El {
         let p = palette();
+        let card = col()
+            .key("modal/settings-card")
+            .w_full()
+            .max_w(660.0)
+            .h_full()
+            .radius(r_lg())
+            .continuous_corners()
+            .clip_rounded(r_lg())
+            .fill(rgb(p.panel))
+            .border(1.0, tint(p.foreground, 0x22))
+            .box_shadow(modal_shadow())
+            .transition(motion::modal_transition())
+            .transition_motion(motion::POP, motion::SNAPPY);
+        let card = if is_mobile && self.font_dropdown_open {
+            card
+        } else {
+            card.max_h(540.)
+        };
+        if self.font_dropdown_open {
+            return modal_backdrop(
+                "modal/settings",
+                |s| s.close_font_picker(),
+                card.child(self.font_picker(is_mobile)),
+            );
+        }
         let tab = self.settings_tab;
 
         let tab_btn = |ix: usize, ic: &str, label: &str| {
@@ -527,230 +845,53 @@ impl RustZone {
                     el()
                 };
 
-                // Font dropdown selector (System / Sans / Mono + installed system fonts)
-                let cur_font_label = match self.state.ui_font_override.as_deref() {
-                    None => "System (Default)".to_owned(),
-                    Some("sans-serif") => "System Sans".to_owned(),
-                    Some("monospace") => "System Mono".to_owned(),
-                    Some(name) => name.to_owned(),
-                };
-                let dd_open = self.font_dropdown_open;
-
-                let mut font_section = col().w_full().gap(8.0).child(
-                    row()
-                        .w_full()
-                        .items_center()
-                        .justify_between()
-                        .gap(12.0)
-                        .child(
-                            row()
-                                .items_center()
-                                .gap(7.0)
-                                .child(icon("type", 14.0, rgb(p.muted)))
-                                .child(
-                                    text("Font")
-                                        .font(font_ui(13.0, 600.0))
-                                        .color(rgb(p.foreground)),
-                                ),
-                        )
-                        .child(motion::interactive(
-                            row()
-                                .key("settings/font-dropdown-trigger")
-                                .grow(1.0)
-                                .min_w(0.0)
-                                .max_w(260.0)
-                                .px(11.0)
-                                .py(7.0)
-                                .items_center()
-                                .justify_between()
-                                .gap(8.0)
-                                .radius(r_sm())
-                                .continuous_corners()
-                                .fill(rgb(p.background))
-                                .border(
-                                    1.0,
-                                    if dd_open {
-                                        rgb(p.accent)
-                                    } else {
-                                        divider_color()
-                                    },
-                                )
-                                .hover_fill(rgb(p.raised))
-                                .cursor(Cursor::Pointer)
-                                .on_press(|s: &mut RustZone| {
-                                    s.font_dropdown_open = !s.font_dropdown_open;
-                                    if s.font_dropdown_open {
-                                        s.font_override_edit.clear();
-                                    }
-                                })
-                                .child(
-                                    text(cur_font_label)
-                                        .font(font_ui(12.5, 500.0))
-                                        .color(rgb(p.foreground))
-                                        .grow(1.0)
-                                        .min_w(0.0)
-                                        .truncate(),
-                                )
-                                .child(
-                                    icon("chevron", 12.5, rgb(p.muted))
-                                        .icon_rotation(if dd_open {
-                                            std::f32::consts::FRAC_PI_2
-                                        } else {
-                                            0.0
-                                        })
-                                        .motion(motion::SNAPPY),
-                                ),
-                        )),
-                );
-
-                if dd_open {
-                    let q = self.font_override_edit.text.trim().to_lowercase();
-                    let cur = self.state.ui_font_override.as_deref();
-                    let mut opts = col().w_full().gap(2.0);
-
-                    let built_in_fonts: &[(&str, Option<&str>)] = &[
-                        ("System (Default)", None),
-                        ("System Sans", Some("sans-serif")),
-                        ("System Mono", Some("monospace")),
-                    ];
-                    for (ix, (label, val)) in built_in_fonts.iter().enumerate() {
-                        if !q.is_empty() && !label.to_lowercase().contains(&q) {
-                            continue;
-                        }
-                        let active = cur == *val;
-                        let target = val.map(str::to_owned);
-                        opts = opts.child(motion::interactive(
-                            row()
-                                .key(format!("font-opt/builtin/{ix}"))
-                                .w_full()
-                                .px(10.0)
-                                .py(6.5)
-                                .items_center()
-                                .justify_between()
-                                .radius(r_sm())
-                                .fill(if active {
-                                    tint(p.accent, 0x22)
-                                } else {
-                                    Color::TRANSPARENT
-                                })
-                                .hover_fill(rgb(p.raised))
-                                .cursor(Cursor::Pointer)
-                                .on_press(move |s: &mut RustZone| {
-                                    s.set_ui_font_override(target.clone());
-                                })
-                                .child(
-                                    text(*label)
-                                        .font(font_ui(12.5, if active { 600.0 } else { 400.0 }))
-                                        .color(if active {
-                                            rgb(p.accent)
-                                        } else {
-                                            rgb(p.foreground)
-                                        }),
-                                )
-                                .child(if active {
-                                    icon("check", 12.5, rgb(p.accent))
-                                } else {
-                                    el()
-                                }),
-                        ));
-                    }
-
-                    let matching_fonts: Vec<String> = self
-                        .available_fonts
-                        .iter()
-                        .filter(|f| q.is_empty() || f.to_lowercase().contains(&q))
-                        .take(80)
-                        .cloned()
-                        .collect();
-                    opts = self.windowed_rows(
-                        opts,
-                        "font-opt/list".into(),
-                        matching_fonts,
-                        30.0,
-                        |_, ix, _| format!("font-opt/sys/{ix}"),
-                        move |s, ix, fname| {
-                            let p = palette();
-                            let active = s.state.ui_font_override.as_deref() == Some(fname.as_str());
-                            let target = fname.clone();
-                            motion::interactive(
-                                row()
-                                    .key(format!("font-opt/sys/{ix}"))
-                                    .w_full()
-                                    .px(10.0)
-                                    .py(6.5)
-                                    .items_center()
-                                    .justify_between()
-                                    .radius(r_sm())
-                                    .fill(if active {
-                                        tint(p.accent, 0x22)
-                                    } else {
-                                        Color::TRANSPARENT
-                                    })
-                                    .hover_fill(rgb(p.raised))
-                                    .cursor(Cursor::Pointer)
-                                    .on_press(move |s: &mut RustZone| {
-                                        s.set_ui_font_override(Some(target.clone()));
-                                    })
-                                    .child(
-                                        text(fname.as_str())
-                                            .font(font_ui(12.5, if active { 600.0 } else { 400.0 }))
-                                            .color(if active {
-                                                rgb(p.accent)
-                                            } else {
-                                                rgb(p.foreground)
-                                            })
-                                            .truncate(),
-                                    )
-                                    .child(if active {
-                                        icon("check", 12.5, rgb(p.accent))
-                                    } else {
-                                        el()
-                                    }),
-                            )
-                        },
-                    );
-
-                    font_section = font_section.child(
-                        col()
-                            .key("settings/font-dropdown-panel")
-                            .w_full()
+                let font_row = row()
+                    .w_full()
+                    .items_center()
+                    .gap(8.)
+                    .child(icon("type", 14., rgb(p.muted)))
+                    .child(
+                        text("Font")
+                            .font(font_ui(13., 600.))
+                            .color(rgb(p.foreground)),
+                    )
+                    .child(el().grow(1.))
+                    .child(
+                        row()
+                            .key("settings/font-dropdown-trigger")
+                            .role("button")
+                            .focusable(true)
+                            .label("Choose interface font")
+                            .min_w(0.)
+                            .max_w(300.)
+                            .grow(2.)
+                            .h(if is_mobile { 46. } else { 38. })
+                            .px(12.)
+                            .items_center()
+                            .gap(8.)
                             .radius(r_md())
-                            .continuous_corners()
                             .fill(rgb(p.background))
-                            .border(1.0, divider_color())
+                            .border(1., divider_color())
+                            .hover_fill(rgb(p.raised))
+                            .cursor(Cursor::Pointer)
+                            .on_press_tx(move |s: &mut RustZone, tx: &mut rune::Tx| {
+                                s.font_dropdown_open = true;
+                                s.font_cursor = None;
+                                s.font_override_edit.clear();
+                                if !is_mobile {
+                                    tx.focus_when_shown("settings/font-search", false);
+                                }
+                            })
                             .child(
-                                row()
-                                    .w_full()
-                                    .px(10.0)
-                                    .py(8.0)
-                                    .items_center()
-                                    .gap(8.0)
-                                    .child(icon("search", 13.0, rgb(p.muted)))
-                                    .child(
-                                        text_input(&self.font_override_edit, font_ui(12.5, 400.0))
-                                            .key("settings/font-search")
-                                            .label("Filter fonts")
-                                            .single_line()
-                                            .grow(1.0)
-                                            .color(rgb(p.foreground))
-                                            .placeholder("Filter installed fonts…", rgb(p.muted))
-                                            .on_edit(|s: &mut RustZone| &mut s.font_override_edit),
-                                    ),
+                                text(font_label(self.state.ui_font_override.as_deref()))
+                                    .font(font_ui(13., 500.))
+                                    .color(rgb(p.foreground))
+                                    .grow(1.)
+                                    .min_w(0.)
+                                    .truncate(),
                             )
-                            .child(h_divider())
-                            .child(
-                                col()
-                                    .key("scroll/font-list")
-                                    .w_full()
-                                    .h(190.0)
-                                    .padding(6.0)
-                                    .scroll(scroll_spec())
-                                    .child(opts),
-                            ),
+                            .child(icon("chevron", 14., rgb(p.accent))),
                     );
-                }
-
-                let font_row = font_section;
 
                 let size_row = row()
                     .w_full()
@@ -796,6 +937,10 @@ impl RustZone {
                     .w_full()
                     .padding(20.0)
                     .gap(16.0)
+                    .child(font_row)
+                    .child(h_divider())
+                    .child(size_row)
+                    .child(h_divider())
                     .child(self.zoom_setting())
                     .child(h_divider())
                     .child(
@@ -816,10 +961,6 @@ impl RustZone {
                             .child(builtin_grid)
                             .child(omarchy_section),
                     )
-                    .child(h_divider())
-                    .child(font_row)
-                    .child(h_divider())
-                    .child(size_row)
             }
             1 => {
                 // ── Account Tab ──────────────────────────────────────────────
@@ -1406,31 +1547,15 @@ impl RustZone {
                 )
         };
 
-        let card = col()
-            .key("modal/settings-card")
-            .w_full()
-            .max_w(660.0)
-            .h_full()
-            .max_h(540.0)
-            .radius(r_lg())
-            .continuous_corners()
-            .clip_rounded(r_lg())
-            .fill(rgb(p.panel))
-            .border(1.0, tint(p.foreground, 0x22))
-            .box_shadow(modal_shadow())
-            .transition(motion::modal_transition())
-            .transition_motion(motion::POP, motion::SNAPPY)
-            .child(settings_header)
-            .child(h_divider())
-            .child(
-                col()
-                    .key("scroll/settings")
-                    .w_full()
-                    .grow(1.0)
-                    .min_h(0.0)
-                    .scroll(scroll_spec())
-                    .child(body),
-            );
+        let card = card.child(settings_header).child(h_divider()).child(
+            col()
+                .key("scroll/settings")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(scroll_spec())
+                .child(body),
+        );
 
         modal_backdrop("modal/settings", |s| s.settings_modal = false, card)
     }
@@ -1796,5 +1921,100 @@ impl RustZone {
 
         let _ = r_pill;
         modal_backdrop("modal/help", |s| s.help_open = false, card)
+    }
+}
+
+#[test]
+fn system_default_with_a_long_installed_font_list() {
+    let mut rt = crate::assignment_submission_tests::runtime();
+    rt.set_viewport((1280., 1400.), 1.);
+    rt.update(|s, tx| {
+        s.assignment = None;
+        s.settings_modal = true;
+        s.state.ui_font_override = Some("monospace".into());
+        s.available_fonts = (0..80).map(|i| format!("Example Font {i}")).collect();
+        tx.instant();
+    });
+    rt.frame(0.);
+    rt.click("settings/font-dropdown-trigger");
+    rt.frame(0.4);
+    rt.frame(0.8);
+    assert!(rt.presented("font-opt/sys/0").is_some());
+    rt.click("font-opt/builtin/0");
+    rt.frame(1.);
+    assert!(rt.state.state.ui_font_override.is_none());
+    assert!(!rt.state.font_dropdown_open);
+    assert!(rt.state.settings_modal);
+}
+
+#[test]
+fn font_picker_search_and_cancel_fit_phone_and_desktop() {
+    for (w, h) in [(320., 540.), (390., 840.), (1280., 900.)] {
+        let mut rt = crate::assignment_submission_tests::runtime();
+        rt.set_viewport((w, h), 1.);
+        rt.update(|s, tx| {
+            s.assignment = None;
+            s.settings_modal = true;
+            s.state.ui_font_override = Some("Example Font 99".into());
+            s.available_fonts = (0..120).map(|i| format!("Example Font {i}")).collect();
+            tx.instant();
+        });
+        rt.frame(0.);
+        rt.click("settings/font-dropdown-trigger");
+        rt.frame(0.4);
+        rt.frame(0.8);
+        assert_eq!(rt.state.font_choices().len(), 123);
+        for key in [
+            "font/back",
+            "settings/font-search",
+            "font-opt/sys/99",
+            "scroll/font-list",
+        ] {
+            let (r, _) = rt
+                .presented(key)
+                .unwrap_or_else(|| panic!("{w} missing {key}"));
+            assert!(
+                r[0] >= 0. && r[0] + r[2] <= w + 1. && r[1] + r[3] <= h + 1. && r[2] > 0.,
+                "{w} {key} {r:?}"
+            );
+        }
+        rt.update(|s, tx| {
+            assert!(s.on_key(
+                &rune::KeyEvent {
+                    key: rune::Key::Down,
+                    mods: Default::default()
+                },
+                tx
+            ));
+            assert_eq!(s.font_cursor, Some(0));
+            s.font_override_edit.text = "EXAMPLE FONT 112".into();
+        });
+        rt.frame(1.);
+        assert!(rt.presented("font-opt/sys/112").is_some());
+        rt.update(|s, _| s.font_override_edit.text = "no matches".into());
+        rt.frame(1.2);
+        assert!(rt.presented("font/empty").is_some());
+        rt.click("font/clear");
+        rt.frame(1.4);
+        assert_eq!(rt.state.font_choices().len(), 123);
+        if w < 720. {
+            rt.click("font/back");
+        } else {
+            rt.update(|s, tx| {
+                assert!(s.on_key(
+                    &rune::KeyEvent {
+                        key: rune::Key::Escape,
+                        mods: Default::default()
+                    },
+                    tx
+                ));
+            });
+        }
+        rt.frame(1.8);
+        assert!(rt.state.settings_modal && !rt.state.font_dropdown_open);
+        assert_eq!(
+            rt.state.state.ui_font_override.as_deref(),
+            Some("Example Font 99")
+        );
     }
 }

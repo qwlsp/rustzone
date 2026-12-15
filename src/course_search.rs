@@ -5,6 +5,7 @@ use std::{cell::RefCell, collections::HashMap, sync::Arc};
 #[derive(Default)]
 pub(crate) struct CourseSearch {
     pub edit: TextEdit,
+    pub files_return: Option<TextEdit>,
     pub previous: String,
     pub topics: Vec<SearchTopic>,
     by_id: HashMap<u64, usize>,

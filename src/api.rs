@@ -269,6 +269,8 @@ pub struct Topic {
     pub is_hidden: bool,
     #[serde(default)]
     pub last_modified_date: Option<String>,
+    #[serde(default, alias = "DateCreated", alias = "CreationDate", skip_serializing_if = "Option::is_none")]
+    pub created_date: Option<String>,
     #[serde(default)]
     pub tool_item_id: Option<u64>,
     #[serde(default)]

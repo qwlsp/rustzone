@@ -3,6 +3,7 @@ mod author_quiz;
 pub(crate) mod content;
 mod content_author;
 mod course;
+pub(crate) use course::GradeSort;
 mod courses;
 pub(crate) mod feeds;
 mod lecturer;

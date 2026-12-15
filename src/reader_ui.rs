@@ -105,6 +105,7 @@ impl RustZone {
             type_identifier: "File".into(),
             is_locked: false,
             is_hidden: false,
+            created_date: None,
             last_modified_date: None,
             tool_item_id: None,
             activity_type: None,
@@ -133,6 +134,7 @@ impl RustZone {
             type_identifier: "Announcement".into(),
             is_locked: false,
             is_hidden: false,
+            created_date: None,
             last_modified_date: None,
             tool_item_id: None,
             activity_type: None,
@@ -302,6 +304,15 @@ impl RustZone {
     }
 
     pub fn render_doc_blocks(&self, doc: &Document, prose_size: f32) -> El {
+        self.render_scoped_doc_blocks(doc, prose_size, "reader")
+    }
+
+    pub(crate) fn render_scoped_doc_blocks(
+        &self,
+        doc: &Document,
+        prose_size: f32,
+        scope: &str,
+    ) -> El {
         let p = palette();
         let mut stack = col().w_full().gap(14.0);
         for (ix, block) in doc.blocks.iter().enumerate() {
@@ -315,7 +326,7 @@ impl RustZone {
                     };
                     stack = stack.child(
                         text(doc.flat[ix].body.as_str())
-                            .key(format!("reader/block/{ix}"))
+                            .key(format!("{scope}/block/{ix}"))
                             .font(font_ui(sz, 700.0))
                             .color(rgb(p.foreground))
                             .wrap()
@@ -328,7 +339,7 @@ impl RustZone {
                         let mut list = col().w_full().gap(6.0);
                         for (l_ix, (lbl, href)) in links.iter().enumerate() {
                             list = list.child(reader_link_card(
-                                format!("reader/link/{ix}/{l_ix}"),
+                                format!("{scope}/link/{ix}/{l_ix}"),
                                 &lbl,
                                 &href,
                             ));
@@ -339,7 +350,7 @@ impl RustZone {
                         if !body.trim().is_empty() {
                             stack = stack.child(
                                 text(body)
-                                    .key(format!("reader/block/{ix}"))
+                                    .key(format!("{scope}/block/{ix}"))
                                     .font(font_prose(prose_size, 400.0))
                                     .color(rgb(p.foreground))
                                     .w_full()
@@ -351,7 +362,7 @@ impl RustZone {
                             let mut list = col().w_full().gap(6.0);
                             for (l_ix, (lbl, href)) in links.iter().enumerate() {
                                 list = list.child(reader_link_card(
-                                    format!("reader/link/{ix}/{l_ix}"),
+                                    format!("{scope}/link/{ix}/{l_ix}"),
                                     &lbl,
                                     &href,
                                 ));
@@ -371,7 +382,7 @@ impl RustZone {
                     if !links.is_empty() && is_links_only(spans) {
                         for (l_ix, (lbl, href)) in links.iter().enumerate() {
                             item_col = item_col.child(reader_link_card(
-                                format!("reader/item-link/{ix}/{l_ix}"),
+                                format!("{scope}/item-link/{ix}/{l_ix}"),
                                 &lbl,
                                 &href,
                             ));
@@ -387,7 +398,7 @@ impl RustZone {
                         );
                         for (l_ix, (lbl, href)) in links.iter().enumerate() {
                             item_col = item_col.child(reader_link_card(
-                                format!("reader/item-link/{ix}/{l_ix}"),
+                                format!("{scope}/item-link/{ix}/{l_ix}"),
                                 &lbl,
                                 &href,
                             ));
@@ -416,12 +427,13 @@ impl RustZone {
                     };
                     let label_open = label.to_owned();
                     stack = stack.child(
-                        button_icon(format!("reader/embed/{ix}"), "external", label).on_press(
+                        button_icon(format!("{scope}/embed/{ix}"), "external", label).on_press(
                             move |s: &mut RustZone| s.open_reader_link(&url_open, &label_open),
                         ),
                     );
                 }
                 Block::Code(code) => {
+                    let copy_text = code.clone();
                     let copied = self
                         .reader
                         .as_ref()
@@ -429,7 +441,7 @@ impl RustZone {
                     stack =
                         stack.child(
                             col()
-                                .key(format!("reader/code/{ix}"))
+                                .key(format!("{scope}/code/{ix}"))
                                 .w_full()
                                 .padding(14.0)
                                 .gap(8.0)
@@ -445,18 +457,11 @@ impl RustZone {
                                         .child(caption("Code"))
                                         .child(
                                             button(
-                                                format!("reader/copy/{ix}"),
+                                                format!("{scope}/copy/{ix}"),
                                                 if copied { "Copied!" } else { "Copy" },
                                             )
                                             .on_press_tx(move |s: &mut RustZone, tx: &mut Tx| {
-                                                if let Some(Block::Code(text)) = s
-                                                    .reader
-                                                    .as_ref()
-                                                    .and_then(|r| r.document.as_ref())
-                                                    .and_then(|d| d.blocks.get(ix))
-                                                {
-                                                    tx.copy(text.clone());
-                                                }
+                                                tx.copy(copy_text.clone());
                                                 if let Some(r) = &mut s.reader {
                                                     r.copied_block = Some(ix);
                                                 }
@@ -506,7 +511,7 @@ impl RustZone {
                             col()
                                 .gap(6.0)
                                 .child(
-                                    el().key(format!("reader/img/{ix}"))
+                                    el().key(format!("{scope}/img/{ix}"))
                                         .w_full()
                                         .h(360.0)
                                         .radius(r_md())
@@ -529,8 +534,32 @@ impl RustZone {
                     }
                 }
                 Block::Table(rows) => {
+                    // Share column widths across rows. Reserve room for headers and
+                    // give longer prose more of the remaining horizontal space.
+                    let count = rows
+                        .iter()
+                        .map(|r| r.iter().map(|c| c.columns).sum::<usize>())
+                        .max()
+                        .unwrap_or(0);
+                    let mut widths = vec![60_f32; count];
+                    for (ri, cells) in rows.iter().enumerate() {
+                        let mut start = 0;
+                        for cell in cells {
+                            let chars = cell.flat.body.chars().take(50).count() as f32;
+                            let cap = if ri == 0 || cell.header { 200. } else { 320. };
+                            let preferred = (chars * 8. + 8.).min(cap) / cell.columns as f32;
+                            for width in &mut widths[start..start + cell.columns] {
+                                *width = width.max(preferred);
+                            }
+                            start += cell.columns;
+                        }
+                    }
+                    let minimum =
+                        widths.iter().sum::<f32>() + 12. * count.saturating_sub(1) as f32 + 24.;
                     let mut table = col()
                         .w_full()
+                        .min_w(minimum)
+                        .shrink_by(0.)
                         .radius(r_md())
                         .continuous_corners()
                         .border(1.0, divider_color());
@@ -548,13 +577,17 @@ impl RustZone {
                                 rgb(p.background)
                             })
                             .border_sides([0.0, 0.0, 1.0, 0.0], divider_subtle());
+                        let mut start = 0;
                         for (c_ix, cell) in r.iter().enumerate() {
+                            let width = widths[start..start + cell.columns].iter().sum::<f32>();
+                            start += cell.columns;
+                            let cell_width = width + 12. * (cell.columns - 1) as f32;
                             let links = &cell.flat.links;
                             if !links.is_empty() && is_links_only(&cell.text) {
-                                let mut ccol = col().grow(1.0).min_w(0.0).gap(4.0);
+                                let mut ccol = col().w(cell_width).grow(width / 60.).gap(4.0);
                                 for (l_ix, (lbl, href)) in links.iter().enumerate() {
                                     ccol = ccol.child(reader_link_card(
-                                        format!("reader/tbl/{ix}/{r_ix}/{c_ix}/{l_ix}"),
+                                        format!("{scope}/tbl/{ix}/{r_ix}/{c_ix}/{l_ix}"),
                                         &lbl,
                                         &href,
                                     ));
@@ -563,6 +596,7 @@ impl RustZone {
                             } else {
                                 trow = trow.child(
                                     text(cell.flat.body.as_str())
+                                        .key(format!("{scope}/cell/{ix}/{r_ix}/{c_ix}"))
                                         .font(font_ui(
                                             12.5,
                                             if cell.header || r_ix == 0 {
@@ -572,15 +606,15 @@ impl RustZone {
                                             },
                                         ))
                                         .color(rgb(p.foreground))
-                                        .grow(1.0)
-                                        .min_w(0.0)
+                                        .w(cell_width)
+                                        .grow(width / 60.)
                                         .wrap(),
                                 );
                             }
                         }
                         table = table.child(trow);
                     }
-                    stack = stack.child(table);
+                    stack = stack.child(row().w_full().min_w(0.).scroll_x().child(table));
                 }
             }
         }

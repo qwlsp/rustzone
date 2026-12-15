@@ -23,6 +23,18 @@ fn strip_verbatim_prefix(path: &Path) -> PathBuf {
     }
 }
 
+// MSIX can redirect AppData writes into package storage. Resolve the path
+// through the file handle before handing it to a process outside the package.
+#[cfg(target_os = "windows")]
+fn shell_target(target: &OsStr) -> std::io::Result<PathBuf> {
+    let path = Path::new(target);
+    if !path.is_absolute() && target.to_string_lossy().contains(':') {
+        // ShellExecuteW also handles web links and custom URI schemes.
+        return Ok(path.to_owned());
+    }
+    std::fs::canonicalize(path).map(|resolved| strip_verbatim_prefix(&resolved))
+}
+
 #[cfg(target_os = "macos")]
 pub const MOD_PREFIX: &str = "⌘";
 #[cfg(not(target_os = "macos"))]
@@ -55,7 +67,7 @@ pub fn open_target(target: impl AsRef<OsStr>) -> std::io::Result<()> {
     {
         use windows_sys::Win32::UI::Shell::ShellExecuteW;
         let op = to_wide_null("open");
-        let file = to_wide_null(strip_verbatim_prefix(Path::new(target.as_ref())));
+        let file = to_wide_null(shell_target(target.as_ref())?);
         use windows_sys::Win32::System::Com::{
             COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize,
         };
@@ -120,6 +132,7 @@ pub fn show_in_folder(path: &Path) -> std::io::Result<()> {
 }
 
 fn reveal_path(path: &Path) -> std::io::Result<()> {
+    #[cfg(not(target_os = "windows"))]
     let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
 
     #[cfg(target_os = "android")]
@@ -144,7 +157,7 @@ fn reveal_path(path: &Path) -> std::io::Result<()> {
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
-        let clean = strip_verbatim_prefix(&abs);
+        let clean = shell_target(path.as_os_str())?;
         if clean.is_dir() {
             return open_target(&clean);
         }
@@ -199,6 +212,7 @@ fn reveal_path(path: &Path) -> std::io::Result<()> {
 
 /// Copies a local file reference to the OS clipboard so it can be pasted into apps or Finder/file managers.
 pub fn copy_file_to_clipboard(path: &Path) -> anyhow::Result<()> {
+    #[cfg(not(target_os = "windows"))]
     let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
 
     #[cfg(target_os = "android")]
@@ -239,7 +253,7 @@ pub fn copy_file_to_clipboard(path: &Path) -> anyhow::Result<()> {
         use windows_sys::Win32::System::Ole::CF_HDROP;
         use windows_sys::Win32::UI::Shell::DROPFILES;
 
-        let clean = strip_verbatim_prefix(&abs);
+        let clean = shell_target(path.as_os_str())?;
         let wide: Vec<u16> = clean.as_os_str().encode_wide().chain([0, 0]).collect();
         let header_size = std::mem::size_of::<DROPFILES>();
         let total_bytes = header_size + wide.len() * std::mem::size_of::<u16>();
@@ -815,5 +829,30 @@ mod mac_notifications {
         center.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
         // The center keeps a weak reference. This singleton lives for the process.
         std::mem::forget(delegate);
+    }
+}
+
+#[cfg(all(test, target_os = "windows"))]
+mod shell_tests {
+    use super::*;
+
+    #[test]
+    fn shell_resolves_local_files_and_preserves_links() {
+        let file = std::env::current_exe().unwrap();
+        let resolved = shell_target(file.as_os_str()).unwrap();
+        assert!(resolved.is_absolute() && resolved.is_file());
+        assert!(!resolved.to_string_lossy().starts_with(r"\\?\"));
+        assert!(shell_target(file.join("missing.docx").as_os_str()).is_err());
+        for uri in ["https://example.org/a%20b", "mailto:user@example.org"] {
+            assert_eq!(shell_target(OsStr::new(uri)).unwrap().as_os_str(), uri);
+        }
+    }
+
+    #[test]
+    fn shell_preserves_network_paths() {
+        assert_eq!(
+            strip_verbatim_prefix(Path::new(r"\\?\UNC\server\share\Lab notes.docx")),
+            Path::new(r"\\server\share\Lab notes.docx")
+        );
     }
 }

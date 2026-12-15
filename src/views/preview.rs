@@ -188,36 +188,42 @@ impl RustZone {
             let p_open = path.clone();
             let p_reveal = path.clone();
             let p_copy = path.clone();
-            let copy_label = topic.title.clone();
+            let copy_topic = topic.clone();
             if !cfg!(target_os = "android") {
                 action_tools =
                     action_tools
                         .child(
                             icon_button("preview/copy", "copy", "Yank file to clipboard (y)")
                                 .on_press(move |s: &mut RustZone| {
-                                    s.yank_file_to_clipboard(&p_copy, &copy_label);
+                                    s.yank_topic_path(&p_copy, &copy_topic);
                                 }),
                         )
                         .child(
                             icon_button("preview/folder", "folder_open", "Show in folder")
-                                .on_press(move |_: &mut RustZone| {
-                                    let _ = platform::show_in_folder(&p_reveal);
+                                .on_press(move |s: &mut RustZone| {
+                                    if let Err(error) = platform::show_in_folder(&p_reveal) {
+                                        s.push_toast(format!("Could not show file: {error}"));
+                                    }
                                 }),
                         );
             }
             if is_mobile {
                 action_tools = action_tools.child(
                     icon_button("preview/open-ext", "external", "Open in external app").on_press(
-                        move |_: &mut RustZone| {
-                            let _ = platform::open_target(&p_open);
+                        move |s: &mut RustZone| {
+                            if let Err(error) = platform::open_target(&p_open) {
+                                s.push_toast(format!("Could not open file: {error}"));
+                            }
                         },
                     ),
                 );
             } else {
                 action_tools = action_tools.child(
                     button_icon("preview/open-ext", "external", "Open").on_press(
-                        move |_: &mut RustZone| {
-                            let _ = platform::open_target(&p_open);
+                        move |s: &mut RustZone| {
+                            if let Err(error) = platform::open_target(&p_open) {
+                                s.push_toast(format!("Could not open file: {error}"));
+                            }
                         },
                     ),
                 );

@@ -176,34 +176,176 @@ struct DeadlineInfo {
     norm: String,
     due: Option<i64>,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum GradeTarget {
+    Assignment(u64),
+    Quiz(u64),
+    Details,
+}
+
 pub(crate) struct GradeInfo {
     name: String,
     norm: String,
     pub comment: Option<String>,
-    assignment: Option<u64>,
+    pub(super) target: GradeTarget,
 }
 
 impl GradeInfo {
-    pub(super) fn interactive_row(&self, course_id: u64, row: El) -> El {
-        let assignment = self.assignment;
-        let row = if assignment.is_some() {
-            row
-        } else {
-            row.help("Open course grades in Brightspace")
-        };
-        motion::interactive(
-            row.cursor(Cursor::Pointer)
-                .on_press(move |s: &mut RustZone| {
-                    if let Some(fid) = assignment {
-                        s.open_assignment(course_id, fid, None);
-                    } else {
-                        s.open_url(&format!(
-                            "/d2l/lms/grades/my_grades/main.d2l?ou={course_id}"
-                        ));
-                    }
-                }),
-        )
+    pub(super) fn expanded(
+        &self,
+        state: &RustZone,
+        cid: u64,
+        grade: &crate::api::GradeValue,
+    ) -> bool {
+        self.target == GradeTarget::Details
+            && state
+                .expanded_grade
+                .as_ref()
+                .is_some_and(|(id, key)| *id == cid && key == grade_key(grade))
     }
+
+    pub(super) fn interactive_row(
+        &self,
+        state: &RustZone,
+        course_id: u64,
+        grade: &crate::api::GradeValue,
+        item: El,
+    ) -> El {
+        let target = self.target;
+        let expanded = self.expanded(state, course_id, grade);
+        let hint = match target {
+            GradeTarget::Assignment(_) => "View assignment",
+            GradeTarget::Quiz(_) => "View quiz and previous attempts",
+            GradeTarget::Details if expanded => "Hide grade details",
+            GradeTarget::Details => "View grade details",
+        };
+        let key = grade_key(grade).to_owned();
+        let item = motion::interactive(item.cursor(Cursor::Pointer).help(hint).on_press(
+            move |s: &mut RustZone| match target {
+                GradeTarget::Assignment(id) => s.open_assignment(course_id, id, None),
+                GradeTarget::Quiz(id) => s.open_quiz(course_id, id),
+                GradeTarget::Details => {
+                    s.expanded_grade = (!expanded).then(|| (course_id, key.clone()));
+                }
+            },
+        ));
+        if !expanded {
+            return item;
+        }
+        let p = palette();
+        let mut details = col()
+            .w_full()
+            .padding(16.)
+            .gap(10.)
+            .key(format!("grade/details/{course_id}/{}", grade_key(grade)))
+            .radius(r_md())
+            .fill(tint(p.foreground, 0x08));
+        let mut values = vec![("Grade", grade.display_score())];
+        for (label, earned, maximum) in [
+            ("Points", grade.points_numerator, grade.points_denominator),
+            (
+                "Weighted score",
+                grade.weighted_numerator,
+                grade.weighted_denominator,
+            ),
+        ] {
+            if let (Some(n), Some(d)) = (earned, maximum)
+                && d > 0.
+            {
+                values.push((label, format!("{n} / {d}")));
+            }
+        }
+        if let Some(date) = grade.last_modified.as_deref().filter(|v| !v.is_empty()) {
+            values.push(("Last updated", super::assignment::assignment_date(date)));
+        }
+        for (label, value) in values {
+            details = details.child(
+                row()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .flex_wrap()
+                    .gap(6.)
+                    .child(
+                        text(label)
+                            .font(font_ui(12.5, 500.))
+                            .color(tint(p.foreground, 0xb8)),
+                    )
+                    .child(
+                        text(value)
+                            .font(font_ui(13., 600.))
+                            .color(rgb(p.foreground))
+                            .wrap(),
+                    ),
+            );
+        }
+        col().w_full().gap(4.).child(item).child(details)
+    }
+}
+
+fn grade_key(grade: &crate::api::GradeValue) -> &str {
+    if grade.grade_object_identifier.is_empty() {
+        &grade.grade_object_name
+    } else {
+        &grade.grade_object_identifier
+    }
+}
+
+fn unique_target(mut candidates: impl Iterator<Item = GradeTarget>) -> Option<GradeTarget> {
+    let first = candidates.next()?;
+    candidates.all(|other| other == first).then_some(first)
+}
+
+fn grade_target(
+    identifier: &str,
+    norm: &str,
+    quizzes: &[crate::quiz::QuizListItem],
+    assessments: &[(GradeTarget, String, bool)],
+) -> GradeTarget {
+    if let Ok(id) = identifier.trim().parse::<u64>()
+        && id != 0
+        && let Some(target) = unique_target(
+            quizzes
+                .iter()
+                .filter(|q| q.grade_item_id == Some(id))
+                .map(|q| GradeTarget::Quiz(q.quiz_id)),
+        )
+    {
+        return target;
+    }
+    if norm.is_empty() {
+        return GradeTarget::Details;
+    }
+    let mut exact = assessments
+        .iter()
+        .filter(|(_, key, _)| key == norm)
+        .peekable();
+    if exact.peek().is_some() {
+        // Duplicate folders can have the same name but only one published mark.
+        let scored = exact.clone().filter(|(_, _, scored)| *scored);
+        return unique_target(scored.map(|(target, _, _)| *target))
+            .or_else(|| unique_target(exact.map(|(target, _, _)| *target)))
+            .unwrap_or(GradeTarget::Details);
+    }
+    unique_target(assessments.iter().filter_map(|(target, key, _)| {
+        let (short, long) = if key.len() < norm.len() {
+            (key.as_str(), norm)
+        } else {
+            (norm, key.as_str())
+        };
+        if short.is_empty() || (matches!(target, GradeTarget::Quiz(_)) && short.len() < 5) {
+            return None;
+        }
+        // Avoid matching Phase Test 1 to Phase Test 10.
+        let (_, rest) = long.split_once(short)?;
+        if short.ends_with(|c: char| c.is_ascii_digit())
+            && rest.starts_with(|c: char| c.is_ascii_digit())
+        {
+            return None;
+        }
+        Some(*target)
+    }))
+    .unwrap_or(GradeTarget::Details)
 }
 
 // A Brightspace assessment can be linked in a module, listed by its tool, or both.
@@ -326,6 +468,7 @@ fn standalone_topic(d: &Deadline, effective_ts: Option<i64>) -> Arc<Topic> {
         .into(),
         is_locked: false,
         is_hidden: false,
+        created_date: None,
         last_modified_date: d
             .start_date
             .clone()
@@ -486,18 +629,25 @@ impl RustZone {
             }
         }
         for (&cid, grades) in &self.grades_cache {
-            let assignments: Vec<_> = index
+            let mut assessments: Vec<_> = index
                 .records
                 .get(&cid)
                 .into_iter()
                 .flatten()
                 .enumerate()
-                .filter(|(_, d)| d.kind == DeadlineKind::Assignment)
-                .map(|(pos, d)| {
-                    let info = &index.deadline_info[&cid][pos];
-                    (d.id, info.title.as_str(), info.norm.as_str())
+                .filter_map(|(pos, d)| {
+                    let target = match d.kind {
+                        DeadlineKind::Assignment => GradeTarget::Assignment(d.id),
+                        DeadlineKind::Quiz => GradeTarget::Quiz(d.id),
+                        DeadlineKind::Event => return None,
+                    };
+                    Some((target, index.deadline_info[&cid][pos].norm.clone(), d.score.is_some()))
                 })
                 .collect();
+            let quizzes = self.course_quizzes.get(&cid).map(Vec::as_slice).unwrap_or_default();
+            assessments.extend(quizzes.iter().map(|q| {
+                (GradeTarget::Quiz(q.quiz_id), normalize_assessment_key(&q.name), false)
+            }));
             index.grades.insert(
                 cid,
                 grades
@@ -516,15 +666,12 @@ impl RustZone {
                             .filter(|s| !s.is_empty());
                         let name = g.grade_object_name.trim().to_lowercase();
                         let norm = normalize_assessment_key(&name);
-                        let assignment = assignments
-                            .iter()
-                            .find(|(_, t, tn)| titles_match_pre(&name, &norm, t, tn))
-                            .map(|x| x.0);
+                        let target = grade_target(&g.grade_object_identifier, &norm, quizzes, &assessments);
                         GradeInfo {
                             name,
                             norm,
                             comment,
-                            assignment,
+                            target,
                         }
                     })
                     .collect(),
@@ -2178,7 +2325,7 @@ impl RustZone {
                             )
                     };
 
-                    info.interactive_row(cid, row_el)
+                    info.interactive_row(s, cid, g, row_el)
                 },
             );
 
