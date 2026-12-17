@@ -646,7 +646,7 @@ pub fn send_desktop_notification(title: &str, body: &str) {
         }
     }
 }
-#[cfg(unix)]
+#[cfg(not(target_os = "android"))]
 fn reap(mut child: std::process::Child) {
     std::thread::spawn(move || {
         let _ = child.wait();
