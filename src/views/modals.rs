@@ -1772,52 +1772,58 @@ impl RustZone {
                             ),
                     );
 
-                let motion_row = row()
+                let motion_row = col()
                     .w_full()
-                    .items_center()
-                    .justify_between()
+                    .gap(6.0)
                     .child(
-                        col()
-                            .gap(2.0)
+                        row()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .gap(10.0)
                             .child(
                                 text("Transitions")
                                     .font(font_ui(13.0, 600.0))
                                     .color(rgb(p.foreground)),
                             )
-                            .child(caption(if self.state.reduced_motion {
-                                "Instant (zero-latency UI, no spring transitions)"
-                            } else {
-                                "Crisp (snappy, low-latency transitions)"
-                            })),
+                            .child(
+                                row()
+                                    .items_center()
+                                    .gap(6.0)
+                                    .child(
+                                        if !self.state.reduced_motion {
+                                            button_accent("settings/motion-crisp", "Crisp")
+                                        } else {
+                                            button("settings/motion-crisp", "Crisp")
+                                        }
+                                        .on_press(|s: &mut RustZone| {
+                                            s.state.reduced_motion = false;
+                                            motion::set_reduced_motion(false);
+                                            s.state.save();
+                                        }),
+                                    )
+                                    .child(
+                                        if self.state.reduced_motion {
+                                            button_accent("settings/motion-instant", "Instant")
+                                        } else {
+                                            button("settings/motion-instant", "Instant")
+                                        }
+                                        .on_press(|s: &mut RustZone| {
+                                            s.state.reduced_motion = true;
+                                            motion::set_reduced_motion(true);
+                                            s.state.save();
+                                        }),
+                                    ),
+                            ),
                     )
                     .child(
-                        row()
-                            .items_center()
-                            .gap(6.0)
-                            .child(
-                                if !self.state.reduced_motion {
-                                    button_accent("settings/motion-crisp", "Crisp")
-                                } else {
-                                    button("settings/motion-crisp", "Crisp")
-                                }
-                                .on_press(|s: &mut RustZone| {
-                                    s.state.reduced_motion = false;
-                                    motion::set_reduced_motion(false);
-                                    s.state.save();
-                                }),
-                            )
-                            .child(
-                                if self.state.reduced_motion {
-                                    button_accent("settings/motion-instant", "Instant")
-                                } else {
-                                    button("settings/motion-instant", "Instant")
-                                }
-                                .on_press(|s: &mut RustZone| {
-                                    s.state.reduced_motion = true;
-                                    motion::set_reduced_motion(true);
-                                    s.state.save();
-                                }),
-                            ),
+                        caption(if self.state.reduced_motion {
+                            "Instant (zero-latency UI, no spring transitions)"
+                        } else {
+                            "Crisp (snappy, low-latency transitions)"
+                        })
+                        .w_full()
+                        .wrap(),
                     );
 
                 col()

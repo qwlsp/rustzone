@@ -317,6 +317,8 @@ impl RustZone {
                         prev.deferred_pages
                             .extend(prev.desired_range.0..prev.desired_range.1);
                     }
+                    #[cfg(target_os = "android")]
+                    android_bridge::purge_heap();
                 }
                 AppMsg::Tool(update) => self.course_tools.finish(update),
                 AppMsg::StartupThemes(themes) => self.available_themes = themes,
@@ -406,6 +408,8 @@ impl RustZone {
                             }
                         }
                     }
+                    #[cfg(target_os = "android")]
+                    android_bridge::purge_heap();
                 }
                 AppMsg::LecturerManaged {
                     course_id,

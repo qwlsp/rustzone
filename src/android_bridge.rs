@@ -59,6 +59,40 @@ pub fn set_light_system_bars(light: bool) {
     });
 }
 
+/// Ask Android's Bionic Scudo allocator to return unused freed heap pages to the OS.
+pub fn purge_heap() {
+    // Bionic <malloc.h>: M_PURGE = -101.
+    const M_PURGE: std::ffi::c_int = -101;
+    unsafe extern "C" {
+        fn mallopt(param: std::ffi::c_int, value: std::ffi::c_int) -> std::ffi::c_int;
+    }
+    unsafe {
+        let _ = mallopt(M_PURGE, 0);
+    }
+}
+
+pub fn set_ui_zoom(zoom: f32) {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static LAST_ZOOM: AtomicU32 = AtomicU32::new(0);
+    let clean = if zoom.is_finite() && zoom > 0.0 {
+        zoom
+    } else {
+        1.0
+    };
+    let bits = clean.to_bits();
+    if LAST_ZOOM.load(Ordering::Relaxed) == bits {
+        return;
+    }
+    if with_bridge(|env, obj| {
+        env.call_method(obj, "setUiZoom", "(F)V", &[JValue::Float(clean)])?;
+        Ok(())
+    })
+    .is_ok()
+    {
+        LAST_ZOOM.store(bits, Ordering::Relaxed);
+    }
+}
+
 pub fn close_pdf(path: &Path) {
     let _ = with_bridge(|env, bridge| {
         let path = env.new_string(path.to_string_lossy())?;

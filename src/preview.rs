@@ -36,11 +36,11 @@ fn pdf_pixels(width: u32, height: u32, rgba: impl Into<Arc<[u8]>>) -> Pixels {
 pub const INITIAL_RENDER_PAGES: usize = 4;
 pub const PAGE_CHUNK_SIZE: usize = 4;
 #[cfg(target_os = "android")]
-pub const MAX_CACHED_PREVIEW_PAGES: usize = 16;
+pub const MAX_CACHED_PREVIEW_PAGES: usize = 12;
 #[cfg(not(target_os = "android"))]
 pub const MAX_CACHED_PREVIEW_PAGES: usize = 32;
 pub const MAX_CACHED_PREVIEW_BYTES: usize = if cfg!(target_os = "android") {
-    64 * 1024 * 1024
+    32 * 1024 * 1024
 } else {
     192 * 1024 * 1024
 };

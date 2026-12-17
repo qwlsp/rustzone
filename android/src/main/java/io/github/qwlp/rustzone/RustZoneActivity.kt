@@ -2,8 +2,10 @@ package io.github.qwlp.rustzone
 
 import android.content.Intent
 import android.graphics.Color
+import android.graphics.Matrix
 import android.os.Build
 import android.os.Bundle
+import android.view.MotionEvent
 import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.WindowInsetsController
@@ -21,6 +23,8 @@ class RustZoneActivity : RuneActivity() {
 
     private var preferredRefreshHz: Float = 0f
     private var lightSystemBarsOverride: Boolean? = null
+    @Volatile private var uiZoom: Float = 1f
+    private val touchZoomMatrix = Matrix()
 
     private val frameRateSurfaceCallback = object : SurfaceHolder.Callback {
         override fun surfaceCreated(holder: SurfaceHolder) {
@@ -43,6 +47,22 @@ class RustZoneActivity : RuneActivity() {
         super.onCreate(savedInstanceState)
         configureCutoutAndSystemBars()
         configureHighRefreshRate()
+        uiZoom = RustZoneBridge.currentUiZoom()
+        runeView.setOnTouchListener { _, event ->
+            val z = uiZoom
+            if (z == 1f || !z.isFinite() || z <= 0f) {
+                false
+            } else {
+                val scaled = MotionEvent.obtain(event)
+                try {
+                    touchZoomMatrix.setScale(1f / z, 1f / z)
+                    scaled.transform(touchZoomMatrix)
+                    runeView.onTouchEvent(scaled)
+                } finally {
+                    scaled.recycle()
+                }
+            }
+        }
         runeView.holder.addCallback(frameRateSurfaceCallback)
         if (Build.VERSION.SDK_INT >= 33 && savedInstanceState == null &&
             checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED &&
@@ -68,6 +88,10 @@ class RustZoneActivity : RuneActivity() {
     fun setLightSystemBars(light: Boolean) {
         lightSystemBarsOverride = light
         applySystemBarAppearance()
+    }
+
+    fun setUiZoom(zoom: Float) {
+        uiZoom = if (zoom.isFinite() && zoom > 0f) zoom else 1f
     }
 
     override fun onTrimMemory(level: Int) {

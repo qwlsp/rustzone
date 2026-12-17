@@ -115,6 +115,8 @@ pub fn toast_transition() -> Transition {
 pub fn interactive(el: El) -> El {
     if reduced_motion() {
         el
+    } else if cfg!(target_os = "android") {
+        el.press_scale(BTN_PRESS_SCALE)
     } else {
         el.press_scale(BTN_PRESS_SCALE)
             .hover_motion(hover_enter(), hover_exit())
@@ -123,7 +125,7 @@ pub fn interactive(el: El) -> El {
 
 /// Attaches crisp hover feedback without rubbery press scaling for dense desktop rows and tabs.
 pub fn interactive_row(el: El) -> El {
-    if reduced_motion() {
+    if reduced_motion() || cfg!(target_os = "android") {
         el
     } else {
         el.hover_motion(hover_enter(), hover_exit())
@@ -134,6 +136,8 @@ pub fn interactive_row(el: El) -> El {
 pub fn interactive_card(el: El) -> El {
     if reduced_motion() {
         el
+    } else if cfg!(target_os = "android") {
+        el.press_scale(CARD_PRESS_SCALE)
     } else {
         el.press_scale(CARD_PRESS_SCALE)
             .hover_motion(hover_enter(), hover_exit())

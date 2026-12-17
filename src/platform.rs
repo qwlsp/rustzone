@@ -58,6 +58,7 @@ pub fn open_command_name() -> &'static str {
 /// Opens an interactive HTML page in a dedicated frameless Chromium `--app=` window when
 /// a Chromium-based browser is installed, falling back to the default system browser.
 pub fn open_html_app(path: Option<&Path>, fallback_url: &str) -> std::io::Result<()> {
+    #[cfg(not(target_os = "android"))]
     let url = path
         .and_then(|p| std::fs::canonicalize(p).ok())
         .and_then(|p| url::Url::from_file_path(p).ok())

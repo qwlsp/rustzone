@@ -110,6 +110,46 @@ lto = "fat"
 strip = "symbols"
 codegen-units = 1
 
+# Compile hot UI, layout, text shaping, GPU staging, image decoding, and JSON crates at
+# opt-level = 3 for SIMD vectorization and inlining while keeping the rest of the binary
+# and Android APK compact at opt-level = "z".
+[profile.release.package.rune]
+opt-level = 3
+[profile.release.package.rune-taffy]
+opt-level = 3
+[profile.release.package.rune-text]
+opt-level = 3
+[profile.release.package.rune-gpu]
+opt-level = 3
+[profile.release.package.rune-staging]
+opt-level = 3
+[profile.release.package.rune-motion]
+opt-level = 3
+[profile.release.package.rune-image]
+opt-level = 3
+[profile.release.package.taffy]
+opt-level = 3
+[profile.release.package.parley]
+opt-level = 3
+[profile.release.package.harfrust]
+opt-level = 3
+[profile.release.package.skrifa]
+opt-level = 3
+[profile.release.package.wgpu-core]
+opt-level = 3
+[profile.release.package.wgpu-hal]
+opt-level = 3
+[profile.release.package.image]
+opt-level = 3
+[profile.release.package.zune-jpeg]
+opt-level = 3
+[profile.release.package.png]
+opt-level = 3
+[profile.release.package.serde_json]
+opt-level = 3
+[profile.release.package.flate2]
+opt-level = 3
+
 # Optimized build with full debug symbols for Tracy profiling & sampling callstacks.
 [profile.profiling]
 inherits = "release"

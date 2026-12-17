@@ -21,6 +21,10 @@ while [ "$#" -gt 0 ]; do
       PROFILE="release"
       CARGO_PROFILE_ARGS=(--release)
       ;;
+    --profiling)
+      PROFILE="profiling"
+      CARGO_PROFILE_ARGS=(--profile profiling)
+      ;;
     --abi)
       shift
       ABI_MODE="${1:-}"

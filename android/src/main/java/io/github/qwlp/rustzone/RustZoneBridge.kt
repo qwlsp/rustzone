@@ -239,9 +239,18 @@ class RustZoneBridge private constructor(private val appContext: Context) {
         }
     }
 
+    fun setUiZoom(zoom: Float) {
+        val clamped = if (zoom.isFinite() && zoom > 0f) zoom else 1f
+        uiZoom = clamped
+        activityRef.get()?.setUiZoom(clamped)
+    }
+
     companion object {
         val io = java.util.concurrent.Executors.newSingleThreadExecutor()
         @Volatile private var pendingApk: String? = null
+        @Volatile private var uiZoom: Float = 1f
+
+        fun currentUiZoom(): Float = uiZoom
 
         fun resumeInstaller(activity: RustZoneActivity) {
             val path = pendingApk ?: return

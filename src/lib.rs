@@ -1437,12 +1437,17 @@ impl RustZone {
     }
 
     pub fn ensure_image_loaded(&mut self, path: PathBuf) {
-        self.ensure_image_loaded_sized(path, 512.0);
+        let max_logical = if cfg!(target_os = "android") {
+            384.0
+        } else {
+            512.0
+        };
+        self.ensure_image_loaded_sized(path, max_logical);
     }
 
     pub fn ensure_course_image_loaded(&mut self, path: PathBuf) {
         let max_logical = if cfg!(target_os = "android") {
-            160.0
+            128.0
         } else {
             320.0
         };
@@ -1466,9 +1471,10 @@ impl RustZone {
             // Reserve the worst-case square RGBA raster including its mip chain
             // even while Rune is still decoding the file.
             let bytes = ((max_logical * scale).ceil() as usize).pow(2) * 16 / 3;
-            let budget = if cfg!(target_os = "android") { 24 } else { 64 } * 1024 * 1024;
+            let budget = if cfg!(target_os = "android") { 16 } else { 64 } * 1024 * 1024;
+            let max_entries = if cfg!(target_os = "android") { 96 } else { 128 };
             let mut total = self.decoded_images.values().map(|e| e.bytes).sum::<usize>() + bytes;
-            while total > budget || self.decoded_images.len() >= 128 {
+            while total > budget || self.decoded_images.len() >= max_entries {
                 let Some(evict) = self
                     .decoded_images
                     .iter()
@@ -1509,7 +1515,8 @@ impl RustZone {
                     .and_then(|t| now.duration_since(t).ok())
                     .is_some_and(|d| d.as_secs() < secs)
             };
-            let workers = course_ids.len().clamp(1, 4);
+            let max_workers = if cfg!(target_os = "android") { 2 } else { 4 };
+            let workers = course_ids.len().clamp(1, max_workers);
             let chunk_size = course_ids.len().div_ceil(workers);
             let partials: Vec<CachedCourseHydration> = std::thread::scope(|s| {
                 let handles: Vec<_> = course_ids
@@ -1659,6 +1666,7 @@ impl RustZone {
                     }
                 });
             }
+            #[cfg(not(target_os = "android"))]
             self.spawn_bulk(|_, _| {
                 let _s = crate::prof_span!("preview::warm_slide_fonts");
                 preview::warm_slide_fonts();
@@ -6410,7 +6418,10 @@ impl RustZone {
     }
 
     fn render_view(&self, cx: &mut Cx<Self>) -> El {
-        cx.zoom(self.ui_zoom.value());
+        let ui_zoom = self.ui_zoom.value();
+        cx.zoom(ui_zoom);
+        #[cfg(target_os = "android")]
+        android_bridge::set_ui_zoom(ui_zoom);
         let p = palette();
 
         let (viewport_w, viewport_h) = cx.window_size();
@@ -6438,7 +6449,13 @@ impl RustZone {
         }
         let chrome_insets = cx.chrome_insets();
         cx.caption_color(rgb(p.foreground));
+        #[cfg(target_os = "android")]
+        let [safe_top, safe_right, safe_bottom, safe_left] = cx.safe_area().map(|v| v / ui_zoom);
+        #[cfg(not(target_os = "android"))]
         let [safe_top, safe_right, safe_bottom, safe_left] = cx.safe_area();
+        #[cfg(target_os = "android")]
+        let kb_inset = cx.keyboard_inset() / ui_zoom;
+        #[cfg(not(target_os = "android"))]
         let kb_inset = cx.keyboard_inset();
         let bottom_inset = safe_bottom.max(kb_inset);
         let is_mobile = viewport_w > 0.0 && viewport_w < 720.0;
@@ -7053,6 +7070,7 @@ fn init_state() -> RustZone {
 fn view(s: &RustZone, cx: &mut Cx<RustZone>) -> El {
     let _span = crate::prof_span!("view");
     motion::set_reduced_motion(s.state.reduced_motion);
+    #[cfg(not(target_os = "android"))]
     cx.help_look(ui::tooltip_look());
     let view = s.render_view(cx);
     startup::first_render();
