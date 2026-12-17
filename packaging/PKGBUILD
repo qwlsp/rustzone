@@ -19,6 +19,7 @@ depends=(
     'libxcb'
     'libxkbcommon'
     'libxkbcommon-x11'
+    'openssl'
     'vulkan-icd-loader'
     'xdg-utils'
 )

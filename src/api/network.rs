@@ -4,7 +4,7 @@ use std::sync::Condvar;
 use std::time::Instant;
 use ureq::unversioned::{
     resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver},
-    transport::{DefaultConnector, NextTimeout},
+    transport::{DefaultConnector, NextTimeout, time::Duration as TimeoutDuration},
 };
 
 #[derive(Debug, Default)]
@@ -21,7 +21,7 @@ impl Resolver for Dns {
         &self,
         uri: &ureq::http::Uri,
         config: &ureq::config::Config,
-        timeout: NextTimeout,
+        mut timeout: NextTimeout,
     ) -> std::result::Result<ResolvedSocketAddrs, ureq::Error> {
         let key = format!(
             "{}://{}",
@@ -29,6 +29,8 @@ impl Resolver for Dns {
             uri.authority().map_or("", |a| a.as_str())
         );
         let ttl = Duration::from_secs(120);
+        let started = Instant::now();
+        let budget = timeout.after;
         {
             let mut st = self.0.lock().unwrap();
             loop {
@@ -37,11 +39,24 @@ impl Resolver for Dns {
                 {
                     return Ok(addrs.clone());
                 }
+                // A quiz can have less time left than the background request resolving this host.
+                if let TimeoutDuration::Exact(limit) = budget {
+                    let remaining = limit.saturating_sub(started.elapsed());
+                    if remaining.is_zero() {
+                        return Err(ureq::Error::Timeout(timeout.reason));
+                    }
+                    timeout.after = remaining.into();
+                }
                 if !st.in_flight.contains(&key) {
                     st.in_flight.insert(key.clone());
                     break;
                 }
-                st = self.1.wait(st).unwrap();
+                st = match timeout.after {
+                    TimeoutDuration::Exact(remaining) => {
+                        self.1.wait_timeout(st, remaining).unwrap().0
+                    }
+                    TimeoutDuration::NotHappening => self.1.wait(st).unwrap(),
+                };
             }
         }
         let result = DefaultResolver::default().resolve(uri, config, timeout);
@@ -72,8 +87,20 @@ pub(crate) fn shared_agent() -> &'static ureq::Agent {
     AGENT.get_or_init(agent)
 }
 
+pub(crate) fn agent_config_builder() -> ureq::config::ConfigBuilder<ureq::typestate::AgentScope> {
+    let builder = ureq::Agent::config_builder();
+    #[cfg(not(target_os = "android"))]
+    let builder = builder.tls_config(
+        ureq::tls::TlsConfig::builder()
+            .provider(ureq::tls::TlsProvider::NativeTls)
+            .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+            .build(),
+    );
+    builder
+}
+
 pub(super) fn agent() -> ureq::Agent {
-    let config = ureq::Agent::config_builder()
+    let config = agent_config_builder()
         .timeout_global(Some(Duration::from_secs(45)))
         .max_idle_connections(48)
         .max_idle_connections_per_host(24)
@@ -114,4 +141,38 @@ impl Client {
             });
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn agent_uses_enabled_tls_provider() {
+    let config = agent_config_builder().build();
+    #[cfg(not(target_os = "android"))]
+    assert_eq!(
+        config.tls_config().provider(),
+        ureq::tls::TlsProvider::NativeTls
+    );
+    #[cfg(target_os = "android")]
+    assert_eq!(
+        config.tls_config().provider(),
+        ureq::tls::TlsProvider::Rustls
+    );
+}
+
+#[test]
+fn quiz_dns_wait_respects_request_timeout() {
+    let dns = Dns::default();
+    dns.0
+        .lock()
+        .unwrap()
+        .in_flight
+        .insert("https://example.org".into());
+    let mut timeout = NextTimeout::default();
+    timeout.after = Duration::from_millis(5).into();
+    let result = dns.resolve(
+        &"https://example.org/".parse().unwrap(),
+        &ureq::Agent::config_builder().build(),
+        timeout,
+    );
+    assert!(matches!(result, Err(ureq::Error::Timeout(_))));
 }

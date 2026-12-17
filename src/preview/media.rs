@@ -102,33 +102,24 @@ pub fn view(player: &Player, scrub: Option<f32>, viewport_w: f32) -> El {
     let duration = player.duration().filter(|v| *v > 0.);
     let time = scrub.unwrap_or_else(|| player.time() as f32);
     let slider = if let Some(duration) = duration {
-        let mut kit = rune_kit::Kit::neutral(contrast_text(p.background) == rgb(0xf8f8fa));
-        kit.c.bg_accent = rgb(p.accent);
-        kit.c.layer_03 = rgb(p.border);
-        kit.c.knob = rgb(p.accent);
         let time = time.clamp(0., duration as f32);
-        rune_kit::Slider::new("media/position", time)
-            .range(0.0..=duration as f32)
-            .control_size(rune_kit::ControlSize::Small)
-            .step(0.1)
-            .label("Playback position")
-            .hide_label()
-            .fill()
-            .value_text(clock(time as f64))
-            .on_change_tx(|s: &mut RustZone, t, done, _| {
+        crate::syntax::slider(
+            "media/position",
+            time,
+            0.0,
+            duration as f32,
+            0.1,
+            rgb(p.accent),
+            true,
+            |s: &mut RustZone, t, done, _| {
                 if let Some(prev) = &mut s.doc_preview {
                     prev.scrub = (!done).then_some(t);
                     if done && let Some(p) = &mut prev.player {
                         p.seek(t as f64);
                     }
                 }
-            })
-            .on_cancel(|s: &mut RustZone| {
-                if let Some(prev) = &mut s.doc_preview {
-                    prev.scrub = None;
-                }
-            })
-            .build(&kit)
+            },
+        )
     } else {
         el().w_full().h(4.).radius(2.).fill(rgb(p.border))
     };

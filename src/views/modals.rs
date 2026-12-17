@@ -306,10 +306,6 @@ impl RustZone {
             .zoom_slider_draft
             .unwrap_or(self.ui_zoom.target() * 100.0);
         let value_label = format!("{percent:.0}%");
-        let mut kit = rune_kit::Kit::neutral(contrast_text(p.background) == rgb(0xf8f8fa));
-        kit.c.bg_accent = rgb(p.accent);
-        kit.c.layer_03 = rgb(p.border);
-        kit.c.knob = rgb(p.foreground);
 
         col()
             .w_full()
@@ -343,25 +339,23 @@ impl RustZone {
                             ),
                     ),
             )
-            .child(
-                rune_kit::Slider::new("settings/app-zoom", percent)
-                    .range(crate::zoom::MIN * 100.0..=crate::zoom::MAX * 100.0)
-                    .step(1.0)
-                    .fill()
-                    .label("App zoom")
-                    .hide_label()
-                    .value_text(value_label)
-                    .on_change_tx(|s: &mut RustZone, percent, done, tx| {
-                        // Keep the slider's layout stable until the pointer is released.
-                        if done {
-                            s.set_settings_zoom(percent / 100.0, tx);
-                        } else {
-                            s.zoom_slider_draft = Some(percent);
-                        }
-                    })
-                    .on_cancel(|s: &mut RustZone| s.zoom_slider_draft = None)
-                    .build(&kit),
-            )
+            .child(crate::syntax::slider(
+                "settings/app-zoom",
+                percent,
+                crate::zoom::MIN * 100.0,
+                crate::zoom::MAX * 100.0,
+                1.0,
+                rgb(p.foreground),
+                false,
+                |s: &mut RustZone, percent, done, tx| {
+                    // Keep the slider's layout stable until the pointer is released.
+                    if done {
+                        s.set_settings_zoom(percent / 100.0, tx);
+                    } else {
+                        s.zoom_slider_draft = Some(percent);
+                    }
+                },
+            ))
     }
 
     fn set_settings_zoom(&mut self, scale: f32, tx: &mut rune::Tx) {

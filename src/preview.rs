@@ -306,7 +306,7 @@ pub fn is_previewable(kind: &str) -> bool {
         || listing::supports(kind)
         || matches!(
             kind,
-            "PDF" | "DOCX" | "DOC" | "PPTX" | "PPT" | "XLSX" | "XLS" | "ODT" | "ODS" | "RTF"
+            "PDF" | "DOCX" | "PPTX" | "XLSX" | "ODS"
         )
 }
 
@@ -332,7 +332,6 @@ mod slides;
 pub enum PageSource {
     Pdf(PathBuf),
     Pptx(PathBuf),
-    Ppt(PathBuf),
 }
 
 #[derive(Clone)]
@@ -357,8 +356,6 @@ impl PageSource {
             Self::Pdf(path) => return Ok(PageDocument::Pdf(path.clone())),
             Self::Pptx(path) => deckcraft_pptx::import(&fs::read(path)?)
                 .map_err(|e| anyhow::anyhow!("Could not read PPTX presentation: {e}"))?,
-            Self::Ppt(path) => deckcraft_ppt::import(&fs::read(path)?)
-                .map_err(|e| anyhow::anyhow!("Could not read PPT presentation: {e}"))?,
         };
         Ok(PageDocument::Slides(Arc::new(slides::Slides::new(deck)?)))
     }
@@ -484,24 +481,6 @@ fn convert_document_to_pdf_bytes(
             wordcraft_pdf::export(&doc, &options)
                 .map_err(|e| anyhow::anyhow!("Could not export DOCX to PDF: {e}"))
         }
-        "DOC" => {
-            let doc = wordcraft_docbin::read(&bytes)
-                .map_err(|e| anyhow::anyhow!("Could not read legacy DOC document: {e}"))?;
-            drop(bytes);
-            anyhow::ensure!(active(), "Preview closed");
-            wordcraft_pdf::export(&doc, &options)
-                .map_err(|e| anyhow::anyhow!("Could not export DOC to PDF: {e}"))
-        }
-        "ODT" | "RTF" => {
-            let ext = kind.to_ascii_lowercase();
-            let doc = wordcraft_formats::import(&ext, &bytes)
-                .context(format!("Unsupported document format: {kind}"))?
-                .map_err(|e| anyhow::anyhow!("Could not read {kind} document: {e}"))?;
-            drop(bytes);
-            anyhow::ensure!(active(), "Preview closed");
-            wordcraft_pdf::export(&doc, &options)
-                .map_err(|e| anyhow::anyhow!("Could not export {kind} to PDF: {e}"))
-        }
         _ => {
             bail!("Inline preview is not supported for {kind} files. Use Open externally instead.")
         }
@@ -526,7 +505,6 @@ pub fn prepare_pages(
     match kind {
         "PDF" => return Ok(PageSource::Pdf(source.into())),
         "PPTX" => return Ok(PageSource::Pptx(source.into())),
-        "PPT" => return Ok(PageSource::Ppt(source.into())),
         _ => {}
     }
     let previews_root = cache::cache_dir().join("previews");
@@ -898,12 +876,7 @@ mod tests {
     #[cfg(not(target_os = "android"))]
     #[test]
     fn pdf_raster_honors_high_resolution_beyond_the_old_point_scale_cap() {
-        let pdf = convert_document_to_pdf_bytes(
-            br"{\rtf1\ansi Sharp small text at high DPI}".to_vec(),
-            "RTF",
-            &|| true,
-        )
-        .unwrap();
+        let pdf = listing::plain_text_to_pdf("Sharp small text at high DPI");
         let path =
             std::env::temp_dir().join(format!("rustzone-dpi-test-{}.pdf", std::process::id()));
         fs::write(&path, pdf).unwrap();
@@ -970,9 +943,8 @@ mod tests {
     }
 
     #[test]
-    fn converts_rtf_in_process_to_readable_pdf() {
-        let rtf = br"{\rtf1\ansi Hello RustZone Preview}";
-        let pdf_bytes = convert_document_to_pdf_bytes(rtf.to_vec(), "RTF", &|| true).unwrap();
+    fn converts_plain_text_in_process_to_readable_pdf() {
+        let pdf_bytes = listing::plain_text_to_pdf("Hello RustZone Preview");
         assert!(pdf_bytes.starts_with(b"%PDF-"));
 
         let tmp =

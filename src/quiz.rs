@@ -179,6 +179,8 @@ pub struct QuizPageData {
     pub questions: Vec<QuizQuestion>,
     pub nav_slots: Vec<QuizNavSlot>,
     pub retake_incorrect_only: bool,
+    pub time_limit_minutes: Option<u32>,
+    pub remaining_seconds: Option<i64>,
     pub hidden_fields: Vec<(String, String)>,
     pub xsrf_token: String,
     pub hit_code_seed: String,
@@ -239,7 +241,16 @@ struct QuizTimeLimit {
     #[serde(default)]
     is_enforced: bool,
     #[serde(default)]
+    show_clock: bool,
+    #[serde(default)]
     time_limit_value: u32,
+}
+
+impl QuizTimeLimit {
+    fn effective_minutes(&self) -> Option<u32> {
+        ((self.is_enforced || self.show_clock) && self.time_limit_value > 0)
+            .then_some(self.time_limit_value)
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -249,6 +260,14 @@ struct QuizAttemptsAllowed {
     is_unlimited: bool,
     #[serde(default)]
     number_of_attempts_allowed: Option<u32>,
+}
+
+fn cached_detail(text: &str, quiz_id: u64) -> Option<QuizApiDetail> {
+    serde_json::from_str::<QuizListResponse>(text)
+        .ok()?
+        .objects
+        .into_iter()
+        .find(|quiz| quiz.quiz_id == quiz_id)
 }
 
 impl Client {
@@ -276,8 +295,8 @@ impl Client {
             };
             let time_limit_minutes = d
                 .submission_time_limit
-                .filter(|t| t.is_enforced && t.time_limit_value > 0)
-                .map(|t| t.time_limit_value);
+                .as_ref()
+                .and_then(QuizTimeLimit::effective_minutes);
             let (unlimited_attempts, attempts_allowed) = d
                 .attempts_allowed
                 .map(|a| (a.is_unlimited, a.number_of_attempts_allowed))
@@ -327,29 +346,37 @@ impl Client {
         mut progress: impl FnMut(&str, usize, usize),
     ) -> Result<QuizSummary> {
         progress("Loading quiz details…", 0, 3);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        let page = |name: &str| -> Result<String> {
+            let path =
+                format!("/d2l/lms/quizzing/user/quiz_{name}.d2l?qi={quiz_id}&ou={course_id}");
+            Ok(self
+                .quiz_response(&path, deadline)?
+                .body_mut()
+                .read_to_string()?)
+        };
         let (detail, summary_html, submissions_html) = std::thread::scope(|scope| {
-            let summary = scope.spawn(|| {
-                self.get_text(&format!(
-                    "/d2l/lms/quizzing/user/quiz_summary.d2l?qi={quiz_id}&ou={course_id}"
-                ))
-                .unwrap_or_default()
-            });
-            let submissions = scope.spawn(|| {
-                self.get_text(&format!(
-                    "/d2l/lms/quizzing/user/quiz_submissions.d2l?qi={quiz_id}&ou={course_id}"
-                ))
-                .unwrap_or_default()
-            });
-            let detail = self.json::<QuizApiDetail>(&format!(
-                "/d2l/api/le/{}/{course_id}/quizzes/{quiz_id}",
-                self.le
-            ));
+            let summary = scope.spawn(|| page("summary"));
+            let submissions = scope.spawn(|| page("submissions"));
+            // Deadline refresh already fetched the course's quiz details.
+            let detail = self
+                .cached_quiz_list(course_id)
+                .and_then(|text| cached_detail(&text, quiz_id))
+                .map_or_else(
+                    || {
+                        let path = format!("/d2l/api/le/{}/{course_id}/quizzes/{quiz_id}", self.le);
+                        Self::read_json_response(self.quiz_response(&path, deadline)?)
+                    },
+                    Ok,
+                );
             progress("Checking quiz availability…", 1, 3);
             let summary = summary.join().unwrap();
             progress("Loading previous attempts and grades…", 2, 3);
             (detail, summary, submissions.join().unwrap())
         });
         let detail = detail.with_context(|| format!("Could not load quiz {quiz_id}"))?;
+        let summary_html = summary_html.context("Could not check quiz availability")?;
+        let submissions_html = submissions_html.unwrap_or_default();
 
         let in_progress =
             summary_html.contains("in progress") || summary_html.contains("Continue Quiz");
@@ -397,10 +424,12 @@ impl Client {
             })
             .unwrap_or_default();
 
-        let time_limit_minutes = detail
-            .submission_time_limit
-            .filter(|t| t.is_enforced && t.time_limit_value > 0)
-            .map(|t| t.time_limit_value);
+        let time_limit_minutes = parse_summary_time_limit_minutes(&summary_html).or_else(|| {
+            detail
+                .submission_time_limit
+                .as_ref()
+                .and_then(QuizTimeLimit::effective_minutes)
+        });
 
         let (unlimited_attempts, attempts_allowed) = detail
             .attempts_allowed
@@ -578,26 +607,58 @@ impl Client {
 
         progress("Loading questions…", 1, 3);
         let page = page.max(1);
-        let html = self.get_text(&format!(
+        let page_url = format!(
             "/d2l/lms/quizzing/user/attempt/quiz_attempt_page_auto.d2l?ou={course_id}&isprv=&impcf=&qi={quiz_id}&ai={ai}&dnb=0&cfql=0&fromQB=0&showIncorrectOnly=1&cft=&pg={page}&d2l_body_type=3"
-        ))?;
-
-        let mut parsed = parse_quiz_page_html(&html, course_id, quiz_id, ai, page);
-        progress("Preparing question navigation…", 2, 3);
-        // Check infoFrame for total pages and full question navigator slots (including locked questions)
-        if let Ok(info_html) = self.get_text(&format!(
+        );
+        let info_url = format!(
             "/d2l/lms/quizzing/user/attempt/quiz_attempt_info_auto.d2l?ou={course_id}&isprv=&pg={page}&qi={quiz_id}&ai={ai}&dnb=0&cfql=0&cft=&d2l_body_type=3"
-        )) {
-            let max_pg = extract_max_page(&info_html);
+        );
+        let iframe_url = format!(
+            "/d2l/lms/quizzing/user/attempt/quiz_attempt_iframe_auto.d2l?ou={course_id}&qi={quiz_id}&ai={ai}&isprv=&dnb=0&drc=&pg={page}&cfql=0&fromQB=0&d2l_body_type=1"
+        );
+        let (html, info_html, iframe_html) = std::thread::scope(|scope| {
+            let info = scope.spawn(|| self.get_text(&info_url).ok());
+            let iframe = scope.spawn(|| self.get_text(&iframe_url).ok());
+            let page_res = self.get_text(&page_url);
+            progress("Preparing question navigation…", 2, 3);
+            (
+                page_res,
+                info.join().unwrap_or(None),
+                iframe.join().unwrap_or(None),
+            )
+        });
+        let html = html?;
+        let mut parsed = parse_quiz_page_html(&html, course_id, quiz_id, ai, page);
+        // Check infoFrame for total pages, full question navigator slots (including locked questions), and timer
+        if let Some(info_html) = &info_html {
+            let max_pg = extract_max_page(info_html);
             if max_pg > parsed.total_pages {
                 parsed.total_pages = max_pg;
             }
-            let slots = parse_info_page_slots(&info_html, page, &parsed.questions);
+            let slots = parse_info_page_slots(info_html, page, &parsed.questions);
             if !slots.is_empty() {
                 if slots.iter().any(|s| s.question_ix.is_none()) {
                     parsed.retake_incorrect_only = true;
                 }
                 parsed.nav_slots = slots;
+            }
+            let (rem, lim) = parse_attempt_timer(info_html);
+            if parsed.remaining_seconds.is_none() {
+                parsed.remaining_seconds = rem;
+            }
+            if parsed.time_limit_minutes.is_none() {
+                parsed.time_limit_minutes = lim;
+            }
+        }
+        if let Some(iframe_html) = &iframe_html
+            && (parsed.remaining_seconds.is_none() || parsed.time_limit_minutes.is_none())
+        {
+            let (rem, lim) = parse_attempt_timer(iframe_html);
+            if parsed.remaining_seconds.is_none() {
+                parsed.remaining_seconds = rem;
+            }
+            if parsed.time_limit_minutes.is_none() {
+                parsed.time_limit_minutes = lim;
             }
         }
         if parsed.questions.is_empty() && parsed.nav_slots.is_empty() {
@@ -1044,6 +1105,251 @@ pub fn parse_summary_retake_info(html: &str) -> (bool, Option<usize>) {
         digits.parse::<usize>().ok()
     });
     (retake || count.is_some(), count)
+}
+
+fn trim_label_separator(mut s: &str) -> &str {
+    loop {
+        let trimmed = s.trim_start();
+        if let Some(rest) = trimmed
+            .strip_prefix(':')
+            .or_else(|| trimmed.strip_prefix('–'))
+            .or_else(|| trimmed.strip_prefix('—'))
+        {
+            s = rest;
+        } else if let Some(rest) = trimmed.strip_prefix('-')
+            && !rest.chars().next().is_some_and(|c| c.is_ascii_digit())
+        {
+            s = rest;
+        } else {
+            return trimmed;
+        }
+    }
+}
+
+/// Parses a `[-]H:MM:SS` or `[-]MM:SS` clock string at the start of `s` into seconds.
+fn parse_clock_duration_secs(s: &str) -> Option<i64> {
+    let mut s = trim_label_separator(s);
+    let negative = if let Some(rest) = s.strip_prefix('-')
+        && rest.chars().next().is_some_and(|c| c.is_ascii_digit())
+    {
+        s = rest;
+        true
+    } else {
+        false
+    };
+    let token: String = s
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == ':')
+        .collect();
+    let mut parts = token.split(':');
+    let a = parts.next()?.parse::<i64>().ok()?;
+    let b = parts.next()?.parse::<i64>().ok()?;
+    let secs = match (parts.next(), parts.next()) {
+        (Some(c), None) => {
+            let c = c.parse::<i64>().ok()?;
+            if b >= 60 || c >= 60 {
+                return None;
+            }
+            a.checked_mul(3600)?
+                .checked_add(b.checked_mul(60)?)?
+                .checked_add(c)?
+        }
+        (None, None) => {
+            if b >= 60 {
+                return None;
+            }
+            a.checked_mul(60)?.checked_add(b)?
+        }
+        _ => return None,
+    };
+    Some(if negative { -secs } else { secs })
+}
+
+/// Parses a human-readable time limit such as `1:00:00`, `60 minutes`, or `1 hour 30 min` into minutes.
+fn parse_minutes_text(s: &str) -> Option<u32> {
+    let trimmed = trim_label_separator(s);
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("unlimited") || lower.starts_with("no time limit") {
+        return None;
+    }
+    if let Some(secs) = parse_clock_duration_secs(trimmed)
+        && secs > 0
+    {
+        return Some(((secs + 59) / 60) as u32);
+    }
+    let tokens: Vec<&str> = lower.split_whitespace().take(6).collect();
+    let mut total_mins: u32 = 0;
+    let mut matched = false;
+    let mut i = 0;
+    while i + 1 < tokens.len() {
+        let num_str = tokens[i].trim_matches(|c: char| !c.is_ascii_digit());
+        let unit = tokens[i + 1].trim_matches(|c: char| !c.is_ascii_alphabetic());
+        if let Ok(n) = num_str.parse::<u32>() {
+            if unit.starts_with("hour") || unit == "hr" || unit == "hrs" || unit == "h" {
+                total_mins = total_mins.saturating_add(n.saturating_mul(60));
+                matched = true;
+                i += 2;
+                continue;
+            }
+            if unit.starts_with("min") || unit == "m" {
+                total_mins = total_mins.saturating_add(n);
+                matched = true;
+                i += 2;
+                continue;
+            }
+        }
+        if matched {
+            break;
+        }
+        i += 1;
+    }
+    (matched && total_mins > 0).then_some(total_mins)
+}
+
+/// Parses Brightspace's `quiz_summary.d2l` HTML for student-specific time limits
+/// (including Special Access overrides and recommended time limits).
+pub fn parse_summary_time_limit_minutes(html: &str) -> Option<u32> {
+    let plain = strip_tags_spaced(html);
+    let lower = plain.to_ascii_lowercase();
+    for label in [
+        "time allowed",
+        "time limit",
+        "est. length",
+        "recommended time limit",
+    ] {
+        let mut scan = 0usize;
+        while let Some(rel) = lower[scan..].find(label) {
+            let after_start = scan + rel + label.len();
+            let after_end = plain.floor_char_boundary((after_start + 64).min(plain.len()));
+            if let Some(mins) = parse_minutes_text(&plain[after_start..after_end]) {
+                return Some(mins);
+            }
+            scan = after_start;
+        }
+    }
+    None
+}
+
+fn parse_embedded_timer_seconds(html: &str, time_limit_minutes: Option<u32>) -> Option<i64> {
+    for needle in [
+        "\"TimeLeft\"",
+        "\"timeLeft\"",
+        "\"TimeRemaining\"",
+        "\"timeRemaining\"",
+        "\"SecondsRemaining\"",
+        "\"secondsRemaining\"",
+        "\"RemainingSeconds\"",
+        "\"remainingSeconds\"",
+        "time-left=",
+        "seconds-remaining=",
+        "timeLeft:",
+        "secondsRemaining:",
+    ] {
+        let mut scan = 0usize;
+        while let Some(rel) = html[scan..].find(needle) {
+            let after_idx = scan + rel + needle.len();
+            let tail = html[after_idx..html.floor_char_boundary((after_idx + 48).min(html.len()))]
+                .trim_start();
+            let tail = tail
+                .strip_prefix(':')
+                .or_else(|| tail.strip_prefix('='))
+                .unwrap_or(tail)
+                .trim_start();
+            let parsed = if let Some(quote) = tail.chars().next().filter(|&c| c == '"' || c == '\'')
+            {
+                tail[1..].split_once(quote).and_then(|(val, _)| {
+                    parse_clock_duration_secs(val).or_else(|| val.trim().parse::<i64>().ok())
+                })
+            } else {
+                let mut chars = tail.chars().peekable();
+                let mut token = String::new();
+                if chars.peek() == Some(&'-') {
+                    token.push('-');
+                    chars.next();
+                }
+                while let Some(&c) = chars.peek() {
+                    if c.is_ascii_digit() {
+                        token.push(c);
+                        chars.next();
+                    } else {
+                        break;
+                    }
+                }
+                token.parse::<i64>().ok()
+            };
+            if let Some(mut secs) = parsed {
+                if let Some(lim) = time_limit_minutes {
+                    let lim_secs = lim as i64 * 60;
+                    if secs > lim_secs + 60 && secs / 1000 <= lim_secs + 60 {
+                        secs /= 1000;
+                    }
+                }
+                if (-604_800..=604_800).contains(&secs) {
+                    return Some(secs);
+                }
+            }
+            scan = after_idx;
+        }
+    }
+    None
+}
+
+/// Parses Brightspace quiz attempt HTML (`quiz_attempt_info_auto.d2l`, `quiz_attempt_iframe_auto.d2l`,
+/// or `quiz_attempt_page_auto.d2l`) for `(remaining_seconds, time_limit_minutes)`.
+pub fn parse_attempt_timer(html: &str) -> (Option<i64>, Option<u32>) {
+    let plain = strip_tags_spaced(html);
+    let lower = plain.to_ascii_lowercase();
+
+    let mut time_limit_minutes = None;
+    for label in ["time limit", "time allowed"] {
+        let mut scan = 0usize;
+        while let Some(rel) = lower[scan..].find(label) {
+            let after_start = scan + rel + label.len();
+            let after_end = plain.floor_char_boundary((after_start + 64).min(plain.len()));
+            if let Some(mins) = parse_minutes_text(&plain[after_start..after_end]) {
+                time_limit_minutes = Some(mins);
+                break;
+            }
+            scan = after_start;
+        }
+        if time_limit_minutes.is_some() {
+            break;
+        }
+    }
+
+    let mut remaining_seconds = None;
+    for label in ["time left", "time remaining"] {
+        let mut scan = 0usize;
+        while let Some(rel) = lower[scan..].find(label) {
+            let after_start = scan + rel + label.len();
+            let after_end = plain.floor_char_boundary((after_start + 40).min(plain.len()));
+            if let Some(secs) = parse_clock_duration_secs(&plain[after_start..after_end]) {
+                remaining_seconds = Some(secs);
+                break;
+            }
+            scan = after_start;
+        }
+        if remaining_seconds.is_some() {
+            break;
+        }
+    }
+    if remaining_seconds.is_none() {
+        let mut scan = 0usize;
+        while let Some(rel) = lower[scan..].find("time exceeded") {
+            let after_start = scan + rel + "time exceeded".len();
+            let after_end = plain.floor_char_boundary((after_start + 40).min(plain.len()));
+            if let Some(secs) = parse_clock_duration_secs(&plain[after_start..after_end]) {
+                remaining_seconds = Some(-secs.abs());
+                break;
+            }
+            scan = after_start;
+        }
+    }
+    if remaining_seconds.is_none() {
+        remaining_seconds = parse_embedded_timer_seconds(html, time_limit_minutes);
+    }
+
+    (remaining_seconds, time_limit_minutes)
 }
 
 fn extract_question_number(header_html: &str, fallback: usize) -> usize {
@@ -1516,6 +1822,8 @@ pub fn parse_quiz_page_html(
         })
         .collect();
 
+    let (remaining_seconds, time_limit_minutes) = parse_attempt_timer(html);
+
     QuizPageData {
         course_id,
         quiz_id,
@@ -1525,6 +1833,8 @@ pub fn parse_quiz_page_html(
         questions,
         nav_slots,
         retake_incorrect_only,
+        time_limit_minutes,
+        remaining_seconds,
         hidden_fields,
         xsrf_token,
         hit_code_seed,
@@ -1833,6 +2143,22 @@ pub fn parse_attempt_result_html(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cached_quiz_details_require_a_matching_id() {
+        let list = r#"{"Objects":[{"QuizId":1},{"QuizId":2,"Name":"Week 2"}]}"#;
+        assert_eq!(cached_detail(list, 2).unwrap().name, "Week 2");
+        assert!(cached_detail(list, 3).is_none());
+        assert!(cached_detail("invalid", 2).is_none());
+    }
+
+    #[test]
+    fn quiz_request_expires_before_connecting() {
+        let client = Client::test_with_teaching_courses(&[]);
+        let expired = std::time::Instant::now() - std::time::Duration::from_secs(1);
+        let error = client.quiz_response("/d2l/", expired).unwrap_err();
+        assert!(error.to_string().contains("timed out"));
+    }
 
     #[test]
     fn parses_brightspace_quiz_questions_and_options() {
@@ -2192,4 +2518,71 @@ fn review_preserves_code_and_image_only_options() {
         opts[1].label_doc.as_ref().unwrap().blocks[0],
         crate::reader::Block::Image { .. }
     ));
+}
+
+#[test]
+fn parses_quiz_time_limits_and_attempt_timers() {
+    // Enforced and clock-shown (recommended) time limits are both recognized; unlimited is not.
+    let enforced = QuizTimeLimit {
+        is_enforced: true,
+        show_clock: false,
+        time_limit_value: 60,
+    };
+    let recommended_clock = QuizTimeLimit {
+        is_enforced: false,
+        show_clock: true,
+        time_limit_value: 45,
+    };
+    let unlimited = QuizTimeLimit {
+        is_enforced: false,
+        show_clock: false,
+        time_limit_value: 120,
+    };
+    assert_eq!(enforced.effective_minutes(), Some(60));
+    assert_eq!(recommended_clock.effective_minutes(), Some(45));
+    assert_eq!(unlimited.effective_minutes(), None);
+
+    // Summary HTML time limit parsing (including Special Access overrides and Unlimited).
+    assert_eq!(
+        parse_summary_time_limit_minutes("<div>Time Allowed: 1:00:00</div>"),
+        Some(60)
+    );
+    assert_eq!(
+        parse_summary_time_limit_minutes("<div>Time Allowed &ndash; 0:45:00</div>"),
+        Some(45)
+    );
+    assert_eq!(
+        parse_summary_time_limit_minutes("<p>Time Limit: 1 hour 30 minutes</p>"),
+        Some(90)
+    );
+    assert_eq!(
+        parse_summary_time_limit_minutes("<p>Time Allowed: Unlimited</p>"),
+        None
+    );
+
+    // Attempt info/iframe HTML timer parsing: plain text, exceeded, and embedded JSON/attributes.
+    assert_eq!(
+        parse_attempt_timer(
+            "<div><span>Time Limit:</span> 1:00:00</div><div><span>Time Left:</span> 0:42:15</div>"
+        ),
+        (Some(42 * 60 + 15), Some(60))
+    );
+    assert_eq!(
+        parse_attempt_timer("<div>Time Limit: 30 minutes</div><div>Time Exceeded: 0:02:10</div>"),
+        (Some(-(2 * 60 + 10)), Some(30))
+    );
+    assert_eq!(
+        parse_attempt_timer(
+            r#"<d2l-quiz-timer time-left="1845"></d2l-quiz-timer><div>Time Limit: 45 min</div>"#
+        ),
+        (Some(1845), Some(45))
+    );
+    assert_eq!(
+        parse_attempt_timer(r#"<script>var cfg = {"TimeRemaining": 3590};</script>"#),
+        (Some(3590), None)
+    );
+    assert_eq!(
+        parse_attempt_timer("<div>No timer on this quiz</div>"),
+        (None, None)
+    );
 }

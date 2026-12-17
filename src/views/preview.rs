@@ -1099,10 +1099,10 @@ impl RustZone {
 
     fn render_native_workbook(&self, sheets: &[office::Sheet], active_sheet: usize) -> El {
         let p = palette();
-        let mut tabs = row().w_full().px(20.0).py(10.0).gap(6.0).flex_wrap();
+        let mut tab_pills = row().gap(6.0).flex_wrap().items_center();
         for (ix, sheet) in sheets.iter().enumerate() {
             let active = ix == active_sheet;
-            tabs = tabs.child(motion::interactive(
+            tab_pills = tab_pills.child(motion::interactive(
                 el().key(format!("sheet/{ix}"))
                     .px(11.0)
                     .py(5.0)
@@ -1134,69 +1134,179 @@ impl RustZone {
             ));
         }
 
-        let mut table = col().w_full().px(20.0).py(12.0).gap(2.0);
+        let dims_label = sheets
+            .get(active_sheet)
+            .filter(|s| s.loaded)
+            .map(|s| format!("{} rows · {} cols", s.rows.len(), s.col_count))
+            .unwrap_or_default();
+
+        let tabs = row()
+            .w_full()
+            .px(20.0)
+            .py(10.0)
+            .gap(12.0)
+            .items_center()
+            .justify_between()
+            .border_sides([0.0, 0.0, 1.0, 0.0], divider_subtle())
+            .child(tab_pills)
+            .child(
+                text(dims_label)
+                    .font(font_mono(11.0, 500.0))
+                    .color(rgb(p.muted))
+                    .shrink_by(0.0),
+            );
+
         if sheets.get(active_sheet).is_some_and(|s| !s.loaded) {
             return col()
                 .w_full()
                 .child(tabs)
-                .child(caption("Loading worksheet…"));
+                .child(el().px(20.0).py(16.0).child(caption("Loading worksheet…")));
         }
+
+        let grid_line = tint(p.foreground, 0x12);
+        let header_bg = rgb(p.raised);
+        let gutter_w = 44.0;
+
+        let mut grid = col()
+            .key(format!("workbook/grid/{active_sheet}"))
+            .radius(8.0)
+            .continuous_corners()
+            .border(1.0, tint(p.foreground, 0x1a))
+            .fill(rgb(p.background));
+
         if let Some(sheet) = sheets.get(active_sheet) {
-            table = table
-                .key(format!("workbook/rows/{active_sheet}"))
-                .growth(rune::GrowthSpec::default())
-                .virtual_rows::<RustZone>(
-                    sheet.rows.len(),
-                    28.0,
-                    move |_, ix| format!("sheet/{active_sheet}/{ix}").into(),
-                    move |s, r_ix| {
-                        let Some(office::NativeOfficeDoc::Workbook(sheets)) =
-                            s.doc_preview.as_ref().and_then(|pr| pr.office.as_ref())
-                        else {
-                            return el();
-                        };
-                        let Some(r) = sheets
-                            .get(active_sheet)
-                            .and_then(|sheet| sheet.rows.get(r_ix))
-                        else {
-                            return el();
-                        };
-                        let p = palette();
-                        let mut trow = row()
-                            .w_full()
+            let col_count = sheet.col_count;
+            let widths = &sheet.col_widths;
+
+            if col_count == 0 {
+                grid = grid.child(el().px(16.0).py(14.0).child(caption("Empty worksheet")));
+            } else {
+                // Column header row (A, B, C, ...)
+                let mut hdr = row()
+                    .fill(header_bg)
+                    .border_sides([0.0, 0.0, 1.0, 0.0], tint(p.foreground, 0x1a))
+                    .child(
+                        el().w(gutter_w)
+                            .shrink_by(0.0)
+                            .px(6.0)
+                            .py(6.0)
+                            .border_sides([0.0, 1.0, 0.0, 0.0], grid_line),
+                    );
+                for (c, &w) in widths.iter().enumerate().take(col_count) {
+                    hdr = hdr.child(
+                        el().w(w)
+                            .shrink_by(0.0)
                             .px(10.0)
                             .py(6.0)
-                            .gap(12.0)
-                            .fill(if r_ix == 0 {
-                                rgb(p.raised)
-                            } else if r_ix % 2 == 1 {
-                                rgb(p.panel)
+                            .items_center()
+                            .justify_center()
+                            .border_sides(
+                                [0.0, if c + 1 < col_count { 1.0 } else { 0.0 }, 0.0, 0.0],
+                                grid_line,
+                            )
+                            .child(
+                                text(office::col_letter(c))
+                                    .font(font_mono(11.0, 600.0))
+                                    .color(rgb(p.muted)),
+                            ),
+                    );
+                }
+                grid = grid.child(hdr);
+
+                // Data rows with dynamic wrapped heights, merged spans, and styles.
+                for (r_ix, srow) in sheet.rows.iter().enumerate() {
+                    let row_bg = if r_ix % 2 == 1 {
+                        rgb(p.panel)
+                    } else {
+                        rgb(p.background)
+                    };
+                    let mut trow = row()
+                        .key(format!("sheet/{active_sheet}/r/{r_ix}"))
+                        .fill(row_bg)
+                        .border_sides([0.0, 0.0, 1.0, 0.0], grid_line)
+                        .child(
+                            el().w(gutter_w)
+                                .shrink_by(0.0)
+                                .px(8.0)
+                                .py(7.0)
+                                .fill(rgb(p.panel))
+                                .justify_end()
+                                .border_sides([0.0, 1.0, 0.0, 0.0], grid_line)
+                                .child(
+                                    text(srow.row_num.to_string())
+                                        .font(font_mono(11.0, 500.0))
+                                        .color(rgb(p.muted)),
+                                ),
+                        );
+
+                    let mut c = 0;
+                    while c < col_count {
+                        let cell = srow.cells.get(c);
+                        let span = cell.map_or(1, |x| x.col_span as usize);
+                        if span == 0 {
+                            c += 1;
+                            continue;
+                        }
+                        let end_c = (c + span).min(col_count);
+                        let cell_w: f32 = widths[c..end_c].iter().sum();
+                        let is_banner = cell.is_some_and(|x| x.header_fill)
+                            || (r_ix == 0 && span > 1);
+                        let is_bold =
+                            cell.is_some_and(|x| x.bold) || (r_ix == 0 && cell.is_some_and(|x| !x.text.is_empty()));
+                        let is_numeric = cell.is_some_and(|x| x.numeric);
+
+                        let mut box_el = el()
+                            .w(cell_w)
+                            .shrink_by(0.0)
+                            .px(10.0)
+                            .py(7.0)
+                            .border_sides(
+                                [0.0, if end_c < col_count { 1.0 } else { 0.0 }, 0.0, 0.0],
+                                grid_line,
+                            );
+                        if is_banner {
+                            box_el = box_el.fill(tint(p.accent, 0x1c));
+                        } else if r_ix == 0 {
+                            box_el = box_el.fill(rgb(p.raised));
+                        }
+                        if is_numeric {
+                            box_el = box_el.justify_end();
+                        }
+
+                        if let Some(cell) = cell
+                            && !cell.text.is_empty()
+                        {
+                            let weight = if is_bold { 600.0 } else { 400.0 };
+                            let font = if is_numeric {
+                                font_mono(12.5, weight)
                             } else {
-                                rgb(p.background)
-                            })
-                            .border_sides([0.0, 0.0, 1.0, 0.0], divider_subtle());
-                        for cell in r.iter().take(16) {
-                            trow = trow.child(
-                                text(cell.as_str())
-                                    .font(font_mono(11.5, if r_ix == 0 { 600.0 } else { 400.0 }))
+                                font_ui(13.0, weight)
+                            };
+                            box_el = box_el.child(
+                                text(cell.text.as_str())
+                                    .font(font)
                                     .color(rgb(p.foreground))
-                                    .w(130.0)
-                                    .truncate(),
+                                    .w_full()
+                                    .wrap()
+                                    .selectable(true),
                             );
                         }
-                        trow
-                    },
-                );
+                        trow = trow.child(box_el);
+                        c = end_c;
+                    }
+                    grid = grid.child(trow);
+                }
+            }
         }
 
         col().w_full().grow(1.0).min_h(0.0).child(tabs).child(
             col()
-                .key("scroll/workbook")
+                .key(format!("scroll/workbook/{active_sheet}"))
                 .w_full()
                 .grow(1.0)
                 .min_h(0.0)
-                .scroll(scroll_spec())
-                .child(table),
+                .scroll_xy()
+                .child(el().px(20.0).py(14.0).child(grid)),
         )
     }
 }
@@ -1208,29 +1318,25 @@ pub(super) fn source_view(
     is_mobile: bool,
 ) -> El {
     let p = palette();
-    let mut kit = rune_kit::Kit::neutral(contrast_text(p.background) == rgb(0xf8f8fa));
-    kit.c.text_base = rgb(p.foreground);
-    kit.c.text_faint = rgb(p.muted);
-    kit.c.bg_base = rgb(p.background);
-    let mut style = kit.ty.mono;
-    style.size = crate::ui::fs(if is_mobile { 12.5 } else { 14.0 });
-    style.line_height = style.size * 1.5;
-    let lang = rune_kit::syntax::lang_for_path(title).or_else(|| {
-        rune_kit::syntax::lang_for_path(&format!("file.{}", kind.to_ascii_lowercase()))
+    let size = crate::ui::fs(if is_mobile { 12.5 } else { 14.0 });
+    let lang = crate::syntax::lang_for_path(title).or_else(|| {
+        crate::syntax::lang_for_path(&format!("file.{}", kind.to_ascii_lowercase()))
     });
-    rune_kit::CodeView::new(&source.text)
-        .plain()
-        .label(title.to_owned())
-        .language_opt(lang.map(str::to_owned))
-        .highlight_key((
-            kind,
-            p.foreground,
-            p.background,
-            source.wrap.unwrap_or(is_mobile),
-        ))
-        .style(style)
-        .padding(if is_mobile { 8.0 } else { 16.0 }, 16.0)
-        .wrap_anywhere(source.wrap.unwrap_or(is_mobile))
-        .selection_color(tint(p.accent, 0x42))
-        .build(&kit)
+    let spans = crate::syntax::highlight(lang, &source.text);
+    let wrap = source.wrap.unwrap_or(is_mobile);
+    let mut code = text(source.text.as_str())
+        .key("preview/source-code")
+        .font(font_mono(size, 400.0))
+        .color(rgb(p.foreground))
+        .spans(spans)
+        .selectable(true)
+        .selection_color(tint(p.accent, 0x42));
+    if wrap {
+        code = code.w_full().wrap_anywhere();
+    }
+    el().w_full()
+        .fill(rgb(p.background))
+        .px(if is_mobile { 8.0 } else { 16.0 })
+        .py(16.0)
+        .child(code)
 }

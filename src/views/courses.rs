@@ -925,8 +925,6 @@ impl RustZone {
             } else {
                 p.blue
             };
-            let folder_id = (d.kind == DeadlineKind::Assignment).then_some(d.id);
-            let quiz_id = (d.kind == DeadlineKind::Quiz).then_some(d.id);
             let due_txt = d
                 .due_date
                 .as_deref()
@@ -1015,13 +1013,7 @@ impl RustZone {
                     .hover_fill(rgb(p.raised))
                     .cursor(Cursor::Pointer)
                     .help(format!("{cname} ({due_txt})"))
-                    .on_press(move |s: &mut RustZone| {
-                        if let Some(fid) = folder_id {
-                            s.open_assignment(cid, fid, None);
-                        } else if let Some(qid) = quiz_id {
-                            s.open_quiz(cid, qid);
-                        }
-                    })
+                    .on_press(Self::deadline_action(cid, d))
                     .child(
                         col()
                             .grow(1.0)
@@ -1157,7 +1149,6 @@ impl RustZone {
                 }
                 for (ix, (cid, cname, d)) in recent_graded.iter().take(3).enumerate() {
                     let cid = *cid;
-                    let fid = d.id;
                     let sc = d.score.clone().unwrap_or_default();
                     let short_sc = sc.split(" (").next().unwrap_or(&sc).to_owned();
                     list_col = list_col.child(motion::interactive(
@@ -1173,7 +1164,7 @@ impl RustZone {
                             .hover_fill(rgb(p.raised))
                             .cursor(Cursor::Pointer)
                             .help(format!("{cname} ({sc})"))
-                            .on_press(move |s: &mut RustZone| s.open_assignment(cid, fid, None))
+                            .on_press(Self::deadline_action(cid, d))
                             .child(
                                 text(d.title.as_str())
                                     .key(format!("dash/mark/{ix}/title"))

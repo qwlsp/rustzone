@@ -570,27 +570,56 @@ pub fn find_chromium() -> Option<PathBuf> {
 }
 
 fn find_matching_browser_pids(needle: &str, my_pid: u32) -> Vec<u32> {
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[cfg(target_os = "macos")]
     {
-        use sysinfo::{ProcessRefreshKind, RefreshKind, System, UpdateKind};
-        let Ok(system) = System::new_with_specifics(
-            RefreshKind::nothing()
-                .with_processes(ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always)),
-        ) else {
+        let Ok(output) = std::process::Command::new("/bin/ps")
+            .args(["-axo", "pid=,args="])
+            .output()
+        else {
             return Vec::new();
         };
-        // Match a complete argument for our dedicated profile only. Substrings
-        // could also match another profile with the same directory prefix.
-        system
-            .processes()
-            .iter()
-            .filter_map(|(pid, process)| {
-                let id = pid.as_u32();
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter_map(|line| {
+                let trimmed = line.trim_start();
+                let (pid_str, args) = trimmed.split_once(char::is_whitespace)?;
+                let id = pid_str.parse::<u32>().ok()?;
                 (id != my_pid
-                    && process.cmd().iter().any(|arg| {
-                        arg == needle
-                            || (cfg!(windows) && arg.to_string_lossy().eq_ignore_ascii_case(needle))
-                    }))
+                    && args
+                        .split_whitespace()
+                        .any(|arg| arg.trim_matches('"') == needle))
+                .then_some(id)
+            })
+            .collect()
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        let Ok(output) = std::process::Command::new(
+            std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_default())
+                .join(r"System32\WindowsPowerShell\v1.0\powershell.exe"),
+        )
+        .creation_flags(0x08000000)
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            r#"Get-CimInstance Win32_Process | ForEach-Object { if ($_.CommandLine) { "$($_.ProcessId) $($_.CommandLine)" } }"#,
+        ])
+        .output()
+        else {
+            return Vec::new();
+        };
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter_map(|line| {
+                let (pid_str, args) = line.trim_start().split_once(char::is_whitespace)?;
+                let id = pid_str.parse::<u32>().ok()?;
+                (id != my_pid
+                    && args
+                        .split_whitespace()
+                        .any(|arg| arg.trim_matches('"').eq_ignore_ascii_case(needle)))
                 .then_some(id)
             })
             .collect()
@@ -1284,12 +1313,12 @@ fn monitor_cdp_for_cookies(
     fail_on_invalid_creds: bool,
     cancel: Option<&AtomicBool>,
 ) -> Result<MonitorResult> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
+    let agent: ureq::Agent = crate::api::network::agent_config_builder()
         .timeout_global(Some(Duration::from_secs(2)))
         .http_status_as_error(false)
         .build()
         .into();
-    let verify_agent: ureq::Agent = ureq::Agent::config_builder()
+    let verify_agent: ureq::Agent = crate::api::network::agent_config_builder()
         .timeout_global(Some(Duration::from_secs(5)))
         .max_redirects(0)
         .http_status_as_error(false)
@@ -1764,7 +1793,7 @@ fn shutdown_browser(child: &mut Child, port: u16) {
         std::thread::sleep(Duration::from_millis(100));
     }
     // Try Browser.close over a fresh socket if not already closed.
-    let agent: ureq::Agent = ureq::Agent::config_builder()
+    let agent: ureq::Agent = crate::api::network::agent_config_builder()
         .timeout_global(Some(Duration::from_millis(500)))
         .http_status_as_error(false)
         .build()

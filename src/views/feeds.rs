@@ -480,6 +480,20 @@ fn standalone_topic(d: &Deadline, effective_ts: Option<i64>) -> Arc<Topic> {
 }
 
 impl RustZone {
+    pub(super) fn deadline_action(cid: u64, d: &Deadline) -> impl Fn(&mut RustZone) + use<> {
+        let (kind, id) = (d.kind, d.id);
+        let url = (kind == DeadlineKind::Event).then(|| d.url.clone());
+        move |s| match kind {
+            DeadlineKind::Assignment => s.open_assignment(cid, id, None),
+            DeadlineKind::Quiz => s.open_quiz(cid, id),
+            DeadlineKind::Event => {
+                if let Some(url) = url.as_deref().filter(|url| !url.is_empty()) {
+                    s.open_url(url);
+                }
+            }
+        }
+    }
+
     pub(crate) fn feed_index(&self) -> std::sync::Arc<FeedIndex> {
         if let Some(index) = self.feed_index.borrow().as_ref()
             && index.revision == self.data_rev
@@ -812,9 +826,6 @@ impl RustZone {
             }
         };
 
-        let folder_id = (d.kind == DeadlineKind::Assignment).then_some(d.id);
-        let quiz_id = (d.kind == DeadlineKind::Quiz).then_some(d.id);
-        let url = d.url.clone();
         let due_str = d.due_date.as_deref().map(format_compact_due);
         let (kind_icon, kind_hint) = match d.kind {
             DeadlineKind::Assignment => ("file_text", "Assignment"),
@@ -834,15 +845,7 @@ impl RustZone {
                 .gap(12.0)
                 .hover_fill(rgb(p.raised))
                 .cursor(Cursor::Pointer)
-                .on_press(move |s: &mut RustZone| {
-                    if let Some(fid) = folder_id {
-                        s.open_assignment(cid, fid, None);
-                    } else if let Some(qid) = quiz_id {
-                        s.open_quiz(cid, qid);
-                    } else if !url.is_empty() {
-                        s.open_url(&url);
-                    }
-                });
+                .on_press(Self::deadline_action(cid, d));
             if ix > 0 {
                 item_row = item_row.border_sides([1.0, 0.0, 0.0, 0.0], divider_subtle());
             }
@@ -909,15 +912,7 @@ impl RustZone {
                 .hover_fill(rgb(p.raised))
                 .hover_border(tint(status_color, 0x66))
                 .cursor(Cursor::Pointer)
-                .on_press(move |s: &mut RustZone| {
-                    if let Some(fid) = folder_id {
-                        s.open_assignment(cid, fid, None);
-                    } else if let Some(qid) = quiz_id {
-                        s.open_quiz(cid, qid);
-                    } else if !url.is_empty() {
-                        s.open_url(&url);
-                    }
-                })
+                .on_press(Self::deadline_action(cid, d))
                 .child(
                     row()
                         .items_center()

@@ -147,7 +147,7 @@ fn select_asset_for_arch<'a>(assets: &'a [GhAsset], os: &str, arch: &str) -> Opt
 }
 
 fn http_agent(timeout_secs: u64) -> ureq::Agent {
-    ureq::Agent::config_builder()
+    crate::api::network::agent_config_builder()
         .timeout_global((timeout_secs != 0).then(|| Duration::from_secs(timeout_secs)))
         .timeout_resolve(Some(Duration::from_secs(30)))
         .timeout_connect(Some(Duration::from_secs(30)))
@@ -628,7 +628,7 @@ fn install_linux(
     fs::create_dir_all(&extract_dir)?;
 
     let archive = flate2::read::GzDecoder::new(std::io::BufReader::new(fs::File::open(&tarball)?));
-    tar::Archive::new(archive)
+    crate::tar::Archive::new(archive)
         .unpack(&extract_dir)
         .context("Could not unpack update archive")?;
 

@@ -79,16 +79,16 @@ fn unpack(file: fs::File, kind: &str, dir: &Path, selected: Option<usize>) -> Re
         } else {
             Box::new(flate2::read::GzDecoder::new(std::io::BufReader::new(file)))
         };
-        let mut archive = tar::Archive::new(reader.take(LIMIT + 16 * 1024 * 1024));
-        for (i, entry) in archive.entries()?.enumerate() {
+        let mut archive = crate::tar::Archive::new(reader.take(LIMIT + 16 * 1024 * 1024));
+        let mut i = 0usize;
+        while let Some(mut entry) = archive.next_entry()? {
             ensure!(i < 10000, "Too many entries");
-            let mut entry = entry?;
-            let ty = entry.header().entry_type();
-            if ty.is_dir() {
+            i += 1;
+            if entry.is_dir() {
                 continue;
             }
-            ensure!(ty.is_file(), "Only regular files can be extracted");
-            let name = entry.path()?.into_owned();
+            ensure!(entry.is_file(), "Only regular files can be extracted");
+            let name = entry.path().to_path_buf();
             save(name.strip_prefix(".").unwrap_or(&name), &mut entry)?;
         }
     }

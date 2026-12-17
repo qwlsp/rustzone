@@ -19,6 +19,7 @@ mod feedback_files;
 mod fetch;
 mod gradebook;
 mod hosted;
+mod html;
 mod instance;
 mod keyboard;
 mod lecturer;
@@ -40,6 +41,8 @@ mod reader_ui;
 mod rubric;
 mod scroll;
 mod startup;
+mod syntax;
+mod tar;
 mod theme;
 mod transfer;
 mod ui;
@@ -4261,6 +4264,8 @@ impl RustZone {
             confirm_submit: false,
             focused_question: 0,
             started_at: None,
+            timer: None,
+            last_timer_display_secs: None,
             error: None,
         });
         let Some(client) = self.client.clone() else {
@@ -4270,14 +4275,14 @@ impl RustZone {
             }
             return;
         };
-        self.spawn_bg(move |tx, waker| {
+        self.spawn_dedicated(move |tx, waker| {
             let res = client
                 .quiz_summary(
                     course_id,
                     quiz_id,
                     assessment_progress_reporter(nav, tx.clone(), waker.clone()),
                 )
-                .map_err(|e| e.to_string());
+                .map_err(|e| format!("{e:#}"));
             let _ = tx.send_blocking(AppMsg::QuizSummaryLoaded { nav, result: res });
             if let Some(w) = &waker {
                 w();
@@ -6774,6 +6779,8 @@ fn build_app_spec() -> AppSpec<RustZone> {
                             quiz::QuizNavSlot { number: 2, question_ix: Some(1) },
                         ],
                         retake_incorrect_only: false,
+                        time_limit_minutes: Some(35),
+                        remaining_seconds: Some(35 * 60),
                         hidden_fields: vec![],
                         xsrf_token: String::new(),
                         hit_code_seed: String::new(),
@@ -6786,6 +6793,13 @@ fn build_app_spec() -> AppSpec<RustZone> {
                     confirm_submit: false,
                     focused_question: 1,
                     started_at: Some(Instant::now()),
+                    timer: Some(views::quiz::QuizTimer {
+                        attempt_id: 657918,
+                        synced_remaining_secs: 35 * 60,
+                        synced_at: Instant::now(),
+                        total_limit_secs: Some(35 * 60),
+                    }),
+                    last_timer_display_secs: None,
                     error: None,
                 });
             }),
@@ -7916,7 +7930,7 @@ mod assignment_submission_tests {
     fn java_preview_is_selectable_code_with_a_wrap_toggle() {
         let mut rt = runtime();
         let code = "public class Demo {\n    int value = 1;\n}\n";
-        assert!(!rune_kit::syntax::highlight(Some("java"), code).is_empty());
+        assert!(!crate::syntax::highlight(Some("java"), code).is_empty());
         let s = &mut rt.state;
         s.client = None;
         s.fetches.listing = true;
@@ -8118,6 +8132,34 @@ mod assignment_submission_tests {
         rt.pointer_up(x, y);
         rt.frame(0.3);
         assert!(rt.find("assign/choose-files").is_some());
+    }
+
+    #[test]
+    fn dashboard_graded_quiz_opens_quiz_and_can_retry() {
+        let mut rt = runtime();
+        rt.set_viewport((1440., 1000.), 1.);
+        rt.update(|s, tx| {
+            s.assignment = None;
+            s.view = View::Courses;
+            s.client = None;
+            let mut quiz = s.deadlines_cache.remove(&101).unwrap().remove(0);
+            quiz.kind = api::DeadlineKind::Quiz;
+            quiz.score = Some("9/10".into());
+            s.deadlines_cache.clear();
+            s.deadlines_cache.insert(101, vec![quiz]);
+            s.bump_data_rev();
+            tx.instant();
+        });
+        rt.frame(0.);
+        rt.frame(1.);
+        rt.click("dash/mark/0");
+        rt.frame(2.);
+        let quiz = rt.state.quiz.as_ref().unwrap();
+        assert_eq!((quiz.course_id, quiz.quiz_id), (101, 42));
+        assert!(rt.state.assignment.is_none());
+        let nav = rt.state.navigation;
+        rt.click("quiz/retry");
+        assert_eq!(rt.state.navigation, nav + 1);
     }
 
     #[test]

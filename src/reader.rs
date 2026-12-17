@@ -1,5 +1,4 @@
-use html5ever::{parse_document, tendril::TendrilSink};
-use markup5ever_rcdom::{Handle, NodeData, RcDom};
+use crate::html::{Handle, NodeData, parse_document};
 use std::collections::HashMap;
 use std::sync::Arc;
 use url::Url;
@@ -168,17 +167,16 @@ pub struct Document {
 
 fn tag(node: &Handle) -> &str {
     match &node.data {
-        NodeData::Element { name, .. } => name.local.as_ref(),
+        NodeData::Element { name, .. } => name.as_str(),
         _ => "",
     }
 }
 fn attr(node: &Handle, key: &str) -> Option<String> {
     match &node.data {
         NodeData::Element { attrs, .. } => attrs
-            .borrow()
             .iter()
-            .find(|a| a.name.local.as_ref() == key)
-            .map(|a| a.value.to_string()),
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.clone()),
         _ => None,
     }
 }
@@ -211,11 +209,11 @@ fn hidden(node: &Handle) -> bool {
         return true;
     }
     if let NodeData::Element { attrs, .. } = &node.data {
-        for a in attrs.borrow().iter() {
-            match a.name.local.as_ref() {
+        for (k, v) in attrs {
+            match k.as_str() {
                 "hidden" => return true,
-                "aria-hidden" if a.value.as_ref() == "true" => return true,
-                "style" if contains_display_none(&a.value) => return true,
+                "aria-hidden" if v == "true" => return true,
+                "style" if contains_display_none(v) => return true,
                 _ => {}
             }
         }
@@ -231,13 +229,12 @@ fn push_raw_text(node: &Handle, out: &mut String, depth: usize) {
         return;
     }
     match &node.data {
-        NodeData::Text { contents } => {
-            let text = contents.borrow();
+        NodeData::Text(text) => {
             out.push_str(&text[..text.floor_char_boundary(1_048_576 - out.len())]);
         }
         _ if hidden(node) => {}
         _ => {
-            for child in node.children.borrow().iter() {
+            for child in &node.children {
                 push_raw_text(child, out, depth + 1);
             }
         }
@@ -293,8 +290,8 @@ fn styled(node: &Handle, parent: &InlineStyle, base: &Url, output: &mut RichText
     if depth > 128 || hidden(node) {
         return;
     }
-    if let NodeData::Text { contents } = &node.data {
-        push(&contents.borrow(), parent, output);
+    if let NodeData::Text(contents) = &node.data {
+        push(contents, parent, output);
         return;
     }
     if matches!(
@@ -319,9 +316,8 @@ fn styled(node: &Handle, parent: &InlineStyle, base: &Url, output: &mut RichText
         _ => {}
     }
     if let NodeData::Element { attrs, .. } = &node.data {
-        for a in attrs.borrow().iter() {
-            if a.name.local.as_ref() == "style" {
-                let css = a.value.as_ref();
+        for (k, css) in attrs {
+            if k == "style" {
                 style.bold |= contains_css_token(css, b"font-weight:bold")
                     || contains_css_token(css, b"font-weight:700");
                 style.italic |= contains_css_token(css, b"font-style:italic");
@@ -329,7 +325,7 @@ fn styled(node: &Handle, parent: &InlineStyle, base: &Url, output: &mut RichText
             }
         }
     }
-    for child in node.children.borrow().iter() {
+    for child in &node.children {
         styled(child, &style, base, output, depth + 1);
     }
 }
@@ -343,7 +339,7 @@ fn rich(node: &Handle, base: &Url) -> RichText {
 impl Document {
     pub fn parse(html: &str, base: Url) -> Self {
         let html = &html[..html.floor_char_boundary(8 * 1024 * 1024)];
-        let dom = parse_document(RcDom::default(), Default::default()).one(html);
+        let dom = parse_document(html);
         let mut document = Self {
             flat: vec![],
             blocks: vec![],
@@ -390,8 +386,8 @@ impl Document {
         if depth > 128 || self.blocks.len() >= 10_000 || hidden(node) {
             return;
         }
-        if let NodeData::Text { contents } = &node.data {
-            push(&contents.borrow(), &InlineStyle::default(), pending);
+        if let NodeData::Text(contents) = &node.data {
+            push(contents, &InlineStyle::default(), pending);
             return;
         }
         if let Some(id) = attr(node, "id").or_else(|| {
@@ -452,7 +448,7 @@ impl Document {
                 self.flush(pending);
                 let source = attr(node, "src")
                     .or_else(|| attr(node, "data"))
-                    .or_else(|| node.children.borrow().iter().find_map(|n| attr(n, "src")));
+                    .or_else(|| node.children.iter().find_map(|n| attr(n, "src")));
                 if let Some(url) = source.and_then(|s| resolve(&self.base, &s)) {
                     self.blocks.push(Block::Embed {
                         url,
@@ -469,13 +465,13 @@ impl Document {
             "p" | "div" | "section" | "article" | "main" | "body" | "header" | "details"
             | "summary" | "figure" | "figcaption" | "dl" | "dt" | "dd" => {
                 self.flush(pending);
-                for child in node.children.borrow().iter() {
+                for child in &node.children {
                     self.walk(child, pending, depth + 1);
                 }
                 self.flush(pending);
             }
             "html" | "" => {
-                for child in node.children.borrow().iter() {
+                for child in &node.children {
                     self.walk(child, pending, depth + 1);
                 }
             }
@@ -490,7 +486,7 @@ impl Document {
         let mut number = attr(node, "start")
             .and_then(|s| s.parse::<usize>().ok())
             .unwrap_or(1);
-        for child in node.children.borrow().iter().filter(|n| tag(n) == "li") {
+        for child in node.children.iter().filter(|n| tag(n) == "li") {
             if self.blocks.len() >= 10000 {
                 return;
             }
@@ -509,7 +505,7 @@ impl Document {
                     text,
                 });
             }
-            for nested in child.children.borrow().iter() {
+            for nested in &child.children {
                 if matches!(tag(nested), "ul" | "ol") {
                     self.list(nested, depth + 1);
                 }
@@ -524,7 +520,6 @@ impl Document {
         if tag(node) == "tr" {
             let cells = node
                 .children
-                .borrow()
                 .iter()
                 .filter(|n| matches!(tag(n), "td" | "th"))
                 .take(100)
@@ -545,7 +540,7 @@ impl Document {
                 rows.push(cells);
             }
         } else {
-            for child in node.children.borrow().iter() {
+            for child in &node.children {
                 self.table(child, rows, depth + 1);
             }
         }

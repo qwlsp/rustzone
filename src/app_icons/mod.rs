@@ -91,8 +91,51 @@ fn resolve(batch: Vec<String>) -> Vec<(String, Vec<u8>)> {
 }
 
 #[cfg(not(target_os = "android"))]
+fn base64_decode(input: &str) -> Option<Vec<u8>> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() * 3 / 4);
+    let mut buf = 0u32;
+    let mut bits = 0u8;
+    for &b in bytes {
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' => break,
+            b' ' | b'\t' | b'\r' | b'\n' => continue,
+            _ => return None,
+        };
+        buf = (buf << 6) | u32::from(val);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buf >> bits) as u8);
+        }
+    }
+    Some(out)
+}
+
+#[cfg(target_os = "windows")]
+fn base64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = u32::from(*chunk.get(1).unwrap_or(&0));
+        let b2 = u32::from(*chunk.get(2).unwrap_or(&0));
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 { TABLE[((n >> 6) & 63) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { TABLE[(n & 63) as usize] as char } else { '=' });
+    }
+    out
+}
+
+#[cfg(not(target_os = "android"))]
 fn resolve(batch: Vec<String>) -> Vec<(String, Vec<u8>)> {
-    use base64::{Engine, engine::general_purpose::STANDARD};
     use std::process::Command;
     #[cfg(target_os = "linux")]
     let mut cmd = Command::new("/usr/bin/python3");
@@ -118,7 +161,7 @@ fn resolve(batch: Vec<String>) -> Vec<(String, Vec<u8>)> {
             "-NoProfile",
             "-NonInteractive",
             "-EncodedCommand",
-            &STANDARD.encode(script),
+            &base64_encode(&script),
         ]);
         cmd
     };
@@ -132,7 +175,7 @@ fn resolve(batch: Vec<String>) -> Vec<(String, Vec<u8>)> {
             if !batch.iter().any(|k| k == ext) {
                 return None;
             }
-            Some((ext.to_owned(), STANDARD.decode(png).ok()?))
+            Some((ext.to_owned(), base64_decode(png)?))
         })
         .collect()
 }

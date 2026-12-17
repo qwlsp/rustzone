@@ -20,40 +20,30 @@ sha2 = "0.11"
 anyhow = "1"
 zip = { version = "9.9", default-features = false }
 flate2 = "1"
-tar = { version = "0.4", default-features = false }
 async-channel = "2"
-calamine = "0.39"
 deckcraft-fonts = { git = "https://github.com/storytold/deckcraft", rev = "1f21578774cb07454c7ab069ce5e1fdf27ebbeb9" }
 deckcraft-model = { git = "https://github.com/storytold/deckcraft", rev = "1f21578774cb07454c7ab069ce5e1fdf27ebbeb9" }
-deckcraft-ppt = { git = "https://github.com/storytold/deckcraft", rev = "1f21578774cb07454c7ab069ce5e1fdf27ebbeb9" }
 deckcraft-pptx = { git = "https://github.com/storytold/deckcraft", rev = "1f21578774cb07454c7ab069ce5e1fdf27ebbeb9" }
 deckcraft-render = { git = "https://github.com/storytold/deckcraft", rev = "1f21578774cb07454c7ab069ce5e1fdf27ebbeb9" }
 rune = { git = "https://github.com/anomalyco/rune", rev = "29ae84f4eb1dff7ffb27ec4bc4f7e371614b82d2", default-features = false, features = [
     "accessibility", "svg",
 ] }
-rune-kit = { git = "https://github.com/anomalyco/rune", rev = "29ae84f4eb1dff7ffb27ec4bc4f7e371614b82d2", default-features = false, features = ["syntax"] }
-html5ever = "0.27"
 kurbo = "0.13"
-markup5ever_rcdom = "0.3"
 serde = { version = "1", features = ["derive","rc"] }
 serde_json = "1"
-ureq = { version = "3", features = ["json","brotli"] }
+ureq = { version = "3", default-features = false, features = ["gzip", "json"] }
 url = "2"
-wordcraft-docbin = { git = "https://github.com/storytold/wordcraft", rev = "5d509d1b720fdb8043f3fda2073e83ef1e3d204c" }
 wordcraft-docx = { git = "https://github.com/storytold/wordcraft", rev = "5d509d1b720fdb8043f3fda2073e83ef1e3d204c" }
-wordcraft-formats = { git = "https://github.com/storytold/wordcraft", rev = "5d509d1b720fdb8043f3fda2073e83ef1e3d204c" }
 wordcraft-pdf = { git = "https://github.com/storytold/wordcraft", rev = "5d509d1b720fdb8043f3fda2073e83ef1e3d204c" }
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
-base64 = "0.22"
 mupdf = { git = "https://github.com/messense/mupdf-rs", rev = "8827c940e321b42a489313f974938bc74394b7dd", default-features = false, features = ["base14-fonts"] }
 rune = { git = "https://github.com/anomalyco/rune", rev = "29ae84f4eb1dff7ffb27ec4bc4f7e371614b82d2", features = ["native-file-dialog"], default-features = false }
+ureq = { version = "3", default-features = false, features = ["native-tls"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "0.21"
-
-[target.'cfg(any(target_os = "macos",target_os = "windows"))'.dependencies]
-sysinfo = { version = "0.40", default-features = false, features = ["system"] }
+ureq = { version = "3", default-features = false, features = ["rustls"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { version = "0.62", features = ["Data_Xml_Dom", "UI_Notifications", "Win32_System_WinRT"] }
@@ -96,7 +86,7 @@ opt-level = 3
 
 [profile.release]
 panic = "abort"
-opt-level = 3
+opt-level = "z"
 debug = 0
 lto = "fat"
 strip = "symbols"

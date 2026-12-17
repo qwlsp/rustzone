@@ -336,7 +336,8 @@ impl RustZone {
                     {
                         qs.focused_question = (qs.focused_question + 1).min(q_count - 1);
                         let ix = qs.focused_question;
-                        tx.scroll_into_view(format!("quiz/q/{ix}"));
+                        tx.scroll_center_in("scroll/quiz-questions", format!("quiz/q/{ix}"));
+                        tx.scroll_into_view_in("scroll/quiz-nav", format!("quiz/nav/{ix}"));
                         return true;
                     }
                     Key::Up | Key::Text(_)
@@ -345,7 +346,8 @@ impl RustZone {
                     {
                         qs.focused_question = qs.focused_question.saturating_sub(1);
                         let ix = qs.focused_question;
-                        tx.scroll_into_view(format!("quiz/q/{ix}"));
+                        tx.scroll_center_in("scroll/quiz-questions", format!("quiz/q/{ix}"));
+                        tx.scroll_into_view_in("scroll/quiz-nav", format!("quiz/nav/{ix}"));
                         return true;
                     }
                     Key::Text(t) if t == "f" => {

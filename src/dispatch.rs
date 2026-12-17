@@ -1126,6 +1126,43 @@ impl RustZone {
                                 if qs.started_at.is_none() {
                                     qs.started_at = Some(Instant::now());
                                 }
+                                if let Some(mins) = data.time_limit_minutes
+                                    && let Some(summary) = &mut qs.summary
+                                    && summary.time_limit_minutes.is_none()
+                                {
+                                    summary.time_limit_minutes = Some(mins);
+                                }
+                                let total_limit_secs = data
+                                    .time_limit_minutes
+                                    .or_else(|| {
+                                        qs.summary.as_ref().and_then(|s| s.time_limit_minutes)
+                                    })
+                                    .map(|m| i64::from(m) * 60);
+                                let now = Instant::now();
+                                if let Some(rem) = data.remaining_seconds {
+                                    qs.timer = Some(views::quiz::QuizTimer {
+                                        attempt_id: data.attempt_id,
+                                        synced_remaining_secs: rem,
+                                        synced_at: now,
+                                        total_limit_secs,
+                                    });
+                                } else if let Some(existing) = &mut qs.timer
+                                    && existing.attempt_id == data.attempt_id
+                                {
+                                    if existing.total_limit_secs.is_none() {
+                                        existing.total_limit_secs = total_limit_secs;
+                                    }
+                                } else if let Some(limit_secs) = total_limit_secs {
+                                    qs.timer = Some(views::quiz::QuizTimer {
+                                        attempt_id: data.attempt_id,
+                                        synced_remaining_secs: limit_secs,
+                                        synced_at: qs.started_at.unwrap_or(now),
+                                        total_limit_secs: Some(limit_secs),
+                                    });
+                                } else {
+                                    qs.timer = None;
+                                }
+                                qs.last_timer_display_secs = None;
                                 qs.focused_question = 0;
                                 self.quiz_picker = None;
                                 self.quiz_text_edit = data
@@ -1535,6 +1572,21 @@ impl RustZone {
         }
         if let Some((_, at)) = &self.toast {
             tx.wake_after(Duration::from_secs(4).saturating_sub(at.elapsed()));
+        }
+        if let Some(qs) = &mut self.quiz
+            && qs.page_data.is_some()
+            && !qs.submitted
+            && let Some(timer) = qs.timer
+        {
+            let now = Instant::now();
+            let displayed = timer.remaining_secs(now).max(0);
+            if qs.last_timer_display_secs != Some(displayed) {
+                qs.last_timer_display_secs = Some(displayed);
+                changed = true;
+            }
+            if let Some(delay) = timer.next_tick_delay(now) {
+                tx.wake_after(delay);
+            }
         }
         changed
     }

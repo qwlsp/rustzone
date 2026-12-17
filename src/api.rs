@@ -14,7 +14,7 @@ use url::Url;
 
 mod calendar;
 pub(crate) use calendar::CalendarBatch;
-mod network;
+pub(crate) mod network;
 mod ranges;
 mod transfer;
 pub(crate) mod video;
@@ -1423,6 +1423,26 @@ impl Client {
         range: Option<(&str, &str)>,
         validator: Option<&str>,
     ) -> Result<(ureq::http::Response<ureq::Body>, Url)> {
+        self.request_until(path, download, range, validator, None)
+    }
+
+    pub(crate) fn quiz_response(
+        &self,
+        path: &str,
+        deadline: std::time::Instant,
+    ) -> Result<ureq::http::Response<ureq::Body>> {
+        self.request_until(path, false, None, None, Some(deadline))
+            .map(|(response, _)| response)
+    }
+
+    fn request_until(
+        &self,
+        path: &str,
+        download: bool,
+        range: Option<(&str, &str)>,
+        validator: Option<&str>,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<(ureq::http::Response<ureq::Body>, Url)> {
         let mut url = Url::parse(crate::instance::origin())?.join(path)?;
         for _ in 0..6 {
             ensure!(
@@ -1433,13 +1453,21 @@ impl Client {
             );
             let mut last_err = None;
             let mut response = None;
-            for attempt in 0..3u32 {
+            // Interactive requests share one deadline across redirects and retry manually.
+            let retries = if deadline.is_some() { 0 } else { 2u32 };
+            for attempt in 0..=retries {
                 let mut request = self
                     .agent
                     .get(url.as_str())
                     .header("Cookie", &self.cookie)
                     .header("User-Agent", "RustZone/0.2 (student desktop client)")
                     .header("Referer", &format!("{BASE}/d2l/home"));
+                if let Some(end) = deadline {
+                    let remaining = end
+                        .checked_duration_since(std::time::Instant::now())
+                        .context("Quiz request timed out")?;
+                    request = request.config().timeout_global(Some(remaining)).build();
+                }
                 if let Some(etag) = validator {
                     request = request.header("If-None-Match", etag);
                 }
@@ -1469,7 +1497,7 @@ impl Client {
                 match request.call() {
                     Ok(resp) => {
                         let status = resp.status().as_u16();
-                        if matches!(status, 429 | 502 | 503 | 504) && attempt < 2 {
+                        if matches!(status, 429 | 502 | 503 | 504) && attempt < retries {
                             let delay = retry_delay(&resp, attempt);
                             if delay > Duration::from_secs(30) {
                                 response = Some(resp);
@@ -1487,7 +1515,7 @@ impl Client {
                         if !transient(&err) {
                             break;
                         }
-                        if attempt < 2 {
+                        if attempt < retries {
                             std::thread::sleep(backoff(attempt));
                             continue;
                         }
@@ -1553,7 +1581,12 @@ impl Client {
     }
 
     pub(crate) fn json<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
-        let mut response = self.response(path)?;
+        Self::read_json_response(self.response(path)?)
+    }
+
+    pub(crate) fn read_json_response<T: DeserializeOwned>(
+        mut response: ureq::http::Response<ureq::Body>,
+    ) -> Result<T> {
         ensure!(
             !response
                 .headers()
@@ -1568,16 +1601,18 @@ impl Client {
             .context("Invalid LearningZone JSON response")
     }
 
-    pub(crate) fn quiz_list<T: DeserializeOwned>(&self, id: u64) -> Result<T> {
-        let cached = self
-            .caches
+    pub(crate) fn cached_quiz_list(&self, id: u64) -> Option<Arc<str>> {
+        self.caches
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .quiz_lists
             .get(&id)
             .filter(|(at, _)| at.elapsed() < Duration::from_secs(60))
-            .map(|(_, text)| Arc::clone(text));
-        if let Some(text) = cached {
+            .map(|(_, text)| Arc::clone(text))
+    }
+
+    pub(crate) fn quiz_list<T: DeserializeOwned>(&self, id: u64) -> Result<T> {
+        if let Some(text) = self.cached_quiz_list(id) {
             return Ok(serde_json::from_str(&text)?);
         }
         let text = self.get_text(&format!("/d2l/api/le/{}/{id}/quizzes/", self.le))?;
@@ -3360,28 +3395,24 @@ fn merge_submission_reports(submissions: &mut Vec<SubmissionRecord>, history: &[
     }
 }
 
-fn folder_dom(html: &str) -> markup5ever_rcdom::RcDom {
-    use html5ever::{parse_document, tendril::TendrilSink};
-    parse_document(markup5ever_rcdom::RcDom::default(), Default::default()).one(html)
+fn folder_dom(html: &str) -> crate::html::Dom {
+    crate::html::parse_document(html)
 }
 
 fn feedback_link(html: &str, course: u64, folder: u64) -> Option<String> {
     feedback_link_dom(&folder_dom(html), course, folder)
 }
 
-fn feedback_link_dom(dom: &markup5ever_rcdom::RcDom, course: u64, folder: u64) -> Option<String> {
-    use markup5ever_rcdom::NodeData;
+fn feedback_link_dom(dom: &crate::html::Dom, course: u64, folder: u64) -> Option<String> {
+    use crate::html::NodeData;
     let base = Url::parse(crate::instance::origin()).ok()?;
     let mut nodes = vec![dom.document.clone()];
     while let Some(node) = nodes.pop() {
-        nodes.extend(node.children.borrow().iter().cloned());
-        if let NodeData::Element { name, attrs, .. } = &node.data
-            && name.local.as_ref() == "a"
-            && let Some(attr) = attrs
-                .borrow()
-                .iter()
-                .find(|a| a.name.local.as_ref() == "href")
-            && let Ok(link) = base.join(&attr.value)
+        nodes.extend(node.children.iter().cloned());
+        if let NodeData::Element { name, attrs } = &node.data
+            && name == "a"
+            && let Some((_, href)) = attrs.iter().find(|(k, _)| k == "href")
+            && let Ok(link) = base.join(href)
             && link.origin() == base.origin()
             && link.path().starts_with("/d2l/lms/dropbox/user/")
             && link.path().contains("feedback")
@@ -3424,12 +3455,11 @@ fn feedback_timestamp(html: &str) -> Option<String> {
 /// Parses Brightspace's student submission history HTML page (`/d2l/lms/dropbox/user/folders_history.d2l`)
 /// into `SubmissionRecord`s when `GET .../submissions/mysubmissions/` returns HTTP 403.
 pub(crate) fn parse_submission_history_html(html: &str) -> Vec<SubmissionRecord> {
-    use html5ever::{parse_document, tendril::TendrilSink};
-    use markup5ever_rcdom::{Handle, NodeData, RcDom};
+    use crate::html::{Handle, NodeData, parse_document};
 
     fn elem_name(node: &Handle) -> Option<&str> {
         match &node.data {
-            NodeData::Element { name, .. } => Some(name.local.as_ref()),
+            NodeData::Element { name, .. } => Some(name.as_str()),
             _ => None,
         }
     }
@@ -3439,24 +3469,22 @@ pub(crate) fn parse_submission_history_html(html: &str) -> Vec<SubmissionRecord>
             return None;
         };
         attrs
-            .borrow()
             .iter()
-            .find(|a| a.name.local.as_ref().eq_ignore_ascii_case(key))
-            .map(|a| a.value.to_string())
+            .find(|(k, _)| k.eq_ignore_ascii_case(key))
+            .map(|(_, v)| v.clone())
     }
 
     fn collect_text(node: &Handle, out: &mut String) {
         match &node.data {
-            NodeData::Text { contents } => {
-                out.push_str(&contents.borrow());
+            NodeData::Text(contents) => {
+                out.push_str(contents);
                 out.push(' ');
             }
             NodeData::Element { .. } | NodeData::Document => {
-                for child in node.children.borrow().iter() {
+                for child in &node.children {
                     collect_text(child, out);
                 }
             }
-            _ => {}
         }
     }
 
@@ -3473,13 +3501,13 @@ pub(crate) fn parse_submission_history_html(html: &str) -> Vec<SubmissionRecord>
         if elem_name(node) == Some("table") {
             out.push(node.clone());
         }
-        for child in node.children.borrow().iter() {
+        for child in &node.children {
             find_tables(child, out);
         }
     }
 
     fn collect_rows(node: &Handle, out: &mut Vec<Handle>) {
-        for child in node.children.borrow().iter() {
+        for child in &node.children {
             match elem_name(child) {
                 Some("tr") => out.push(child.clone()),
                 Some("thead" | "tbody" | "tfoot") => collect_rows(child, out),
@@ -3494,12 +3522,12 @@ pub(crate) fn parse_submission_history_html(html: &str) -> Vec<SubmissionRecord>
         {
             out.push((href, clean_text(node)));
         }
-        for child in node.children.borrow().iter() {
+        for child in &node.children {
             find_links(child, out);
         }
     }
 
-    let dom = parse_document(RcDom::default(), Default::default()).one(html);
+    let dom = parse_document(html);
     let mut tables = Vec::new();
     find_tables(&dom.document, &mut tables);
 
@@ -3509,7 +3537,7 @@ pub(crate) fn parse_submission_history_html(html: &str) -> Vec<SubmissionRecord>
         let mut candidates = Vec::new();
         collect_rows(&table, &mut candidates);
         let header = candidates.iter().any(|tr| {
-            tr.children.borrow().iter().any(|cell| {
+            tr.children.iter().any(|cell| {
                 matches!(elem_name(cell), Some("th" | "td"))
                     && clean_text(cell).to_ascii_lowercase().trim_end_matches(':')
                         == "submission id"
@@ -3557,7 +3585,6 @@ pub(crate) fn parse_submission_history_html(html: &str) -> Vec<SubmissionRecord>
     for tr in rows {
         let cells: Vec<Handle> = tr
             .children
-            .borrow()
             .iter()
             .filter(|c| matches!(elem_name(c), Some("td" | "th")))
             .cloned()
@@ -3689,12 +3716,12 @@ pub(crate) fn parse_folders_list_status_html(
     folder_status(&folder_dom(html))
 }
 
-fn folder_status(dom: &markup5ever_rcdom::RcDom) -> HashMap<u64, (bool, Option<String>)> {
-    use markup5ever_rcdom::{Handle, NodeData};
+fn folder_status(dom: &crate::html::Dom) -> HashMap<u64, (bool, Option<String>)> {
+    use crate::html::{Handle, NodeData};
 
     fn elem_name(node: &Handle) -> Option<&str> {
         match &node.data {
-            NodeData::Element { name, .. } => Some(name.local.as_ref()),
+            NodeData::Element { name, .. } => Some(name.as_str()),
             _ => None,
         }
     }
@@ -3704,21 +3731,19 @@ fn folder_status(dom: &markup5ever_rcdom::RcDom) -> HashMap<u64, (bool, Option<S
             return None;
         };
         attrs
-            .borrow()
             .iter()
-            .find(|a| a.name.local.as_ref().eq_ignore_ascii_case(key))
-            .map(|a| a.value.to_string())
+            .find(|(k, _)| k.eq_ignore_ascii_case(key))
+            .map(|(_, v)| v.clone())
     }
 
     fn collect_text(node: &Handle, out: &mut String) {
         match &node.data {
-            NodeData::Text { contents } => out.push_str(&contents.borrow()),
+            NodeData::Text(contents) => out.push_str(contents),
             NodeData::Element { .. } | NodeData::Document => {
-                for child in node.children.borrow().iter() {
+                for child in &node.children {
                     collect_text(child, out);
                 }
             }
-            _ => {}
         }
     }
 
@@ -3741,7 +3766,7 @@ fn folder_status(dom: &markup5ever_rcdom::RcDom) -> HashMap<u64, (bool, Option<S
                 return Some(id);
             }
         }
-        for child in node.children.borrow().iter() {
+        for child in &node.children {
             if let Some(id) = find_db_id(child) {
                 return Some(id);
             }
@@ -3753,7 +3778,7 @@ fn folder_status(dom: &markup5ever_rcdom::RcDom) -> HashMap<u64, (bool, Option<S
         if elem_name(node) == Some("tr") {
             out.push(node.clone());
         }
-        for child in node.children.borrow().iter() {
+        for child in &node.children {
             collect_trs(child, out);
         }
     }
@@ -3765,7 +3790,6 @@ fn folder_status(dom: &markup5ever_rcdom::RcDom) -> HashMap<u64, (bool, Option<S
     for tr in trs {
         let cells: Vec<Handle> = tr
             .children
-            .borrow()
             .iter()
             .filter(|c| matches!(elem_name(c), Some("td" | "th")))
             .cloned()
