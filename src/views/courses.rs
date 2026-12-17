@@ -565,9 +565,13 @@ impl RustZone {
                 )
                 .child(mobile_progress)
         } else {
+            let (rim_top, rim_bot) = crate::ui::rim_colors();
             col()
                 .key(format!("course-card/{id}"))
                 .on_secondary_press_local(crate::context_menu::course_handler(course.clone()))
+                .on_middle_press(move |s: &mut RustZone, _| {
+                    s.open_url(&format!("/d2l/home/{id}"));
+                })
                 .has_popup(rune::HasPopup::Menu)
                 .grow(1.0)
                 .min_w(0.0)
@@ -577,11 +581,11 @@ impl RustZone {
                 .radius(r_lg())
                 .continuous_corners()
                 .fill(rgb(p.panel))
-                .border(1.0, tint(p.foreground, 0x16))
+                .border_gradient(1.0, rim_top, rim_bot)
                 .hover_fill(rgb(p.raised))
-                .hover_border(tint(p.accent, 0x66))
+                .hover_border(tint(p.accent, 0x78))
                 .box_shadow(card_shadow())
-                .motion(motion::SNAPPY)
+                .motion(motion::snappy())
                 .cursor(Cursor::Pointer)
                 .on_hover_change(move |s: &mut RustZone, inside, tx: &mut rune::Tx| {
                     s.course_interest(id, inside, tx)
@@ -1628,7 +1632,7 @@ impl RustZone {
                         .continuous_corners()
                         .fill(tint(p.accent, 0x24))
                         .border(1.0, tint(p.accent, 0x52))
-                        .motion(rune::Spring::new(0.32, 0.16)),
+                        .motion(motion::pop()),
                 )
                 .child(seg_row)
         } else {
@@ -2241,23 +2245,36 @@ impl RustZone {
         let pad_y = if is_narrow { 6.0 } else { 24.0 };
 
         let content = if is_wide {
+            let avail_w = (viewport_w - pad_x * 2.0 - 20.0).max(600.0);
+            let (left_w, _right_w, splitter) = crate::layout::two_pane_horizontal_splitter(
+                "split/dashboard",
+                crate::layout::SplitterStyle::Gap,
+                avail_w,
+                self.state.dashboard_split,
+                0.64,
+                420.0,
+                280.0,
+                |s| s.state.dashboard_split,
+                |s, r| s.state.dashboard_split = r,
+            );
             row()
                 .w_full()
-                .items_start()
-                .gap(24.0)
+                .items_stretch()
+                .gap(10.0)
                 .child(
                     col()
-                        .grow(1.6)
+                        .w(left_w.round())
+                        .shrink_by(0.0)
                         .min_w(0.0)
                         .gap(22.0)
                         .child(courses_section)
                         .child(files_panel),
                 )
+                .child(splitter)
                 .child(
                     col()
                         .grow(1.0)
-                        .min_w(340.0)
-                        .max_w(440.0)
+                        .min_w(0.0)
                         .gap(22.0)
                         .child(cal_panel)
                         .child(news_panel),
@@ -2280,13 +2297,15 @@ impl RustZone {
                 .child(news_panel)
         };
 
-        self.attach_pull_to_refresh(
+        let scroll = self.attach_pull_to_refresh(
             col()
                 .key("scroll/courses")
                 .w_full()
                 .grow(1.0)
                 .min_h(0.0)
                 .scroll(scroll_spec())
+                .scroll_edge_fade(20.0)
+                .scroll_margin(24.0)
                 .child(
                     col()
                         .w_full()
@@ -2296,7 +2315,17 @@ impl RustZone {
                         .child(content)
                         .child(spacer().h(20.0)),
                 ),
-        )
+        );
+        if (self.fetches.refreshing || self.fetches.listing) && !self.courses.is_empty() {
+            col()
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .child(crate::ui::stale_loading_bar("dashboard/revalidate", None))
+                .child(scroll)
+        } else {
+            scroll
+        }
     }
 }
 

@@ -1,6 +1,6 @@
 //! Course Content browser: module sidebar, topic list, and live inline preview pane.
 use crate::{
-    AppMsg, ContentPreview, LoadProgress, RustZone,
+    AppMsg, ContentPane, ContentPreview, HoverPeekTarget, LoadProgress, RustZone,
     api::{Toc, Topic},
     cache, motion, office, preview,
     theme::palette,
@@ -184,13 +184,10 @@ fn content_path(index: &ContentIndex, mobile: bool) -> El {
         .child(trail);
     if !mobile && !searching {
         let count = index.rows.len();
-        bar = bar.child(
-            caption(format!(
-                "{count} {}",
-                if count == 1 { "item" } else { "items" }
-            ))
-            .shrink_by(0.),
-        );
+        bar = bar.child(crate::ui::count_badge(
+            format!("{count} {}", if count == 1 { "item" } else { "items" }),
+            false,
+        ));
     }
     bar
 }
@@ -211,8 +208,13 @@ fn content_filename(tid: u64, title: &str, kind: &str, file: bool, done: bool) -
     let mut line = row()
         .w_full()
         .items_center()
-        .help(title.to_owned())
-        .child(label(stem).shrink().min_w(0.).truncate());
+        .child(
+            label(stem)
+                .shrink()
+                .min_w(0.)
+                .truncate()
+                .help_when_truncated(title.to_owned()),
+        );
     if !suffix.is_empty() {
         line = line.child(
             label(suffix)
@@ -304,25 +306,41 @@ impl RustZone {
         let Some(Entry::Topic(topic)) = entries.get(self.content_selected).cloned() else {
             return;
         };
-        let tid = topic.topic_id;
-        if let Some(course) = &self.course {
-            let key = (course.id, tid);
-            if !self.note_previews.contains_key(&key) {
-                if self.note_previews.len() >= 128 {
-                    self.note_previews.clear();
-                }
-                self.note_previews.insert(key, None);
-                self.spawn_bg(move |tx, w| {
-                    let _ = tx.try_send(AppMsg::NoteLoaded(
-                        key,
-                        cache::load_topic_note(key.0, key.1),
-                    ));
-                    if let Some(w) = w {
-                        w();
-                    }
-                });
-            }
+        let course_id = self.course.as_ref().map_or(0, |c| c.id);
+        self.prefetch_topic_preview(course_id, topic);
+    }
+
+    /// Warms the note preview for a hovered or selected topic without touching active previews.
+    pub(crate) fn warm_topic_note(&mut self, course_id: u64, tid: u64) {
+        if course_id == 0 {
+            return;
         }
+        let key = (course_id, tid);
+        if !self.note_previews.contains_key(&key) {
+            if self.note_previews.len() >= 128 {
+                self.note_previews.clear();
+            }
+            self.note_previews.insert(key, None);
+            self.spawn_bg(move |tx, w| {
+                let _ = tx.try_send(AppMsg::NoteLoaded(
+                    key,
+                    cache::load_topic_note(key.0, key.1),
+                ));
+                if let Some(w) = w {
+                    w();
+                }
+            });
+        }
+    }
+
+    /// Speculatively warms note preview and cached document/reader preview for the selected topic
+    /// without blocking the UI thread.
+    pub(crate) fn prefetch_topic_preview(&mut self, course_id: u64, topic: Arc<Topic>) {
+        if self.clearing_file_cache || self.doc_preview.is_some() {
+            return;
+        }
+        let tid = topic.topic_id;
+        self.warm_topic_note(course_id, tid);
         if self.content_previews.contains_key(&tid) || self.content_preview_pending.contains(&tid) {
             return;
         }
@@ -339,7 +357,20 @@ impl RustZone {
         if existing.is_none() && (!topic.file() || self.client.is_none()) {
             return;
         }
-        self.clear_inline_previews();
+        // Cancel any in-flight inline preview and drop heavy rasterized page buffers,
+        // while keeping lightweight parsed HTML/archive/source previews cached so
+        // switching back between topics is instant and doesn't flicker.
+        self.content_preview_gen.fetch_add(1, Ordering::Relaxed);
+        self.content_preview_pending.clear();
+        self.content_preview_progress.clear();
+        self.inspector_read = None;
+        self.content_previews
+            .retain(|_, p| !matches!(p, ContentPreview::Pages { .. }));
+        if self.content_previews.len() >= 16
+            && let Some(evict) = self.content_previews.keys().next().copied()
+        {
+            self.content_previews.remove(&evict);
+        }
         self.content_preview_pending.insert(tid);
         self.content_preview_progress.insert(
             tid,
@@ -543,7 +574,269 @@ impl RustZone {
         });
     }
 
-    pub fn content_browser_view(&self, is_mobile: bool, viewport_w: f32) -> El {
+    pub(crate) fn content_key(&mut self, event: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
+        let Some(cid) = self.course.as_ref().map(|c| c.id) else {
+            return false;
+        };
+        let Some(toc) = self.content_cache.get(&cid).cloned() else {
+            return false;
+        };
+
+        // Direct pane focus shortcuts (Ctrl/Cmd+1/2/3)
+        if event.is_command('1') {
+            if !self.state.sidebar_open {
+                self.state.sidebar_open = true;
+                self.state.save();
+            }
+            self.content_pane = ContentPane::Modules;
+            return true;
+        }
+        if event.is_command('2') {
+            self.content_pane = ContentPane::Topics;
+            return true;
+        }
+        if event.is_command('3') {
+            let show_inspector = self
+                .preview_display
+                .lock()
+                .map(|d| d.0 >= 1100.0)
+                .unwrap_or(false);
+            if show_inspector {
+                self.content_pane = ContentPane::Inspector;
+                return true;
+            }
+        }
+
+        // Pane 1: Modules sidebar keyboard navigation
+        if self.content_pane == ContentPane::Modules && self.state.sidebar_open {
+            let mod_ids: Vec<Option<u64>> = std::iter::once(None)
+                .chain(toc.modules.iter().map(|m| Some(m.module_id)))
+                .collect();
+            let cur_ix = mod_ids
+                .iter()
+                .position(|&m| m == self.module)
+                .unwrap_or(0);
+            match &event.key {
+                rune::Key::Down => {
+                    let next = (cur_ix + 1).min(mod_ids.len().saturating_sub(1));
+                    let target = mod_ids[next];
+                    self.select_module(target);
+                    if let Some(mid) = target {
+                        tx.scroll_into_view_in("scroll/modules", format!("mod/{mid}"));
+                    }
+                    return true;
+                }
+                rune::Key::Text(t) if t == "j" => {
+                    let next = (cur_ix + 1).min(mod_ids.len().saturating_sub(1));
+                    let target = mod_ids[next];
+                    self.select_module(target);
+                    if let Some(mid) = target {
+                        tx.scroll_into_view_in("scroll/modules", format!("mod/{mid}"));
+                    }
+                    return true;
+                }
+                rune::Key::Up => {
+                    let next = cur_ix.saturating_sub(1);
+                    let target = mod_ids[next];
+                    self.select_module(target);
+                    if let Some(mid) = target {
+                        tx.scroll_into_view_in("scroll/modules", format!("mod/{mid}"));
+                    } else {
+                        tx.scroll_to("scroll/modules", 0.0, 0.0);
+                    }
+                    return true;
+                }
+                rune::Key::Text(t) if t == "k" => {
+                    let next = cur_ix.saturating_sub(1);
+                    let target = mod_ids[next];
+                    self.select_module(target);
+                    if let Some(mid) = target {
+                        tx.scroll_into_view_in("scroll/modules", format!("mod/{mid}"));
+                    } else {
+                        tx.scroll_to("scroll/modules", 0.0, 0.0);
+                    }
+                    return true;
+                }
+                rune::Key::Enter | rune::Key::Right => {
+                    self.content_pane = ContentPane::Topics;
+                    return true;
+                }
+                rune::Key::Text(t) if t == "l" => {
+                    self.content_pane = ContentPane::Topics;
+                    return true;
+                }
+                _ => {}
+            }
+        }
+
+        let entries = self.content_rows(&toc);
+
+        // Pane 3: Inspector pane keyboard navigation & scrolling
+        if self.content_pane == ContentPane::Inspector {
+            match &event.key {
+                rune::Key::Down | rune::Key::PageDown => {
+                    tx.scroll_page("scroll/content-preview", 1);
+                    return true;
+                }
+                rune::Key::Text(t) if t == "j" => {
+                    tx.scroll_page("scroll/content-preview", 1);
+                    return true;
+                }
+                rune::Key::Up | rune::Key::PageUp => {
+                    tx.scroll_page("scroll/content-preview", -1);
+                    return true;
+                }
+                rune::Key::Text(t) if t == "k" => {
+                    tx.scroll_page("scroll/content-preview", -1);
+                    return true;
+                }
+                rune::Key::Text(t) if t == " " => {
+                    tx.scroll_page(
+                        "scroll/content-preview",
+                        if event.mods.shift { -1 } else { 1 },
+                    );
+                    return true;
+                }
+                rune::Key::Home => {
+                    tx.scroll_to("scroll/content-preview", 0.0, 0.0);
+                    return true;
+                }
+                rune::Key::End => {
+                    tx.scroll_to_bottom("scroll/content-preview");
+                    return true;
+                }
+                rune::Key::Left | rune::Key::Backspace => {
+                    self.content_pane = ContentPane::Topics;
+                    return true;
+                }
+                rune::Key::Text(t) if t == "h" => {
+                    self.content_pane = ContentPane::Topics;
+                    return true;
+                }
+                rune::Key::Enter => {
+                    if let Some(Entry::Topic(topic)) = entries.get(self.content_selected).cloned() {
+                        self.open_topic(topic);
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Pane 2: Topics list keyboard navigation
+        let move_row = |s: &mut RustZone, next: usize, tx: &mut rune::Tx| {
+            s.content_pane = ContentPane::Topics;
+            s.content_selected = next;
+            s.ensure_content_preview_for_selected();
+            if let Some(entry) = entries.get(next) {
+                let key = match entry {
+                    Entry::Module(sub) => format!("entry/mod/{}", sub.module_id),
+                    Entry::Topic(t) => {
+                        s.prefetch_candidate = Some((cid, t.topic_id, std::time::Instant::now()));
+                        tx.wake_after(std::time::Duration::from_millis(120));
+                        format!("entry/topic/{}", t.topic_id)
+                    }
+                };
+                tx.scroll_into_view_in("scroll/content-list", key);
+            }
+        };
+        let show_inspector = self
+            .preview_display
+            .lock()
+            .map(|d| d.0 >= 1100.0)
+            .unwrap_or(false);
+        match &event.key {
+            rune::Key::Down => {
+                if !entries.is_empty() {
+                    let next = (self.content_selected + 1).min(entries.len() - 1);
+                    move_row(self, next, tx);
+                    return true;
+                }
+            }
+            rune::Key::Text(t) if t == "j" => {
+                if !entries.is_empty() {
+                    let next = (self.content_selected + 1).min(entries.len() - 1);
+                    move_row(self, next, tx);
+                    return true;
+                }
+            }
+            rune::Key::Up => {
+                if !entries.is_empty() {
+                    let next = self.content_selected.saturating_sub(1);
+                    move_row(self, next, tx);
+                    return true;
+                }
+            }
+            rune::Key::Text(t) if t == "k" => {
+                if !entries.is_empty() {
+                    let next = self.content_selected.saturating_sub(1);
+                    move_row(self, next, tx);
+                    return true;
+                }
+            }
+            rune::Key::Enter => {
+                if let Some(entry) = entries.get(self.content_selected).cloned() {
+                    match entry {
+                        Entry::Module(sub) => self.select_module(Some(sub.module_id)),
+                        Entry::Topic(topic) => self.open_topic(topic),
+                    }
+                    return true;
+                }
+            }
+            rune::Key::Right => {
+                if let Some(entry) = entries.get(self.content_selected).cloned() {
+                    match entry {
+                        Entry::Module(sub) => self.select_module(Some(sub.module_id)),
+                        Entry::Topic(topic) => {
+                            if show_inspector {
+                                self.content_pane = ContentPane::Inspector;
+                            } else {
+                                self.open_topic(topic);
+                            }
+                        }
+                    }
+                    return true;
+                }
+            }
+            rune::Key::Text(t) if t == "l" => {
+                if let Some(entry) = entries.get(self.content_selected).cloned() {
+                    match entry {
+                        Entry::Module(sub) => self.select_module(Some(sub.module_id)),
+                        Entry::Topic(topic) => {
+                            if show_inspector {
+                                self.content_pane = ContentPane::Inspector;
+                            } else {
+                                self.open_topic(topic);
+                            }
+                        }
+                    }
+                    return true;
+                }
+            }
+            rune::Key::Backspace | rune::Key::Left => {
+                if let Some(id) = self.module {
+                    self.parent_module(id);
+                    return true;
+                } else if self.state.sidebar_open {
+                    self.content_pane = ContentPane::Modules;
+                    return true;
+                }
+            }
+            rune::Key::Text(t) if t == "h" => {
+                if let Some(id) = self.module {
+                    self.parent_module(id);
+                    return true;
+                } else if self.state.sidebar_open {
+                    self.content_pane = ContentPane::Modules;
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        false
+    }
+
+    pub fn content_browser_view(&self, is_mobile: bool, viewport_w: f32, viewport_h: f32) -> El {
         let p = palette();
         let show_inspector = !is_mobile && viewport_w >= 1100.0;
         let Some(toc) = &self.toc else {
@@ -559,7 +852,7 @@ impl RustZone {
         let mut sidebar_items = col().w_full().gap(4.0).padding(12.0);
         let searching = !self.course_search.query().is_empty();
         let all_active = searching || self.module.is_none();
-        sidebar_items = sidebar_items.child(motion::interactive(
+        sidebar_items = sidebar_items.child(motion::interactive_row(
             row()
                 .key("mod/all")
                 .w_full()
@@ -574,12 +867,25 @@ impl RustZone {
                 } else {
                     Color::TRANSPARENT
                 })
+                .border(
+                    1.0,
+                    if all_active {
+                        tint(p.accent, 0x55)
+                    } else {
+                        Color::TRANSPARENT
+                    },
+                )
                 .hover_fill(if all_active {
                     tint(p.accent, 0x30)
                 } else {
                     tint(p.foreground, 0x10)
                 })
-                .motion(motion::SNAPPY)
+                .hover_border(if all_active {
+                    tint(p.accent, 0x66)
+                } else {
+                    tint(p.foreground, 0x1c)
+                })
+                .motion(motion::snappy())
                 .cursor(Cursor::Pointer)
                 .on_press(|s: &mut RustZone| s.select_module(None))
                 .child(
@@ -605,7 +911,10 @@ impl RustZone {
                                 }),
                         ),
                 )
-                .child(caption(format!("{}", toc.modules.len()))),
+                .child(crate::ui::count_badge(
+                    format!("{}", toc.modules.len()),
+                    all_active,
+                )),
         ));
 
         let entries = self.content_rows(toc);
@@ -615,7 +924,7 @@ impl RustZone {
             let mid = m.module_id;
             let active = !searching && self.module == Some(mid);
             let count = index.counts[&mid];
-            sidebar_items = sidebar_items.child(motion::interactive(
+            sidebar_items = sidebar_items.child(motion::interactive_row(
                 row()
                     .key(format!("mod/{mid}"))
                     .w_full()
@@ -631,14 +940,30 @@ impl RustZone {
                     } else {
                         Color::TRANSPARENT
                     })
+                    .border(
+                        1.0,
+                        if active {
+                            tint(p.accent, 0x55)
+                        } else {
+                            Color::TRANSPARENT
+                        },
+                    )
                     .hover_fill(if active {
                         tint(p.accent, 0x30)
                     } else {
                         tint(p.foreground, 0x10)
                     })
-                    .motion(motion::SNAPPY)
+                    .hover_border(if active {
+                        tint(p.accent, 0x66)
+                    } else {
+                        tint(p.foreground, 0x1c)
+                    })
+                    .motion(motion::snappy())
                     .cursor(Cursor::Pointer)
-                    .on_press(move |s: &mut RustZone| s.select_module(Some(mid)))
+                    .on_press(move |s: &mut RustZone| {
+                        s.content_pane = ContentPane::Modules;
+                        s.select_module(Some(mid));
+                    })
                     .child(
                         row()
                             .items_center()
@@ -658,22 +983,39 @@ impl RustZone {
                                     } else {
                                         rgb(p.muted)
                                     })
+                                    .help_when_truncated(m.title.as_str())
                                     .truncate(),
                             ),
                     )
-                    .child(caption(format!("{count}"))),
+                    .child(crate::ui::count_badge(format!("{count}"), active)),
             ));
         }
 
         let sidebar = col()
-            .key("scroll/modules")
-            .w(268.0)
+            .w_full()
             .h_full()
+            .min_w(0.0)
             .min_h(0.0)
             .fill(rgb(p.sidebar))
-            .border_sides([0.0, 1.0, 0.0, 0.0], divider_color())
-            .scroll(scroll_spec())
-            .child(sidebar_items);
+            .child(crate::layout::pane_header(
+                "content",
+                "modules",
+                "Modules",
+                None,
+            ))
+            .child(
+                col()
+                    .key("scroll/modules")
+                    .w_full()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .min_h(0.0)
+                    .motion(motion::snappy())
+                    .scroll(scroll_spec())
+                    .scroll_edge_fade(20.0)
+                    .scroll_margin(24.0)
+                    .child(sidebar_items),
+            );
 
         // Middle: entries list for selected module
         let mut list_col = col()
@@ -710,7 +1052,7 @@ impl RustZone {
                         Entry::Module(sub) => {
                             let sid = sub.module_id;
                             let count = sub.completion.1;
-                            motion::interactive(
+                            motion::interactive_row(
                                 row()
                                     .key(format!("entry/mod/{sid}"))
                                     .w_full()
@@ -735,6 +1077,7 @@ impl RustZone {
                                         },
                                     )
                                     .hover_fill(rgb(p.raised))
+                                    .hover_border(tint(p.foreground, 0x26))
                                     .cursor(Cursor::Pointer)
                                     .on_press(move |s: &mut RustZone| s.select_module(Some(sid)))
                                     .child(
@@ -755,6 +1098,7 @@ impl RustZone {
                                                 text(sub.title.as_str())
                                                     .font(font_ui(13.0, 600.0))
                                                     .color(rgb(p.foreground))
+                                                    .help_when_truncated(sub.title.as_str())
                                                     .truncate(),
                                             ),
                                     )
@@ -766,8 +1110,14 @@ impl RustZone {
                                     .child(
                                         row()
                                             .items_center()
-                                            .gap(6.0)
-                                            .child(caption(format!("{count} items")))
+                                            .gap(8.0)
+                                            .child(crate::ui::count_badge(
+                                                format!(
+                                                    "{count} {}",
+                                                    if count == 1 { "item" } else { "items" }
+                                                ),
+                                                selected,
+                                            ))
                                             .child(icon("chevron", 14.0, rgb(p.muted))),
                                     ),
                             )
@@ -806,13 +1156,86 @@ impl RustZone {
                                 );
                             }
 
-                            motion::interactive(
+                            let peek_title = title.clone();
+                            let peek_kind = kind.clone();
+                            let peek_sub = if searching {
+                                s.course_search.folder(tid).to_owned()
+                            } else {
+                                s.course
+                                    .as_ref()
+                                    .map(|c| c.title().to_owned())
+                                    .unwrap_or_default()
+                            };
+                            let peek_cached = s.downloads.entries.contains_key(&tid)
+                                || s.content_previews.contains_key(&tid);
+                            let peek_has_note = s.note_previews.contains_key(&(course_id, tid));
+
+                            motion::interactive_row(
                                 row()
                                     .key(format!("entry/topic/{tid}"))
+                                    .on_hover_change(move |s: &mut RustZone, inside, tx: &mut rune::Tx| {
+                                        if is_mobile {
+                                            return;
+                                        }
+                                        let now = std::time::Instant::now();
+                                        if inside {
+                                            s.prefetch_candidate = Some((course_id, tid, now));
+                                            if let Ok(mut hp) = s.hover_peek.lock() {
+                                                let suppressed = hp
+                                                    .suppressed_until
+                                                    .is_some_and(|until| now < until);
+                                                if !suppressed {
+                                                    hp.candidate = Some((
+                                                        HoverPeekTarget::Topic {
+                                                            course_id,
+                                                            topic_id: tid,
+                                                            title: peek_title.clone(),
+                                                            subtitle: peek_sub.clone(),
+                                                            kind: peek_kind.clone(),
+                                                            cached: peek_cached,
+                                                            has_note: peek_has_note,
+                                                        },
+                                                        now,
+                                                    ));
+                                                }
+                                            }
+                                            tx.wake_after(std::time::Duration::from_millis(120));
+                                        } else {
+                                            if s.prefetch_candidate
+                                                .is_some_and(|(_, t, _)| t == tid)
+                                            {
+                                                s.prefetch_candidate = None;
+                                            }
+                                            if let Ok(mut hp) = s.hover_peek.lock() {
+                                                if matches!(
+                                                    &hp.candidate,
+                                                    Some((HoverPeekTarget::Topic { topic_id, .. }, _))
+                                                        if *topic_id == tid
+                                                ) {
+                                                    hp.candidate = None;
+                                                }
+                                                if matches!(
+                                                    &hp.visible,
+                                                    Some(HoverPeekTarget::Topic { topic_id, .. })
+                                                        if *topic_id == tid
+                                                ) {
+                                                    hp.visible = None;
+                                                }
+                                            }
+                                        }
+                                    })
                                     .on_secondary_press_local(crate::context_menu::topic_handler(
                                         course_id,
                                         Arc::clone(topic),
                                     ))
+                                    .on_middle_press({
+                                        let url = topic.url.clone();
+                                        move |s: &mut RustZone, _| {
+                                            if !url.is_empty() {
+                                                s.open_url(&url);
+                                            }
+                                        }
+                                    })
                                     .has_popup(rune::HasPopup::Menu)
                                     .w_full()
                                     .px(14.0)
@@ -836,8 +1259,10 @@ impl RustZone {
                                         },
                                     )
                                     .hover_fill(rgb(p.raised))
+                                    .hover_border(tint(p.foreground, 0x26))
                                     .cursor(Cursor::Pointer)
                                     .on_press(move |s: &mut RustZone| {
+                                        s.content_pane = ContentPane::Topics;
                                         if is_mobile
                                             || !show_inspector
                                             || topic_open.hosted_video()
@@ -873,7 +1298,7 @@ impl RustZone {
                                         topic.is_hidden,
                                     ))
                                     .child(
-                                        icon_button(
+                                        crate::ui::quiet_icon_button(
                                             format!("topic-note/{tid}"),
                                             "file_text",
                                             "Topic notes",
@@ -896,37 +1321,89 @@ impl RustZone {
         }
 
         let search = self.course_search_bar(entries.len(), is_mobile);
+        let peek_scroll = Arc::clone(&self.hover_peek);
         let list = col()
             .key("scroll/content-list")
             .w_full()
             .grow(1.)
             .min_h(0.)
             .scroll(scroll_spec())
+            .scroll_edge_fade(20.0)
+            .scroll_margin(24.0)
+            .on_scroll_offset(move |_: rune::ScrollPos| {
+                if let Ok(mut hp) = peek_scroll.lock() {
+                    hp.suppressed_until =
+                        Some(std::time::Instant::now() + std::time::Duration::from_millis(220));
+                    hp.candidate = None;
+                    hp.visible = None;
+                }
+            })
             .child(list_col);
-        let middle = col()
-            .grow(1.)
-            .min_h(0.)
+        let course_revalidating = self.fetches.refreshing
+            || self
+                .course_sync
+                .as_ref()
+                .is_some_and(|sync| sync.course_id == course_id);
+        let sync_frac = self.course_sync.as_ref().and_then(|sync| {
+            if sync.course_id == course_id && sync.total > 0 {
+                Some(sync.completed as f32 / sync.total as f32)
+            } else {
+                None
+            }
+        });
+        let mut middle = col().grow(1.).min_h(0.);
+        if !is_mobile {
+            middle = middle.child(crate::layout::pane_header(
+                "content",
+                "topics",
+                "Topics",
+                None,
+            ));
+        }
+        if course_revalidating {
+            middle = middle.child(crate::ui::stale_loading_bar(
+                format!("content/revalidate/{course_id}"),
+                sync_frac,
+            ));
+        }
+        let middle = middle
             .child(content_path(index, is_mobile))
             .child(search);
         if is_mobile {
             return middle.w_full().child(self.attach_pull_to_refresh(list));
         }
-        let middle = middle.min_w(320.).h_full().child(list);
+        let middle = middle.w_full().h_full().min_w(0.).child(list);
 
-        // Right inspector / inline preview pane
-        let inspector = if show_inspector {
-            self.content_inspector_pane(&entries, course_id, viewport_w)
-        } else {
-            el()
-        };
+        let sidebar_cell = std::cell::RefCell::new(Some(sidebar));
+        let middle_cell = std::cell::RefCell::new(Some(middle));
+        let sidebar_open = self.state.sidebar_open;
+        let avail_h = (viewport_h - 52.0).max(240.0);
 
-        row()
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0)
-            .child(sidebar)
-            .child(middle)
-            .child(inspector)
+        crate::layout::render_split_tree(
+            &self.state.content_layout,
+            "content",
+            viewport_w,
+            avail_h,
+            &self.pane_drag,
+            |id| match id {
+                "modules" => sidebar_open,
+                "inspector" => show_inspector,
+                _ => true,
+            },
+            |id| match id {
+                "modules" => crate::layout::MinSize { w: 170.0, h: 150.0 },
+                "topics" => crate::layout::MinSize { w: 260.0, h: 180.0 },
+                "inspector" => crate::layout::MinSize { w: 280.0, h: 180.0 },
+                _ => crate::layout::MinSize { w: 160.0, h: 140.0 },
+            },
+            |s| &mut s.state.content_layout,
+            &|id, solved_w, _solved_h| match id {
+                "modules" => sidebar_cell.borrow_mut().take().unwrap_or_else(el),
+                "topics" => middle_cell.borrow_mut().take().unwrap_or_else(el),
+                "inspector" => self.content_inspector_pane(&entries, course_id, viewport_w, solved_w),
+                _ => el(),
+            },
+        )
     }
 
     fn inline_archive(&self, tid: u64, listing: &preview::archive::Listing) -> El {
@@ -995,21 +1472,49 @@ impl RustZone {
         col().w_full().gap(6.).child(summary).child(list)
     }
 
-    fn content_inspector_pane(&self, entries: &[Entry], course_id: u64, viewport_w: f32) -> El {
-        let pane_width = (viewport_w * 0.36).clamp(380., 720.);
+    fn content_inspector_pane(
+        &self,
+        entries: &[Entry],
+        course_id: u64,
+        viewport_w: f32,
+        pane_width: f32,
+    ) -> El {
         let p = palette();
+        let inspector_header = crate::layout::pane_header("content", "inspector", "Preview", None);
         let Some(entry) = entries.get(self.content_selected) else {
-            return el();
+            return col()
+                .key("content/inspector")
+                .w_full()
+                .h_full()
+                .min_w(0.0)
+                .min_h(0.0)
+                .fill(rgb(p.panel))
+                .child(inspector_header);
         };
 
         let mut pane = col()
             .key("content/inspector")
-            .w(pane_width)
-            .shrink_by(0.)
+            .w_full()
             .h_full()
+            .min_w(0.0)
             .min_h(0.0)
             .fill(rgb(p.panel))
-            .border_sides([0.0, 0.0, 0.0, 1.0], divider_color());
+            .on_press(|s: &mut RustZone| {
+                s.content_pane = ContentPane::Inspector;
+            })
+            .child(inspector_header);
+        if let Entry::Topic(t) = entry
+            && self.content_preview_pending.contains(&t.topic_id)
+        {
+            let frac = self
+                .content_preview_progress
+                .get(&t.topic_id)
+                .and_then(|pr| pr.fraction);
+            pane = pane.child(crate::ui::stale_loading_bar(
+                format!("inspector/load/{}", t.topic_id),
+                frac,
+            ));
+        }
 
         match entry {
             Entry::Module(m) => {
@@ -1039,29 +1544,67 @@ impl RustZone {
                             .wrap(),
                     )
                     .child(open);
-                let mut summary = col().w_full().padding(20.).gap(18.).child(header);
+                let mut summary = col().w_full().padding(20.).gap(16.).child(header);
                 if total > 0 {
                     let fraction = done as f32 / total as f32;
+                    let complete = done == total;
+                    let pct_color = if complete {
+                        p.green
+                    } else if done > 0 {
+                        p.accent
+                    } else {
+                        p.muted
+                    };
+                    let pct_badge = el()
+                        .px(8.0)
+                        .py(2.0)
+                        .center()
+                        .shrink_by(0.0)
+                        .radius(crate::ui::r_pill())
+                        .continuous_corners()
+                        .fill(tint(pct_color, 0x22))
+                        .border(1.0, tint(pct_color, 0x44))
+                        .child(
+                            text(format!("{:.0}%", fraction * 100.))
+                                .font(crate::ui::font_mono(11.0, 650.0))
+                                .color(rgb(pct_color)),
+                        );
                     summary = summary.child(
                         col()
                             .w_full()
-                            .gap(8.)
+                            .padding(12.)
+                            .gap(10.)
+                            .radius(r_md())
+                            .continuous_corners()
+                            .fill(tint(p.foreground, 0x06))
+                            .border(1.0, divider_subtle())
                             .child(
                                 row()
                                     .w_full()
                                     .items_center()
                                     .justify_between()
-                                    .child(caption(format!("{done} of {total} completed")))
+                                    .gap(8.)
                                     .child(
-                                        text(format!("{:.0}%", fraction * 100.))
-                                            .font(font_ui(12., 600.))
-                                            .color(rgb(p.foreground)),
-                                    ),
+                                        row()
+                                            .items_center()
+                                            .gap(6.)
+                                            .child(icon(
+                                                if complete { "check" } else { "clock" },
+                                                13.0,
+                                                rgb(if complete { p.green } else { p.muted }),
+                                            ))
+                                            .child(
+                                                text(format!("{done} of {total} completed"))
+                                                    .font(font_ui(12.0, 500.0))
+                                                    .color(rgb(p.foreground)),
+                                            ),
+                                    )
+                                    .child(pct_badge),
                             )
                             .child(crate::ui::progress_bar(
                                 "inspector/progress",
                                 Some(fraction),
-                                5.,
+                                6.,
                             )),
                     );
                 }
@@ -1081,12 +1624,26 @@ impl RustZone {
                     const LIMIT: usize = 10;
                     let count = module.modules.len() + module.topics.len();
                     let mut contents = col().w_full().padding(12.).gap(2.);
-                    let title = match count {
-                        0 => "This module is empty".to_owned(),
-                        1..=LIMIT => "In this module".to_owned(),
-                        _ => format!("In this module · {LIMIT} of {count}"),
-                    };
-                    contents = contents.child(row().px(8.).py(8.).child(caption(title)));
+                    let mut section_hdr = row()
+                        .w_full()
+                        .px(8.)
+                        .py(8.)
+                        .items_center()
+                        .justify_between()
+                        .child(caption(if count == 0 {
+                            "This module is empty"
+                        } else {
+                            "In this module"
+                        }));
+                    if count > 0 {
+                        let badge_label = if count > LIMIT {
+                            format!("{LIMIT} of {count}")
+                        } else {
+                            format!("{count} {}", if count == 1 { "item" } else { "items" })
+                        };
+                        section_hdr = section_hdr.child(crate::ui::count_badge(badge_label, false));
+                    }
+                    contents = contents.child(section_hdr);
                     let line = |key: String, title: &str, glyph: El| {
                         row()
                             .key(key)
@@ -1208,6 +1765,27 @@ impl RustZone {
                     )
                     .on_press(move |s: &mut RustZone| s.toggle_pin_topic_ui(course_id, tid)),
                 );
+                if let Some(ContentPreview::Html(doc)) = self.content_previews.get(&tid)
+                    && doc.interactive
+                    && let Some(local_path) = doc.local_path.clone()
+                {
+                    let fallback_url = doc.base.to_string();
+                    icon_tools = icon_tools.child(
+                        icon_button(
+                            "inspector/open-interactive",
+                            "play",
+                            "Open interactive page in browser window",
+                        )
+                        .on_press(move |s: &mut RustZone| {
+                            if let Err(err) = crate::platform::open_html_app(
+                                Some(local_path.as_path()),
+                                &fallback_url,
+                            ) {
+                                s.push_toast(format!("Could not open page: {err}"));
+                            }
+                        }),
+                    );
+                }
                 if let Some(path) = cached_path.map(std::path::Path::to_owned) {
                     let copy_topic = topic.clone();
                     icon_tools = icon_tools.child(
@@ -1459,7 +2037,7 @@ impl RustZone {
                 }
 
                 let scroll_col = col()
-                    .key("scroll/content-preview")
+                    .key(format!("scroll/content-preview/{tid}"))
                     .w_full()
                     .grow(1.0)
                     .min_h(0.0)

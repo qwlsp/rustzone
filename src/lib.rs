@@ -22,6 +22,7 @@ mod hosted;
 mod html;
 mod instance;
 mod keyboard;
+mod layout;
 mod lecturer;
 mod lecturer_api;
 #[cfg(debug_assertions)]
@@ -34,6 +35,7 @@ mod notifications;
 mod office;
 mod platform;
 mod preview;
+pub mod prof;
 mod quiz;
 mod read_queue;
 mod reader;
@@ -69,7 +71,8 @@ use std::{
 };
 use theme::palette;
 use ui::{
-    contrast_text, divider_color, font_ui, icon, icon_button, icon_control, kbd, r_md, rgb, tint,
+    contrast_text, divider_color, font_mono, font_ui, icon, icon_button, icon_control, kbd, r_md,
+    rgb, tint,
 };
 
 pub use note_editor::NoteEditor;
@@ -143,17 +146,30 @@ pub enum CourseTab {
     Grades,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PaletteScope {
+    Course { id: u64, title: String },
+    Themes,
+}
+
 #[derive(Clone, Debug)]
 pub enum PaletteAction {
     View(View),
     Course(u64),
     Topic(u64, u64),
+    Assignment(u64, u64),
+    Quiz(u64, u64),
     Refresh,
     BrowserLogin,
     CookieModal,
     Settings,
     Onboarding,
     ToggleProseFont,
+    ToggleReducedMotion,
+    ToggleSidebar,
+    ResetLayouts,
+    PushScope(PaletteScope),
+    ApplyTheme(Option<String>),
 }
 
 #[derive(Clone, Debug)]
@@ -162,6 +178,60 @@ pub struct PaletteItem {
     pub subtitle: String,
     pub badge: String,
     pub action: PaletteAction,
+    pub title_matches: Vec<(usize, usize)>,
+    pub shortcut: Option<&'static str>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ContentPane {
+    Modules,
+    #[default]
+    Topics,
+    Inspector,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HoverPeekTarget {
+    Topic {
+        course_id: u64,
+        topic_id: u64,
+        title: String,
+        subtitle: String,
+        kind: String,
+        cached: bool,
+        has_note: bool,
+    },
+    Deadline {
+        title: String,
+        course: String,
+        kind: String,
+        due: Option<String>,
+        submitted: bool,
+    },
+}
+
+#[derive(Default)]
+pub struct HoverPeekState {
+    pub candidate: Option<(HoverPeekTarget, Instant)>,
+    pub visible: Option<HoverPeekTarget>,
+    pub suppressed_until: Option<Instant>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MruTarget {
+    View(View),
+    Course(u64),
+    Topic(u64, u64),
+    Assignment(u64, u64),
+    Quiz(u64, u64),
+}
+
+#[derive(Clone, Debug)]
+pub struct MruEntry {
+    pub target: MruTarget,
+    pub title: String,
+    pub subtitle: String,
+    pub badge: &'static str,
 }
 
 pub struct ResourceRow {
@@ -903,12 +973,16 @@ pub struct RustZone {
     initial_page: Option<u64>,
 
     pub module: Option<u64>,
+    pub content_pane: ContentPane,
+    pub pane_drag: layout::PaneDragState,
     pub content_selected: usize,
     pub content_preview_zoom: f32,
     pub content_previews: HashMap<u64, ContentPreview>,
     pub content_preview_pending: HashSet<u64>,
     pub content_preview_progress: HashMap<u64, LoadProgress>,
     pub content_preview_gen: Arc<AtomicU64>,
+    pub hover_peek: Arc<Mutex<HoverPeekState>>,
+    pub prefetch_candidate: Option<(u64, u64, Instant)>,
     selected_downloads: HashSet<u64>,
     pub resource_filter: Option<String>,
     pub resource_filters_open: bool,
@@ -921,6 +995,14 @@ pub struct RustZone {
     pub palette_open: bool,
     pub palette_edit: TextEdit,
     pub palette_selected: usize,
+    pub palette_stack: Vec<PaletteScope>,
+    pub palette_theme_restore: Option<Option<String>>,
+    pub alt_pressed_at: Option<Instant>,
+    pub alt_hints_visible: bool,
+    pub ctrl_held: bool,
+    pub mru_entries: Vec<MruEntry>,
+    pub mru_switcher_open: bool,
+    pub mru_switcher_selected: usize,
     pub cookie_modal: bool,
     pub cookie_modal_error: Option<String>,
     pub settings_modal: bool,
@@ -993,7 +1075,7 @@ pub struct RustZone {
     note_previews: HashMap<(u64, u64), Option<String>>,
     notice_cache: std::cell::RefCell<notifications::NoticeCache>,
     rich_cache: std::cell::RefCell<HashMap<String, Arc<reader::Document>>>,
-    palette_cache: std::cell::RefCell<(u64, String, Arc<Vec<PaletteItem>>)>,
+    palette_cache: std::cell::RefCell<(u64, String, Vec<PaletteScope>, Arc<Vec<PaletteItem>>)>,
     content_index: std::cell::RefCell<Option<views::content::ContentIndex>>,
     pub data_rev: u64,
     feed_index: std::cell::RefCell<Option<Arc<views::feeds::FeedIndex>>>,
@@ -1024,15 +1106,24 @@ struct CachedImage {
 
 impl RustZone {
     fn new(options: cli::CliOptions) -> Self {
-        Self::from_state(options, cache::AppState::load())
+        let _span = crate::prof_span!("RustZone::new");
+        let state = {
+            let _s = crate::prof_span!("cache::AppState::load");
+            cache::AppState::load()
+        };
+        Self::from_state(options, state)
     }
 
     fn from_state(options: cli::CliOptions, state: cache::AppState) -> Self {
-        theme::apply(theme::Theme::load_with_overrides(
-            state.theme_override.as_deref(),
-            state.ui_font_override.as_deref(),
-            state.ui_font_size,
-        ));
+        let _span = crate::prof_span!("RustZone::from_state");
+        {
+            let _s = crate::prof_span!("theme::load_with_overrides");
+            theme::apply(theme::Theme::load_with_overrides(
+                state.theme_override.as_deref(),
+                state.ui_font_override.as_deref(),
+                state.ui_font_size,
+            ));
+        }
         let downloads = cache::DownloadManifest {
             loading: true,
             ..Default::default()
@@ -1115,12 +1206,16 @@ impl RustZone {
             initial_course: options.initial_course,
             initial_page: options.initial_page,
             module: None,
+            content_pane: ContentPane::Topics,
+            pane_drag: layout::PaneDragState::default(),
             content_selected: 0,
             content_preview_zoom: 1.0,
             content_previews: HashMap::new(),
             content_preview_pending: HashSet::new(),
             content_preview_progress: HashMap::new(),
             content_preview_gen: Arc::new(AtomicU64::new(1)),
+            hover_peek: Arc::new(Mutex::new(HoverPeekState::default())),
+            prefetch_candidate: None,
             selected_downloads: HashSet::new(),
             resource_filter: None,
             resource_filters_open: false,
@@ -1132,6 +1227,14 @@ impl RustZone {
             palette_open: false,
             palette_edit: TextEdit::default(),
             palette_selected: 0,
+            palette_stack: Vec::new(),
+            palette_theme_restore: None,
+            alt_pressed_at: None,
+            alt_hints_visible: false,
+            ctrl_held: false,
+            mru_entries: Vec::new(),
+            mru_switcher_open: false,
+            mru_switcher_selected: 0,
             cookie_modal: false,
             cookie_modal_error: None,
             settings_modal: false,
@@ -1216,12 +1319,16 @@ impl RustZone {
         // per-course metadata (TOC, news, activity, grades, deadlines) and credential status
         // are hydrated asynchronously in `setup()` so the Android UI thread never stalls on startup.
         if !options.onboarding
-            && let Some(cached) = cache::load_courses()
+            && let Some(cached) = {
+                let _s = crate::prof_span!("cache::load_courses");
+                cache::load_courses()
+            }
         {
             app.courses = cached;
             if app.year.is_none() {
                 app.year = app.courses.iter().filter_map(Course::year).max();
             }
+            let _s = crate::prof_span!("rebuild_visible_courses");
             app.rebuild_visible_courses();
         }
         startup::record("initial state");
@@ -1394,6 +1501,8 @@ impl RustZone {
             return;
         }
         self.spawn_bulk(move |tx, waker| {
+            prof::set_thread_name("hydrate-coordinator");
+            let _span = crate::prof_span!("hydrate_courses_from_disk");
             let now = std::time::SystemTime::now();
             let is_fresh = |mtime: Option<std::time::SystemTime>, secs: u64| {
                 mtime
@@ -1407,6 +1516,8 @@ impl RustZone {
                     .chunks(chunk_size)
                     .map(|chunk| {
                         s.spawn(move || {
+                            prof::set_thread_name("hydrate-worker");
+                            let _span = crate::prof_span!("hydrate_chunk");
                             let mut h = CachedCourseHydration {
                                 images: HashMap::new(),
                                 content: HashMap::new(),
@@ -1487,6 +1598,7 @@ impl RustZone {
     }
 
     fn setup(&mut self, waker: Waker) {
+        let _span = crate::prof_span!("RustZone::setup");
         self.waker = Some(waker.clone());
         #[cfg(target_os = "android")]
         android_bridge::register_trim(self.tx_msg.clone(), waker.clone());
@@ -1504,6 +1616,7 @@ impl RustZone {
             }
             self.fetches.startup = true;
             self.spawn_bulk(|tx, w| {
+                let _s = crate::prof_span!("DownloadManifest::load");
                 let downloads = cache::DownloadManifest::load();
                 let _ = tx.send_blocking(AppMsg::StartupDownloads(downloads));
                 if let Some(w) = w {
@@ -1512,14 +1625,20 @@ impl RustZone {
             });
             #[cfg(target_os = "linux")]
             self.spawn_bulk(|tx, w| {
-                let available = auth::keyring_available();
+                let available = {
+                    let _s = crate::prof_span!("auth::keyring_available");
+                    auth::keyring_available()
+                };
                 let _ = tx.send_blocking(AppMsg::Ui(Box::new(move |s| {
                     s.keyring_available = available;
                     if available && s.onboarding_open {
                         s.onboarding_remember_creds = true;
                     }
                 })));
-                theme::resolve_system_fonts();
+                {
+                    let _s = crate::prof_span!("theme::resolve_system_fonts");
+                    theme::resolve_system_fonts();
+                }
                 let _ = tx.send_blocking(AppMsg::SystemFontsReady);
                 if let Some(w) = w {
                     w();
@@ -1527,6 +1646,7 @@ impl RustZone {
             });
             if self.onboarding_open {
                 self.spawn_bulk(move |tx, w| {
+                    let _s = crate::prof_span!("startup_onboarding_probe");
                     let _ = tx.send_blocking(AppMsg::StartupThemes(theme::available_themes()));
                     if let Some(w) = &w {
                         w();
@@ -1539,7 +1659,10 @@ impl RustZone {
                     }
                 });
             }
-            self.spawn_bulk(|_, _| preview::warm_slide_fonts());
+            self.spawn_bulk(|_, _| {
+                let _s = crate::prof_span!("preview::warm_slide_fonts");
+                preview::warm_slide_fonts();
+            });
             self.refresh();
             if self.state.auto_update_check {
                 self.check_for_updates(false);
@@ -1730,7 +1853,7 @@ impl RustZone {
 
     pub fn reload_theme(&mut self) {
         self.theme_stamp = theme::ThemeStamp::current(&theme::theme_source_path());
-        theme::apply(theme::Theme::load_with_overrides(
+        theme::apply_animated(theme::Theme::load_with_overrides(
             self.state.theme_override.as_deref(),
             self.state.ui_font_override.as_deref(),
             self.state.ui_font_size,
@@ -2053,6 +2176,28 @@ impl RustZone {
         }
     }
 
+    pub fn record_mru(&mut self, entry: MruEntry) {
+        self.mru_entries.retain(|e| e.target != entry.target);
+        self.mru_entries.insert(0, entry);
+        self.mru_entries.truncate(16);
+    }
+
+    pub fn activate_mru(&mut self, target: MruTarget) {
+        self.mru_switcher_open = false;
+        self.mru_switcher_selected = 0;
+        match target {
+            MruTarget::View(v) => self.set_view(v),
+            MruTarget::Course(id) => {
+                if let Some(c) = self.courses.iter().find(|c| c.id == id).cloned() {
+                    self.open_course(c);
+                }
+            }
+            MruTarget::Topic(cid, tid) => self.jump_to_topic(cid, tid),
+            MruTarget::Assignment(cid, fid) => self.open_assignment(cid, fid, None),
+            MruTarget::Quiz(cid, qid) => self.open_quiz(cid, qid),
+        }
+    }
+
     pub fn set_view(&mut self, view: View) {
         let previous = self.destination();
         self.show_view(view);
@@ -2066,6 +2211,19 @@ impl RustZone {
         if view != View::Course {
             self.course_tools.reset();
             self.course = None;
+            let (title, subtitle) = match view {
+                View::Courses => ("Courses", "All enrolled modules"),
+                View::Deadlines => ("Deadlines", "Upcoming assignments & quizzes"),
+                View::Announcements => ("Announcements", "Course news feed"),
+                View::Grades => ("Grades", "All grades overview"),
+                View::Course => ("Course", ""),
+            };
+            self.record_mru(MruEntry {
+                target: MruTarget::View(view),
+                title: title.into(),
+                subtitle: subtitle.into(),
+                badge: "View",
+            });
         }
         self.view = view;
         self.reader = None;
@@ -2576,6 +2734,12 @@ impl RustZone {
     fn show_course(&mut self, course: Course, tab: CourseTab) {
         self.course_tools.reset();
         let id = course.id;
+        self.record_mru(MruEntry {
+            target: MruTarget::Course(id),
+            title: course.title().to_owned(),
+            subtitle: course.label().to_owned(),
+            badge: "Course",
+        });
         self.course = Some(course);
         self.view = View::Course;
         self.course_tab = CourseTab::Activity;
@@ -2680,6 +2844,20 @@ impl RustZone {
         {
             self.open_assignment(cid, folder_id, Some(topic));
             return;
+        }
+        if let Some(cid) = course_id {
+            let cname = self
+                .courses
+                .iter()
+                .find(|c| c.id == cid)
+                .map(|c| c.title().to_owned())
+                .unwrap_or_default();
+            self.record_mru(MruEntry {
+                target: MruTarget::Topic(cid, topic.topic_id),
+                title: topic.title.clone(),
+                subtitle: cname,
+                badge: "Topic",
+            });
         }
         if let Some(qid) = topic.quiz_id()
             && let Some(cid) = course_id
@@ -3981,6 +4159,28 @@ impl RustZone {
     }
 
     pub fn open_assignment(&mut self, course_id: u64, folder_id: u64, topic: Option<Arc<Topic>>) {
+        let mru_title = topic
+            .as_ref()
+            .map(|t| t.title.clone())
+            .or_else(|| {
+                self.deadlines_cache
+                    .get(&course_id)
+                    .and_then(|dls| dls.iter().find(|d| d.id == folder_id))
+                    .map(|d| d.title.clone())
+            })
+            .unwrap_or_else(|| format!("Assignment #{folder_id}"));
+        let mru_sub = self
+            .courses
+            .iter()
+            .find(|c| c.id == course_id)
+            .map(|c| c.title().to_owned())
+            .unwrap_or_default();
+        self.record_mru(MruEntry {
+            target: MruTarget::Assignment(course_id, folder_id),
+            title: mru_title,
+            subtitle: mru_sub,
+            badge: "Assignment",
+        });
         self.clear_active_scroll();
         self.remember_assessment(course_id, api::DeadlineKind::Assignment, folder_id);
         self.navigation += 1;
@@ -4241,6 +4441,30 @@ impl RustZone {
     }
 
     pub fn open_quiz(&mut self, course_id: u64, quiz_id: u64) {
+        let mru_title = self
+            .course_quizzes
+            .get(&course_id)
+            .and_then(|qs| qs.iter().find(|q| q.quiz_id == quiz_id))
+            .map(|q| q.name.clone())
+            .or_else(|| {
+                self.deadlines_cache
+                    .get(&course_id)
+                    .and_then(|dls| dls.iter().find(|d| d.id == quiz_id))
+                    .map(|d| d.title.clone())
+            })
+            .unwrap_or_else(|| format!("Quiz #{quiz_id}"));
+        let mru_sub = self
+            .courses
+            .iter()
+            .find(|c| c.id == course_id)
+            .map(|c| c.title().to_owned())
+            .unwrap_or_default();
+        self.record_mru(MruEntry {
+            target: MruTarget::Quiz(course_id, quiz_id),
+            title: mru_title,
+            subtitle: mru_sub,
+            badge: "Quiz",
+        });
         self.clear_active_scroll();
         self.remember_assessment(course_id, api::DeadlineKind::Quiz, quiz_id);
         self.navigation += 1;
@@ -4870,36 +5094,43 @@ impl RustZone {
             } else {
                 rgb(p.muted)
             };
-            motion::interactive(
-                row()
-                    .key(key)
-                    .role("tab")
-                    .px(12.0)
-                    .py(6.5)
-                    .items_center()
-                    .gap(6.0)
-                    .radius(r_md())
-                    .continuous_corners()
-                    .fill(if active {
-                        rgb(p.accent)
-                    } else {
-                        Color::TRANSPARENT
-                    })
-                    .hover_fill(if active {
-                        rgb(p.accent)
-                    } else {
-                        tint(p.foreground, 0x10)
-                    })
-                    .motion(motion::SNAPPY)
-                    .cursor(Cursor::Pointer)
-                    .on_press(move |s: &mut RustZone| s.set_view(target))
-                    .child(icon(icon_name, 14.0, fg))
-                    .child(
-                        text(label)
-                            .font(font_ui(12.5, if active { 600.0 } else { 500.0 }))
-                            .color(fg),
-                    ),
-            )
+            let mut pill = row()
+                .key(key)
+                .role("tab")
+                .px(12.0)
+                .py(6.5)
+                .items_center()
+                .gap(6.0)
+                .radius(r_md())
+                .continuous_corners()
+                .fill(if active {
+                    rgb(p.accent)
+                } else {
+                    Color::TRANSPARENT
+                })
+                .hover_fill(if active {
+                    rgb(p.accent)
+                } else {
+                    tint(p.foreground, 0x10)
+                })
+                .motion(motion::snappy())
+                .cursor(Cursor::Pointer)
+                .on_press(move |s: &mut RustZone| s.set_view(target))
+                .on_double_press_tx(move |_: &mut RustZone, tx: &mut Tx| {
+                    if let Some(sk) = Destination::Page(target).scroll_key() {
+                        tx.scroll_to(sk, 0.0, 0.0);
+                    }
+                })
+                .child(icon(icon_name, 14.0, fg))
+                .child(
+                    text(label)
+                        .font(font_ui(12.5, if active { 600.0 } else { 500.0 }))
+                        .color(fg),
+                );
+            if active {
+                pill = pill.border_gradient(1.0, tint(0xffffff, 0x38), tint(0x000000, 0x22));
+            }
+            motion::interactive(pill)
         };
 
         let has_subview = self.doc_preview.is_some()
@@ -4920,25 +5151,24 @@ impl RustZone {
             let forward = self.can_navigate_forward();
             let mut items = Vec::with_capacity(3);
             if back || !is_mobile {
-                let hint = if back && self.view != View::Courses {
-                    "Back (Esc)"
-                } else {
-                    "Back"
-                };
-                items.push(
-                    nav_btn("header/back", "back", hint)
-                        .on_press(|s: &mut RustZone| s.navigate_back())
-                        .disabled(!back)
-                        .opacity(if back { 1.0 } else { 0.32 }),
-                );
+                let mut btn = nav_btn("header/back", "back", "Back")
+                    .on_press(|s: &mut RustZone| s.navigate_back())
+                    .disabled(!back)
+                    .opacity(if back { 1.0 } else { 0.32 });
+                if !is_mobile {
+                    btn = btn.help_keys([ui::alt_key(), "←"]);
+                }
+                items.push(btn);
             }
             if forward || !is_mobile {
-                items.push(
-                    nav_btn("header/forward", "arrow", "Forward")
-                        .on_press(|s: &mut RustZone| s.navigate_forward())
-                        .disabled(!forward)
-                        .opacity(if forward { 1.0 } else { 0.32 }),
-                );
+                let mut btn = nav_btn("header/forward", "arrow", "Forward")
+                    .on_press(|s: &mut RustZone| s.navigate_forward())
+                    .disabled(!forward)
+                    .opacity(if forward { 1.0 } else { 0.32 });
+                if !is_mobile {
+                    btn = btn.help_keys([ui::alt_key(), "→"]);
+                }
+                items.push(btn);
             }
             if in_course {
                 items.push(
@@ -5358,14 +5588,17 @@ impl RustZone {
                 r.child(notifications)
                     .child(
                         icon_control("header/refresh", &refresh_hint, refresh_icon)
+                            .help_keys([ui::cmd_key(), "R"])
                             .on_press(|s: &mut RustZone| s.refresh()),
                     )
                     .child(
                         icon_button("header/settings", "settings", "Settings")
+                            .help_keys([ui::cmd_key(), ","])
                             .on_press(|s: &mut RustZone| s.open_settings()),
                     )
                     .child(
-                        icon_button("header/help", "help", "Keyboard shortcuts (?)")
+                        icon_button("header/help", "help", "Keyboard shortcuts")
+                            .help_keys(["?"])
                             .on_press(|s: &mut RustZone| s.help_open = !s.help_open),
                     ),
                 None,
@@ -5556,7 +5789,7 @@ impl RustZone {
             View::Course => 0,
         };
         let pill_x = pad + active_ix as f32 * tab_w;
-        let liquid_spring = rune::Spring::new(0.34, 0.18);
+        let liquid_spring = motion::pop();
 
         let tab = |key: &str, label: &str, icon_name: &str, active: bool, target: View| {
             let fg = if active { rgb(p.accent) } else { rgb(p.muted) };
@@ -5759,38 +5992,45 @@ impl RustZone {
             .position(|entry| entry.3 == self.course_tab)
             .unwrap_or(0);
         let pill_x = pad + active_ix as f32 * tab_w;
-        let liquid_spring = rune::Spring::new(0.34, 0.18);
+        let liquid_spring = motion::pop();
 
-        let tab = |key: &str, label: &str, icon_name: &str, target: CourseTab| {
+        let show_alt = self.alt_hints_visible;
+        let tab = |idx: usize, key: &str, label: &str, icon_name: &str, target: CourseTab| {
             let active = self.course_tab == target;
             let fg = if active { rgb(p.accent) } else { rgb(p.muted) };
-            motion::interactive(
-                col()
-                    .key(key)
-                    .role("tab")
-                    .w(tab_w)
-                    .h(pill_h)
-                    .center()
-                    .gap(2.5)
-                    .radius(tab_radius)
-                    .continuous_corners()
-                    .hover_fill(if active {
-                        Color::TRANSPARENT
-                    } else {
-                        tint(p.foreground, 0x0d)
-                    })
-                    .motion(motion::SNAPPY)
-                    .cursor(Cursor::Pointer)
-                    .on_press(move |s: &mut RustZone| s.set_course_tab(target))
-                    .child(icon(icon_name, 16.5, fg))
-                    .child(
-                        text(label)
-                            .max_w((tab_w - 6.0).max(1.0))
-                            .truncate()
-                            .font(font_ui(10.0, if active { 600.0 } else { 500.0 }))
-                            .color(fg),
-                    ),
-            )
+            let mut inner = col()
+                .key(key)
+                .role("tab")
+                .w(tab_w)
+                .h(pill_h)
+                .center()
+                .gap(2.5)
+                .radius(tab_radius)
+                .continuous_corners()
+                .hover_fill(if active {
+                    Color::TRANSPARENT
+                } else {
+                    tint(p.foreground, 0x0d)
+                })
+                .motion(motion::SNAPPY)
+                .cursor(Cursor::Pointer)
+                .on_press(move |s: &mut RustZone| s.set_course_tab(target))
+                .child(icon(icon_name, 16.5, fg))
+                .child(
+                    text(label)
+                        .max_w((tab_w - 6.0).max(1.0))
+                        .truncate()
+                        .font(font_ui(10.0, if active { 600.0 } else { 500.0 }))
+                        .color(fg),
+                );
+            if show_alt {
+                let badge = format!("{}", idx + 1);
+                inner = inner.child(
+                    el().absolute(tab_w - 18.0, 4.0)
+                        .child(ui::alt_keycap(&badge)),
+                );
+            }
+            motion::interactive(inner)
         };
 
         let glass_fill = tint(p.panel, if is_light { 0xec } else { 0xe6 });
@@ -5816,8 +6056,8 @@ impl RustZone {
         };
 
         let mut tab_row = row().w_full().h_full().px(pad).py(pad).items_center();
-        for (key, label, icon_name, target) in tabs {
-            tab_row = tab_row.child(tab(key, label, icon_name, target));
+        for (idx, (key, label, icon_name, target)) in tabs.into_iter().enumerate() {
+            tab_row = tab_row.child(tab(idx, key, label, icon_name, target));
         }
         let main_bar = el()
             .key("app/mobile-course-nav-main")
@@ -5961,6 +6201,214 @@ impl RustZone {
             })
     }
 
+    fn hover_peek_card(&self, safe_right: f32, bottom_inset: f32) -> Option<El> {
+        let target = self
+            .hover_peek
+            .lock()
+            .ok()
+            .and_then(|hp| hp.visible.clone())?;
+        let p = palette();
+        let (rim_top, rim_bot) = ui::rim_colors();
+        let (badge, title, subtitle, meta_line) = match target {
+            HoverPeekTarget::Topic {
+                title,
+                subtitle,
+                kind,
+                cached,
+                has_note,
+                ..
+            } => {
+                let mut meta = Vec::new();
+                if !kind.is_empty() {
+                    meta.push(kind);
+                }
+                meta.push(if cached {
+                    "Cached locally".into()
+                } else {
+                    "Online".into()
+                });
+                if has_note {
+                    meta.push("Has note".into());
+                }
+                ("PEEK", title, subtitle, meta.join(" · "))
+            }
+            HoverPeekTarget::Deadline {
+                title,
+                course,
+                kind,
+                due,
+                submitted,
+            } => {
+                let mut meta = vec![kind];
+                if let Some(d) = due {
+                    meta.push(format!("Due {d}"));
+                }
+                if submitted {
+                    meta.push("Submitted".into());
+                }
+                ("DEADLINE", title, course, meta.join(" · "))
+            }
+        };
+        let card = col()
+            .key("app/hover-peek-card")
+            .w(310.0)
+            .px(12.0)
+            .py(10.0)
+            .gap(4.0)
+            .radius(ui::r_md())
+            .continuous_corners()
+            .fill(rgb(p.panel))
+            .border_gradient(1.0, rim_top, rim_bot)
+            .box_shadow(ui::card_shadow())
+            .transition(motion::modal_transition())
+            .transition_motion(motion::snappy(), motion::snappy())
+            .child(
+                row()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap(8.0)
+                    .child(
+                        text(badge)
+                            .font(font_mono(9.5, 700.0))
+                            .color(rgb(p.accent)),
+                    )
+                    .child(
+                        text(meta_line)
+                            .font(font_mono(10.0, 500.0))
+                            .color(rgb(p.muted))
+                            .truncate(),
+                    ),
+            )
+            .child(
+                text(title)
+                    .font(font_ui(12.5, 600.0))
+                    .color(rgb(p.foreground))
+                    .truncate(),
+            )
+            .child(
+                text(subtitle)
+                    .font(font_ui(11.0, 400.0))
+                    .color(rgb(p.muted))
+                    .truncate(),
+            );
+        Some(
+            el().key("app/hover-peek-wrap")
+                .pin(None, None, Some(14.0 + safe_right), Some(14.0 + bottom_inset))
+                .child(card),
+        )
+    }
+
+    fn mru_switcher_modal(&self) -> El {
+        let p = palette();
+        let (rim_top, rim_bot) = ui::rim_colors();
+        let selected = self
+            .mru_switcher_selected
+            .min(self.mru_entries.len().saturating_sub(1));
+        let mut list = col().w_full().padding(6.0).gap(2.0);
+        for (ix, entry) in self.mru_entries.iter().enumerate() {
+            let active = ix == selected;
+            let target = entry.target.clone();
+            list = list.child(
+                row()
+                    .key(format!("mru/item/{ix}"))
+                    .w_full()
+                    .px(10.0)
+                    .py(7.0)
+                    .items_center()
+                    .justify_between()
+                    .gap(10.0)
+                    .radius(ui::r_sm())
+                    .continuous_corners()
+                    .fill(if active {
+                        tint(p.accent, 0x22)
+                    } else {
+                        Color::TRANSPARENT
+                    })
+                    .border(
+                        1.0,
+                        if active {
+                            tint(p.accent, 0x55)
+                        } else {
+                            Color::TRANSPARENT
+                        },
+                    )
+                    .cursor(Cursor::Pointer)
+                    .on_press(move |s: &mut RustZone| s.activate_mru(target.clone()))
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .gap(1.0)
+                            .child(
+                                text(entry.title.as_str())
+                                    .font(font_ui(13.0, if active { 600.0 } else { 500.0 }))
+                                    .color(rgb(p.foreground))
+                                    .truncate(),
+                            )
+                            .child(
+                                text(entry.subtitle.as_str())
+                                    .font(font_ui(11.0, 400.0))
+                                    .color(rgb(p.muted))
+                                    .truncate(),
+                            ),
+                    )
+                    .child(
+                        text(entry.badge)
+                            .font(font_mono(10.0, if active { 600.0 } else { 500.0 }))
+                            .color(if active { rgb(p.accent) } else { rgb(p.muted) })
+                            .shrink_by(0.0),
+                    ),
+            );
+        }
+        let card = col()
+            .key("modal/mru-card")
+            .w_full()
+            .max_w(440.0)
+            .radius(ui::r_lg())
+            .continuous_corners()
+            .clip_rounded(ui::r_lg())
+            .fill(rgb(p.panel))
+            .border_gradient(1.0, rim_top, rim_bot)
+            .box_shadow(ui::modal_shadow())
+            .transition(motion::modal_transition())
+            .transition_motion(motion::snappy(), motion::snappy())
+            .child(
+                row()
+                    .w_full()
+                    .px(12.0)
+                    .py(8.0)
+                    .items_center()
+                    .justify_between()
+                    .fill(rgb(p.sidebar))
+                    .child(
+                        text("Quick Switch")
+                            .font(font_ui(12.0, 600.0))
+                            .color(rgb(p.foreground)),
+                    )
+                    .child(ui::mono_caption("Release Ctrl to open · Esc cancel")),
+            )
+            .child(ui::h_divider())
+            .child(list);
+
+        RustZone::with_ui_zoom(
+            col()
+                .key("modal/mru-switcher")
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .px(16.0)
+                .py(16.0)
+                .items_center()
+                .fill(Color::BLACK.alpha(0.36))
+                .modal(true, |s: &mut RustZone| {
+                    s.mru_switcher_open = false;
+                })
+                .child(el().h(72.0).shrink_by(0.0))
+                .child(card),
+        )
+    }
+
     fn render_view(&self, cx: &mut Cx<Self>) -> El {
         cx.zoom(self.ui_zoom.value());
         let p = palette();
@@ -6005,38 +6453,57 @@ impl RustZone {
         // Main workspace body
         let safe_area = [safe_top, safe_right, safe_bottom, safe_left];
         let (body_key, body_content) = if self.quiz.is_some() {
+            let _s = crate::prof_span!("view::quiz");
             (
                 "body/quiz",
                 self.quiz_view(is_mobile, safe_area, chrome_insets),
             )
         } else if self.doc_preview.is_some() {
+            let _s = crate::prof_span!("view::doc_preview");
             (
                 "body/doc-preview",
                 self.doc_preview_view(viewport_w, viewport_h, is_mobile, safe_area, chrome_insets),
             )
         } else if self.reader.is_some() {
+            let _s = crate::prof_span!("view::reader");
             (
                 "body/reader",
                 self.reader_view(is_mobile, safe_area, chrome_insets),
             )
         } else if self.assignment.is_some() {
+            let _s = crate::prof_span!("view::assignment");
             (
                 "body/assignment",
                 self.assignment_view(is_mobile, safe_area, viewport_w),
             )
         } else {
             match self.view {
-                View::Courses => ("body/courses", self.dashboard(viewport_w)),
-                View::Deadlines => ("body/deadlines", self.deadlines_view(is_mobile, viewport_w)),
-                View::Announcements => (
-                    "body/announcements",
-                    self.announcements_view(is_mobile, viewport_w),
-                ),
-                View::Grades => ("body/grades", self.all_grades_view(is_mobile, viewport_w)),
-                View::Course => (
-                    "body/course",
-                    self.course_view(is_mobile, viewport_w, viewport_h),
-                ),
+                View::Courses => {
+                    let _s = crate::prof_span!("view::dashboard");
+                    ("body/courses", self.dashboard(viewport_w))
+                }
+                View::Deadlines => {
+                    let _s = crate::prof_span!("view::deadlines");
+                    ("body/deadlines", self.deadlines_view(is_mobile, viewport_w))
+                }
+                View::Announcements => {
+                    let _s = crate::prof_span!("view::announcements");
+                    (
+                        "body/announcements",
+                        self.announcements_view(is_mobile, viewport_w),
+                    )
+                }
+                View::Grades => {
+                    let _s = crate::prof_span!("view::grades");
+                    ("body/grades", self.all_grades_view(is_mobile, viewport_w))
+                }
+                View::Course => {
+                    let _s = crate::prof_span!("view::course");
+                    (
+                        "body/course",
+                        self.course_view(is_mobile, viewport_w, viewport_h),
+                    )
+                }
             }
         };
 
@@ -6046,7 +6513,7 @@ impl RustZone {
             .grow(1.0)
             .min_h(0.0)
             .transition(motion::view_transition())
-            .transition_motion(motion::SMOOTH, motion::SNAPPY)
+            .transition_motion(motion::snappy(), motion::snappy())
             .child(body_content);
 
         let subview_has_own_bar =
@@ -6302,6 +6769,7 @@ impl RustZone {
             .key("app/shell")
             .w_full()
             .h_full()
+            .on_key_preview(|s: &mut RustZone, ev, tx| s.on_key_preview(ev, tx))
             .on_secondary_press_local(|s: &mut RustZone, point, tx| {
                 s.open_workspace_context(point, tx)
             })
@@ -6343,6 +6811,18 @@ impl RustZone {
         }
         if self.palette_open {
             shell = shell.child(safe_pad(self.palette_modal()));
+        }
+        if self.mru_switcher_open && !self.mru_entries.is_empty() {
+            shell = shell.child(safe_pad(self.mru_switcher_modal()));
+        }
+        if !is_mobile
+            && !self.palette_open
+            && !self.mru_switcher_open
+            && !self.settings_modal
+            && self.context_menu.is_none()
+            && let Some(peek) = self.hover_peek_card(safe_right, bottom_inset)
+        {
+            shell = shell.child(peek);
         }
         if self.settings_modal {
             shell = shell.child(safe_pad(self.settings_modal(is_mobile)));
@@ -6571,12 +7051,15 @@ fn init_state() -> RustZone {
 }
 
 fn view(s: &RustZone, cx: &mut Cx<RustZone>) -> El {
+    let _span = crate::prof_span!("view");
+    motion::set_reduced_motion(s.state.reduced_motion);
     cx.help_look(ui::tooltip_look());
     let view = s.render_view(cx);
     startup::first_render();
     if let Some(benchmark) = &s.benchmark {
         benchmark.borrow_mut().frame();
     }
+    prof::frame_mark();
     view
 }
 
@@ -6849,50 +7332,66 @@ fn is_tiling_linux_desktop() -> bool {
 }
 
 pub fn main_desktop() -> anyhow::Result<()> {
-    instance::configure()?;
-    startup::init();
+    prof::init();
+    let app = {
+        let _startup_span = crate::prof_span!("main_desktop::startup");
+        {
+            let _s = crate::prof_span!("instance::configure");
+            instance::configure()?;
+        }
+        startup::init();
 
-    // Only run RustZone's own CLI flags when not invoked with Rune headless flags (--snap, --tree, --scene, etc.)
-    let args: Vec<String> = std::env::args().collect();
-    cli::validate_lecturer_ui_flag(&args)?;
-    let is_rune_tooling = args.iter().any(|a| {
-        matches!(
-            a.as_str(),
-            "--snap" | "--tree" | "--scene" | "--list-scenes" | "--script" | "--trace" | "--video"
-        )
-    });
+        // Only run RustZone's own CLI flags when not invoked with Rune headless flags (--snap, --tree, --scene, etc.)
+        let args: Vec<String> = std::env::args().collect();
+        cli::validate_lecturer_ui_flag(&args)?;
+        let is_rune_tooling = args.iter().any(|a| {
+            matches!(
+                a.as_str(),
+                "--snap" | "--tree" | "--scene" | "--list-scenes" | "--script" | "--trace" | "--video"
+            )
+        });
 
-    if !is_rune_tooling {
-        match cli::parse_and_maybe_run()? {
-            cli::CliAction::Exit => return Ok(()),
-            cli::CliAction::RunGui(opts) => {
-                #[cfg(target_os = "windows")]
-                unsafe {
-                    if !cfg!(debug_assertions) && std::env::args_os().nth(1).is_some() {
-                        windows_sys::Win32::System::Console::FreeConsole();
+        if !is_rune_tooling {
+            match cli::parse_and_maybe_run()? {
+                cli::CliAction::Exit => return Ok(()),
+                cli::CliAction::RunGui(opts) => {
+                    #[cfg(target_os = "windows")]
+                    unsafe {
+                        if !cfg!(debug_assertions) && std::env::args_os().nth(1).is_some() {
+                            windows_sys::Win32::System::Console::FreeConsole();
+                        }
+                        if !updater::updates_managed_by_package() {
+                            let id = "RustZone\0".encode_utf16().collect::<Vec<_>>();
+                            windows_sys::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID(
+                                id.as_ptr(),
+                            );
+                        }
                     }
-                    if !updater::updates_managed_by_package() {
-                        let id = "RustZone\0".encode_utf16().collect::<Vec<_>>();
-                        windows_sys::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID(
-                            id.as_ptr(),
-                        );
-                    }
+                    let _ = CLI_OPTIONS.set(Mutex::new(Some(opts)));
                 }
-                let _ = CLI_OPTIONS.set(Mutex::new(Some(opts)));
             }
         }
-    }
 
-    rune::prewarm_gpu();
-    let titlebar = rune::Titlebar::new(52.0);
-    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
-    let titlebar = if !is_tiling_linux_desktop() {
-        titlebar.own_frame(true)
-    } else {
-        titlebar
+        {
+            let _s = crate::prof_span!("rune::prewarm_gpu");
+            rune::prewarm_gpu();
+        }
+        let titlebar = rune::Titlebar::new(52.0);
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
+        let titlebar = if !is_tiling_linux_desktop() {
+            titlebar.own_frame(true)
+        } else {
+            titlebar
+        };
+        let _s = crate::prof_span!("build_app_spec");
+        rune::App::new(build_app_spec())
+            .titlebar(titlebar)
+            .modifier_keys()
+            .on_key_capture(|s, ev, tx| s.on_key_preview(ev, tx))
     };
-    rune::App::new(build_app_spec()).titlebar(titlebar).run();
+    app.run();
     cache::flush_writes();
+    api::bench::print_summary();
     Ok(())
 }
 

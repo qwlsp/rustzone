@@ -1,6 +1,6 @@
 [package]
 name = "rustzone"
-version = "0.8.9"
+version = "0.9.0"
 edition = "2024"
 description = "A native Rune student client for DMU LearningZone"
 license = "MIT"
@@ -15,7 +15,25 @@ crate-type = ["rlib"]
 name = "rustzone"
 path = "src/main.rs"
 
+[features]
+# Optional Tracy profiler integration (zero overhead when disabled).
+# Matches Tracy profiler GUI/capture v0.15.0 (AUR `tracy` 0.15.0).
+tracy = ["dep:tracy-client"]
+tracy-alloc = ["tracy"]
+
 [dependencies]
+tracy-client = { version = "0.19.1", optional = true, default-features = false, features = [
+    "enable",
+    "system-tracing",
+    "context-switch-tracing",
+    "sampling",
+    "code-transfer",
+    "broadcast",
+    "callstack-inlines",
+    "wait-stacks",
+    "demangle",
+    "only-localhost",
+] }
 sha2 = "0.11"
 anyhow = "1"
 zip = { version = "9.9", default-features = false }
@@ -26,7 +44,7 @@ deckcraft-model = { git = "https://github.com/storytold/deckcraft", rev = "1f215
 deckcraft-pptx = { git = "https://github.com/storytold/deckcraft", rev = "1f21578774cb07454c7ab069ce5e1fdf27ebbeb9" }
 deckcraft-render = { git = "https://github.com/storytold/deckcraft", rev = "1f21578774cb07454c7ab069ce5e1fdf27ebbeb9" }
 rune = { git = "https://github.com/anomalyco/rune", rev = "29ae84f4eb1dff7ffb27ec4bc4f7e371614b82d2", default-features = false, features = [
-    "accessibility", "svg",
+    "accessibility", "embedded-fonts", "svg",
 ] }
 kurbo = "0.13"
 serde = { version = "1", features = ["derive","rc"] }
@@ -91,6 +109,15 @@ debug = 0
 lto = "fat"
 strip = "symbols"
 codegen-units = 1
+
+# Optimized build with full debug symbols for Tracy profiling & sampling callstacks.
+[profile.profiling]
+inherits = "release"
+opt-level = 3
+debug = 2
+lto = false
+strip = false
+codegen-units = 16
 
 [patch.crates-io]
 # Rune's required workspace patches (must match the exact Rune rev above).

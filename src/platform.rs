@@ -55,6 +55,41 @@ pub fn open_command_name() -> &'static str {
     }
 }
 
+/// Opens an interactive HTML page in a dedicated frameless Chromium `--app=` window when
+/// a Chromium-based browser is installed, falling back to the default system browser.
+pub fn open_html_app(path: Option<&Path>, fallback_url: &str) -> std::io::Result<()> {
+    let url = path
+        .and_then(|p| std::fs::canonicalize(p).ok())
+        .and_then(|p| url::Url::from_file_path(p).ok())
+        .map(|u| u.to_string())
+        .unwrap_or_else(|| fallback_url.to_owned());
+
+    #[cfg(not(target_os = "android"))]
+    if let Some(browser) = crate::auth::find_chromium() {
+        let mut cmd = Command::new(&browser);
+        cmd.arg(format!("--app={url}"))
+            .arg("--window-size=1120,780")
+            .arg("--no-first-run")
+            .arg("--no-default-browser-check")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        #[cfg(target_os = "linux")]
+        cmd.arg("--class=rustzone-html");
+        if let Ok(child) = cmd.spawn() {
+            reap(child);
+            return Ok(());
+        }
+    }
+
+    if let Some(p) = path
+        && p.is_file()
+    {
+        return open_target(p);
+    }
+    open_target(fallback_url)
+}
+
 /// Opens a URL or local file/directory in the user's default system application.
 pub fn open_target(target: impl AsRef<OsStr>) -> std::io::Result<()> {
     #[cfg(target_os = "android")]

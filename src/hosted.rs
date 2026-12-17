@@ -17,15 +17,34 @@ fn player(link: &str) -> Option<String> {
             url.path().to_ascii_lowercase().as_str(),
             "/panopto/pages/viewer.aspx" | "/panopto/pages/embed.aspx"
         )
-        || !url
-            .query_pairs()
-            .any(|(k, v)| k.eq_ignore_ascii_case("id") && !v.is_empty())
+        || !url.query_pairs().any(|(k, v)| {
+            (k.eq_ignore_ascii_case("id") || k.eq_ignore_ascii_case("pid")) && !v.is_empty()
+        })
     {
         return None;
     }
     url.set_path("/Panopto/Pages/Embed.aspx");
     Some(url.into())
 }
+
+/// Converts a YouTube `/embed/<id>` URL to a standard `watch?v=<id>` URL for external browsers.
+pub(crate) fn youtube_watch_url(link: &str) -> Option<String> {
+    let url = Url::parse(link).ok()?;
+    let host = url.host_str()?.to_ascii_lowercase();
+    if host != "www.youtube.com"
+        && host != "youtube.com"
+        && host != "www.youtube-nocookie.com"
+        && host != "youtube-nocookie.com"
+    {
+        return None;
+    }
+    let id = url.path().strip_prefix("/embed/")?.split('/').next()?;
+    if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+        return None;
+    }
+    Some(format!("https://www.youtube.com/watch?v={id}"))
+}
+
 impl RustZone {
     pub(crate) fn open_recording(&self, link: &str) -> bool {
         let Some(url) = player(link) else {
@@ -33,6 +52,34 @@ impl RustZone {
         };
         self.hosted_window(url, "Panopto".into(), String::new());
         true
+    }
+
+    /// Opens an embedded iframe resource (Panopto, Brightspace LTI quickLink, YouTube, etc.)
+    /// in an authenticated hosted WebKit window on Linux, or falls back to the system browser.
+    pub(crate) fn open_embed(&mut self, link: &str, title: &str) {
+        let full = if link.starts_with("http://") || link.starts_with("https://") {
+            link.to_owned()
+        } else {
+            format!("{}{link}", instance::origin())
+        };
+        let label = if title.trim().is_empty() {
+            "Embedded content".to_owned()
+        } else {
+            title.trim().to_owned()
+        };
+        if let Some(panopto) = player(&full) {
+            self.hosted_window(panopto, label, String::new());
+            return;
+        }
+        let Ok(parsed) = Url::parse(&full) else {
+            self.open_url(&full);
+            return;
+        };
+        if matches!(parsed.scheme(), "https" | "http") {
+            self.hosted_window(full, label, String::new());
+        } else {
+            self.open_url(&full);
+        }
     }
     pub(crate) fn activity_window(&self, course: u64, post: Option<&str>) {
         if post.is_none() && !self.has_teaching_access(course) {
@@ -126,6 +173,14 @@ fn only_panopto_recordings_become_embeds() {
     assert_eq!(
         player("https://uni.panopto.eu/Panopto/Pages/Viewer.aspx?id=abc&t=50").unwrap(),
         "https://uni.panopto.eu/Panopto/Pages/Embed.aspx?id=abc&t=50"
+    );
+    assert_eq!(
+        player("https://dmureplay.cloud.panopto.eu/Panopto/Pages/Embed.aspx?pid=5c3c").unwrap(),
+        "https://dmureplay.cloud.panopto.eu/Panopto/Pages/Embed.aspx?pid=5c3c"
+    );
+    assert_eq!(
+        youtube_watch_url("https://www.youtube.com/embed/jW8a1zujbh8?rel=0").as_deref(),
+        Some("https://www.youtube.com/watch?v=jW8a1zujbh8")
     );
     for host in [
         "uni.panopto.eu.invalid",

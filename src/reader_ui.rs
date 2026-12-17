@@ -6,7 +6,7 @@ use crate::{
     reader::{Block, Document, Span},
     theme::palette,
     ui::{
-        button, button_icon, caption, divider_color, divider_subtle, font_mono, font_prose,
+        button, caption, divider_color, divider_subtle, font_mono, font_prose,
         font_ui, glass_capsule, glass_circle_button, h_divider, icon, icon_button, pill, r_md,
         r_sm, rgb, scroll_spec, tint,
     },
@@ -28,7 +28,9 @@ pub(crate) fn parse_page(path: &std::path::Path, url: &str) -> anyhow::Result<Ar
     let html = String::from_utf8_lossy(&bytes);
     let origin = Url::parse(crate::instance::origin())?;
     let base = origin.join(url).unwrap_or(origin);
-    Ok(Arc::new(Document::parse(&html, base)))
+    let mut doc = Document::parse(&html, base);
+    doc.local_path = Some(path.to_path_buf());
+    Ok(Arc::new(doc))
 }
 
 pub struct Reader {
@@ -314,24 +316,35 @@ impl RustZone {
         scope: &str,
     ) -> El {
         let p = palette();
-        let mut stack = col().w_full().gap(14.0);
+        let mut stack = col().w_full().gap(10.0);
         for (ix, block) in doc.blocks.iter().enumerate() {
             match block {
-                Block::Heading { level, .. } => {
+                Block::Heading { level, text: spans } => {
                     let sz = match level {
-                        1 => prose_size + 9.0,
-                        2 => prose_size + 5.5,
-                        3 => prose_size + 3.0,
-                        _ => prose_size + 1.0,
+                        1 => prose_size + 8.0,
+                        2 => prose_size + 4.5,
+                        3 => prose_size + 2.0,
+                        _ => prose_size + 0.5,
                     };
-                    stack = stack.child(
-                        text(doc.flat[ix].body.as_str())
-                            .key(format!("{scope}/block/{ix}"))
-                            .font(font_ui(sz, 700.0))
-                            .color(rgb(p.foreground))
-                            .wrap()
-                            .selectable(true),
+                    let top_pad = if ix == 0 {
+                        0.0
+                    } else if *level <= 2 {
+                        10.0
+                    } else {
+                        6.0
+                    };
+                    let heading_style = font_prose(sz, 700.0).lh(crate::ui::fs(sz) * 1.28);
+                    let el_h = render_rich_text(
+                        Some(format!("{scope}/block/{ix}")),
+                        spans,
+                        heading_style,
+                        rgb(p.foreground),
                     );
+                    stack = stack.child(if top_pad > 0.0 {
+                        el().w_full().pt(top_pad).child(el_h)
+                    } else {
+                        el_h
+                    });
                 }
                 Block::Paragraph(spans) => {
                     let links = &doc.flat[ix].links;
@@ -340,35 +353,18 @@ impl RustZone {
                         for (l_ix, (lbl, href)) in links.iter().enumerate() {
                             list = list.child(reader_link_card(
                                 format!("{scope}/link/{ix}/{l_ix}"),
-                                &lbl,
-                                &href,
+                                lbl,
+                                href,
                             ));
                         }
                         stack = stack.child(list);
-                    } else {
-                        let body = doc.flat[ix].body.as_str();
-                        if !body.trim().is_empty() {
-                            stack = stack.child(
-                                text(body)
-                                    .key(format!("{scope}/block/{ix}"))
-                                    .font(font_prose(prose_size, 400.0))
-                                    .color(rgb(p.foreground))
-                                    .w_full()
-                                    .wrap()
-                                    .selectable(true),
-                            );
-                        }
-                        if !links.is_empty() {
-                            let mut list = col().w_full().gap(6.0);
-                            for (l_ix, (lbl, href)) in links.iter().enumerate() {
-                                list = list.child(reader_link_card(
-                                    format!("{scope}/link/{ix}/{l_ix}"),
-                                    &lbl,
-                                    &href,
-                                ));
-                            }
-                            stack = stack.child(list);
-                        }
+                    } else if !doc.flat[ix].body.trim().is_empty() {
+                        stack = stack.child(render_rich_text(
+                            Some(format!("{scope}/block/{ix}")),
+                            spans,
+                            font_prose(prose_size, 400.0),
+                            rgb(p.foreground),
+                        ));
                     }
                 }
                 Block::Item {
@@ -383,54 +379,38 @@ impl RustZone {
                         for (l_ix, (lbl, href)) in links.iter().enumerate() {
                             item_col = item_col.child(reader_link_card(
                                 format!("{scope}/item-link/{ix}/{l_ix}"),
-                                &lbl,
-                                &href,
+                                lbl,
+                                href,
                             ));
                         }
                     } else {
-                        item_col = item_col.child(
-                            text(doc.flat[ix].body.as_str())
-                                .font(font_prose(prose_size, 400.0))
-                                .color(rgb(p.foreground))
-                                .w_full()
-                                .wrap()
-                                .selectable(true),
-                        );
-                        for (l_ix, (lbl, href)) in links.iter().enumerate() {
-                            item_col = item_col.child(reader_link_card(
-                                format!("{scope}/item-link/{ix}/{l_ix}"),
-                                &lbl,
-                                &href,
-                            ));
-                        }
+                        item_col = item_col.child(render_rich_text(
+                            None,
+                            spans,
+                            font_prose(prose_size, 400.0),
+                            rgb(p.foreground),
+                        ));
                     }
                     stack = stack.child(
                         row()
                             .w_full()
-                            .pl(12.0 + indent)
+                            .pl(10.0 + indent)
                             .items_start()
                             .gap(8.0)
                             .child(
                                 text(marker.as_str())
-                                    .font(font_ui(prose_size, 600.0))
+                                    .font(font_prose(prose_size, 600.0))
                                     .color(rgb(p.accent)),
                             )
                             .child(item_col),
                     );
                 }
                 Block::Embed { url, title } => {
-                    let url_open = url.clone();
-                    let label = if title.is_empty() {
-                        url.as_str()
-                    } else {
-                        title.as_str()
-                    };
-                    let label_open = label.to_owned();
-                    stack = stack.child(
-                        button_icon(format!("{scope}/embed/{ix}"), "external", label).on_press(
-                            move |s: &mut RustZone| s.open_reader_link(&url_open, &label_open),
-                        ),
-                    );
+                    stack = stack.child(reader_embed_card(
+                        format!("{scope}/embed/{ix}"),
+                        url,
+                        title,
+                    ));
                 }
                 Block::Code(code) => {
                     let copy_text = code.clone();
@@ -478,59 +458,62 @@ impl RustZone {
                                 ),
                         );
                 }
-                Block::Quote(_) => {
+                Block::Quote(spans) => {
                     stack = stack.child(
                         row()
                             .w_full()
                             .px(14.0)
                             .py(10.0)
-                            .radius(r_sm())
-                            .fill(tint(p.accent, 0x12))
+                            .gap(12.0)
+                            .radius(r_md())
+                            .continuous_corners()
+                            .fill(tint(p.foreground, 0x08))
                             .border_sides([0.0, 0.0, 0.0, 3.0], rgb(p.accent))
                             .child(
-                                text(doc.flat[ix].body.as_str())
-                                    .font(font_prose(prose_size, 400.0).italic())
-                                    .color(rgb(p.foreground))
-                                    .grow(1.0)
-                                    .min_w(0.0)
-                                    .wrap()
-                                    .selectable(true),
+                                render_rich_text(
+                                    None,
+                                    spans,
+                                    font_prose(prose_size, 400.0).italic(),
+                                    rgb(p.foreground),
+                                )
+                                .grow(1.0)
+                                .min_w(0.0),
                             ),
                     );
                 }
                 Block::Rule => {
-                    stack = stack.child(h_divider());
+                    stack = stack.child(el().w_full().py(4.0).child(h_divider()));
                 }
                 Block::Image { url, alt } => {
                     if let Some(path) = self.page_images.get(url)
-                        && let Some(img) = self.cached_image(path).filter(|i| i.size().is_some())
+                        && let Some(img) = self.cached_image(path)
+                        && let Some([iw, ih]) = img.size()
+                        && iw > 0
+                        && ih > 0
                     {
                         let p_clone = path.clone();
                         let alt_clone = alt.clone();
-                        stack = stack.child(
-                            col()
-                                .gap(6.0)
-                                .child(
-                                    el().key(format!("{scope}/img/{ix}"))
-                                        .w_full()
-                                        .h(360.0)
-                                        .radius(r_md())
-                                        .clip_rounded(r_md())
-                                        .cursor(Cursor::Pointer)
-                                        .pixels_fit(img.pixels(), SurfaceFit::Fit)
-                                        .on_press(move |s: &mut RustZone| {
-                                            s.lightbox_image =
-                                                Some((p_clone.clone(), alt_clone.clone()));
-                                        }),
-                                )
-                                .child(if !alt.is_empty() {
-                                    caption(alt.clone())
-                                } else {
-                                    el()
+                        let ratio = (iw as f32 / ih as f32).clamp(0.4, 6.0);
+                        let mut img_col = col().w_full().gap(6.0).child(
+                            el().key(format!("{scope}/img/{ix}"))
+                                .w_full()
+                                .max_w(iw as f32)
+                                .aspect_ratio(ratio)
+                                .max_h(360.0)
+                                .radius(r_md())
+                                .continuous_corners()
+                                .clip_rounded(r_md())
+                                .cursor(Cursor::Pointer)
+                                .pixels_fit(img.pixels(), SurfaceFit::Fit)
+                                .on_press(move |s: &mut RustZone| {
+                                    s.lightbox_image =
+                                        Some((p_clone.clone(), alt_clone.clone()));
                                 }),
                         );
-                    } else if !alt.is_empty() {
-                        stack = stack.child(caption(format!("[Image: {alt}]")));
+                        if !alt.is_empty() {
+                            img_col = img_col.child(caption(alt.clone()));
+                        }
+                        stack = stack.child(img_col);
                     }
                 }
                 Block::Table(rows) => {
@@ -588,27 +571,26 @@ impl RustZone {
                                 for (l_ix, (lbl, href)) in links.iter().enumerate() {
                                     ccol = ccol.child(reader_link_card(
                                         format!("{scope}/tbl/{ix}/{r_ix}/{c_ix}/{l_ix}"),
-                                        &lbl,
-                                        &href,
+                                        lbl,
+                                        href,
                                     ));
                                 }
                                 trow = trow.child(ccol);
                             } else {
+                                let weight = if cell.header || r_ix == 0 {
+                                    650.0
+                                } else {
+                                    400.0
+                                };
                                 trow = trow.child(
-                                    text(cell.flat.body.as_str())
-                                        .key(format!("{scope}/cell/{ix}/{r_ix}/{c_ix}"))
-                                        .font(font_ui(
-                                            12.5,
-                                            if cell.header || r_ix == 0 {
-                                                600.0
-                                            } else {
-                                                400.0
-                                            },
-                                        ))
-                                        .color(rgb(p.foreground))
-                                        .w(cell_width)
-                                        .grow(width / 60.)
-                                        .wrap(),
+                                    render_rich_text(
+                                        Some(format!("{scope}/cell/{ix}/{r_ix}/{c_ix}")),
+                                        &cell.text,
+                                        font_prose(13.0, weight),
+                                        rgb(p.foreground),
+                                    )
+                                    .w(cell_width)
+                                    .grow(width / 60.),
                                 );
                             }
                         }
@@ -638,7 +620,18 @@ impl RustZone {
         let tid = topic.topic_id;
         let title_note = topic.title.clone();
 
-        let actions = row()
+        let interactive_local = reader
+            .document
+            .as_ref()
+            .filter(|d| d.interactive)
+            .and_then(|d| d.local_path.clone());
+        let interactive_fallback = reader
+            .document
+            .as_ref()
+            .map(|d| d.base.to_string())
+            .unwrap_or_else(|| url_open.clone());
+
+        let mut actions = row()
             .items_center()
             .gap(if is_mobile { 2.0 } else { 6.0 })
             .child(
@@ -654,14 +647,28 @@ impl RustZone {
                 move |s: &mut RustZone| {
                     s.open_note_editor(course_id, tid, title_note.clone());
                 },
-            ))
-            .child(
-                icon_button("reader/open-web", "external", "Open in browser").on_press(
+            ));
+        if let Some(local_path) = interactive_local {
+            actions = actions.child(
+                icon_button("reader/open-interactive", "play", "Open interactive page").on_press(
                     move |s: &mut RustZone| {
-                        s.open_url(&url_open);
+                        if let Err(err) = crate::platform::open_html_app(
+                            Some(local_path.as_path()),
+                            &interactive_fallback,
+                        ) {
+                            s.push_toast(format!("Could not open page: {err}"));
+                        }
                     },
                 ),
             );
+        }
+        let actions = actions.child(
+            icon_button("reader/open-web", "external", "Open in browser").on_press(
+                move |s: &mut RustZone| {
+                    s.open_url(&url_open);
+                },
+            ),
+        );
 
         let toolbar = if is_mobile {
             row()
@@ -754,6 +761,8 @@ impl RustZone {
                 .h_full()
                 .min_h(0.0)
                 .scroll(scroll_spec())
+                .scroll_edge_fade(20.0)
+                .scroll_margin(24.0)
                 .child(
                     col().w_full().items_center().px(32.0).py(28.0).child(
                         col()
@@ -815,19 +824,51 @@ impl RustZone {
                         );
                     }
                 }
-                split = split.child(
-                    col()
-                        .key("reader/outline-drawer")
-                        .w(240.0)
-                        .h_full()
-                        .min_h(0.0)
-                        .fill(rgb(p.sidebar))
-                        .border_sides([0.0, 0.0, 0.0, 1.0], divider_color())
-                        .transition(motion::side_panel_transition())
-                        .transition_motion(motion::SMOOTH, motion::SNAPPY)
-                        .scroll(scroll_spec())
-                        .child(headings),
-                );
+                if is_mobile {
+                    split = split.child(
+                        col()
+                            .key("reader/outline-drawer")
+                            .w(220.0)
+                            .h_full()
+                            .min_h(0.0)
+                            .fill(rgb(p.sidebar))
+                            .border_sides([0.0, 0.0, 0.0, 1.0], divider_color())
+                            .transition(motion::side_panel_transition())
+                            .transition_motion(motion::SMOOTH, motion::SNAPPY)
+                            .scroll(scroll_spec())
+                            .child(headings),
+                    );
+                } else {
+                    let viewport_w = self
+                        .preview_display
+                        .lock()
+                        .map(|d| d.0)
+                        .unwrap_or(1080.0);
+                    let (_left_w, right_w, splitter) = crate::layout::two_pane_horizontal_splitter(
+                        "split/reader-outline",
+                        crate::layout::SplitterStyle::Flush,
+                        viewport_w,
+                        1.0 - self.state.reader_outline_ratio,
+                        0.80,
+                        320.0,
+                        180.0,
+                        |s| 1.0 - s.state.reader_outline_ratio,
+                        |s, r| s.state.reader_outline_ratio = (1.0 - r).clamp(0.12, 0.45),
+                    );
+                    split = split.child(splitter).child(
+                        col()
+                            .key("reader/outline-drawer")
+                            .w(right_w.round())
+                            .shrink_by(0.0)
+                            .h_full()
+                            .min_h(0.0)
+                            .fill(rgb(p.sidebar))
+                            .transition(motion::side_panel_transition())
+                            .transition_motion(motion::SMOOTH, motion::SNAPPY)
+                            .scroll(scroll_spec())
+                            .child(headings),
+                    );
+                }
             }
             split
         } else {
@@ -951,4 +992,197 @@ fn reader_link_card(key: String, label: &str, url: &str) -> El {
         card = card.child(pill(&kind, p.accent));
     }
     card
+}
+
+fn render_rich_text(
+    key: Option<String>,
+    spans: &[Span],
+    style: rune::TextStyle,
+    base_color: rune::Color,
+) -> El {
+    let p = palette();
+    let mut body = String::new();
+    let mut rune_spans: Vec<rune::Span> = Vec::new();
+    let mut links: Vec<(std::ops::Range<usize>, String)> = Vec::new();
+
+    for s in spans {
+        let start = body.len();
+        body.push_str(&s.text);
+        let end = body.len();
+        if end == start {
+            continue;
+        }
+        if s.style.bold || s.style.italic || s.style.code || s.style.link.is_some() {
+            let mut rs = rune::Span::new(start, end);
+            if s.style.bold {
+                rs.weight = Some(680.0);
+            }
+            if s.style.italic {
+                rs.italic = true;
+            }
+            if s.style.code {
+                rs.mono = true;
+                rs.bg = Some(tint(p.foreground, 0x16));
+                rs.bg_pad = 3.0;
+            }
+            if let Some(href) = &s.style.link {
+                rs.color = Some(rgb(p.accent));
+                rs.underline = Some(tint(p.accent, 0x77));
+                if let Some((prev_range, prev_href)) = links.last_mut()
+                    && prev_href == href.as_ref()
+                    && prev_range.end == start
+                {
+                    prev_range.end = end;
+                } else {
+                    links.push((start..end, href.to_string()));
+                }
+            }
+            rune_spans.push(rs);
+        }
+    }
+
+    let mut t = rune::rich(body, rune_spans)
+        .font(style)
+        .color(base_color)
+        .w_full()
+        .wrap()
+        .selectable(true);
+    if let Some(k) = key {
+        t = t.key(k);
+    }
+    if !links.is_empty() {
+        for (range, href) in links {
+            t = t.link(
+                rune::Link::new(range, href)
+                    .hover(rune::LinkPaint::default().underline(rgb(p.accent))),
+            );
+        }
+        t = t.on_link(|s: &mut RustZone, href: &str, _| {
+            s.open_reader_link(href, "");
+        });
+    }
+    t
+}
+
+fn reader_embed_card(key: String, url: &str, title: &str) -> El {
+    let p = palette();
+    let lower = url.to_ascii_lowercase();
+    let title_lower = title.to_ascii_lowercase();
+    let host = Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_owned))
+        .unwrap_or_default();
+
+    let (icon_name, provider, action_label) = if lower.contains("panopto.") {
+        ("video", "Panopto", "Watch")
+    } else if lower.contains("youtube.com") || lower.contains("youtu.be") {
+        ("video", "YouTube", "Watch")
+    } else if lower.contains("vimeo.com") {
+        ("video", "Vimeo", "Watch")
+    } else if lower.contains("quicklink.d2l") {
+        let is_video = title_lower.contains("video")
+            || title_lower.contains("panopto")
+            || title_lower.contains("recording")
+            || title_lower.contains("lecture")
+            || title_lower.contains("part ");
+        (
+            if is_video { "video" } else { "play" },
+            "Embedded tool",
+            if is_video { "Watch" } else { "Open" },
+        )
+    } else {
+        ("external", "Embedded page", "Open")
+    };
+
+    let display_title = if title.trim().is_empty() {
+        provider
+    } else {
+        title.trim()
+    };
+    let subtitle = if host.is_empty() {
+        provider.to_owned()
+    } else {
+        format!("{provider} · {host}")
+    };
+
+    let open_url = url.to_owned();
+    let open_title = display_title.to_owned();
+    let browser_url = crate::hosted::youtube_watch_url(url).unwrap_or_else(|| url.to_owned());
+
+    let open_btn_url = open_url.clone();
+    let open_btn_title = open_title.clone();
+
+    row()
+        .key(key.clone())
+        .w_full()
+        .px(12.0)
+        .py(10.0)
+        .gap(12.0)
+        .items_center()
+        .radius(r_md())
+        .continuous_corners()
+        .fill(rgb(p.panel))
+        .border(1.0, divider_color())
+        .cursor(Cursor::Pointer)
+        .hover_fill(rgb(p.raised))
+        .press_fill(tint(p.accent, 0x16))
+        .on_press(move |s: &mut RustZone| s.open_embed(&open_url, &open_title))
+        .child(
+            el().w(34.0)
+                .h(34.0)
+                .shrink_by(0.0)
+                .center()
+                .radius(r_sm())
+                .continuous_corners()
+                .fill(tint(p.accent, 0x1a))
+                .child(icon(icon_name, 16.0, rgb(p.accent))),
+        )
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(
+                    text(display_title)
+                        .font(font_prose(13.5, 600.0))
+                        .color(rgb(p.foreground))
+                        .wrap(),
+                )
+                .child(
+                    text(subtitle)
+                        .font(font_ui(11.0, 400.0))
+                        .color(rgb(p.muted))
+                        .truncate(),
+                ),
+        )
+        .child(
+            row()
+                .items_center()
+                .gap(4.0)
+                .shrink_by(0.0)
+                .child(
+                    crate::ui::button_icon_accent(
+                        format!("{key}/play"),
+                        if action_label == "Watch" {
+                            "play"
+                        } else {
+                            "open"
+                        },
+                        action_label,
+                    )
+                    .on_press(move |s: &mut RustZone| {
+                        s.open_embed(&open_btn_url, &open_btn_title);
+                    }),
+                )
+                .child(
+                    icon_button(
+                        format!("{key}/browser"),
+                        "external",
+                        "Open in external browser",
+                    )
+                    .on_press(move |s: &mut RustZone| {
+                        s.open_url(&browser_url);
+                    }),
+                ),
+        )
 }

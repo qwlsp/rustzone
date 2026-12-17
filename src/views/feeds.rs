@@ -1456,6 +1456,8 @@ impl RustZone {
                 .grow(1.0)
                 .min_h(0.0)
                 .scroll(scroll_spec())
+                .scroll_edge_fade(20.0)
+                .scroll_margin(24.0)
                 .child(
                     col()
                         .w_full()
@@ -2074,6 +2076,8 @@ impl RustZone {
                 .grow(1.0)
                 .min_h(0.0)
                 .scroll(scroll_spec())
+                .scroll_edge_fade(20.0)
+                .scroll_margin(24.0)
                 .child(
                     col()
                         .w_full()
@@ -2720,6 +2724,8 @@ impl RustZone {
                 .grow(1.0)
                 .min_h(0.0)
                 .scroll(scroll_spec())
+                .scroll_edge_fade(20.0)
+                .scroll_margin(24.0)
                 .child(
                     col()
                         .w_full()

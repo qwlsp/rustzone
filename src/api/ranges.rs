@@ -29,6 +29,7 @@ fn read_piece(
     stop: &AtomicBool,
     high_water: &AtomicUsize,
 ) -> Result<Vec<u8>> {
+    let _span = crate::prof_span!("net::range_piece");
     let headers = response.headers();
     ensure!(
         response.status() == 206
@@ -56,6 +57,7 @@ fn read_piece(
         return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
     }
     ensure!(data.len() as u64 == end - start, "Unexpected range length");
+    bench::record_bytes_in(data.len() as u64);
     Ok(data)
 }
 
@@ -63,6 +65,7 @@ pub(super) fn parse(response: &Response<Body>) -> Option<Probe> {
     if response.status() != 206 {
         return None;
     }
+    let _span = crate::prof_span!("net::range_piece");
     let headers = response.headers();
     let size = headers
         .get("content-range")?
@@ -261,7 +264,7 @@ impl Probe {
             if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
                 bail!("Prefetch cancelled")
             }
-            match rx.recv_timeout(Duration::from_millis(80)) {
+            match rx.recv_timeout(Duration::from_millis(30)) {
                 Ok((i, result)) if !received[i] => {
                     let data = match result {
                         Ok(data) => data,
@@ -311,20 +314,21 @@ impl Probe {
                     last_report = Instant::now();
                 }
             }
-            // Once every piece is in flight and at least half have completed,
-            // hedge stragglers that lag behind peers on the dedicated hedge lane.
-            if cancel.is_none() && next == count && left > 0 && races < max_hedges {
+            // Once enough pieces have completed to establish a baseline (or the
+            // final wave stalls), hedge stragglers on the dedicated hedge lane.
+            if cancel.is_none() && left > 0 && races < max_hedges {
                 let completed = count - left;
-                let cutoff = if completed >= count / 2 {
+                let cutoff = if completed >= (count / 3).max(2) {
                     median_duration(&durations)
-                        .map(|med| (med * 5 / 4).max(Duration::from_millis(550)))
+                        .map(|med| (med * 3 / 2).max(Duration::from_millis(180)))
                 } else {
                     None
                 };
-                let stalled =
-                    left <= (streams / 3).max(2) && last_progress.elapsed() >= Duration::from_millis(120);
+                let stalled = next == count
+                    && left <= (streams / 3).max(2)
+                    && last_progress.elapsed() >= Duration::from_millis(80);
                 if cutoff.is_some() || stalled {
-                    let mut candidates: Vec<(usize, usize)> = (0..count)
+                    let mut candidates: Vec<(usize, usize)> = (0..next)
                         .filter(|&i| {
                             !received[i]
                                 && !hedged[i]

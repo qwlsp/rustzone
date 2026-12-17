@@ -5,7 +5,7 @@ use crate::{
     theme::palette,
     ui::*,
 };
-use rune::{Cursor, El, col, el, row, text};
+use rune::{Color, Cursor, El, col, el, row, text};
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 const REMINDER_LEAD: i64 = 48 * 3600;
@@ -342,60 +342,45 @@ impl RustZone {
     }
     pub(crate) fn notification_panel(&self, width: f32, height: f32, top: f32, right: f32) -> El {
         let p = palette();
+        let is_mobile = width < 600.0;
         let notices = self.notices();
+        let unread_total = notices.iter().filter(|n| self.unread_notice(n)).count();
+        let grade_total = notices
+            .iter()
+            .filter(|n| matches!(n.target, Some((CourseTab::Grades, _))))
+            .count();
         let mut items: Vec<_> = notices.iter().collect();
         if self.notification_grades {
             items.retain(|n| matches!(n.target, Some((CourseTab::Grades, _))));
         }
-        let mut list = col()
-            .key(if self.notification_grades {
-                "notifications/grade-list"
-            } else {
-                "notifications/list"
-            })
-            .w_full()
-            .min_h(0.)
-            .max_h((height - top - 80.).clamp(50., 540.))
-            .scroll(scroll_spec());
+
+        let mut rows = col().w_full();
         if items.is_empty() {
-            list = list.child(
+            rows = rows.child(
                 col()
                     .w_full()
-                    .py(36.)
+                    .py(40.)
                     .center()
-                    .gap(12.)
-                    .child(icon("bell", 28., rgb(p.muted)))
-                    .child(caption("No updates yet")),
+                    .gap(10.)
+                    .child(icon("bell", 24., rgb(p.muted)))
+                    .child(caption(if self.notification_grades {
+                        "No grade updates yet"
+                    } else {
+                        "You're all caught up"
+                    })),
             );
         }
         let now = api::format_iso_short(&api::utc_iso(api::now_unix_secs()));
-        for n in items.iter().take(self.notification_limit) {
+        for (ix, n) in items.iter().take(self.notification_limit).enumerate() {
             let unread = self.unread_notice(n);
             let color = match n.glyph {
                 "award" => p.green,
                 "news" => p.purple,
                 _ => p.blue,
             };
-            let mut metadata = row()
-                .w_full()
-                .items_center()
-                .gap(5.)
-                .child(icon("book", 12., rgb(p.muted)))
-                .child(
-                    text(n.course.to_owned())
-                        .font(font_ui(11.5, 450.))
-                        .color(rgb(p.muted))
-                        .grow(1.)
-                        .min_w(0.)
-                        .truncate(),
-                );
             let reminder = n.reminder.clone();
-            if let Some(r) = &reminder {
-                metadata = metadata.child(icon("clock", 11., rgb(p.muted))).child(
-                    text(r.when.clone())
-                        .font(font_ui(11.5, 550.))
-                        .color(rgb(p.accent)),
-                );
+            let (time_label, time_full, time_color) = if let Some(r) = &reminder {
+                (r.when.clone(), format!("{} ({})", n.kind, r.when), p.accent)
             } else if n.time > 0 {
                 let iso = api::utc_iso(n.time);
                 let full = api::format_iso_short(&iso);
@@ -410,13 +395,11 @@ impl RustZone {
                 } else {
                     full.get(..10).unwrap_or(&full).to_owned()
                 };
-                metadata = metadata.child(icon("clock", 11., rgb(p.muted))).child(
-                    text(date)
-                        .font(font_ui(11., 450.))
-                        .color(rgb(p.muted))
-                        .help(full),
-                );
-            }
+                (date, full, p.muted)
+            } else {
+                (String::new(), String::new(), p.muted)
+            };
+
             let cid = n.cid;
             let news = n.news;
             let target = n.target.clone();
@@ -432,113 +415,161 @@ impl RustZone {
             } else {
                 &title
             };
+
             let mut headline = row().w_full().items_center().gap(8.).child(
                 text(preview.to_owned())
                     .grow(1.)
                     .min_w(0.)
                     .truncate()
-                    .font(font_ui(14., if unread { 650. } else { 500. }))
+                    .help_when_truncated(preview.to_owned())
+                    .font(font_ui(13., if unread { 600. } else { 500. }))
                     .color(rgb(p.foreground)),
             );
             if let Some(score) = &n.score {
                 headline = headline.child(pill(score.clone(), color).shrink_by(0.));
+            } else if !time_label.is_empty() {
+                let mut t = text(time_label.as_str())
+                    .font(crate::ui::font_mono(11., 500.))
+                    .color(rgb(time_color))
+                    .shrink_by(0.);
+                if !time_full.is_empty() {
+                    t = t.help(time_full);
+                }
+                headline = headline.child(t);
             }
+
+            let mut subline = row().w_full().items_center().gap(8.).child(
+                text(n.course.to_owned())
+                    .font(font_ui(11.5, 400.))
+                    .color(rgb(p.muted))
+                    .grow(1.)
+                    .min_w(0.)
+                    .truncate(),
+            );
+            if n.score.is_some() && !time_label.is_empty() {
+                subline = subline.child(
+                    text(time_label)
+                        .font(crate::ui::font_mono(10.5, 500.))
+                        .color(rgb(time_color))
+                        .shrink_by(0.),
+                );
+            }
+
             let hint = format!(
                 "{}\n{}\n{} {}",
                 reminder
                     .as_ref()
-                    .map_or_else(|| n.kind.to_owned(), |r| format!("{} · {}", n.kind, r.when)),
+                    .map_or_else(|| n.kind.to_owned(), |r| format!("{} ({})", n.kind, r.when)),
                 n.course,
                 title,
                 n.score.as_deref().unwrap_or_default()
             );
-            list = list.child(
-                row()
-                    .key(format!("notifications/{}", n.key))
-                    .role("button")
-                    .label(&hint)
-                    .w_full()
-                    .items_center()
-                    .gap(11.)
-                    .px(14.)
-                    .py(11.)
-                    .cursor(Cursor::Pointer)
-                    .fill(tint(p.accent, if unread { 0x09 } else { 0 }))
-                    .hover_fill(rgb(p.raised))
-                    .border_sides([1., 0., 0., if unread { 3. } else { 0. }], divider_subtle())
-                    .child(
-                        el().size(34., 34.)
-                            .radius(11.)
-                            .center()
-                            .fill(tint(color, 0x1c))
-                            .help(n.kind)
-                            .child(icon(n.glyph, 18., rgb(color))),
-                    )
-                    .child(
-                        col()
-                            .min_w(0.)
-                            .grow(1.)
-                            .gap(4.)
-                            .child(headline)
-                            .child(metadata),
-                    )
-                    .on_press_tx(move |s: &mut RustZone, tx: &mut rune::Tx| {
-                        s.notification_limit = 0;
-                        if let Some(id) = news {
-                            s.new_announcements.remove(&id);
-                            s.state.seen_announcements.insert(id);
+
+            let mut item_row = row()
+                .key(format!("notifications/{}", n.key))
+                .role("button")
+                .label(&hint)
+                .w_full()
+                .items_center()
+                .gap(10.)
+                .px(12.)
+                .py(9.5)
+                .cursor(Cursor::Pointer)
+                .fill(if unread {
+                    tint(p.accent, 0x0c)
+                } else {
+                    Color::TRANSPARENT
+                })
+                .hover_fill(tint(p.foreground, 0x0e))
+                .child(
+                    el().size(6., 6.)
+                        .radius(3.)
+                        .shrink_by(0.)
+                        .fill(if unread {
+                            rgb(p.accent)
                         } else {
-                            s.state.read_notifications.insert(key.clone());
+                            Color::TRANSPARENT
+                        }),
+                )
+                .child(
+                    el().size(28., 28.)
+                        .radius(8.)
+                        .shrink_by(0.)
+                        .center()
+                        .fill(tint(color, 0x1a))
+                        .help(n.kind)
+                        .child(icon(n.glyph, 14., rgb(color))),
+                )
+                .child(
+                    col()
+                        .min_w(0.)
+                        .grow(1.)
+                        .gap(2.)
+                        .child(headline)
+                        .child(subline),
+                )
+                .on_press_tx(move |s: &mut RustZone, tx: &mut rune::Tx| {
+                    s.notification_limit = 0;
+                    if let Some(id) = news {
+                        s.new_announcements.remove(&id);
+                        s.state.seen_announcements.insert(id);
+                    } else {
+                        s.state.read_notifications.insert(key.clone());
+                    }
+                    #[cfg(not(test))]
+                    s.state.save();
+                    if let Some(r) = &reminder {
+                        match r.kind {
+                            DeadlineKind::Assignment => s.open_assignment(cid, r.id, None),
+                            DeadlineKind::Quiz => s.open_quiz(cid, r.id),
+                            DeadlineKind::Event if !r.url.is_empty() => s.open_url(&r.url),
+                            DeadlineKind::Event => s.set_view(crate::View::Deadlines),
                         }
-                        #[cfg(not(test))]
-                        s.state.save();
-                        if let Some(r) = &reminder {
-                            match r.kind {
-                                DeadlineKind::Assignment => s.open_assignment(cid, r.id, None),
-                                DeadlineKind::Quiz => s.open_quiz(cid, r.id),
-                                DeadlineKind::Event if !r.url.is_empty() => s.open_url(&r.url),
-                                DeadlineKind::Event => s.set_view(crate::View::Deadlines),
-                            }
-                        } else if let Some((tab, anchor)) = &target {
-                            if let Some(course) = s.courses.iter().find(|c| c.id == cid).cloned() {
-                                s.open_course_at(course, *tab);
-                                tx.scroll_into_view(anchor.clone());
-                            }
-                        } else if let Some(id) = news {
-                            let html = s
-                                .news_cache
-                                .get(&cid)
-                                .and_then(|list| list.iter().find(|n| n.id == id))
-                                .map(|n| {
-                                    if n.body.html.is_empty() {
-                                        n.body
-                                            .text
-                                            .replace('&', "&amp;")
-                                            .replace('<', "&lt;")
-                                            .replace('\n', "<br>")
-                                    } else {
-                                        n.body.html.clone()
-                                    }
-                                })
-                                .unwrap_or_default();
-                            s.read_announcement(
-                                title.clone(),
-                                html,
-                                format!("/d2l/home/{cid}"),
-                            );
+                    } else if let Some((tab, anchor)) = &target {
+                        if let Some(course) = s.courses.iter().find(|c| c.id == cid).cloned() {
+                            s.open_course_at(course, *tab);
+                            tx.scroll_into_view(anchor.clone());
                         }
-                    }),
-            );
+                    } else if let Some(id) = news {
+                        let html = s
+                            .news_cache
+                            .get(&cid)
+                            .and_then(|list| list.iter().find(|n| n.id == id))
+                            .map(|n| {
+                                if n.body.html.is_empty() {
+                                    n.body
+                                        .text
+                                        .replace('&', "&amp;")
+                                        .replace('<', "&lt;")
+                                        .replace('\n', "<br>")
+                                } else {
+                                    n.body.html.clone()
+                                }
+                            })
+                            .unwrap_or_default();
+                        s.read_announcement(
+                            title.clone(),
+                            html,
+                            format!("/d2l/home/{cid}"),
+                        );
+                    }
+                });
+            if ix > 0 {
+                item_row = item_row.border_sides([1., 0., 0., 0.], divider_subtle());
+            }
+            rows = rows.child(crate::motion::interactive_row(item_row));
         }
+
         if items.len() > self.notification_limit {
             let remaining = items.len() - self.notification_limit;
-            let hint = format!("Show {} older notifications", remaining.min(8));
-            list = list.child(
+            let hint = format!("Show {} older notifications", remaining.min(12));
+            rows = rows.child(
                 row()
                     .w_full()
                     .justify_center()
-                    .py(8.)
-                    .child(crate::motion::interactive(
+                    .py(10.)
+                    .border_sides([1., 0., 0., 0.], divider_subtle())
+                    .child(crate::motion::interactive_row(
                         row()
                             .key("notifications/more")
                             .role("button")
@@ -547,77 +578,114 @@ impl RustZone {
                             .cursor(Cursor::Pointer)
                             .items_center()
                             .gap(6.)
-                            .h(34.)
-                            .px(15.)
-                            .radius(17.)
-                            .fill(tint(p.accent, 0x12))
-                            .border(1., tint(p.accent, 0x34))
-                            .hover_fill(tint(p.accent, 0x24))
-                            .press_fill(tint(p.accent, 0x38))
+                            .h(30.)
+                            .px(12.)
+                            .radius(r_sm())
+                            .fill(tint(p.foreground, 0x0c))
+                            .hover_fill(tint(p.foreground, 0x16))
                             .child(
-                                icon("chevron", 15., rgb(p.accent))
-                                    .icon_rotation(std::f32::consts::FRAC_PI_2),
+                                text(format!("Load {remaining} older"))
+                                    .font(font_ui(12., 500.))
+                                    .color(rgb(p.foreground)),
                             )
-                            .child(
-                                text(format!("{remaining} more"))
-                                    .font(font_ui(12., 600.))
-                                    .color(rgb(p.accent)),
-                            )
-                            .on_press(|s: &mut RustZone| s.notification_limit += 8),
+                            .on_press(|s: &mut RustZone| s.notification_limit += 12),
                     )),
             );
         }
-        let card = col()
-            .key("notifications/card")
-            .w((width - right - 10.).clamp(1., 426.))
-            .radius(r_lg())
-            .clip_rounded(r_lg())
-            .fill(rgb(p.panel))
-            .border(1., divider_color())
-            .shadow(8., 28., tint(0, 0x48))
+
+        let max_card_h = (height - top - if is_mobile { 16. } else { 24. }).clamp(220., 540.);
+        let max_list_h = (max_card_h - 86.).clamp(80., 460.);
+
+        let scroll_list = col()
+            .key(if self.notification_grades {
+                "notifications/grade-list"
+            } else {
+                "notifications/list"
+            })
+            .w_full()
+            .min_h(0.)
+            .max_h(max_list_h)
+            .scroll(scroll_spec())
+            .scroll_edge_fade(16.0)
+            .scroll_margin(20.0)
+            .child(rows);
+
+        let filter_tab = |key: &'static str, label: String, active: bool, to_grades: bool| {
+            crate::motion::interactive_row(
+                row()
+                    .key(key)
+                    .role("tab")
+                    .px(10.)
+                    .py(4.5)
+                    .radius(r_sm())
+                    .continuous_corners()
+                    .cursor(Cursor::Pointer)
+                    .fill(if active {
+                        tint(p.accent, 0x24)
+                    } else {
+                        Color::TRANSPARENT
+                    })
+                    .hover_fill(if active {
+                        tint(p.accent, 0x2e)
+                    } else {
+                        tint(p.foreground, 0x10)
+                    })
+                    .on_press(move |s: &mut RustZone| {
+                        s.notification_grades = to_grades;
+                        s.notification_limit = 30;
+                        if to_grades && !s.offline {
+                            s.fetch_all_grades();
+                        }
+                    })
+                    .child(
+                        text(label)
+                            .font(font_ui(12., if active { 600. } else { 500. }))
+                            .color(if active { rgb(p.accent) } else { rgb(p.muted) }),
+                    ),
+            )
+        };
+
+        let mut header_left = row()
+            .items_center()
+            .gap(8.)
+            .grow(1.)
+            .min_w(0.)
+            .child(
+                text("Notifications")
+                    .font(font_ui(14., 650.))
+                    .color(rgb(p.foreground)),
+            );
+        if unread_total > 0 {
+            header_left = header_left.child(
+                row()
+                    .px(6.)
+                    .py(1.5)
+                    .radius(99.)
+                    .fill(tint(p.accent, 0x24))
+                    .child(
+                        text(unread_total.to_string())
+                            .font(crate::ui::font_mono(10.5, 650.))
+                            .color(rgb(p.accent)),
+                    ),
+            );
+        }
+
+        let header = col()
+            .w_full()
+            .shrink_by(0.)
             .child(
                 row()
                     .w_full()
                     .px(14.)
-                    .py(8.)
-                    .gap(10.)
+                    .pt(10.)
+                    .pb(6.)
+                    .gap(6.)
                     .items_center()
-                    .child(icon("bell", 18., rgb(p.accent)))
+                    .child(header_left)
                     .child(
-                        text(if self.notification_grades {
-                            "Grades"
-                        } else {
-                            "Notifications"
-                        })
-                        .font(font_ui(16., 650.))
-                        .color(rgb(p.foreground))
-                        .grow(1.),
-                    )
-                    .child(
-                        icon_button(
-                            "notifications/grades",
-                            if self.notification_grades {
-                                "bell"
-                            } else {
-                                "award"
-                            },
-                            if self.notification_grades {
-                                "All notifications"
-                            } else {
-                                "Grades and feedback"
-                            },
-                        )
-                        .on_press(|s: &mut RustZone| {
-                            s.notification_grades = !s.notification_grades;
-                            s.notification_limit = 8;
-                            if s.notification_grades && !s.offline {
-                                s.fetch_all_grades();
-                            }
-                        }),
-                    )
-                    .child(
-                        icon_button("notifications/read", "check", "Mark all as read").on_press(
-                            |s: &mut RustZone| {
+                        icon_button("notifications/read", "check", "Mark all as read")
+                            .size(30., 30.)
+                            .on_press(|s: &mut RustZone| {
                                 if s.notification_grades {
                                     let keys = s
                                         .notices()
@@ -638,23 +706,84 @@ impl RustZone {
                                     s.new_announcements.remove(&n.id);
                                 }
                                 s.state.save();
-                            },
-                        ),
+                            }),
                     )
                     .child(
                         icon_button("notifications/close", "close", "Close")
+                            .size(30., 30.)
                             .on_press(|s: &mut RustZone| s.notification_limit = 0),
                     ),
             )
-            .child(list);
-        el().key("notifications/backdrop")
+            .child(
+                row()
+                    .w_full()
+                    .px(12.)
+                    .pb(8.)
+                    .gap(4.)
+                    .items_center()
+                    .child(filter_tab(
+                        "notifications/all",
+                        format!("All ({})", notices.len()),
+                        !self.notification_grades,
+                        false,
+                    ))
+                    .child(filter_tab(
+                        "notifications/grades",
+                        format!("Grades ({grade_total})"),
+                        self.notification_grades,
+                        true,
+                    )),
+            )
+            .child(crate::ui::h_divider());
+
+        let card_w = if is_mobile {
+            (width - 16.).clamp(240., 480.)
+        } else {
+            (width - right - 10.).clamp(280., 404.)
+        };
+
+        let (rim_top, rim_bot) = crate::ui::rim_colors();
+        let card = col()
+            .key("notifications/card")
+            .w(card_w)
+            .radius(r_lg())
+            .continuous_corners()
+            .clip_rounded(r_lg())
+            .fill(rgb(p.panel))
+            .border_gradient(1., rim_top, rim_bot)
+            .box_shadow(crate::ui::modal_shadow())
+            .transition(crate::motion::modal_transition())
+            .transition_motion(crate::motion::snappy(), crate::motion::snappy())
+            .child(header)
+            .child(scroll_list);
+
+        let backdrop = el()
+            .key("notifications/backdrop")
             .absolute(0., 0.)
             .w_full()
             .h_full()
-            .child(
+            .fill(if is_mobile {
+                Color::BLACK.alpha(0.46)
+            } else {
+                Color::TRANSPARENT
+            });
+
+        if is_mobile {
+            backdrop.child(
+                col()
+                    .w_full()
+                    .h_full()
+                    .pt(top)
+                    .px(8.)
+                    .items_center()
+                    .child(card.modal(true, |s: &mut RustZone| s.notification_limit = 0)),
+            )
+        } else {
+            backdrop.child(
                 card.pin(None, Some(top), Some(right), None)
                     .modal(true, |s: &mut RustZone| s.notification_limit = 0),
             )
+        }
     }
 }
 

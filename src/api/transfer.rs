@@ -16,6 +16,7 @@ pub(super) fn save_whole(
     file: &mut impl Write,
     mut progress: impl FnMut(u64, Option<u64>),
 ) -> Result<()> {
+    let _span = crate::prof_span!("net::save_whole");
     let mut reader = response.body_mut().as_reader();
     let mut buf = vec![0; 256 * 1024];
     let mut last = Instant::now();
@@ -37,6 +38,7 @@ pub(super) fn save_whole(
         }
     }
     ensure!(total.is_none_or(|size| size == done), "Incomplete file");
+    bench::record_bytes_in(done);
     progress(done, Some(done));
     Ok(())
 }

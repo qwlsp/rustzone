@@ -627,12 +627,30 @@ pub fn builtin_theme(name: &str) -> Option<Theme> {
             purple: 0xbf5af2,
             ..base
         },
+        "Charcoal Dark" => Theme {
+            background: 0x1f1f1f,
+            panel: 0x242424,
+            sidebar: 0x181818,
+            raised: 0x2c2c2c,
+            foreground: 0xe5e5e5,
+            muted: 0xa4a4a4,
+            accent: 0x2392eb,
+            selection: 0x2b4b6b,
+            border: 0x404040,
+            red: 0xf44747,
+            green: 0x73d936,
+            yellow: 0xe5c07b,
+            blue: 0x2392eb,
+            purple: 0xc678dd,
+            ..base
+        },
         _ => return None,
     };
     Some(t)
 }
 
 const BUILTIN_THEME_NAMES: &[&str] = &[
+    "Charcoal Dark",
     "Catppuccin Mocha",
     "Catppuccin Latte",
     "Tokyo Night",
@@ -1132,17 +1150,96 @@ impl Theme {
     }
 }
 
+struct ThemeCrossfade {
+    from: Theme,
+    to: Theme,
+    started: std::time::Instant,
+    duration_secs: f32,
+}
+
+fn srgb_to_linear(u: u8) -> f32 {
+    let c = u as f32 / 255.0;
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn linear_to_srgb(l: f32) -> u8 {
+    let c = l.clamp(0.0, 1.0);
+    let s = if c <= 0.0031308 {
+        c * 12.92
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    };
+    (s * 255.0).round().clamp(0.0, 255.0) as u8
+}
+
+fn lerp_hex_linear(a: u32, b: u32, t: f32) -> u32 {
+    if a == b {
+        return b;
+    }
+    let mix = |shift: u32| -> u32 {
+        let la = srgb_to_linear(((a >> shift) & 0xff) as u8);
+        let lb = srgb_to_linear(((b >> shift) & 0xff) as u8);
+        u32::from(linear_to_srgb(la + (lb - la) * t))
+    };
+    (mix(16) << 16) | (mix(8) << 8) | mix(0)
+}
+
+fn theme_colors_eq(a: &Theme, b: &Theme) -> bool {
+    a.background == b.background
+        && a.panel == b.panel
+        && a.sidebar == b.sidebar
+        && a.raised == b.raised
+        && a.foreground == b.foreground
+        && a.muted == b.muted
+        && a.accent == b.accent
+        && a.selection == b.selection
+        && a.border == b.border
+        && a.red == b.red
+        && a.green == b.green
+        && a.yellow == b.yellow
+        && a.blue == b.blue
+        && a.purple == b.purple
+}
+
+fn lerp_theme(from: &Theme, to: &Theme, t: f32) -> Theme {
+    Theme {
+        background: lerp_hex_linear(from.background, to.background, t),
+        panel: lerp_hex_linear(from.panel, to.panel, t),
+        sidebar: lerp_hex_linear(from.sidebar, to.sidebar, t),
+        raised: lerp_hex_linear(from.raised, to.raised, t),
+        foreground: lerp_hex_linear(from.foreground, to.foreground, t),
+        muted: lerp_hex_linear(from.muted, to.muted, t),
+        accent: lerp_hex_linear(from.accent, to.accent, t),
+        selection: lerp_hex_linear(from.selection, to.selection, t),
+        border: lerp_hex_linear(from.border, to.border, t),
+        red: lerp_hex_linear(from.red, to.red, t),
+        green: lerp_hex_linear(from.green, to.green, t),
+        yellow: lerp_hex_linear(from.yellow, to.yellow, t),
+        blue: lerp_hex_linear(from.blue, to.blue, t),
+        purple: lerp_hex_linear(from.purple, to.purple, t),
+        radius: to.radius,
+        font: to.font.clone(),
+        prose_font: to.prose_font.clone(),
+        font_size: to.font_size,
+    }
+}
+
 thread_local! {
-    // GPUI renders on its foreground thread. Share the immutable palette instead
-    // of locking and allocating a font string for every element in every frame.
+    // Share the immutable palette instead of locking and allocating a font string
+    // for every element in every frame.
     static THEME: RefCell<Rc<Theme>> = RefCell::new(Rc::new(Theme::default()));
+    static THEME_CROSSFADE: RefCell<Option<ThemeCrossfade>> = const { RefCell::new(None) };
 }
 
 pub fn palette() -> Rc<Theme> {
     THEME.with(|theme| Rc::clone(&theme.borrow()))
 }
 
-pub fn apply(theme: Theme) {
+fn set_theme_immediate(theme: Theme) {
     #[cfg(target_os = "android")]
     {
         let bg = theme.background;
@@ -1152,6 +1249,62 @@ pub fn apply(theme: Theme) {
         crate::android_bridge::set_light_system_bars(luma > 128.0);
     }
     THEME.with(|current| *current.borrow_mut() = Rc::new(theme));
+}
+
+pub fn apply(theme: Theme) {
+    THEME_CROSSFADE.with(|slot| *slot.borrow_mut() = None);
+    set_theme_immediate(theme);
+}
+
+/// Smoothly crossfades theme colors in linear sRGB space,
+/// falling back to an immediate swap when reduced motion is active or colors match.
+pub fn apply_animated(theme: Theme) {
+    let current = palette();
+    if crate::motion::reduced_motion() || theme_colors_eq(&current, &theme) {
+        apply(theme);
+        return;
+    }
+    let from = (*current).clone();
+    // Immediately apply non-color properties (font, font_size, radius) while crossfading colors.
+    let initial = lerp_theme(&from, &theme, 0.0);
+    set_theme_immediate(initial);
+    THEME_CROSSFADE.with(|slot| {
+        *slot.borrow_mut() = Some(ThemeCrossfade {
+            from,
+            to: theme,
+            started: std::time::Instant::now(),
+            duration_secs: 0.18,
+        });
+    });
+}
+
+/// Advances an active theme crossfade. Returns `true` if the theme changed this tick.
+pub fn tick_transition() -> bool {
+    THEME_CROSSFADE.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let Some(xf) = guard.as_ref() else {
+            return false;
+        };
+        let elapsed = xf.started.elapsed().as_secs_f32();
+        let raw = (elapsed / xf.duration_secs).clamp(0.0, 1.0);
+        if raw >= 1.0 || crate::motion::reduced_motion() {
+            let final_theme = xf.to.clone();
+            *guard = None;
+            drop(guard);
+            set_theme_immediate(final_theme);
+            return true;
+        }
+        // Smooth exponential ease-out curve.
+        let eased = 1.0 - (1.0 - raw).powi(3);
+        let blended = lerp_theme(&xf.from, &xf.to, eased);
+        drop(guard);
+        set_theme_immediate(blended);
+        true
+    })
+}
+
+pub fn is_transitioning() -> bool {
+    THEME_CROSSFADE.with(|slot| slot.borrow().is_some())
 }
 
 #[cfg(test)]
@@ -1187,6 +1340,16 @@ mod tests {
         assert!(luma(dark.foreground) > 200.0);
         assert!(luma(light.background) > 220.0);
         assert!(luma(light.foreground) < 64.0);
+    }
+
+    #[test]
+    fn linear_hex_lerp_preserves_endpoints_and_blends_midpoint() {
+        assert_eq!(lerp_hex_linear(0x000000, 0xffffff, 0.0), 0x000000);
+        assert_eq!(lerp_hex_linear(0x000000, 0xffffff, 1.0), 0xffffff);
+        let mid = lerp_hex_linear(0x000000, 0xffffff, 0.5);
+        // Linear midpoint 0.5 encodes to ~0xbc in sRGB (brighter than naive 0x80).
+        let r = (mid >> 16) & 0xff;
+        assert!((0xb8..=0xc0).contains(&r), "got {r:#x}");
     }
 }
 

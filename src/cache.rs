@@ -1090,6 +1090,46 @@ fn default_true() -> bool {
     true
 }
 
+fn default_content_layout() -> crate::layout::SplitNode {
+    crate::layout::SplitNode::default_content()
+}
+
+fn default_dashboard_split() -> f32 {
+    0.64
+}
+
+fn default_activity_split() -> f32 {
+    0.68
+}
+
+fn default_reader_outline_ratio() -> f32 {
+    0.20
+}
+
+fn default_quiz_nav_ratio() -> f32 {
+    0.18
+}
+
+fn default_lecturer_split() -> f32 {
+    0.68
+}
+
+fn default_marking_split() -> f32 {
+    0.46
+}
+
+fn default_quiz_builder_split() -> f32 {
+    0.28
+}
+
+fn default_files_col_type() -> f32 {
+    92.0
+}
+
+fn default_files_col_date() -> f32 {
+    134.0
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppState {
@@ -1112,6 +1152,8 @@ pub struct AppState {
     pub resource_sort: ResourceSort,
     pub sidebar_open: bool,
     pub sidebar_width: f32,
+    #[serde(default)]
+    pub inspector_width: f32,
     pub theme_override: Option<String>,
     #[serde(default)]
     pub ui_font_override: Option<String>,
@@ -1134,6 +1176,30 @@ pub struct AppState {
     pub onboarded: bool,
     #[serde(default = "default_true")]
     pub auto_update_check: bool,
+    #[serde(default)]
+    pub reduced_motion: bool,
+    #[serde(default = "default_content_layout")]
+    pub content_layout: crate::layout::SplitNode,
+    #[serde(default = "default_dashboard_split")]
+    pub dashboard_split: f32,
+    #[serde(default = "default_activity_split")]
+    pub activity_split: f32,
+    #[serde(default = "default_reader_outline_ratio")]
+    pub reader_outline_ratio: f32,
+    #[serde(default = "default_quiz_nav_ratio")]
+    pub quiz_nav_ratio: f32,
+    #[serde(default = "default_lecturer_split")]
+    pub lecturer_split: f32,
+    #[serde(default = "default_marking_split")]
+    pub marking_split: f32,
+    #[serde(default = "default_quiz_builder_split")]
+    pub quiz_builder_split: f32,
+    #[serde(default)]
+    pub files_col_folder: f32,
+    #[serde(default = "default_files_col_type")]
+    pub files_col_type: f32,
+    #[serde(default = "default_files_col_date")]
+    pub files_col_date: f32,
 }
 
 impl Default for AppState {
@@ -1155,6 +1221,7 @@ impl Default for AppState {
             resource_sort: ResourceSort::CourseOrder,
             sidebar_open: true,
             sidebar_width: 272.0,
+            inspector_width: 0.0,
             theme_override: None,
             ui_font_override: None,
             ui_font_size: None,
@@ -1173,13 +1240,45 @@ impl Default for AppState {
             preview_cache_limit_mb: 500,
             onboarded: false,
             auto_update_check: true,
+            reduced_motion: false,
+            content_layout: default_content_layout(),
+            dashboard_split: default_dashboard_split(),
+            activity_split: default_activity_split(),
+            reader_outline_ratio: default_reader_outline_ratio(),
+            quiz_nav_ratio: default_quiz_nav_ratio(),
+            lecturer_split: default_lecturer_split(),
+            marking_split: default_marking_split(),
+            quiz_builder_split: default_quiz_builder_split(),
+            files_col_folder: 0.0,
+            files_col_type: default_files_col_type(),
+            files_col_date: default_files_col_date(),
         }
     }
 }
 
 impl AppState {
+    pub fn reset_layouts(&mut self) {
+        self.content_layout = default_content_layout();
+        self.dashboard_split = default_dashboard_split();
+        self.activity_split = default_activity_split();
+        self.reader_outline_ratio = default_reader_outline_ratio();
+        self.quiz_nav_ratio = default_quiz_nav_ratio();
+        self.lecturer_split = default_lecturer_split();
+        self.marking_split = default_marking_split();
+        self.quiz_builder_split = default_quiz_builder_split();
+        self.files_col_folder = 0.0;
+        self.files_col_type = default_files_col_type();
+        self.files_col_date = default_files_col_date();
+        self.sidebar_width = 272.0;
+        self.inspector_width = 0.0;
+    }
+
     pub fn load() -> Self {
         let mut state: Self = read_json(&state_dir().join("state.json")).unwrap_or_default();
+        state.content_layout.ensure_panes(
+            &["modules", "topics", "inspector"],
+            &default_content_layout(),
+        );
         if study_dir() != state_dir()
             && let Some(done) = read_json(&study_dir().join("completion.json"))
         {

@@ -872,6 +872,7 @@ impl RustZone {
                     .child(step_body),
             );
 
+        let (rim_top, rim_bot) = crate::ui::rim_colors();
         let card = col()
             .key("modal/onboarding-card")
             .w_full()
@@ -882,31 +883,28 @@ impl RustZone {
             .continuous_corners()
             .clip_rounded(r_lg())
             .fill(rgb(p.panel))
-            .border(1.0, divider_color())
+            .border_gradient(1.0, rim_top, rim_bot)
             .box_shadow(modal_shadow())
             .transition(motion::modal_transition())
-            .transition_motion(motion::POP, motion::SNAPPY)
+            .transition_motion(motion::pop(), motion::snappy())
             .child(top_bar)
             .child(animated_step);
 
-        crate::ui::adaptive_backdrop_blur(
-            el().key("modal/onboarding")
-                .absolute(0.0, 0.0)
-                .w_full()
-                .h_full()
-                .px(16.0)
-                .py(16.0)
-                .fill(Color::BLACK.alpha(if cfg!(target_os = "android") {
-                    0.70
-                } else {
-                    0.58
-                })),
-            10.0,
-        )
-        .center()
-        .transition(motion::backdrop_transition())
-        .transition_motion(motion::SNAPPY, motion::SNAPPY)
-        .modal(true, |_: &mut RustZone| {})
-        .child(card)
+        el().key("modal/onboarding")
+            .absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .px(16.0)
+            .py(16.0)
+            .fill(Color::BLACK.alpha(if cfg!(target_os = "android") {
+                0.70
+            } else {
+                0.60
+            }))
+            .center()
+            .transition(motion::backdrop_transition())
+            .transition_motion(motion::snappy(), motion::snappy())
+            .modal(true, |_: &mut RustZone| {})
+            .child(card)
     }
 }

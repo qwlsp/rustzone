@@ -12,6 +12,7 @@ use std::{
 };
 use url::Url;
 
+pub(crate) mod bench;
 mod calendar;
 pub(crate) use calendar::CalendarBatch;
 pub(crate) mod network;
@@ -930,7 +931,7 @@ pub fn export_deadlines_ics(deadlines: &[Deadline], courses: &[Course]) -> Strin
 
 /// Formats an ISO-8601 timestamp (e.g. `2026-11-30T23:59:00.000Z`) as `2026-11-30 23:59`.
 #[cfg(unix)]
-fn format_unix_local(unix_secs: i64) -> Option<String> {
+fn local_ymd_hm(unix_secs: i64) -> Option<(i32, u32, u32, u32, u32)> {
     #[repr(C)]
     struct Tm {
         tm_sec: std::ffi::c_int,
@@ -966,18 +967,17 @@ fn format_unix_local(unix_secs: i64) -> Option<String> {
     if ptr.is_null() {
         return None;
     }
-    Some(format!(
-        "{:04}-{:02}-{:02} {:02}:{:02}",
+    Some((
         tm.tm_year + 1900,
-        tm.tm_mon + 1,
-        tm.tm_mday,
-        tm.tm_hour,
-        tm.tm_min,
+        (tm.tm_mon + 1) as u32,
+        tm.tm_mday as u32,
+        tm.tm_hour as u32,
+        tm.tm_min as u32,
     ))
 }
 
 #[cfg(target_os = "windows")]
-fn format_unix_local(unix_secs: i64) -> Option<String> {
+fn local_ymd_hm(unix_secs: i64) -> Option<(i32, u32, u32, u32, u32)> {
     use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
     use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
 
@@ -1010,30 +1010,58 @@ fn format_unix_local(unix_secs: i64) -> Option<String> {
             return None;
         }
     }
-    Some(format!(
-        "{:04}-{:02}-{:02} {:02}:{:02}",
-        local_st.wYear, local_st.wMonth, local_st.wDay, local_st.wHour, local_st.wMinute,
+    Some((
+        i32::from(local_st.wYear),
+        u32::from(local_st.wMonth),
+        u32::from(local_st.wDay),
+        u32::from(local_st.wHour),
+        u32::from(local_st.wMinute),
     ))
 }
 
 #[cfg(not(any(unix, target_os = "windows")))]
-fn format_unix_local(_unix_secs: i64) -> Option<String> {
+fn local_ymd_hm(_unix_secs: i64) -> Option<(i32, u32, u32, u32, u32)> {
     None
+}
+
+fn format_unix_local(unix_secs: i64) -> Option<String> {
+    let minute = unix_secs.div_euclid(60);
+    thread_local! {
+        static CACHE: std::cell::RefCell<HashMap<i64, String>> =
+            std::cell::RefCell::new(HashMap::new());
+    }
+    if let Some(hit) = CACHE.with(|c| c.borrow().get(&minute).cloned()) {
+        return Some(hit);
+    }
+    let (y, m, d, hh, mm) = local_ymd_hm(unix_secs)?;
+    let formatted = format!("{y:04}-{m:02}-{d:02} {hh:02}:{mm:02}");
+    CACHE.with(|c| {
+        let mut map = c.borrow_mut();
+        if map.len() >= 512 {
+            map.clear();
+        }
+        map.insert(minute, formatted.clone());
+    });
+    Some(formatted)
 }
 
 /// Returns today's local `(year, month 1..=12, day 1..=31)`.
 pub fn today_local_ymd() -> (i32, u32, u32) {
-    if let Some(s) = format_unix_local(now_unix_secs())
-        && s.len() >= 10
-        && let (Ok(y), Ok(m), Ok(d)) = (
-            s[0..4].parse::<i32>(),
-            s[5..7].parse::<u32>(),
-            s[8..10].parse::<u32>(),
-        )
-    {
-        return (y, m, d);
+    let now = now_unix_secs();
+    let minute = now.div_euclid(60);
+    thread_local! {
+        static TODAY: std::cell::Cell<(i64, (i32, u32, u32))> =
+            const { std::cell::Cell::new((i64::MIN, (2026, 1, 1))) };
     }
-    (2026, 1, 1)
+    let (cached_min, cached_ymd) = TODAY.with(std::cell::Cell::get);
+    if cached_min == minute {
+        return cached_ymd;
+    }
+    let ymd = local_ymd_hm(now)
+        .map(|(y, m, d, _, _)| (y, m, d))
+        .unwrap_or((2026, 1, 1));
+    TODAY.with(|c| c.set((minute, ymd)));
+    ymd
 }
 
 fn format_unix_with_offset(unix_secs: i64, offset_secs: i64) -> String {
@@ -1443,12 +1471,24 @@ impl Client {
         validator: Option<&str>,
         deadline: Option<std::time::Instant>,
     ) -> Result<(ureq::http::Response<ureq::Body>, Url)> {
+        let _span = crate::prof_span!("net::http_get");
+        let req_started = std::time::Instant::now();
+        let endpoint = bench::classify_path(path, download, range.is_some());
+        let mut total_retries = 0u32;
+        let mut total_redirects = 0u32;
         let mut url = Url::parse(crate::instance::origin())?.join(path)?;
         for _ in 0..6 {
+            #[cfg(not(test))]
+            let allowed = url.scheme() == "https"
+                && url.host_str() == Some(crate::instance::host())
+                && url.port_or_known_default() == Some(443);
+            #[cfg(test)]
+            let allowed = (url.scheme() == "https"
+                && url.host_str() == Some(crate::instance::host())
+                && url.port_or_known_default() == Some(443))
+                || (url.scheme() == "http" && url.host_str() == Some("127.0.0.1"));
             ensure!(
-                url.scheme() == "https"
-                    && url.host_str() == Some(crate::instance::host())
-                    && url.port_or_known_default() == Some(443),
+                allowed,
                 "Refusing to send session cookies outside LearningZone."
             );
             let mut last_err = None;
@@ -1504,6 +1544,7 @@ impl Client {
                                 break;
                             }
                             drain(resp);
+                            total_retries += 1;
                             std::thread::sleep(delay);
                             continue;
                         }
@@ -1516,6 +1557,7 @@ impl Client {
                             break;
                         }
                         if attempt < retries {
+                            total_retries += 1;
                             std::thread::sleep(backoff(attempt));
                             continue;
                         }
@@ -1525,19 +1567,65 @@ impl Client {
             let response = match response {
                 Some(r) => r,
                 None => {
+                    bench::record_http(
+                        endpoint,
+                        "GET",
+                        0,
+                        req_started,
+                        total_retries,
+                        total_redirects,
+                        validator.is_some(),
+                        0,
+                    );
                     let detail = last_err.unwrap_or_else(|| "network error".into());
                     bail!(
                         "Could not connect to LearningZone ({detail}). Check your connection and try Refresh."
                     );
                 }
             };
-            match response.status().as_u16() {
-                200..=299 => return Ok((response, url)),
-                400 | 416 if range.is_some_and(|(_, tag)| tag.is_empty()) => {
+            let status = response.status().as_u16();
+            match status {
+                200..=299 => {
+                    bench::record_http(
+                        endpoint,
+                        "GET",
+                        status,
+                        req_started,
+                        total_retries,
+                        total_redirects,
+                        validator.is_some(),
+                        0,
+                    );
                     return Ok((response, url));
                 }
-                304 if validator.is_some() => return Ok((response, url)),
+                400 | 416 if range.is_some_and(|(_, tag)| tag.is_empty()) => {
+                    bench::record_http(
+                        endpoint,
+                        "GET",
+                        status,
+                        req_started,
+                        total_retries,
+                        total_redirects,
+                        validator.is_some(),
+                        0,
+                    );
+                    return Ok((response, url));
+                }
+                304 if validator.is_some() => {
+                    bench::record_http(
+                        endpoint,
+                        "GET",
+                        status,
+                        req_started,
+                        total_retries,
+                        total_redirects,
+                        true,
+                        0,
+                    );
+                    return Ok((response, url));
+                }
                 301..=399 => {
+                    total_redirects += 1;
                     let location = response
                         .headers()
                         .get("location")
@@ -1628,10 +1716,13 @@ impl Client {
     }
 
     pub(crate) fn get_text(&self, path: &str) -> Result<String> {
-        self.response(path)?
+        let text = self
+            .response(path)?
             .body_mut()
             .read_to_string()
-            .context("Could not read response text")
+            .context("Could not read response text")?;
+        bench::record_bytes_in(text.len() as u64);
+        Ok(text)
     }
 
     pub fn courses(&self) -> Result<Vec<Course>> {

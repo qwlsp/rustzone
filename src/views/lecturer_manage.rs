@@ -545,13 +545,26 @@ impl RustZone {
             );
 
             if wide {
+                let avail_w = (viewport_w - 64.0 - 20.0).max(560.0);
+                let (left_w, _right_w, splitter) = crate::layout::two_pane_horizontal_splitter(
+                    "split/lecturer-detail",
+                    crate::layout::SplitterStyle::Gap,
+                    avail_w,
+                    self.state.lecturer_split,
+                    0.68,
+                    320.0,
+                    240.0,
+                    |s| s.state.lecturer_split,
+                    |s, r| s.state.lecturer_split = r,
+                );
                 root = root.child(
                     row()
                         .w_full()
-                        .gap(16.0)
-                        .items_start()
-                        .child(main_col)
-                        .child(side_col.w(336.0).shrink_by(0.0)),
+                        .gap(8.0)
+                        .items_stretch()
+                        .child(main_col.w(left_w.round()).shrink_by(0.0).min_w(0.0))
+                        .child(splitter)
+                        .child(side_col.grow(1.0).min_w(0.0)),
                 );
             } else {
                 root = root.child(main_col).child(side_col);
@@ -1044,13 +1057,26 @@ impl RustZone {
         );
 
         let workspace = if wide {
+            let avail_w = (viewport_w - 64.0 - 20.0).max(560.0);
+            let (left_w, _right_w, splitter) = crate::layout::two_pane_horizontal_splitter(
+                "split/lecturer-marking",
+                crate::layout::SplitterStyle::Gap,
+                avail_w,
+                self.state.marking_split,
+                0.46,
+                280.0,
+                320.0,
+                |s| s.state.marking_split,
+                |s, r| s.state.marking_split = r,
+            );
             row()
                 .key("lecturer/marking/workspace")
                 .w_full()
-                .gap(16.0)
-                .items_start()
-                .child(submission_card.grow(1.0).min_w(0.0))
-                .child(grading_card.grow(1.2).min_w(0.0))
+                .gap(8.0)
+                .items_stretch()
+                .child(submission_card.w(left_w.round()).shrink_by(0.0).min_w(0.0))
+                .child(splitter)
+                .child(grading_card.grow(1.0).min_w(0.0))
         } else {
             col()
                 .key("lecturer/marking/workspace")

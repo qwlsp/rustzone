@@ -163,6 +163,116 @@ pub struct Document {
     pub outline: Vec<(usize, u8, String)>,
     pub anchors: HashMap<String, usize>,
     pub base: Url,
+    pub interactive: bool,
+    pub local_path: Option<std::path::PathBuf>,
+}
+
+fn has_class(node: &Handle, needle: &str) -> bool {
+    if let NodeData::Element { attrs, .. } = &node.data {
+        for (k, v) in attrs {
+            if k == "class" {
+                return v.split_whitespace().any(|c| c == needle);
+            }
+        }
+    }
+    false
+}
+
+fn find_body<'a>(node: &'a Handle, depth: usize) -> Option<&'a Handle> {
+    if depth > 32 {
+        return None;
+    }
+    if tag(node) == "body" {
+        return Some(node);
+    }
+    for child in &node.children {
+        if let Some(body) = find_body(child, depth + 1) {
+            return Some(body);
+        }
+    }
+    None
+}
+
+fn is_boilerplate_script(body: &str) -> bool {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    // Brightspace template back-to-top scroll helper and empty DOMContentLoaded shims.
+    if trimmed.len() < 400
+        && (trimmed.contains("window.onscroll")
+            || trimmed.contains("href=\"#top\"")
+            || trimmed.contains("href='#top'"))
+    {
+        return true;
+    }
+    false
+}
+
+fn detect_interactive_node(node: &Handle, depth: usize) -> bool {
+    if depth > 64 {
+        return false;
+    }
+    if let NodeData::Element { name, attrs } = &node.data {
+        let t = name.as_str();
+        if matches!(t, "head" | "style" | "noscript" | "template") {
+            return false;
+        }
+        if matches!(t, "canvas" | "button" | "input" | "select" | "textarea") {
+            return true;
+        }
+        if t == "script" {
+            let is_json = attrs.iter().any(|(k, v)| {
+                k == "type"
+                    && (v.eq_ignore_ascii_case("application/json")
+                        || v.eq_ignore_ascii_case("application/ld+json"))
+            });
+            if !is_json {
+                let mut body = String::new();
+                for child in &node.children {
+                    if let NodeData::Text(txt) = &child.data {
+                        body.push_str(txt);
+                        if body.len() > 1024 {
+                            break;
+                        }
+                    }
+                }
+                let trimmed = body.trim();
+                if trimmed.len() > 16
+                    && !is_boilerplate_script(trimmed)
+                    && (trimmed.len() > 600
+                        || trimmed.contains("addEventListener")
+                        || trimmed.contains("getContext")
+                        || trimmed.contains("requestAnimationFrame")
+                        || trimmed.contains("createElement")
+                        || trimmed.contains("innerHTML")
+                        || trimmed.contains("onclick"))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+        for (k, _) in attrs {
+            if matches!(
+                k.as_str(),
+                "onclick" | "oninput" | "onchange" | "onsubmit" | "onkeydown" | "onmousedown"
+            ) {
+                return true;
+            }
+        }
+    }
+    for child in &node.children {
+        if detect_interactive_node(child, depth + 1) {
+            return true;
+        }
+    }
+    false
+}
+
+fn detect_interactive(root: &Handle) -> bool {
+    let target = find_body(root, 0).unwrap_or(root);
+    detect_interactive_node(target, 0)
 }
 
 fn tag(node: &Handle) -> &str {
@@ -214,6 +324,16 @@ fn hidden(node: &Handle) -> bool {
                 "hidden" => return true,
                 "aria-hidden" if v == "true" => return true,
                 "style" if contains_display_none(v) => return true,
+                "class"
+                    if v.split_whitespace().any(|c| {
+                        matches!(
+                            c,
+                            "sr-only" | "visually-hidden" | "d2l-offscreen" | "screen-reader-text"
+                        )
+                    }) =>
+                {
+                    return true;
+                }
                 _ => {}
             }
         }
@@ -221,8 +341,50 @@ fn hidden(node: &Handle) -> bool {
     false
 }
 pub fn resolve(base: &Url, value: &str) -> Option<String> {
-    let url = base.join(value.trim()).ok()?;
+    let cleaned = clean_url_attr(value);
+    let url = base.join(cleaned).ok()?;
     matches!(url.scheme(), "https" | "http" | "mailto").then(|| url.to_string())
+}
+
+fn clean_url_attr(raw: &str) -> &str {
+    let s = raw.trim();
+    // Guard against malformed HTML attributes where an unclosed quote leaked trailing
+    // attributes into `src` (e.g. `...interactivity=all%22 style=` in Brightspace pages).
+    let end = s
+        .find('"')
+        .into_iter()
+        .chain(s.find("%22 "))
+        .chain(s.find(|c: char| c.is_ascii_whitespace()))
+        .min()
+        .unwrap_or(s.len());
+    s[..end].trim_end_matches("%22")
+}
+
+fn embed_title(node: &Handle, url: &str) -> String {
+    for key in ["aria-description", "title", "aria-label"] {
+        if let Some(val) = attr(node, key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_owned();
+            }
+        }
+    }
+    let lower = url.to_ascii_lowercase();
+    if lower.contains("panopto.") {
+        "Panopto Recording".into()
+    } else if lower.contains("youtube.com") || lower.contains("youtu.be") {
+        "YouTube Video".into()
+    } else if lower.contains("vimeo.com") {
+        "Vimeo Video".into()
+    } else if lower.contains("quicklink.d2l") && lower.contains("type=lti") {
+        "Embedded Learning Tool".into()
+    } else if let Ok(parsed) = Url::parse(url)
+        && let Some(host) = parsed.host_str()
+    {
+        format!("Embedded · {host}")
+    } else {
+        "Embedded resource".into()
+    }
 }
 fn push_raw_text(node: &Handle, out: &mut String, depth: usize) {
     if depth > 128 || out.len() >= 1_048_576 {
@@ -325,8 +487,18 @@ fn styled(node: &Handle, parent: &InlineStyle, base: &Url, output: &mut RichText
             }
         }
     }
+    let is_control = matches!(
+        tag(node),
+        "button" | "label" | "option" | "summary" | "output" | "select" | "badge"
+    );
+    if is_control && !output.is_empty() {
+        push(" ", &style, output);
+    }
     for child in &node.children {
         styled(child, &style, base, output, depth + 1);
+    }
+    if is_control && !output.is_empty() {
+        push(" ", &style, output);
     }
 }
 fn rich(node: &Handle, base: &Url) -> RichText {
@@ -340,12 +512,15 @@ impl Document {
     pub fn parse(html: &str, base: Url) -> Self {
         let html = &html[..html.floor_char_boundary(8 * 1024 * 1024)];
         let dom = parse_document(html);
+        let interactive = detect_interactive(&dom.document);
         let mut document = Self {
             flat: vec![],
             blocks: vec![],
             outline: vec![],
             anchors: HashMap::new(),
             base,
+            interactive,
+            local_path: None,
         };
         let mut pending = vec![];
         document.walk(&dom.document, &mut pending, 0);
@@ -446,17 +621,7 @@ impl Document {
             }
             "iframe" | "video" | "audio" | "object" | "embed" => {
                 self.flush(pending);
-                let source = attr(node, "src")
-                    .or_else(|| attr(node, "data"))
-                    .or_else(|| node.children.iter().find_map(|n| attr(n, "src")));
-                if let Some(url) = source.and_then(|s| resolve(&self.base, &s)) {
-                    self.blocks.push(Block::Embed {
-                        url,
-                        title: attr(node, "title")
-                            .filter(|s| !s.trim().is_empty())
-                            .unwrap_or_else(|| "Embedded resource".into()),
-                    });
-                }
+                self.push_embed(node);
             }
             "hr" => {
                 self.flush(pending);
@@ -464,6 +629,17 @@ impl Document {
             }
             "p" | "div" | "section" | "article" | "main" | "body" | "header" | "details"
             | "summary" | "figure" | "figcaption" | "dl" | "dt" | "dd" => {
+                if name == "div"
+                    && (has_class(node, "courseware-accordion-card-title")
+                        || has_class(node, "card-title"))
+                {
+                    self.flush(pending);
+                    let text = rich(node, &self.base);
+                    if !text.is_empty() {
+                        self.blocks.push(Block::Heading { level: 4, text });
+                    }
+                    return;
+                }
                 self.flush(pending);
                 for child in &node.children {
                     self.walk(child, pending, depth + 1);
@@ -508,9 +684,44 @@ impl Document {
             for nested in &child.children {
                 if matches!(tag(nested), "ul" | "ol") {
                     self.list(nested, depth + 1);
+                } else {
+                    self.collect_list_media(nested, 0);
                 }
             }
             number = number.saturating_add(1);
+        }
+    }
+    fn push_embed(&mut self, node: &Handle) {
+        let source = attr(node, "src")
+            .or_else(|| attr(node, "data"))
+            .or_else(|| node.children.iter().find_map(|n| attr(n, "src")));
+        if let Some(url) = source.and_then(|s| resolve(&self.base, &s)) {
+            let title = embed_title(node, &url);
+            self.blocks.push(Block::Embed { url, title });
+        }
+    }
+    fn collect_list_media(&mut self, node: &Handle, depth: usize) {
+        if depth > 16 || self.blocks.len() >= 10_000 || hidden(node) {
+            return;
+        }
+        match tag(node) {
+            "ul" | "ol" => return,
+            "img" => {
+                if let Some(url) = attr(node, "src").and_then(|s| resolve(&self.base, &s)) {
+                    self.blocks.push(Block::Image {
+                        url,
+                        alt: attr(node, "alt").unwrap_or_default(),
+                    });
+                }
+            }
+            "iframe" | "video" | "audio" | "object" | "embed" => {
+                self.push_embed(node);
+            }
+            _ => {
+                for child in &node.children {
+                    self.collect_list_media(child, depth + 1);
+                }
+            }
         }
     }
     fn table(&self, node: &Handle, rows: &mut Vec<Vec<Cell>>, depth: usize) {
@@ -624,6 +835,43 @@ mod tests {
         }
         let deep = parse(&nested);
         assert!(!deep.blocks.is_empty());
+    }
+
+    #[test]
+    fn detects_interactive_html_and_spaces_adjacent_controls() {
+        let interactive = parse(
+            "<html><body><p><button>Swap them</button><button>Leave them</button></p><script>document.getElementById('x').addEventListener('click', () => {});</script></body></html>",
+        );
+        assert!(interactive.interactive);
+        assert_eq!(interactive.flat[0].body, "Swap them Leave them");
+
+        let prose = parse("<html><body><h1>Overview</h1><p>Just plain lecture notes.</p></body></html>");
+        assert!(!prose.interactive);
+
+        let brightspace = parse(
+            "<html><head><script>document.addEventListener('DOMContentLoaded', function() { initBrightspace(); });</script></head><body><h1>Welcome</h1><p>Plain welcome text.</p><p class='sr-only'>Accordion</p><script>window.onscroll = function() { const btn = document.querySelector('[href=\"#top\"]'); };</script></body></html>",
+        );
+        assert!(!brightspace.interactive);
+        assert!(!brightspace.blocks.iter().any(|b| b.plain() == "Accordion"));
+    }
+
+    #[test]
+    fn extracts_list_iframes_cleans_malformed_src_and_reads_aria_titles() {
+        let doc = parse(
+            "<ul><li><span>Maps</span><iframe src='/d2l/common/dialogs/quickLink/quickLink.d2l?ou=1&amp;type=lti&amp;rcode=abc'></iframe></li></ul>\
+             <iframe src='https://dmureplay.cloud.panopto.eu/Panopto/Pages/Embed.aspx?pid=1234&amp;interactivity=all%22 style=' aria-label='Panopto Embedded Video Player' aria-description='Using LearningZone'></iframe>",
+        );
+        assert!(doc.blocks.iter().any(|b| matches!(
+            b,
+            Block::Embed { url, title }
+                if url.contains("quickLink.d2l") && title == "Embedded Learning Tool"
+        )));
+        assert!(doc.blocks.iter().any(|b| matches!(
+            b,
+            Block::Embed { url, title }
+                if url == "https://dmureplay.cloud.panopto.eu/Panopto/Pages/Embed.aspx?pid=1234&interactivity=all"
+                    && title == "Using LearningZone"
+        )));
     }
 }
 

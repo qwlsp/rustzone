@@ -23,6 +23,7 @@ impl Resolver for Dns {
         config: &ureq::config::Config,
         mut timeout: NextTimeout,
     ) -> std::result::Result<ResolvedSocketAddrs, ureq::Error> {
+        let _span = crate::prof_span!("net::dns_resolve");
         let key = format!(
             "{}://{}",
             uri.scheme_str().unwrap_or(""),
@@ -31,12 +32,18 @@ impl Resolver for Dns {
         let ttl = Duration::from_secs(120);
         let started = Instant::now();
         let budget = timeout.after;
+        let mut waited = false;
         {
             let mut st = self.0.lock().unwrap();
             loop {
                 if let Some((t, addrs)) = st.entries.get(&key)
                     && t.elapsed() < ttl
                 {
+                    if waited {
+                        bench::record_dns_coalesced(started.elapsed());
+                    } else {
+                        bench::record_dns_hit();
+                    }
                     return Ok(addrs.clone());
                 }
                 // A quiz can have less time left than the background request resolving this host.
@@ -51,6 +58,7 @@ impl Resolver for Dns {
                     st.in_flight.insert(key.clone());
                     break;
                 }
+                waited = true;
                 st = match timeout.after {
                     TimeoutDuration::Exact(remaining) => {
                         self.1.wait_timeout(st, remaining).unwrap().0
@@ -59,7 +67,9 @@ impl Resolver for Dns {
                 };
             }
         }
+        let cold_start = Instant::now();
         let result = DefaultResolver::default().resolve(uri, config, timeout);
+        bench::record_dns_cold(cold_start.elapsed());
         let mut st = self.0.lock().unwrap();
         st.in_flight.remove(&key);
         if let Ok(ref addrs) = result {
@@ -114,10 +124,11 @@ pub(super) fn agent() -> ureq::Agent {
 impl Client {
     pub(crate) fn warm_connections(&self) {
         static POOL: OnceLock<crate::fetch::Pool> = OnceLock::new();
-        let pool = POOL.get_or_init(|| crate::fetch::Pool::io(8));
-        for i in 0..8 {
+        let pool = POOL.get_or_init(|| crate::fetch::Pool::io(12));
+        for i in 0..12 {
             let client = self.clone();
             pool.submit(move || {
+                let _span = crate::prof_span!("net::warm_connection");
                 if i == 0 {
                     let _ = client.oauth_token();
                     return;
@@ -131,13 +142,17 @@ impl Client {
                     format!("{BASE}/d2l/api/versions/")
                 };
                 // HEAD has no body. Never attach a session cookie to a warm-up.
-                let _ = client
+                let started = Instant::now();
+                let status = client
                     .agent
                     .head(&url)
                     .config()
                     .timeout_global(Some(Duration::from_secs(5)))
                     .build()
-                    .call();
+                    .call()
+                    .map(|r| r.status().as_u16())
+                    .unwrap_or(0);
+                bench::record_http("warmup", "HEAD", status, started, 0, 0, false, 0);
             });
         }
     }

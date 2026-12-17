@@ -1551,13 +1551,26 @@ impl RustZone {
         );
 
         if wide {
+            let avail_w = (viewport_w - 64.0 - 20.0).max(560.0);
+            let (left_w, _right_w, splitter) = crate::layout::two_pane_horizontal_splitter(
+                "split/lecturer-composer",
+                crate::layout::SplitterStyle::Gap,
+                avail_w,
+                self.state.lecturer_split,
+                0.68,
+                320.0,
+                240.0,
+                |s| s.state.lecturer_split,
+                |s, r| s.state.lecturer_split = r,
+            );
             content = content.child(
                 row()
                     .w_full()
-                    .gap(16.0)
-                    .items_start()
-                    .child(main_card.grow(1.0).min_w(0.0))
-                    .child(side_card.w(336.0).shrink_by(0.0)),
+                    .gap(8.0)
+                    .items_stretch()
+                    .child(main_card.w(left_w.round()).shrink_by(0.0).min_w(0.0))
+                    .child(splitter)
+                    .child(side_card.grow(1.0).min_w(0.0)),
             );
         } else {
             content = content.child(main_card).child(side_card);

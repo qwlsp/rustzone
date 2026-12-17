@@ -2,7 +2,79 @@ use super::*;
 
 impl RustZone {
     pub(super) fn poll(&mut self, now_secs: f64, tx: &mut Tx) -> bool {
+        let _span = crate::prof_span!("RustZone::poll");
         let mut changed = false;
+        if theme::tick_transition() {
+            changed = true;
+            if theme::is_transitioning() {
+                tx.wake_after(Duration::ZERO);
+            }
+        }
+        // Hold-Alt shortcut discovery dwell (180ms so Alt+Tab never flashes hints)
+        if let Some(since) = self.alt_pressed_at
+            && !self.alt_hints_visible
+        {
+            let dwell = Duration::from_millis(180);
+            if since.elapsed() >= dwell {
+                self.alt_hints_visible = true;
+                changed = true;
+            } else {
+                tx.wake_after(dwell - since.elapsed());
+            }
+        }
+
+        // Scroll-suppressed Hover-Peek dwell (360ms, matching RAD's hover_eval)
+        if let Ok(mut hp) = self.hover_peek.lock() {
+            let now = Instant::now();
+            if let Some((target, since)) = hp.candidate.clone() {
+                let suppressed = hp.suppressed_until.is_some_and(|u| now < u);
+                if suppressed {
+                    hp.candidate = None;
+                    if hp.visible.take().is_some() {
+                        changed = true;
+                    }
+                } else {
+                    let dwell = Duration::from_millis(360);
+                    let elapsed = now.saturating_duration_since(since);
+                    if elapsed >= dwell {
+                        if hp.visible.as_ref() != Some(&target) {
+                            hp.visible = Some(target);
+                            changed = true;
+                        }
+                    } else {
+                        tx.wake_after(dwell - elapsed);
+                    }
+                }
+            }
+        }
+
+        // Speculative topic note warm after 120ms hover dwell (never evicts the active preview).
+        if let Some((cid, tid, since)) = self.prefetch_candidate {
+            let dwell = Duration::from_millis(120);
+            if since.elapsed() >= dwell {
+                self.prefetch_candidate = None;
+                self.warm_topic_note(cid, tid);
+                if self.selected_content_topic().is_some_and(|t| t.topic_id == tid)
+                    && let Some(toc) = self.content_cache.get(&cid).cloned()
+                    && let Some(topic) = toc.modules.iter().find_map(|m| m.find_topic(tid))
+                {
+                    self.prefetch_topic_preview(cid, Arc::new(topic.clone()));
+                }
+                changed = true;
+            } else {
+                tx.wake_after(dwell - since.elapsed());
+            }
+        }
+
+        if self.palette_open
+            && (self.palette_cache.borrow().1 != self.palette_query()
+                || self.palette_cache.borrow().2 != self.palette_stack)
+        {
+            self.palette_selected = 0;
+            self.sync_palette_theme_preview();
+            tx.scroll_to_instant("scroll/palette", 0.0, 0.0);
+            changed = true;
+        }
         if self.course_search.previous != self.course_search.edit.text {
             self.course_search
                 .previous
@@ -167,7 +239,7 @@ impl RustZone {
                             if s.state.theme_override.is_none() {
                                 s.theme_stamp = stamp;
                                 if *palette() != loaded {
-                                    theme::apply(loaded);
+                                    theme::apply_animated(loaded);
                                 }
                             }
                         })));
@@ -180,6 +252,7 @@ impl RustZone {
         }
 
         while let Ok(msg) = self.rx_msg.try_recv() {
+            let _msg_span = crate::prof_span!("AppMsg::dispatch");
             changed = true;
             match msg {
                 AppMsg::Ui(apply) => apply(self),
@@ -265,6 +338,7 @@ impl RustZone {
                 }
                 AppMsg::StartupCredentials(saved) => self.has_saved_credentials = saved,
                 AppMsg::StartupDownloads(mut manifest) => {
+                    let _s = crate::prof_span!("AppMsg::StartupDownloads");
                     if !self.downloads.entries.is_empty() {
                         manifest.entries.extend(self.downloads.entries.drain());
                         manifest.save();
@@ -273,6 +347,7 @@ impl RustZone {
                     self.rebuild_rows();
                 }
                 AppMsg::StartupHydrated(h) => {
+                    let _s = crate::prof_span!("AppMsg::StartupHydrated");
                     startup::record("cache batch");
                     if self.fetches.startup {
                         self.fetches.fresh.extend(h.fresh);
@@ -631,21 +706,27 @@ impl RustZone {
                                 if !key.is_empty() {
                                     self.page_cache.insert(key, Arc::clone(&doc));
                                 }
-                                let imgs: Vec<String> = doc
-                                    .blocks
-                                    .iter()
-                                    .filter_map(|b| match b {
-                                        reader::Block::Image { url, .. } => Some(url.clone()),
-                                        _ => None,
-                                    })
-                                    .collect();
+                                let mut missing_imgs = Vec::new();
+                                let mut cached_paths = Vec::new();
+                                for b in &doc.blocks {
+                                    if let reader::Block::Image { url, .. } = b {
+                                        if let Some(path) = self.page_images.get(url) {
+                                            cached_paths.push(path.clone());
+                                        } else {
+                                            missing_imgs.push(url.clone());
+                                        }
+                                    }
+                                }
                                 if let Some(r) = &mut self.reader {
                                     r.document = Some(doc);
                                     r.loading = false;
                                     r.error = None;
                                 }
-                                if !imgs.is_empty() {
-                                    self.fetch_reader_images(imgs);
+                                for path in cached_paths {
+                                    self.ensure_image_loaded(path);
+                                }
+                                if !missing_imgs.is_empty() {
+                                    self.fetch_reader_images(missing_imgs);
                                 }
                             }
                             Err(e) => {
@@ -922,16 +1003,22 @@ impl RustZone {
                     if let ContentPreview::Html(doc) = &preview
                         && self.reader.is_none()
                     {
-                        let urls = doc
-                            .blocks
-                            .iter()
-                            .filter_map(|block| match block {
-                                reader::Block::Image { url, .. } => Some(url.clone()),
-                                _ => None,
-                            })
-                            .collect::<Vec<_>>();
-                        if !urls.is_empty() {
-                            self.fetch_reader_images(urls);
+                        let mut missing = Vec::new();
+                        let mut cached_paths = Vec::new();
+                        for block in &doc.blocks {
+                            if let reader::Block::Image { url, .. } = block {
+                                if let Some(path) = self.page_images.get(url) {
+                                    cached_paths.push(path.clone());
+                                } else {
+                                    missing.push(url.clone());
+                                }
+                            }
+                        }
+                        for path in cached_paths {
+                            self.ensure_image_loaded(path);
+                        }
+                        if !missing.is_empty() {
+                            self.fetch_reader_images(missing);
                         }
                     }
                     self.content_previews.insert(topic_id, preview);

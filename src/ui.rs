@@ -164,13 +164,32 @@ pub fn v_divider(height: f32) -> El {
     el().w(1.0).h(height).fill(divider_color())
 }
 
+/// Draggable vertical pane splitter: 5px hit target with a centered 1px hairline
+/// that lights up with the theme accent on hover.
+pub fn v_splitter(key: &'static str, tooltip: &'static str) -> El {
+    let p = palette();
+    motion::interactive_row(
+        el().key(key)
+            .w(5.0)
+            .h_full()
+            .shrink_by(0.0)
+            .center()
+            .help(tooltip)
+            .cursor(Cursor::ResizeColumn)
+            .fill(Color::TRANSPARENT)
+            .hover_fill(tint(p.accent, 0x38))
+            .press_fill(tint(p.accent, 0x60))
+            .child(el().w(1.0).h_full().fill(divider_color())),
+    )
+}
+
 pub fn card_shadow() -> Shadow {
     Shadow {
         x: 0.0,
-        y: 4.0,
-        blur: 16.0,
+        y: 3.0,
+        blur: 10.0,
         spread: 0.0,
-        color: Color::BLACK.alpha(0.24),
+        color: Color::BLACK.alpha(0.30),
         inset: false,
     }
 }
@@ -178,10 +197,10 @@ pub fn card_shadow() -> Shadow {
 pub fn modal_shadow() -> Shadow {
     Shadow {
         x: 0.0,
-        y: 16.0,
-        blur: 48.0,
+        y: 10.0,
+        blur: 28.0,
         spread: 0.0,
-        color: Color::BLACK.alpha(0.45),
+        color: Color::BLACK.alpha(0.48),
         inset: false,
     }
 }
@@ -203,9 +222,9 @@ pub fn tooltip_look() -> rune::HelpLook {
         .padding(9.0, 5.0)
         .font(font_ui(11.5, 500.0).lh(15.0))
         .gap(6.0)
-        .delay(0.32)
-        .skip_delay(0.25)
-        .fade(0.12, 0.08, 0.96)
+        .delay(0.18)
+        .skip_delay(0.18)
+        .fade(0.06, 0.05, 0.98)
         .shadows([card_shadow()])
         .keycaps(
             tint(p.foreground, 0x14),
@@ -213,6 +232,22 @@ pub fn tooltip_look() -> rune::HelpLook {
             font_ui(10.5, 600.0).lh(11.0),
             false,
         )
+}
+
+pub fn cmd_key() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "⌘"
+    } else {
+        "Ctrl"
+    }
+}
+
+pub fn alt_key() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "⌥"
+    } else {
+        "Alt"
+    }
 }
 
 pub fn icon(name: &str, size: f32, color: Color) -> El {
@@ -225,6 +260,51 @@ pub fn icon_fg(name: &str) -> El {
 
 pub fn icon_button(key: impl Into<String>, name: &str, hint: &str) -> El {
     icon_control(key, hint, icon_fg(name))
+}
+
+/// Calm-at-rest secondary icon button for dense list rows (muted until hovered).
+pub fn quiet_icon_button(key: impl Into<String>, name: &str, hint: &str) -> El {
+    let p = palette();
+    icon_control(key, hint, icon(name, 15.0, tint(p.foreground, 0x88)))
+        .size(30.0, 30.0)
+        .radius(r_sm())
+        .hover_brightness(1.35)
+}
+
+pub fn mono_caption(label: impl Into<String>) -> El {
+    text(label.into())
+        .font(font_mono(11.5, 500.0))
+        .color(rgb(palette().muted))
+}
+
+/// Compact pill badge for item counts in sidebars, headers, and module rows.
+pub fn count_badge(label: impl Into<String>, active: bool) -> El {
+    let p = palette();
+    el().min_w(22.0)
+        .px(7.0)
+        .py(2.0)
+        .center()
+        .shrink_by(0.0)
+        .radius(r_pill())
+        .continuous_corners()
+        .fill(if active {
+            tint(p.accent, 0x26)
+        } else {
+            tint(p.foreground, 0x0f)
+        })
+        .border(
+            1.0,
+            if active {
+                tint(p.accent, 0x44)
+            } else {
+                tint(p.foreground, 0x16)
+            },
+        )
+        .child(
+            text(label.into())
+                .font(font_mono(11.0, 600.0))
+                .color(if active { rgb(p.accent) } else { rgb(p.muted) }),
+        )
 }
 
 pub fn icon_control(key: impl Into<String>, hint: &str, child: El) -> El {
@@ -251,8 +331,21 @@ pub fn caption(label: impl Into<String>) -> El {
         .color(rgb(palette().muted))
 }
 
+pub fn rim_colors() -> (Color, Color) {
+    let p = palette();
+    let bg_luma = (((p.background >> 16) & 0xff) as f32 * 0.299)
+        + (((p.background >> 8) & 0xff) as f32 * 0.587)
+        + ((p.background & 0xff) as f32 * 0.114);
+    if bg_luma > 128.0 {
+        (tint(0x000000, 0x14), tint(0x000000, 0x24))
+    } else {
+        (tint(0xffffff, 0x24), tint(p.foreground, 0x0e))
+    }
+}
+
 pub fn button(key: impl Into<String>, label: impl Into<String>) -> El {
     let p = palette();
+    let (rim_top, rim_bot) = rim_colors();
     let label = label.into();
     let mut b = motion::interactive(
         row()
@@ -265,9 +358,9 @@ pub fn button(key: impl Into<String>, label: impl Into<String>) -> El {
             .radius(r_md())
             .continuous_corners()
             .fill(rgb(p.raised))
-            .border(1.0, tint(p.foreground, 0x18))
+            .border_gradient(1.0, rim_top, rim_bot)
             .hover_fill(tint(p.foreground, 0x16))
-            .hover_border(tint(p.foreground, 0x2a))
+            .hover_border(tint(p.foreground, 0x2e))
             .press_fill(tint(p.foreground, 0x22))
             .cursor(Cursor::Pointer),
     );
@@ -295,6 +388,7 @@ pub fn button_accent(key: impl Into<String>, label: impl Into<String>) -> El {
             .radius(r_md())
             .continuous_corners()
             .fill(rgb(p.accent))
+            .border_gradient(1.0, tint(0xffffff, 0x38), tint(0x000000, 0x22))
             .hover_brightness(1.08)
             .press_brightness(0.92)
             .cursor(Cursor::Pointer)
@@ -328,6 +422,7 @@ pub fn button_icon_accent(key: impl Into<String>, icon_name: &str, label: impl I
             .radius(r_md())
             .continuous_corners()
             .fill(rgb(p.accent))
+            .border_gradient(1.0, tint(0xffffff, 0x38), tint(0x000000, 0x22))
             .hover_brightness(1.08)
             .press_brightness(0.92)
             .cursor(Cursor::Pointer)
@@ -600,6 +695,7 @@ pub fn assessment_loading_state(
                 .max_lines(2),
         );
     rune::col()
+        .key(format!("{key}/root"))
         .w_full()
         .min_w(0.0)
         .min_h(0.0)
@@ -607,6 +703,11 @@ pub fn assessment_loading_state(
         .items_center()
         .padding(16.0)
         .scroll(scroll_spec())
+        .transition(motion::backdrop_transition())
+        .transition_motion(
+            rune::Curve::tween(0.16, rune::Easing::EASE_IN),
+            rune::Curve::tween(0.08, rune::Easing::EASE_OUT),
+        )
         .child(el().grow(1.0).min_h(0.0))
         .child(content.shrink_by(0.0))
         .child(el().grow(1.0).min_h(0.0))
@@ -616,11 +717,22 @@ pub fn loading_state(key: impl Into<String>, label: impl Into<String>) -> El {
     let p = palette();
     let k = key.into();
     let label = label.into();
-    let mut c = rune::col().w_full().grow(1.0).center().gap(12.0).child(
-        icon("loader", 26.0, rgb(p.accent))
-            .key(k)
-            .looping(rune::LoopSpec::rotation(0.85)),
-    );
+    let mut c = rune::col()
+        .key(format!("{k}/wrap"))
+        .w_full()
+        .grow(1.0)
+        .center()
+        .gap(12.0)
+        .transition(motion::backdrop_transition())
+        .transition_motion(
+            rune::Curve::tween(0.16, rune::Easing::EASE_IN),
+            rune::Curve::tween(0.08, rune::Easing::EASE_OUT),
+        )
+        .child(
+            icon("loader", 26.0, rgb(p.accent))
+                .key(k)
+                .looping(rune::LoopSpec::rotation(0.85)),
+        );
     if !label.is_empty() {
         c = c.child(caption(label));
     }
@@ -639,6 +751,58 @@ pub fn breakable_name(name: &str) -> String {
         }
     }
     out
+}
+
+/// RAD-inspired non-blocking stale-while-revalidate loading bar overlaid at the top edge
+/// of a pane while cached/previous content remains interactive underneath.
+pub fn stale_loading_bar(key: impl Into<String>, fraction: Option<f32>) -> El {
+    let p = palette();
+    let k = key.into();
+    let track = el()
+        .key(format!("{k}/track"))
+        .w_full()
+        .h(2.5)
+        .shrink_by(0.0)
+        .fill(tint(p.accent, 0x1c))
+        .transition(motion::backdrop_transition())
+        .transition_motion(
+            rune::Curve::tween(0.14, rune::Easing::EASE_IN),
+            rune::Curve::tween(0.08, rune::Easing::EASE_OUT),
+        );
+    if let Some(frac) = fraction {
+        let clamped = frac.clamp(0.0, 1.0);
+        track.child(
+            el().key(format!("{k}/fill"))
+                .h_full()
+                .w_frac(if clamped <= 0.0 { 0.0 } else { clamped.max(0.02) })
+                .fill(rgb(p.accent))
+                .motion(motion::smooth()),
+        )
+    } else {
+        track.child(
+            el().key(format!("{k}/sweep"))
+                .h_full()
+                .w(140.0)
+                .fill(tint(p.accent, 0xdd))
+                .looping(rune::LoopSpec::slide(1.15, [-140.0, 0.0], [520.0, 0.0])),
+        )
+    }
+}
+
+/// Compact floating mono keycap badge shown during Hold-Alt shortcut discovery.
+pub fn alt_keycap(label: &str) -> El {
+    let p = palette();
+    el().px(4.5)
+        .py(1.0)
+        .radius(3.5)
+        .continuous_corners()
+        .fill(rgb(p.accent))
+        .shrink_by(0.0)
+        .child(
+            text(label)
+                .font(font_mono(9.5, 700.0))
+                .color(rgb(p.background)),
+        )
 }
 
 pub fn progress_bar(key: impl Into<String>, fraction: Option<f32>, height: f32) -> El {

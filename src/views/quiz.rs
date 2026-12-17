@@ -486,25 +486,24 @@ impl RustZone {
                 );
 
             root = root.child(
-                crate::ui::adaptive_backdrop_blur(
-                    el().key("quiz/submit-backdrop")
-                        .absolute(0.0, 0.0)
-                        .w_full()
-                        .h_full()
-                        .center()
-                        .fill(Color::BLACK.alpha(if cfg!(target_os = "android") {
-                            0.68
-                        } else {
-                            0.55
-                        })),
-                    8.0,
-                )
-                .modal(true, |s: &mut RustZone| {
-                    if let Some(q) = &mut s.quiz {
-                        q.confirm_submit = false;
-                    }
-                })
-                .child(card),
+                el().key("quiz/submit-backdrop")
+                    .absolute(0.0, 0.0)
+                    .w_full()
+                    .h_full()
+                    .center()
+                    .fill(Color::BLACK.alpha(if cfg!(target_os = "android") {
+                        0.68
+                    } else {
+                        0.58
+                    }))
+                    .transition(motion::backdrop_transition())
+                    .transition_motion(motion::snappy(), motion::snappy())
+                    .modal(true, |s: &mut RustZone| {
+                        if let Some(q) = &mut s.quiz {
+                            q.confirm_submit = false;
+                        }
+                    })
+                    .child(card),
             );
         }
 
@@ -1532,15 +1531,31 @@ impl RustZone {
                 );
             }
 
+            let viewport_w = self
+                .preview_display
+                .lock()
+                .map(|d| d.0)
+                .unwrap_or(1080.0);
+            let (nav_w, _main_w, splitter) = crate::layout::two_pane_horizontal_splitter(
+                "split/quiz-nav",
+                crate::layout::SplitterStyle::Flush,
+                viewport_w,
+                self.state.quiz_nav_ratio,
+                0.18,
+                160.0,
+                320.0,
+                |s| s.state.quiz_nav_ratio,
+                |s, r| s.state.quiz_nav_ratio = r,
+            );
             let mut left_rail = col()
                 .key("quiz/nav-rail")
-                .w(208.0)
+                .w(nav_w.round())
+                .shrink_by(0.0)
                 .h_full()
                 .min_h(0.0)
                 .padding(16.0)
                 .gap(12.0)
                 .fill(rgb(p.sidebar))
-                .border_sides([0.0, 1.0, 0.0, 0.0], divider_color())
                 .child(left_hdr)
                 .child(
                     col()
@@ -1587,6 +1602,7 @@ impl RustZone {
                 .grow(1.0)
                 .min_h(0.0)
                 .child(left_rail)
+                .child(splitter)
                 .child(main_scroll)
         }
     }

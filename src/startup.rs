@@ -78,6 +78,7 @@ pub fn init() {
 }
 
 pub fn record(stage: &str) {
+    crate::prof::message(stage);
     if let Some(started) = STARTED.get() {
         eprintln!(
             "startup: {stage}: {:.2} ms",

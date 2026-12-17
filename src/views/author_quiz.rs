@@ -1396,11 +1396,24 @@ impl RustZone {
         if viewport_w < 900.0 {
             col().w_full().gap(16.0).child(list).child(editor)
         } else {
+            let avail_w = (viewport_w - 64.0 - 20.0).max(600.0);
+            let (left_w, _right_w, splitter) = crate::layout::two_pane_horizontal_splitter(
+                "split/quiz-builder",
+                crate::layout::SplitterStyle::Gap,
+                avail_w,
+                self.state.quiz_builder_split,
+                0.28,
+                220.0,
+                360.0,
+                |s| s.state.quiz_builder_split,
+                |s, r| s.state.quiz_builder_split = r,
+            );
             row()
                 .w_full()
-                .items_start()
-                .gap(16.0)
-                .child(list.w(286.0).shrink_by(0.0))
+                .items_stretch()
+                .gap(8.0)
+                .child(list.w(left_w.round()).shrink_by(0.0))
+                .child(splitter)
                 .child(editor.w(0.0).grow(1.0).min_w(0.0))
         }
     }

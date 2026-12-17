@@ -267,9 +267,32 @@ impl RustZone {
                         .on_press(|s: &mut RustZone| s.cancel_course_offline_sync()),
                 )
         } else {
-            row()
-                .items_center()
-                .gap(6.0)
+            let mut actions = row().items_center().gap(6.0);
+            if !is_mobile && self.course_tab == CourseTab::Content {
+                let open = self.state.sidebar_open;
+                actions = actions.child(
+                    icon_button(
+                        "course/sidebar-toggle",
+                        "sidebar",
+                        if open {
+                            "Hide modules sidebar"
+                        } else {
+                            "Show modules sidebar"
+                        },
+                    )
+                    .help_keys([crate::ui::cmd_key(), "\\"])
+                    .fill(if open {
+                        tint(p.accent, 0x20)
+                    } else {
+                        rune::Color::TRANSPARENT
+                    })
+                    .on_press(|s: &mut RustZone| {
+                        s.state.sidebar_open = !s.state.sidebar_open;
+                        s.state.save();
+                    }),
+                );
+            }
+            actions
                 .child(
                     button_icon("course/sync", "download", "Sync offline")
                         .on_press(|s: &mut RustZone| s.start_course_offline_sync()),
@@ -328,7 +351,7 @@ impl RustZone {
                 } else {
                     (
                         "course-tab/content",
-                        self.content_browser_view(is_mobile, viewport_w),
+                        self.content_browser_view(is_mobile, viewport_w, viewport_h),
                     )
                 }
             }
@@ -365,7 +388,7 @@ impl RustZone {
                 .grow(1.0)
                 .min_h(0.0)
                 .transition(motion::view_transition())
-                .transition_motion(motion::SMOOTH, motion::SNAPPY)
+                .transition_motion(motion::snappy(), motion::snappy())
                 .child(tab_body),
         )
     }
@@ -408,16 +431,18 @@ impl RustZone {
                     .on_submit(|_: &mut RustZone, tx| tx.blur()),
             );
         if active {
-            bar = bar.child(caption(count.to_string())).child(
-                icon_button("course/search-clear", "close", "Clear search").on_press_tx(
-                    |s: &mut RustZone, tx: &mut rune::Tx| {
-                        s.course_search.edit.clear();
-                        tx.focus("course/search", false);
-                    },
-                ),
-            );
+            bar = bar
+                .child(crate::ui::count_badge(count.to_string(), count > 0))
+                .child(
+                    icon_button("course/search-clear", "close", "Clear search").on_press_tx(
+                        |s: &mut RustZone, tx: &mut rune::Tx| {
+                            s.course_search.edit.clear();
+                            tx.focus("course/search", false);
+                        },
+                    ),
+                );
         } else if !mobile {
-            bar = bar.child(caption("/"));
+            bar = bar.child(crate::ui::kbd("/"));
         }
         col()
             .w_full()
@@ -597,7 +622,35 @@ impl RustZone {
         } else {
             "Date modified"
         };
-        let folder_width = (viewport_w * 0.16).clamp(100.0, 200.0);
+        let default_folder_w = (viewport_w * 0.16).clamp(100.0, 200.0);
+        let raw_folder_w = if self.state.files_col_folder > 0.0 {
+            self.state.files_col_folder
+        } else {
+            default_folder_w
+        };
+        let raw_type_w = if self.state.files_col_type > 0.0 {
+            self.state.files_col_type
+        } else {
+            92.0
+        };
+        let raw_date_w = if self.state.files_col_date > 0.0 {
+            self.state.files_col_date
+        } else {
+            134.0
+        };
+        // Clamp column widths proportionally so Name always keeps at least 180px on narrow windows.
+        let fixed_budget = (viewport_w - 48.0 - 28.0 - 142.0 - 36.0 - 180.0 - 50.0).max(200.0);
+        let max_folder_w = (fixed_budget - 160.0).max(100.0).min(420.0);
+        let mut folder_width = raw_folder_w.clamp(80.0, max_folder_w);
+        let mut type_width = raw_type_w.clamp(64.0, 220.0);
+        let mut date_width = raw_date_w.clamp(90.0, 220.0);
+        let sum_cols = (if show_folder { folder_width } else { 0.0 }) + type_width + date_width;
+        if sum_cols > fixed_budget && sum_cols > 0.0 {
+            let k = fixed_budget / sum_cols;
+            folder_width = (folder_width * k).max(72.0);
+            type_width = (type_width * k).max(58.0);
+            date_width = (date_width * k).max(80.0);
+        }
         let mut eligible = Vec::new();
         if table {
             eligible.extend(
@@ -839,12 +892,12 @@ impl RustZone {
                         .truncate()
                 };
                 motion::interactive(
-                    item.child(row().w(92.0).shrink_by(0.0).items_center().child(kind))
+                    item.child(row().w(type_width).shrink_by(0.0).items_center().child(kind))
                         .child(
                             text(date.split_whitespace().next().unwrap_or("—"))
                                 .font(font_ui(11.5, 400.))
                                 .color(rgb(p.muted))
-                                .w(134.)
+                                .w(date_width)
                                 .shrink_by(0.)
                                 .help(&date)
                                 .truncate(),
@@ -964,6 +1017,14 @@ impl RustZone {
                             .cursor(Cursor::Pointer)
                             .on_press(move |s: &mut RustZone| {
                                 s.open_topic(Arc::clone(&topic_open))
+                            })
+                            .on_middle_press({
+                                let url = r.topic.url.clone();
+                                move |s: &mut RustZone, _| {
+                                    if !url.is_empty() {
+                                        s.open_url(&url);
+                                    }
+                                }
                             });
                         if ix > 0 {
                             item_row =
@@ -983,6 +1044,7 @@ impl RustZone {
                                             .color(rgb(p.foreground))
                                             .grow(1.0)
                                             .min_w(0.0)
+                                            .help_when_truncated(r.title.as_str())
                                             .truncate(),
                                     ),
                             )
@@ -1004,7 +1066,7 @@ impl RustZone {
                                         dl_btn
                                     }),
                             );
-                        motion::interactive(item_row)
+                        motion::interactive_row(item_row)
                     },
                 );
                 body = body.child(col().w_full().gap(6.0).child(hdr).child(card));
@@ -1257,27 +1319,89 @@ impl RustZone {
                         .min_w(0.),
                 );
             if show_folder {
-                header = header.child(divider()).child(
+                let folder_handle = crate::layout::col_resize_handle("files/col/folder")
+                    .on_drag(move |s: &mut RustZone, drag: &mut rune::Drag, tx: &mut rune::Tx| {
+                        match drag.phase {
+                            rune::Phase::Down => {
+                                drag.data = folder_width;
+                            }
+                            rune::Phase::Move => {
+                                s.state.files_col_folder =
+                                    (drag.data - drag.dx).clamp(80.0, max_folder_w);
+                                tx.instant();
+                            }
+                            rune::Phase::Up => {
+                                s.state.files_col_folder =
+                                    (drag.data - drag.dx).clamp(80.0, max_folder_w);
+                                s.state.save();
+                            }
+                        }
+                    })
+                    .on_double_press(|s: &mut RustZone| {
+                        s.state.files_col_folder = 0.0;
+                        s.state.save();
+                    });
+                header = header.child(folder_handle).child(
                     heading("Folder", ResourceSort::Folder, ResourceSort::FolderDesc)
-                        .w(folder_width - 11.)
+                        .w((folder_width - 17.).max(48.))
                         .shrink_by(0.),
                 );
             }
+            let type_handle = crate::layout::col_resize_handle("files/col/type")
+                .on_drag(move |s: &mut RustZone, drag: &mut rune::Drag, tx: &mut rune::Tx| {
+                    match drag.phase {
+                        rune::Phase::Down => {
+                            drag.data = type_width;
+                        }
+                        rune::Phase::Move => {
+                            s.state.files_col_type = (drag.data - drag.dx).clamp(64.0, 220.0);
+                            tx.instant();
+                        }
+                        rune::Phase::Up => {
+                            s.state.files_col_type = (drag.data - drag.dx).clamp(64.0, 220.0);
+                            s.state.save();
+                        }
+                    }
+                })
+                .on_double_press(|s: &mut RustZone| {
+                    s.state.files_col_type = 92.0;
+                    s.state.save();
+                });
+            let date_handle = crate::layout::col_resize_handle("files/col/date")
+                .on_drag(move |s: &mut RustZone, drag: &mut rune::Drag, tx: &mut rune::Tx| {
+                    match drag.phase {
+                        rune::Phase::Down => {
+                            drag.data = date_width;
+                        }
+                        rune::Phase::Move => {
+                            s.state.files_col_date = (drag.data - drag.dx).clamp(90.0, 220.0);
+                            tx.instant();
+                        }
+                        rune::Phase::Up => {
+                            s.state.files_col_date = (drag.data - drag.dx).clamp(90.0, 220.0);
+                            s.state.save();
+                        }
+                    }
+                })
+                .on_double_press(|s: &mut RustZone| {
+                    s.state.files_col_date = 134.0;
+                    s.state.save();
+                });
             header = header
-                .child(divider())
+                .child(type_handle)
                 .child(
                     heading("Type", ResourceSort::Type, ResourceSort::TypeDesc)
-                        .w(81.)
+                        .w((type_width - 17.).max(44.))
                         .shrink_by(0.),
                 )
-                .child(divider())
+                .child(date_handle)
                 .child(
                     heading(
                         date_label,
                         ResourceSort::DateOldest,
                         ResourceSort::DateNewest,
                     )
-                    .w(123.)
+                    .w((date_width - 17.).max(64.))
                     .shrink_by(0.),
                 )
                 .child(divider())
@@ -1310,6 +1434,8 @@ impl RustZone {
                 .grow(1.0)
                 .min_h(0.0)
                 .scroll(scroll_spec())
+                .scroll_edge_fade(20.0)
+                .scroll_margin(24.0)
                 .child(content.child(body)),
         );
         panel.child(list)
@@ -1754,11 +1880,7 @@ impl RustZone {
         // Right rail: Carded Deadlines + Carded Announcements
         let deadlines = self.course_deadlines_card(course_id, true);
         let has_side = deadlines.is_some() || !news.is_empty();
-        let mut sidebar = if is_mobile {
-            col().w_full().gap(16.0)
-        } else {
-            col().w(340.0).shrink_by(0.0).gap(16.0)
-        };
+        let mut sidebar = col().w_full().gap(16.0);
 
         if let Some(card) = deadlines {
             sidebar = sidebar.child(card);
@@ -1852,19 +1974,42 @@ impl RustZone {
                 stacked = stacked.child(sidebar);
             }
             stacked
+        } else if has_side {
+            let viewport_w = self
+                .preview_display
+                .lock()
+                .map(|d| d.0)
+                .unwrap_or(1080.0);
+            let avail_w = (viewport_w - 56.0 - 20.0).max(560.0);
+            let (left_w, _right_w, splitter) = crate::layout::two_pane_horizontal_splitter(
+                "split/activity",
+                crate::layout::SplitterStyle::Gap,
+                avail_w,
+                self.state.activity_split,
+                0.68,
+                340.0,
+                240.0,
+                |s| s.state.activity_split,
+                |s, r| s.state.activity_split = r,
+            );
+            row()
+                .w_full()
+                .px(28.0)
+                .pt(20.0)
+                .pb(104.0)
+                .items_stretch()
+                .gap(10.0)
+                .child(col().w(left_w.round()).shrink_by(0.0).min_w(0.0).child(feed))
+                .child(splitter)
+                .child(col().grow(1.0).min_w(0.0).child(sidebar))
         } else {
-            let mut split = row()
+            row()
                 .w_full()
                 .px(28.0)
                 .pt(20.0)
                 .pb(104.0)
                 .items_start()
-                .gap(24.0)
-                .child(feed);
-            if has_side {
-                split = split.child(sidebar);
-            }
-            split
+                .child(feed)
         };
 
         self.attach_pull_to_refresh(
@@ -1874,6 +2019,8 @@ impl RustZone {
                 .grow(1.0)
                 .min_h(0.0)
                 .scroll(scroll_spec())
+                .scroll_edge_fade(20.0)
+                .scroll_margin(24.0)
                 .child(layout),
         )
     }
@@ -2340,6 +2487,8 @@ impl RustZone {
                 .grow(1.0)
                 .min_h(0.0)
                 .scroll(scroll_spec())
+                .scroll_edge_fade(20.0)
+                .scroll_margin(24.0)
                 .child(
                     col()
                         .w_full()
@@ -2519,6 +2668,8 @@ impl RustZone {
                 .grow(1.0)
                 .min_h(0.0)
                 .scroll(scroll_spec())
+                .scroll_edge_fade(20.0)
+                .scroll_margin(24.0)
                 .child(
                     col()
                         .w_full()

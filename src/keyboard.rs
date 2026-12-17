@@ -2,9 +2,21 @@ use super::*;
 
 impl RustZone {
     pub fn run_palette_action(&mut self, action: PaletteAction) {
-        self.palette_open = false;
-        self.palette_edit.clear();
-        self.palette_selected = 0;
+        if let PaletteAction::PushScope(scope) = action {
+            self.push_palette_scope(scope);
+            return;
+        }
+        if let PaletteAction::ApplyTheme(target) = action {
+            self.palette_theme_restore = None;
+            self.state.theme_override = target.clone();
+            self.state.save();
+            self.reload_theme();
+            self.close_palette(None);
+            let label = target.as_deref().unwrap_or("System / Default");
+            self.push_toast(format!("Theme: {label}"));
+            return;
+        }
+        self.close_palette(None);
         match action {
             PaletteAction::View(v) => self.set_view(v),
             PaletteAction::Course(id) => {
@@ -13,6 +25,8 @@ impl RustZone {
                 }
             }
             PaletteAction::Topic(cid, tid) => self.jump_to_topic(cid, tid),
+            PaletteAction::Assignment(cid, fid) => self.open_assignment(cid, fid, None),
+            PaletteAction::Quiz(cid, qid) => self.open_quiz(cid, qid),
             PaletteAction::Refresh => self.refresh(),
             PaletteAction::BrowserLogin => self.start_browser_login(false),
             PaletteAction::CookieModal => self.cookie_modal = true,
@@ -22,10 +36,204 @@ impl RustZone {
                 self.state.reader_prose_font = !self.state.reader_prose_font;
                 self.state.save();
             }
+            PaletteAction::ToggleReducedMotion => {
+                self.state.reduced_motion = !self.state.reduced_motion;
+                motion::set_reduced_motion(self.state.reduced_motion);
+                self.state.save();
+                self.push_toast(if self.state.reduced_motion {
+                    "Instant transitions enabled"
+                } else {
+                    "Crisp transitions enabled"
+                });
+            }
+            PaletteAction::ToggleSidebar => {
+                self.state.sidebar_open = !self.state.sidebar_open;
+                self.state.save();
+            }
+            PaletteAction::ResetLayouts => {
+                self.state.reset_layouts();
+                self.state.save();
+                self.push_toast("Reset pane layouts to default");
+            }
+            PaletteAction::PushScope(_) | PaletteAction::ApplyTheme(_) => unreachable!(),
         }
     }
 
+    /// Preview-phase global key handler (runs before focus traversal / Tab handling).
+    pub(super) fn on_key_preview(&mut self, event: &KeyEvent, tx: &mut Tx) -> bool {
+        // Track physical modifier press/release for Hold-Alt hints and Ctrl+Tab MRU commit.
+        if let Key::Modifier { modifier, pressed } = event.key {
+            match modifier {
+                rune::Modifier::AltLeft | rune::Modifier::AltRight => {
+                    if pressed
+                        && !event.mods.ctrl
+                        && !event.mods.cmd
+                        && !event.mods.shift
+                        && !self.palette_open
+                        && !self.settings_modal
+                        && !self.mru_switcher_open
+                    {
+                        if self.alt_pressed_at.is_none() {
+                            self.alt_pressed_at = Some(std::time::Instant::now());
+                            tx.wake_after(std::time::Duration::from_millis(180));
+                        }
+                    } else {
+                        self.alt_pressed_at = None;
+                        self.alt_hints_visible = false;
+                    }
+                    return false;
+                }
+                rune::Modifier::ControlLeft | rune::Modifier::ControlRight => {
+                    self.ctrl_held = pressed;
+                    if !pressed && self.mru_switcher_open {
+                        let ix = self
+                            .mru_switcher_selected
+                            .min(self.mru_entries.len().saturating_sub(1));
+                        if let Some(entry) = self.mru_entries.get(ix).cloned() {
+                            self.activate_mru(entry.target);
+                        } else {
+                            self.mru_switcher_open = false;
+                        }
+                        return true;
+                    }
+                    return false;
+                }
+                _ => return false,
+            }
+        }
+
+        // Ctrl+Tab MRU quick-flip / switcher overlay (must run before Rune's Tab focus traversal)
+        if event.key == Key::Tab
+            && event.mods.ctrl
+            && !self.palette_open
+            && !self.settings_modal
+            && !self.onboarding_open
+            && self.mru_entries.len() >= 2
+        {
+            let len = self.mru_entries.len();
+            if !self.mru_switcher_open {
+                self.mru_switcher_open = true;
+                self.mru_switcher_selected = if event.mods.shift { len - 1 } else { 1 };
+            } else if event.mods.shift {
+                self.mru_switcher_selected = (self.mru_switcher_selected + len - 1) % len;
+            } else {
+                self.mru_switcher_selected = (self.mru_switcher_selected + 1) % len;
+            }
+            return true;
+        }
+        false
+    }
+
     pub(super) fn on_key(&mut self, event: &KeyEvent, tx: &mut Tx) -> bool {
+        if self.on_key_preview(event, tx) {
+            return true;
+        }
+
+        // Any non-modifier key cancels Hold-Alt dwell so Alt+Tab / Alt+Left never flash hints.
+        if !event.mods.alt {
+            self.alt_pressed_at = None;
+            self.alt_hints_visible = false;
+        }
+
+        // Alt+1..6 quick course tab switch when inside a course
+        if event.mods.alt
+            && !event.mods.ctrl
+            && !event.mods.cmd
+            && !self.palette_open
+            && !self.settings_modal
+            && self.view == View::Course
+            && self.doc_preview.is_none()
+            && self.reader.is_none()
+            && self.assignment.is_none()
+            && self.quiz.is_none()
+            && let Key::Text(ref t) = event.key
+            && let Some(digit) = t.chars().next().filter(|c| t.len() == 1 && ('1'..='6').contains(c))
+        {
+            let idx = (digit as u8 - b'1') as usize;
+            let teaching = self
+                .course
+                .as_ref()
+                .is_some_and(|c| self.has_teaching_access(c.id))
+                && matches!(self.course_tab, CourseTab::Teaching(_));
+            let target = if teaching {
+                [
+                    CourseTab::Teaching(lecturer_manage::ManageTab::Create),
+                    CourseTab::Teaching(lecturer_manage::ManageTab::Items),
+                    CourseTab::Teaching(lecturer_manage::ManageTab::Marking),
+                    CourseTab::Teaching(lecturer_manage::ManageTab::Classlist),
+                ]
+                .get(idx)
+                .copied()
+            } else {
+                [
+                    CourseTab::Activity,
+                    CourseTab::Content,
+                    CourseTab::Files,
+                    CourseTab::Quizzes,
+                    CourseTab::Grades,
+                    CourseTab::Tools,
+                ]
+                .get(idx)
+                .copied()
+            };
+            if let Some(tab) = target {
+                self.alt_pressed_at = None;
+                self.alt_hints_visible = false;
+                self.set_course_tab(tab);
+                return true;
+            }
+        }
+
+        // Ctrl+Tab MRU quick-flip / switcher overlay
+        if event.key == Key::Tab
+            && event.mods.ctrl
+            && !self.palette_open
+            && !self.settings_modal
+            && !self.onboarding_open
+            && self.mru_entries.len() >= 2
+        {
+            let len = self.mru_entries.len();
+            if !self.mru_switcher_open {
+                self.mru_switcher_open = true;
+                self.mru_switcher_selected = if event.mods.shift { len - 1 } else { 1 };
+            } else if event.mods.shift {
+                self.mru_switcher_selected = (self.mru_switcher_selected + len - 1) % len;
+            } else {
+                self.mru_switcher_selected = (self.mru_switcher_selected + 1) % len;
+            }
+            return true;
+        }
+        if self.mru_switcher_open {
+            match event.key {
+                Key::Escape => {
+                    self.mru_switcher_open = false;
+                    return true;
+                }
+                Key::Enter => {
+                    let ix = self
+                        .mru_switcher_selected
+                        .min(self.mru_entries.len().saturating_sub(1));
+                    if let Some(entry) = self.mru_entries.get(ix).cloned() {
+                        self.activate_mru(entry.target);
+                    } else {
+                        self.mru_switcher_open = false;
+                    }
+                    return true;
+                }
+                Key::Down => {
+                    let len = self.mru_entries.len().max(1);
+                    self.mru_switcher_selected = (self.mru_switcher_selected + 1) % len;
+                    return true;
+                }
+                Key::Up => {
+                    let len = self.mru_entries.len().max(1);
+                    self.mru_switcher_selected = (self.mru_switcher_selected + len - 1) % len;
+                    return true;
+                }
+                _ => {}
+            }
+        }
+
         if self.notification_limit > 0 {
             if event.key == Key::Escape {
                 self.notification_limit = 0;
@@ -100,13 +308,14 @@ impl RustZone {
         }
 
         if event.is_command('k') {
-            self.palette_open = !self.palette_open;
             if self.palette_open {
+                self.close_palette(Some(tx));
+            } else {
+                self.palette_open = true;
                 self.palette_edit.clear();
                 self.palette_selected = 0;
+                self.palette_stack.clear();
                 tx.focus("palette/input", false);
-            } else {
-                tx.blur();
             }
             return true;
         }
@@ -116,6 +325,11 @@ impl RustZone {
         }
         if event.is_command(',') {
             self.open_settings();
+            return true;
+        }
+        if event.is_command('\\') {
+            self.state.sidebar_open = !self.state.sidebar_open;
+            self.state.save();
             return true;
         }
         if event.is_command('s') && self.note_editor.is_some() {
@@ -167,8 +381,11 @@ impl RustZone {
                 return true;
             }
             if self.palette_open {
-                self.palette_open = false;
-                tx.blur();
+                if self.pop_palette_scope() {
+                    tx.focus("palette/input", false);
+                } else {
+                    self.close_palette(Some(tx));
+                }
                 return true;
             }
             if self.help_open {
@@ -229,31 +446,67 @@ impl RustZone {
 
         // Command palette navigation
         if self.palette_open {
-            match &event.key {
-                Key::Down => {
-                    let results = self.palette_results();
-                    if !results.is_empty() {
-                        self.palette_selected = (self.palette_selected + 1) % results.len();
-                    }
-                    return true;
-                }
-                Key::Up => {
-                    let results = self.palette_results();
-                    if !results.is_empty() {
-                        self.palette_selected =
-                            (self.palette_selected + results.len() - 1) % results.len();
-                    }
-                    return true;
-                }
-                Key::Enter => {
-                    let results = self.palette_results();
-                    if let Some(item) = results.get(self.palette_selected) {
-                        self.run_palette_action(item.action.clone());
-                    }
-                    return true;
-                }
-                _ => return false,
+            if event.key == Key::Backspace
+                && self.palette_edit.text.is_empty()
+                && self.pop_palette_scope()
+            {
+                tx.focus("palette/input", false);
+                return true;
             }
+            if event.key == Key::Tab && !event.mods.shift {
+                let results = self.palette_results();
+                if let Some(item) = results.get(self.palette_selected) {
+                    if let PaletteAction::Course(cid) = item.action {
+                        let title = item.title.clone();
+                        self.push_palette_scope(PaletteScope::Course { id: cid, title });
+                        tx.focus("palette/input", false);
+                        return true;
+                    }
+                    if let PaletteAction::PushScope(scope) = &item.action {
+                        self.push_palette_scope(scope.clone());
+                        tx.focus("palette/input", false);
+                        return true;
+                    }
+                }
+            }
+            let move_next = event.key == Key::Down
+                || (event.key == Key::Tab && !event.mods.shift)
+                || (event.mods.ctrl && matches!(&event.key, Key::Text(c) if c.eq_ignore_ascii_case("n")));
+            let move_prev = event.key == Key::Up
+                || (event.key == Key::Tab && event.mods.shift)
+                || (event.mods.ctrl && matches!(&event.key, Key::Text(c) if c.eq_ignore_ascii_case("p")));
+            if move_next {
+                let results = self.palette_results();
+                if !results.is_empty() {
+                    self.palette_selected = (self.palette_selected + 1) % results.len();
+                    self.sync_palette_theme_preview();
+                    tx.scroll_into_view_in("scroll/palette", format!("pal/item/{}", self.palette_selected));
+                }
+                return true;
+            }
+            if move_prev {
+                let results = self.palette_results();
+                if !results.is_empty() {
+                    self.palette_selected =
+                        (self.palette_selected + results.len() - 1) % results.len();
+                    self.sync_palette_theme_preview();
+                    tx.scroll_into_view_in("scroll/palette", format!("pal/item/{}", self.palette_selected));
+                }
+                return true;
+            }
+            if event.key == Key::Enter {
+                let results = self.palette_results();
+                if let Some(item) = results.get(self.palette_selected) {
+                    let act = item.action.clone();
+                    let stays_open = matches!(act, PaletteAction::PushScope(_));
+                    self.run_palette_action(act);
+                    if stays_open {
+                        tx.focus("palette/input", false);
+                    }
+                }
+                return true;
+            }
+            return false;
         }
 
         // Enter submits credential forms in Onboarding and Settings → Account
@@ -481,6 +734,22 @@ impl RustZone {
             }
         }
 
+        if !modal_open
+            && !event.mods.alt
+            && !event.mods.ctrl
+            && !event.mods.cmd
+            && self.doc_preview.is_none()
+            && self.reader.is_none()
+            && self.assignment.is_none()
+            && self.quiz.is_none()
+            && self.view == View::Course
+            && self.course_tab == CourseTab::Content
+            && matches!(self.lecturer.content_mode, lecturer::ContentMode::Browse)
+            && self.content_key(event, tx)
+        {
+            return true;
+        }
+
         match &event.key {
             Key::Text(t) if t == "/" => {
                 if self.course_search_visible() {
@@ -557,7 +826,80 @@ impl RustZone {
                 self.navigate_back();
                 true
             }
-            _ => false,
+            _ => {
+                if !modal_open && !event.mods.alt && !event.mods.ctrl && !event.mods.cmd {
+                    let scroll_key = if self.reader.is_some() {
+                        Some("scroll/reader")
+                    } else if self.assignment.is_some() {
+                        Some("scroll/assignment")
+                    } else if self.quiz.is_none() && self.doc_preview.is_none() {
+                        self.destination().scroll_key()
+                    } else {
+                        None
+                    };
+                    if let Some(sk) = scroll_key {
+                        let dest = self.destination();
+                        let step_scroll = |s: &RustZone, delta: f32, tx: &mut Tx| {
+                            let (x, next_y) = if let Ok(mut mem) = s.scroll_memory.lock() {
+                                let cur = mem.offsets.entry(dest).or_insert([0.0, 0.0]);
+                                cur[1] = (cur[1] + delta).max(0.0);
+                                (cur[0], cur[1])
+                            } else {
+                                (0.0, delta.max(0.0))
+                            };
+                            tx.scroll_to_with(sk, x, next_y, motion::snappy());
+                        };
+                        match &event.key {
+                            Key::PageDown => {
+                                tx.scroll_page(sk, 1);
+                                return true;
+                            }
+                            Key::Text(t) if t == " " => {
+                                tx.scroll_page(sk, 1);
+                                return true;
+                            }
+                            Key::PageUp => {
+                                tx.scroll_page(sk, -1);
+                                return true;
+                            }
+                            Key::Home => {
+                                tx.scroll_to(sk, 0.0, 0.0);
+                                return true;
+                            }
+                            Key::Text(t) if t == "g" => {
+                                tx.scroll_to(sk, 0.0, 0.0);
+                                return true;
+                            }
+                            Key::End => {
+                                tx.scroll_to_bottom(sk);
+                                return true;
+                            }
+                            Key::Text(t) if t == "G" => {
+                                tx.scroll_to_bottom(sk);
+                                return true;
+                            }
+                            Key::Down => {
+                                step_scroll(self, 140.0, tx);
+                                return true;
+                            }
+                            Key::Text(t) if t == "j" => {
+                                step_scroll(self, 140.0, tx);
+                                return true;
+                            }
+                            Key::Up => {
+                                step_scroll(self, -140.0, tx);
+                                return true;
+                            }
+                            Key::Text(t) if t == "k" => {
+                                step_scroll(self, -140.0, tx);
+                                return true;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                false
+            }
         }
     }
 }

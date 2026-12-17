@@ -23,8 +23,9 @@ pub(super) fn resources_for_tab(tab: CourseTab) -> &'static [Resource] {
     }
 }
 
-const WORKERS: usize = 5;
-const DEADLINE_WORKERS: usize = 2;
+const WORKERS: usize = 10;
+const BACKGROUND_WORKERS: usize = 8;
+const DEADLINE_WORKERS: usize = 4;
 
 type Job = (u64, Resource);
 
@@ -171,6 +172,7 @@ impl Resource {
         overlap_statuses: bool,
         early: impl FnOnce(api::DeadlineUpdate),
     ) -> Option<AppMsg> {
+        let _span = crate::prof_span!("fetch::resource");
         let id = course.id;
         Some(match self {
             Activity => {
@@ -281,7 +283,8 @@ impl Queue {
             if kind == Activity {
                 feeds < 2
             } else {
-                regular - feeds < 3 || (self.selected == Some((id, kind)) && regular < WORKERS - 1)
+                regular - feeds < BACKGROUND_WORKERS
+                    || (self.selected == Some((id, kind)) && regular < WORKERS - 1)
             }
         })?;
         let job = self.pending.remove(index)?;
@@ -444,7 +447,7 @@ impl RustZone {
     }
 
     pub(crate) fn open_notifications(&mut self) {
-        self.notification_limit = 8;
+        self.notification_limit = 30;
         self.notification_grades = false;
         if self.client.is_some() && !self.offline {
             for c in &self.courses {
@@ -596,38 +599,41 @@ mod tests {
     #[test]
     fn slow_deadlines_do_not_consume_navigation_workers() {
         let mut queue = Queue::default();
-        for id in 1..=3 {
+        for id in 1..=(DEADLINE_WORKERS as u64 + 1) {
             queue.enqueue((id, Deadlines), false);
         }
-        assert_eq!(queue.start(), Some((1, Deadlines)));
-        assert_eq!(queue.start(), Some((2, Deadlines)));
+        for id in 1..=(DEADLINE_WORKERS as u64) {
+            assert_eq!(queue.start(), Some((id, Deadlines)));
+        }
         assert_eq!(queue.start(), None);
-        for id in 1..=3 {
+        for id in 1..=(BACKGROUND_WORKERS as u64) {
             queue.enqueue((id, News), false);
             assert_eq!(queue.start(), Some((id, News)));
         }
-        queue.select(4, resources_for_tab(CourseTab::Grades));
-        assert_eq!(queue.start(), Some((4, Grades)));
+        let next_id = BACKGROUND_WORKERS as u64 + 1;
+        queue.select(next_id, resources_for_tab(CourseTab::Grades));
+        assert_eq!(queue.start(), Some((next_id, Grades)));
         queue.finish((1, Deadlines), false);
-        assert_eq!(queue.start(), Some((4, Deadlines)));
+        assert_eq!(queue.start(), Some((next_id, Deadlines)));
     }
 
     #[test]
     fn direct_navigation_can_use_idle_worker_during_refresh() {
         let mut queue = Queue::default();
-        for id in 1..=4 {
+        for id in 1..=(BACKGROUND_WORKERS as u64 + 1) {
             queue.enqueue((id, News), false);
         }
-        for _ in 0..3 {
+        for _ in 0..BACKGROUND_WORKERS {
             queue.start().unwrap();
         }
         assert_eq!(queue.start(), None);
-        queue.select(4, resources_for_tab(CourseTab::Files));
-        assert_eq!(queue.start(), Some((4, Content)));
-        assert_eq!(queue.start(), Some((4, Deadlines)));
-        queue.enqueue((4, Activity), true);
-        assert_eq!(queue.start(), Some((4, Activity)));
-        queue.enqueue((3, Activity), true);
+        let sel = BACKGROUND_WORKERS as u64 + 1;
+        queue.select(sel, resources_for_tab(CourseTab::Files));
+        assert_eq!(queue.start(), Some((sel, Content)));
+        assert_eq!(queue.start(), Some((sel, Deadlines)));
+        queue.enqueue((sel, Activity), true);
+        assert_eq!(queue.start(), Some((sel, Activity)));
+        queue.enqueue((sel - 1, Activity), true);
         assert_eq!(queue.start(), None);
         assert_eq!(queue.active.len(), WORKERS + 1); // Deadlines use a separate worker.
     }
@@ -635,10 +641,10 @@ mod tests {
     #[test]
     fn busy_refresh_reserves_capacity_for_activity() {
         let mut queue = Queue::default();
-        for id in 1..=4 {
+        for id in 1..=(BACKGROUND_WORKERS as u64 + 1) {
             queue.enqueue((id, News), false);
         }
-        for id in 1..=3 {
+        for id in 1..=(BACKGROUND_WORKERS as u64) {
             assert_eq!(queue.start(), Some((id, News)));
         }
         assert_eq!(queue.start(), None);
@@ -649,7 +655,7 @@ mod tests {
         queue.enqueue((2, Activity), true);
         assert_eq!(queue.start(), None);
         queue.finish((2, News), false);
-        assert_eq!(queue.start(), Some((4, News)));
+        assert_eq!(queue.start(), Some((BACKGROUND_WORKERS as u64 + 1, News)));
         queue.finish((4, Activity), true);
         assert_eq!(queue.start(), Some((2, Activity)));
     }

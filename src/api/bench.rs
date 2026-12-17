@@ -1,0 +1,719 @@
+//! Network telemetry (`RUSTZONE_NET_BENCH=1`) and deterministic mock-server benchmark suite.
+//!
+//! Zero overhead when `RUSTZONE_NET_BENCH` is unset (single `OnceLock<bool>` check).
+use std::collections::BTreeMap;
+use std::sync::{
+    Mutex, OnceLock,
+    atomic::{AtomicBool, AtomicU64, Ordering},
+};
+use std::time::{Duration, Instant};
+
+static FORCE_ENABLED: AtomicBool = AtomicBool::new(false);
+
+#[inline]
+pub(crate) fn enabled() -> bool {
+    static ENV: OnceLock<bool> = OnceLock::new();
+    FORCE_ENABLED.load(Ordering::Relaxed)
+        || *ENV.get_or_init(|| std::env::var_os("RUSTZONE_NET_BENCH").is_some())
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct HttpEvent {
+    pub endpoint: &'static str,
+    pub method: &'static str,
+    pub status: u16,
+    pub ttfb_us: u64,
+    pub retries: u32,
+    pub redirects: u32,
+    pub conditional: bool,
+    pub bytes_in: u64,
+    pub start_us: u64,
+    pub end_us: u64,
+}
+
+#[derive(Default)]
+struct NetRecorder {
+    epoch: Option<Instant>,
+    events: Vec<HttpEvent>,
+    dns_hits: u64,
+    dns_coalesced: u64,
+    dns_cold: u64,
+    dns_cold_us: u64,
+    dns_wait_us: u64,
+    bytes_in: u64,
+}
+
+fn recorder() -> &'static Mutex<NetRecorder> {
+    static REC: OnceLock<Mutex<NetRecorder>> = OnceLock::new();
+    REC.get_or_init(|| Mutex::new(NetRecorder::default()))
+}
+
+static BYTES_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn classify_path(path: &str, download: bool, has_range: bool) -> &'static str {
+    if download {
+        return if has_range {
+            "download_range"
+        } else {
+            "download_whole"
+        };
+    }
+    if path.contains("/api/versions") {
+        "versions"
+    } else if path.contains("/enrollments/myenrollments") {
+        "enrollments"
+    } else if path.contains("/users/whoami") {
+        "whoami"
+    } else if path.contains("/content/toc") {
+        "toc"
+    } else if path.contains("/news/") {
+        "news"
+    } else if path.contains("/grades/") {
+        "grades"
+    } else if path.contains("/calendar/events/") {
+        "calendar"
+    } else if path.contains("/dropbox/folders/") {
+        "dropbox_folders"
+    } else if path.contains("folder_list") || path.contains("folders_list") {
+        "dropbox_status_html"
+    } else if path.contains("folder_user_view_feedback") || path.contains("submissions") {
+        "feedback_html"
+    } else if path.contains("/quizzes/") {
+        "quizzes"
+    } else if path.contains("activityfeed") {
+        "activity"
+    } else if path.contains("/courses/") && path.contains("/image") {
+        "banner"
+    } else if path.contains("xsrf") || path.contains("csrf") {
+        "csrf"
+    } else if path.contains("oauth2/token") {
+        "oauth"
+    } else if path.contains("content-service") {
+        "video"
+    } else {
+        "other"
+    }
+}
+
+#[inline]
+pub(crate) fn record_dns_hit() {
+    if !enabled() {
+        return;
+    }
+    if let Ok(mut rec) = recorder().lock() {
+        rec.dns_hits += 1;
+    }
+}
+
+#[inline]
+pub(crate) fn record_dns_coalesced(dur: Duration) {
+    if !enabled() {
+        return;
+    }
+    if let Ok(mut rec) = recorder().lock() {
+        rec.dns_coalesced += 1;
+        rec.dns_wait_us += dur.as_micros() as u64;
+    }
+}
+
+#[inline]
+pub(crate) fn record_dns_cold(dur: Duration) {
+    if !enabled() {
+        return;
+    }
+    if let Ok(mut rec) = recorder().lock() {
+        rec.dns_cold += 1;
+        rec.dns_cold_us += dur.as_micros() as u64;
+    }
+}
+
+#[inline]
+pub(crate) fn record_bytes_in(bytes: u64) {
+    if !enabled() {
+        return;
+    }
+    BYTES_COUNTER.fetch_add(bytes, Ordering::Relaxed);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_http(
+    endpoint: &'static str,
+    method: &'static str,
+    status: u16,
+    started: Instant,
+    retries: u32,
+    redirects: u32,
+    conditional: bool,
+    bytes_in: u64,
+) {
+    if !enabled() {
+        return;
+    }
+    let now = Instant::now();
+    let ttfb_us = now.saturating_duration_since(started).as_micros() as u64;
+    if let Ok(mut rec) = recorder().lock() {
+        let epoch = *rec.epoch.get_or_insert(started);
+        let start_us = started.saturating_duration_since(epoch).as_micros() as u64;
+        let end_us = now.saturating_duration_since(epoch).as_micros() as u64;
+        rec.bytes_in += bytes_in;
+        rec.events.push(HttpEvent {
+            endpoint,
+            method,
+            status,
+            ttfb_us,
+            retries,
+            redirects,
+            conditional,
+            bytes_in,
+            start_us,
+            end_us,
+        });
+    }
+}
+
+pub(crate) fn print_summary() {
+    if !enabled() {
+        return;
+    }
+    let Ok(rec) = recorder().lock() else {
+        return;
+    };
+    if rec.events.is_empty() && rec.dns_cold == 0 && rec.dns_hits == 0 {
+        return;
+    }
+    let total_reqs = rec.events.len();
+    let status_304 = rec.events.iter().filter(|e| e.status == 304).count();
+    let status_err = rec
+        .events
+        .iter()
+        .filter(|e| e.status == 0 || e.status >= 400)
+        .count();
+    let total_retries: u32 = rec.events.iter().map(|e| e.retries).sum();
+    let sum_us: u64 = rec.events.iter().map(|e| e.ttfb_us).sum();
+    let wall_us = rec
+        .events
+        .iter()
+        .map(|e| e.end_us)
+        .max()
+        .unwrap_or(0)
+        .saturating_sub(rec.events.iter().map(|e| e.start_us).min().unwrap_or(0));
+    let total_bytes = rec.bytes_in + BYTES_COUNTER.load(Ordering::Relaxed);
+    let concurrency = if wall_us > 0 {
+        sum_us as f64 / wall_us as f64
+    } else {
+        0.0
+    };
+
+    eprintln!("\n=== RustZone Network Benchmark Summary ===");
+    eprintln!(
+        "Requests: {total_reqs} (304 hits: {status_304}, errors: {status_err}, retries: {total_retries}) | Bytes: {:.1} KiB",
+        total_bytes as f64 / 1024.0
+    );
+    eprintln!(
+        "Wall span: {:.1} ms | Sum request time: {:.1} ms | Effective concurrency: {:.2}x",
+        wall_us as f64 / 1000.0,
+        sum_us as f64 / 1000.0,
+        concurrency
+    );
+    eprintln!(
+        "DNS: {} hits, {} coalesced ({:.1} ms wait), {} cold ({:.1} ms total)",
+        rec.dns_hits,
+        rec.dns_coalesced,
+        rec.dns_wait_us as f64 / 1000.0,
+        rec.dns_cold,
+        rec.dns_cold_us as f64 / 1000.0
+    );
+
+    let mut groups: BTreeMap<&'static str, Vec<&HttpEvent>> = BTreeMap::new();
+    for ev in &rec.events {
+        groups.entry(ev.endpoint).or_default().push(ev);
+    }
+    eprintln!(
+        "{:<22} {:>5} {:>5} {:>8} {:>8} {:>8} {:>9}",
+        "Endpoint", "Count", "304s", "p50 ms", "p95 ms", "max ms", "sum ms"
+    );
+    for (name, list) in groups {
+        let mut durs: Vec<u64> = list.iter().map(|e| e.ttfb_us).collect();
+        durs.sort_unstable();
+        let n = durs.len();
+        let p50 = durs[(n - 1) * 50 / 100] as f64 / 1000.0;
+        let p95 = durs[(n - 1) * 95 / 100] as f64 / 1000.0;
+        let max = *durs.last().unwrap_or(&0) as f64 / 1000.0;
+        let sum = durs.iter().sum::<u64>() as f64 / 1000.0;
+        let hits = list.iter().filter(|e| e.status == 304).count();
+        eprintln!("{name:<22} {n:>5} {hits:>5} {p50:>8.1} {p95:>8.1} {max:>8.1} {sum:>9.1}");
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn reset_for_test() {
+    FORCE_ENABLED.store(true, Ordering::Relaxed);
+    BYTES_COUNTER.store(0, Ordering::Relaxed);
+    if let Ok(mut rec) = recorder().lock() {
+        *rec = NetRecorder::default();
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn snapshot_for_test() -> (Vec<HttpEvent>, u64, u64, u64, u64) {
+    let rec = recorder().lock().unwrap();
+    (
+        rec.events.clone(),
+        rec.dns_hits,
+        rec.dns_coalesced,
+        rec.dns_cold,
+        rec.bytes_in + BYTES_COUNTER.load(Ordering::Relaxed),
+    )
+}
+
+#[cfg(test)]
+mod suite {
+    use super::*;
+    use crate::api::{Client, network};
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
+
+    struct MockConfig {
+        rtt_ms: u64,
+        slow_range_every: usize,
+        slow_range_ms: u64,
+        file_1m: Arc<Vec<u8>>,
+        file_4m: Arc<Vec<u8>>,
+        range_hits: AtomicUsize,
+        requests_served: AtomicUsize,
+        connections_accepted: AtomicUsize,
+    }
+
+    struct MockServer {
+        origin: String,
+        stop: Arc<AtomicBool>,
+        cfg: Arc<MockConfig>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl MockServer {
+        fn start(rtt_ms: u64, slow_range_every: usize, slow_range_ms: u64) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let stop = Arc::new(AtomicBool::new(false));
+            let cfg = Arc::new(MockConfig {
+                rtt_ms,
+                slow_range_every,
+                slow_range_ms,
+                file_1m: Arc::new((0..1024 * 1024).map(|i| (i % 251) as u8).collect()),
+                file_4m: Arc::new((0..4 * 1024 * 1024).map(|i| ((i * 7) % 251) as u8).collect()),
+                range_hits: AtomicUsize::new(0),
+                requests_served: AtomicUsize::new(0),
+                connections_accepted: AtomicUsize::new(0),
+            });
+            let stop_bg = stop.clone();
+            let cfg_bg = cfg.clone();
+            let handle = std::thread::spawn(move || {
+                while !stop_bg.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            cfg_bg.connections_accepted.fetch_add(1, Ordering::Relaxed);
+                            let cfg_conn = cfg_bg.clone();
+                            let stop_conn = stop_bg.clone();
+                            std::thread::spawn(move || handle_conn(stream, cfg_conn, stop_conn));
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            Self {
+                origin: format!("http://127.0.0.1:{}", addr.port()),
+                stop,
+                cfg,
+                handle: Some(handle),
+            }
+        }
+    }
+
+    impl Drop for MockServer {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+        }
+    }
+
+    fn handle_conn(stream: std::net::TcpStream, cfg: Arc<MockConfig>, stop: Arc<AtomicBool>) {
+        let _ = stream.set_nonblocking(false);
+        let _ = stream.set_nodelay(true);
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+        let Ok(mut writer) = stream.try_clone() else {
+            return;
+        };
+        let mut reader = BufReader::new(stream);
+        while !stop.load(Ordering::Relaxed) {
+            let mut req_line = String::new();
+            match reader.read_line(&mut req_line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+            let parts: Vec<&str> = req_line.split_whitespace().collect();
+            if parts.len() < 2 {
+                break;
+            }
+            let method = parts[0];
+            let path = parts[1];
+            let mut if_none_match = None;
+            let mut range_hdr = None;
+            let mut close = false;
+            loop {
+                let mut line = String::new();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => return,
+                    Ok(_) => {
+                        let t = line.trim();
+                        if t.is_empty() {
+                            break;
+                        }
+                        if let Some((k, v)) = t.split_once(':') {
+                            let kl = k.trim().to_ascii_lowercase();
+                            let vt = v.trim().to_owned();
+                            if kl == "if-none-match" {
+                                if_none_match = Some(vt);
+                            } else if kl == "range" {
+                                range_hdr = Some(vt);
+                            } else if kl == "connection" && vt.eq_ignore_ascii_case("close") {
+                                close = true;
+                            }
+                        }
+                    }
+                }
+            }
+            cfg.requests_served.fetch_add(1, Ordering::Relaxed);
+
+            // Simulate WAN RTT
+            if cfg.rtt_ms > 0 {
+                std::thread::sleep(Duration::from_millis(cfg.rtt_ms));
+            }
+
+            let conn_hdr = if close { "close" } else { "keep-alive" };
+
+            if method == "HEAD" {
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: {conn_hdr}\r\n\r\n"
+                );
+                if writer.write_all(resp.as_bytes()).is_err() {
+                    break;
+                }
+            } else if path.starts_with("/bench/file-1m") || path.starts_with("/bench/file-4m") {
+                let data = if path.starts_with("/bench/file-4m") {
+                    &cfg.file_4m
+                } else {
+                    &cfg.file_1m
+                };
+                let allow_ranges = !path.contains("no-range");
+                let etag = "\"bench-etag-v1\"";
+                if allow_ranges
+                    && let Some(r) = range_hdr.as_deref().and_then(|s| s.strip_prefix("bytes="))
+                    && let Some((a, b)) = r.split_once('-')
+                    && let (Ok(start), Ok(end_inc)) = (a.parse::<usize>(), b.parse::<usize>())
+                    && start < data.len()
+                {
+                    let hit = cfg.range_hits.fetch_add(1, Ordering::Relaxed) + 1;
+                    if cfg.slow_range_every > 0
+                        && hit > 1
+                        && hit.is_multiple_of(cfg.slow_range_every)
+                    {
+                        std::thread::sleep(Duration::from_millis(cfg.slow_range_ms));
+                    }
+                    let end = end_inc.min(data.len() - 1);
+                    let slice = &data[start..=end];
+                    let hdr = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Type: application/octet-stream\r\nETag: {etag}\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: {conn_hdr}\r\n\r\n",
+                        data.len(),
+                        slice.len()
+                    );
+                    if writer.write_all(hdr.as_bytes()).is_err()
+                        || writer.write_all(slice).is_err()
+                    {
+                        break;
+                    }
+                } else {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nETag: {etag}\r\nContent-Length: {}\r\nConnection: {conn_hdr}\r\n\r\n",
+                        data.len()
+                    );
+                    if writer.write_all(hdr.as_bytes()).is_err()
+                        || writer.write_all(data).is_err()
+                    {
+                        break;
+                    }
+                }
+            } else {
+                let (etag, content_type, body) = mock_api_response(path);
+                if let Some(tag) = etag
+                    && if_none_match.as_deref() == Some(tag)
+                {
+                    let resp = format!(
+                        "HTTP/1.1 304 Not Modified\r\nETag: {tag}\r\nContent-Length: 0\r\nConnection: {conn_hdr}\r\n\r\n"
+                    );
+                    if writer.write_all(resp.as_bytes()).is_err() {
+                        break;
+                    }
+                } else {
+                    let etag_line = etag
+                        .map(|t| format!("ETag: {t}\r\n"))
+                        .unwrap_or_default();
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\n{etag_line}Content-Length: {}\r\nConnection: {conn_hdr}\r\n\r\n",
+                        body.len()
+                    );
+                    if writer.write_all(hdr.as_bytes()).is_err()
+                        || writer.write_all(body.as_bytes()).is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+            if close {
+                break;
+            }
+        }
+    }
+
+    fn mock_api_response(path: &str) -> (Option<&'static str>, &'static str, String) {
+        if path.starts_with("/d2l/api/versions/") {
+            return (
+                None,
+                "application/json",
+                r#"[{"ProductCode":"lp","LatestVersion":"1.49"},{"ProductCode":"le","LatestVersion":"1.100"}]"#.into(),
+            );
+        }
+        if path.contains("/enrollments/myenrollments/") {
+            let page2 = path.contains("bookmark=p2");
+            let range = if page2 { 9..=16 } else { 1..=8 };
+            let items: Vec<String> = range
+                .map(|id| {
+                    format!(
+                        r#"{{"OrgUnit":{{"Id":{id},"Name":"Module {id} - 2026_27"}},"Access":{{"CanAccess":true,"ClasslistRoleName":"Student"}}}}"#
+                    )
+                })
+                .collect();
+            let paging = if page2 {
+                r#"{"Bookmark":null,"HasMoreItems":false}"#
+            } else {
+                r#"{"Bookmark":"p2","HasMoreItems":true}"#
+            };
+            return (
+                None,
+                "application/json",
+                format!(r#"{{"PagingInfo":{paging},"Items":[{}]}}"#, items.join(",")),
+            );
+        }
+        if path.contains("/content/toc") {
+            return (
+                Some("\"toc-v1\""),
+                "application/json",
+                r#"{"Modules":[{"ModuleId":1,"Title":"Week 1","Topics":[{"TopicId":101,"Title":"Slides.pptx","Url":"/bench/file-1m","TypeIdentifier":"File"}]}]}"#.into(),
+            );
+        }
+        if path.contains("/news/") {
+            return (
+                Some("\"news-v1\""),
+                "application/json",
+                r#"[{"Id":1,"Title":"Welcome","StartDate":"2026-12-01T09:00:00Z","IsHidden":false,"Body":{"Text":"Hello","Html":"<p>Hello</p>"}}]"#.into(),
+            );
+        }
+        if path.contains("/grades/values/myGradeValues/") {
+            return (
+                Some("\"grades-v1\""),
+                "application/json",
+                r#"[{"GradeObjectName":"CW1","DisplayedGrade":"85 %","PointsNumerator":85.0,"PointsDenominator":100.0}]"#.into(),
+            );
+        }
+        if path.contains("/dropbox/folders/") {
+            return (
+                None,
+                "application/json",
+                r#"[{"Id":501,"Name":"Coursework 1","DueDate":"2026-12-30T23:59:00Z","IsHidden":false}]"#.into(),
+            );
+        }
+        if path.contains("/quizzes/") {
+            return (
+                None,
+                "application/json",
+                r#"{"Objects":[{"QuizId":701,"Name":"Quiz 1","DueDate":"2026-12-28T23:59:00Z","IsActive":true}]}"#.into(),
+            );
+        }
+        if path.contains("/calendar/events/myEvents/") {
+            return (
+                None,
+                "application/json",
+                r#"{"PagingInfo":{"Bookmark":null,"HasMoreItems":false},"Objects":[{"CalendarEventId":901,"OrgUnitId":1,"Title":"Lecture 1","StartDateTime":"2026-12-20T10:00:00Z"}]}"#.into(),
+            );
+        }
+        if path.contains("folders_list") {
+            return (
+                None,
+                "text/html",
+                r#"<html><body><a href="folder_submit_files.d2l?db=501&ou=1">Coursework 1</a><td>1 Submission, 1 File</td><td>85 / 100</td></body></html>"#.into(),
+            );
+        }
+        if path.contains("/d2l/lp/auth/xsrf-tokens") {
+            return (None, "application/json", r#"{"referrerToken":"tok-abc"}"#.into());
+        }
+        (None, "application/json", "{}".into())
+    }
+
+    fn bench_client(_origin: &str, cache: PathBuf) -> Client {
+        let _ = std::fs::create_dir_all(cache.join("meta"));
+        let _ = std::fs::create_dir_all(cache.join("resources"));
+        Client {
+            agent: network::shared_agent().clone(),
+            cookie: "d2lSessionVal=bench; d2lSecureSessionVal=bench".into(),
+            lp: "1.49".into(),
+            le: "1.100".into(),
+            cache,
+            caches: Arc::new(Mutex::new(Default::default())),
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn net_bench_all() {
+        // Realistic WAN: 40 ms RTT, every 5th range stalls 350 ms to exercise hedging
+        let server = MockServer::start(40, 5, 350);
+        let origin = server.origin.clone();
+        let tmp = std::env::temp_dir().join(format!("rustzone-net-bench-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let client = bench_client(&origin, tmp.clone());
+
+        eprintln!("\n========================================================");
+        eprintln!("RustZone Full Network Benchmark (mock RTT = 40 ms)");
+        eprintln!("========================================================");
+
+        // 1. Course listing (2 pages, sequential pagination)
+        reset_for_test();
+        let t0 = Instant::now();
+        // Use request_until directly against loopback origin
+        let p1: serde_json::Value = client
+            .json(&format!("{origin}/d2l/api/lp/1.49/enrollments/myenrollments/?orgUnitTypeId=3"))
+            .unwrap();
+        let p2: serde_json::Value = client
+            .json(&format!("{origin}/d2l/api/lp/1.49/enrollments/myenrollments/?orgUnitTypeId=3&bookmark=p2"))
+            .unwrap();
+        let courses_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert!(p1["Items"].as_array().unwrap().len() == 8 && p2["Items"].as_array().unwrap().len() == 8);
+        eprintln!("[1] Enrollments (2 pages): {courses_ms:.1} ms");
+
+        // 2. Cold vs Warm ETag/304 across 12 courses x 3 resources (36 requests, 8 background workers)
+        let pool = crate::fetch::Pool::new(8);
+        for pass in ["Cold 200", "Warm 304"] {
+            reset_for_test();
+            let t0 = Instant::now();
+            let done = Arc::new((Mutex::new(0usize), std::sync::Condvar::new()));
+            let total_jobs = 12 * 3;
+            for cid in 1..=12u64 {
+                for (name, route) in [
+                    ("toc", "content/toc"),
+                    ("news", "news/"),
+                    ("grades", "grades/values/myGradeValues/"),
+                ] {
+                    let c = client.clone();
+                    let orig = origin.clone();
+                    let d = done.clone();
+                    pool.submit(move || {
+                        let file = c.cache.join("meta").join(format!("{name}-{cid}.json"));
+                        let url = format!("{orig}/d2l/api/le/1.100/{cid}/{route}");
+                        let _ = crate::cache::revalidate::<serde_json::Value>(&file, &url, |tag| {
+                            let (mut resp, _) = c.request(&url, false, None, tag)?;
+                            if resp.status().as_u16() == 304 {
+                                return Ok(None);
+                            }
+                            let etag = resp
+                                .headers()
+                                .get("etag")
+                                .and_then(|v| v.to_str().ok())
+                                .map(str::to_owned);
+                            Ok(Some((resp.body_mut().read_json()?, etag)))
+                        });
+                        let mut g = d.0.lock().unwrap();
+                        *g += 1;
+                        if *g == total_jobs {
+                            d.1.notify_one();
+                        }
+                    });
+                }
+            }
+            let mut g = done.0.lock().unwrap();
+            while *g < total_jobs {
+                g = done.1.wait(g).unwrap();
+            }
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let (evs, _, _, _, _) = snapshot_for_test();
+            let hits = evs.iter().filter(|e| e.status == 304).count();
+            eprintln!("[2] 12-course metadata ({pass}, 8 workers): {ms:.1} ms ({} reqs, {hits} 304s)", evs.len());
+        }
+
+        // 3. Ranged download 1 MiB & 4 MiB (with slow-tail 350 ms injection!)
+        for (label, path, expected_len) in [
+            ("1 MiB ranged (hedged)", "/bench/file-1m", 1024 * 1024u64),
+            ("4 MiB ranged (hedged)", "/bench/file-4m", 4 * 1024 * 1024u64),
+            ("1 MiB whole fallback", "/bench/file-1m?no-range=1", 1024 * 1024u64),
+        ] {
+            reset_for_test();
+            let target = tmp.join(format!("dl-{}.bin", label.replace(' ', "_")));
+            let t0 = Instant::now();
+            client
+                .download_url_to_with_progress(&format!("{origin}{path}"), &target, 0o600, false, |_, _| {})
+                .unwrap();
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let sz = std::fs::metadata(&target).unwrap().len();
+            assert_eq!(sz, expected_len);
+            let mib_s = (sz as f64 / (1024.0 * 1024.0)) / (ms / 1000.0);
+            let (evs, _, _, _, bytes) = snapshot_for_test();
+            eprintln!(
+                "[3] {label:<24}: {ms:>6.1} ms | {mib_s:>5.2} MiB/s | {} reqs | {:.1} KiB rx",
+                evs.len(),
+                bytes as f64 / 1024.0
+            );
+        }
+
+        // 4. Prefetch cancellation latency
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_bg = cancel.clone();
+        let c_bg = client.clone();
+        let orig_bg = origin.clone();
+        let target = tmp.join("cancel-test.bin");
+        let h = std::thread::spawn(move || {
+            let _ = c_bg.transfer_file(
+                &format!("{orig_bg}/bench/file-4m"),
+                &target,
+                0o600,
+                false,
+                |_, _| {},
+                Some(&cancel_bg),
+                None,
+            );
+        });
+        std::thread::sleep(Duration::from_millis(60));
+        let tc = Instant::now();
+        cancel.store(true, Ordering::Release);
+        let _ = h.join();
+        eprintln!("[4] Prefetch cancellation latency: {:.1} ms", tc.elapsed().as_secs_f64() * 1000.0);
+
+        // 5. Connection reuse summary
+        let reqs = server.cfg.requests_served.load(Ordering::Relaxed);
+        let conns = server.cfg.connections_accepted.load(Ordering::Relaxed);
+        eprintln!(
+            "[5] Server totals: {reqs} HTTP requests over {conns} TCP connections ({:.1} req/conn)",
+            reqs as f64 / conns.max(1) as f64
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}
