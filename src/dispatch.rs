@@ -1205,9 +1205,26 @@ impl RustZone {
                                 let imgs: Vec<String> = data
                                     .questions
                                     .iter()
-                                    .flat_map(|q| q.prompt_doc.iter().chain(
-                                        q.options.iter().filter_map(|opt| opt.label_doc.as_ref())
-                                    ))
+                                    .flat_map(|q| {
+                                        q.prompt_doc
+                                            .iter()
+                                            .chain(
+                                                q.options
+                                                    .iter()
+                                                    .filter_map(|opt| opt.label_doc.as_ref()),
+                                            )
+                                            .chain(
+                                                q.inputs
+                                                    .iter()
+                                                    .filter_map(|inp| inp.label_doc.as_ref()),
+                                            )
+                                            .chain(q.segments.iter().filter_map(|seg| match seg {
+                                                quiz::PromptSegment::Html { doc, .. } => {
+                                                    doc.as_ref()
+                                                }
+                                                quiz::PromptSegment::Blank { .. } => None,
+                                            }))
+                                    })
                                     .flat_map(|d| d.blocks.iter())
                                     .filter_map(|b| match b {
                                         reader::Block::Image { url, .. } => Some(url.clone()),

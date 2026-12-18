@@ -113,6 +113,19 @@ pub enum QuestionKind {
     SingleChoice,
     MultiChoice,
     TextInput,
+    Ordering,
+}
+
+#[derive(Clone, Debug)]
+pub enum PromptSegment {
+    Html {
+        text: String,
+        doc: Option<std::sync::Arc<crate::reader::Document>>,
+    },
+    Blank {
+        index: usize,
+        suffix: String,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -127,8 +140,10 @@ pub struct QuizOption {
 pub struct AnswerField {
     pub name: String,
     pub label: String,
+    pub label_doc: Option<std::sync::Arc<crate::reader::Document>>,
     pub value: String,
     pub choices: Vec<(String, String)>,
+    pub multiline: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -140,9 +155,11 @@ pub struct QuizQuestion {
     pub points: String,
     pub prompt: String,
     pub prompt_doc: Option<std::sync::Arc<crate::reader::Document>>,
+    pub segments: Vec<PromptSegment>,
     pub kind: QuestionKind,
     pub options: Vec<QuizOption>,
     pub inputs: Vec<AnswerField>,
+    pub order: Vec<usize>,
     pub selected_values: Vec<String>,
     pub saved: bool,
     pub flagged: bool,
@@ -159,7 +176,61 @@ impl QuizQuestion {
             QuestionKind::TextInput => {
                 !self.inputs.is_empty() && self.inputs.iter().all(|f| !f.value.trim().is_empty())
             }
+            QuestionKind::Ordering => self.is_ordering_committed(),
         }
+    }
+
+    pub fn is_ordering_committed(&self) -> bool {
+        if self.kind != QuestionKind::Ordering || self.inputs.is_empty() {
+            return false;
+        }
+        let n = self.inputs.len();
+        let mut seen = vec![false; n];
+        for f in &self.inputs {
+            let Some(rank) = field_order_rank(f, n) else {
+                return false;
+            };
+            if seen[rank - 1] {
+                return false;
+            }
+            seen[rank - 1] = true;
+        }
+        seen.into_iter().all(|ok| ok)
+    }
+
+    pub fn apply_order_to_inputs(&mut self) {
+        if self.kind != QuestionKind::Ordering {
+            return;
+        }
+        for (pos, &item_ix) in self.order.iter().enumerate() {
+            if let Some(field) = self.inputs.get_mut(item_ix)
+                && let Some(val) = field_value_for_rank(field, pos + 1)
+            {
+                field.value = val;
+            }
+        }
+    }
+
+    pub fn move_order_item(&mut self, from_pos: usize, to_pos: usize) -> bool {
+        if self.kind != QuestionKind::Ordering
+            || from_pos >= self.order.len()
+            || to_pos >= self.order.len()
+            || from_pos == to_pos
+        {
+            return false;
+        }
+        let item = self.order.remove(from_pos);
+        self.order.insert(to_pos, item);
+        self.apply_order_to_inputs();
+        true
+    }
+
+    pub fn confirm_order(&mut self) -> bool {
+        if self.kind != QuestionKind::Ordering || self.order.is_empty() {
+            return false;
+        }
+        self.apply_order_to_inputs();
+        true
     }
 }
 
@@ -724,7 +795,7 @@ impl Client {
                         }
                     }
                 }
-                QuestionKind::TextInput => {
+                QuestionKind::TextInput | QuestionKind::Ordering => {
                     for input in &q.inputs {
                         fields
                             .entry(input.name.clone())
@@ -1550,8 +1621,13 @@ fn written_answers(html: &str) -> impl Iterator<Item = String> {
 
 fn answer_label(chunk: &str, tag: &str, i: usize) -> String {
     extract_attr(tag, "aria-label")
-        .or_else(|| extract_attr(tag, "title"))
         .map(html_unescape)
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            extract_attr(tag, "title")
+                .map(html_unescape)
+                .filter(|s| !s.trim().is_empty())
+        })
         .or_else(|| {
             let id = extract_attr(tag, "id")?;
             chunk.split("<label").skip(1).find_map(|part| {
@@ -1562,10 +1638,694 @@ fn answer_label(chunk: &str, tag: &str, i: usize) -> String {
                 let content = body.split_once("</label>")?.0;
                 extract_first_html_block(content)
                     .or_else(|| Some(strip_html_plain(content).trim().to_owned()))
+                    .filter(|s| !s.trim().is_empty())
             })
         })
-        .filter(|s| !s.is_empty())
         .unwrap_or_else(|| format!("Answer {}", i + 1))
+}
+
+fn parse_order_rank(label: &str) -> Option<usize> {
+    let trimmed = label.trim().trim_end_matches('.');
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    trimmed.parse::<usize>().ok().filter(|&n| n >= 1)
+}
+
+fn is_ordering_question(inputs: &[AnswerField], has_numbered_choices: bool) -> bool {
+    if has_numbered_choices || inputs.len() < 2 {
+        return false;
+    }
+    let n = inputs.len();
+    inputs.iter().all(|field| {
+        if field.choices.is_empty() {
+            return false;
+        }
+        let mut seen = vec![false; n];
+        let mut non_numeric = 0usize;
+        for (_, label) in &field.choices {
+            if let Some(rank) = parse_order_rank(label) {
+                if rank == 0 || rank > n || seen[rank - 1] {
+                    return false;
+                }
+                seen[rank - 1] = true;
+            } else {
+                non_numeric += 1;
+                if non_numeric > 1 {
+                    return false;
+                }
+            }
+        }
+        seen.into_iter().all(|ok| ok)
+    })
+}
+
+fn field_order_rank(field: &AnswerField, n: usize) -> Option<usize> {
+    let (_, label) = field.choices.iter().find(|(v, _)| v == &field.value)?;
+    parse_order_rank(label).filter(|&r| r >= 1 && r <= n)
+}
+
+fn field_value_for_rank(field: &AnswerField, rank: usize) -> Option<String> {
+    field
+        .choices
+        .iter()
+        .find(|(_, label)| parse_order_rank(label) == Some(rank))
+        .map(|(v, _)| v.clone())
+}
+
+fn initial_order(inputs: &[AnswerField]) -> Vec<usize> {
+    let n = inputs.len();
+    let mut indices: Vec<usize> = (0..n).collect();
+    if inputs.iter().any(|f| field_order_rank(f, n).is_some()) {
+        indices.sort_by_key(|&i| (field_order_rank(&inputs[i], n).unwrap_or(usize::MAX), i));
+    }
+    indices
+}
+
+fn find_html_tag_end(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut quote = 0u8;
+    for (i, &b) in bytes.iter().enumerate() {
+        if quote != 0 {
+            if b == quote {
+                quote = 0;
+            }
+        } else if b == b'"' || b == b'\'' {
+            quote = b;
+        } else if b == b'>' {
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn escape_html_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn escape_html_attr(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn dom_attr<'a>(attrs: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    attrs
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.as_str())
+}
+
+fn dom_plain_text(node: &crate::html::Handle, out: &mut String) {
+    match &node.data {
+        crate::html::NodeData::Text(t) => out.push_str(t),
+        crate::html::NodeData::Element { name, attrs } => {
+            if matches!(name.as_str(), "script" | "style") {
+                return;
+            }
+            if name == "d2l-html-block"
+                && let Some(raw) = dom_attr(attrs, "html")
+            {
+                out.push_str(&strip_html_plain(raw));
+                return;
+            }
+            for child in &node.children {
+                dom_plain_text(child, out);
+            }
+        }
+        crate::html::NodeData::Document => {
+            for child in &node.children {
+                dom_plain_text(child, out);
+            }
+        }
+    }
+}
+
+fn is_generic_blank_label(s: &str) -> bool {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let stripped = lower.trim_end_matches(':').trim();
+    for prefix in ["blank", "answer", "response"] {
+        if let Some(rest) = stripped.strip_prefix(prefix) {
+            let rest = rest.trim().trim_start_matches('#').trim();
+            if rest.is_empty() || rest.bytes().all(|b| b.is_ascii_digit()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_fib_chrome_element(name: &str, attrs: &[(String, String)]) -> bool {
+    if matches!(
+        name,
+        "script"
+            | "style"
+            | "legend"
+            | "button"
+            | "d2l-button-icon"
+            | "d2l-icon"
+            | "select"
+            | "textarea"
+            | "noscript"
+    ) {
+        return true;
+    }
+    if let Some(class) = dom_attr(attrs, "class") {
+        for tok in class.split_whitespace() {
+            if matches!(
+                tok,
+                "d2l-offscreen"
+                    | "vui-offscreen"
+                    | "sr-only"
+                    | "d2l-spellcheck"
+                    | "d2l-imagelink"
+                    | "d2l-quiz-question-header-row"
+                    | "d2l-quiz-question-autosave-status"
+                    | "d2l-quiz-question-autosave-is-saved"
+                    | "d2l-quiz-question-autosave-tid"
+                    | "d2l-quiz-question-autosave-tvid"
+                    | "d2l-quiz-question-object-id"
+            ) || tok.contains("offscreen")
+                || tok.contains("spellcheck")
+            {
+                return true;
+            }
+        }
+    }
+    if name == "a" {
+        let title_spell = dom_attr(attrs, "title")
+            .or_else(|| dom_attr(attrs, "aria-label"))
+            .is_some_and(|t| t.to_ascii_lowercase().contains("spell"));
+        if title_spell {
+            return true;
+        }
+    }
+    false
+}
+
+fn node_is_matching_blank_input(
+    node: &crate::html::Handle,
+    target_names: &[&str],
+) -> Option<String> {
+    if let crate::html::NodeData::Element { name, attrs } = &node.data
+        && name == "input"
+    {
+        let typ = dom_attr(attrs, "type").unwrap_or("");
+        if matches!(typ, "text" | "number")
+            && let Some(input_name) = dom_attr(attrs, "name")
+            && target_names.contains(&input_name)
+        {
+            return Some(input_name.to_owned());
+        }
+    }
+    None
+}
+
+fn node_contains_blank_input(node: &crate::html::Handle, target_names: &[&str]) -> bool {
+    if node_is_matching_blank_input(node, target_names).is_some() {
+        return true;
+    }
+    node.children
+        .iter()
+        .any(|child| node_contains_blank_input(child, target_names))
+}
+
+fn serialize_clean_html(node: &crate::html::Handle, input_ids: &HashSet<String>, out: &mut String) {
+    match &node.data {
+        crate::html::NodeData::Document => {
+            for child in &node.children {
+                serialize_clean_html(child, input_ids, out);
+            }
+        }
+        crate::html::NodeData::Text(t) => out.push_str(&escape_html_text(t)),
+        crate::html::NodeData::Element { name, attrs } => {
+            if is_fib_chrome_element(name, attrs) || name == "input" {
+                return;
+            }
+            if name == "d2l-html-block" {
+                if let Some(raw) = dom_attr(attrs, "html") {
+                    out.push_str(raw);
+                    return;
+                }
+                for child in &node.children {
+                    serialize_clean_html(child, input_ids, out);
+                }
+                return;
+            }
+            if name == "label" {
+                let for_input = dom_attr(attrs, "for").is_some_and(|id| input_ids.contains(id));
+                let mut label_text = String::new();
+                dom_plain_text(node, &mut label_text);
+                if (for_input || node.children.len() <= 2) && is_generic_blank_label(&label_text) {
+                    return;
+                }
+            }
+            if name == "br" {
+                out.push_str("<br/>");
+                return;
+            }
+            if name == "img" {
+                out.push_str("<img");
+                for (k, v) in attrs {
+                    if matches!(k.as_str(), "src" | "alt" | "title" | "width" | "height") {
+                        out.push(' ');
+                        out.push_str(k);
+                        out.push_str("=\"");
+                        out.push_str(&escape_html_attr(v));
+                        out.push('"');
+                    }
+                }
+                out.push_str("/>");
+                return;
+            }
+            let keep_tag = matches!(
+                name.as_str(),
+                "p" | "div"
+                    | "span"
+                    | "b"
+                    | "strong"
+                    | "i"
+                    | "em"
+                    | "u"
+                    | "sup"
+                    | "sub"
+                    | "code"
+                    | "pre"
+                    | "ul"
+                    | "ol"
+                    | "li"
+                    | "table"
+                    | "thead"
+                    | "tbody"
+                    | "tr"
+                    | "th"
+                    | "td"
+                    | "blockquote"
+                    | "a"
+            );
+            if keep_tag {
+                out.push('<');
+                out.push_str(name);
+                if name == "a"
+                    && let Some(href) = dom_attr(attrs, "href")
+                    && !href.trim_start().to_ascii_lowercase().starts_with("javascript:")
+                {
+                    out.push_str(" href=\"");
+                    out.push_str(&escape_html_attr(href));
+                    out.push('"');
+                }
+                out.push('>');
+                for child in &node.children {
+                    serialize_clean_html(child, input_ids, out);
+                }
+                out.push_str("</");
+                out.push_str(name);
+                out.push('>');
+            } else {
+                for child in &node.children {
+                    serialize_clean_html(child, input_ids, out);
+                }
+            }
+        }
+    }
+}
+
+fn peel_leading_html_punctuation(raw: &str) -> (String, String) {
+    let mut s = raw;
+    loop {
+        let before = s;
+        s = s.trim_start();
+        if let Some(rest) = s.strip_prefix("&nbsp;") {
+            s = rest;
+            continue;
+        }
+        // Skip empty opening inline/block tags before punctuation (e.g. "<p>.</p>").
+        if s.starts_with('<')
+            && let Some(end) = find_html_tag_end(s)
+        {
+            let tag = &s[1..end];
+            let name = tag
+                .trim_start_matches('/')
+                .split(|c: char| c.is_ascii_whitespace() || c == '/')
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if matches!(name.as_str(), "p" | "span" | "div" | "br") {
+                s = &s[end + 1..];
+                continue;
+            }
+        }
+        if s.len() == before.len() {
+            break;
+        }
+    }
+    let punct_len = s
+        .chars()
+        .take(3)
+        .take_while(|c| matches!(c, '.' | ',' | ';' | ':' | '?' | '!' | ')' | ']' | '%'))
+        .map(char::len_utf8)
+        .sum::<usize>();
+    if punct_len == 0 {
+        return (String::new(), raw.to_owned());
+    }
+    let after = &s[punct_len..];
+    let boundary = after.is_empty()
+        || after.starts_with('<')
+        || after.starts_with("&nbsp;")
+        || after.chars().next().is_some_and(char::is_whitespace);
+    if !boundary {
+        return (String::new(), raw.to_owned());
+    }
+    let punct = s[..punct_len].to_owned();
+    let mut rest = after;
+    loop {
+        let before = rest;
+        rest = rest.trim_start();
+        if let Some(r) = rest.strip_prefix("&nbsp;") {
+            rest = r;
+            continue;
+        }
+        if rest.starts_with('<')
+            && let Some(end) = find_html_tag_end(rest)
+        {
+            let inner = rest[1..end].trim();
+            let lower = inner.to_ascii_lowercase();
+            if lower == "br"
+                || lower == "br/"
+                || lower == "br /"
+                || lower == "/p"
+                || lower == "/span"
+                || lower == "/div"
+            {
+                rest = &rest[end + 1..];
+                continue;
+            }
+        }
+        if rest.len() == before.len() {
+            break;
+        }
+    }
+    (punct, rest.to_owned())
+}
+
+fn push_html_segment(buf: &mut String, out: &mut Vec<PromptSegment>) {
+    let mut raw = std::mem::take(buf);
+    if raw.trim().is_empty() {
+        return;
+    }
+    if let Some(PromptSegment::Blank { suffix, .. }) = out.last_mut()
+        && suffix.is_empty()
+    {
+        let (punct, rest) = peel_leading_html_punctuation(&raw);
+        if !punct.is_empty() {
+            *suffix = punct;
+            raw = rest;
+        }
+    }
+    if raw.trim().is_empty() {
+        return;
+    }
+    let plain = strip_html_plain(&raw).trim().to_owned();
+    let has_media = raw.contains("<img") || raw.contains("<table") || raw.contains("<pre");
+    if plain.is_empty() && !has_media {
+        return;
+    }
+    let doc = parse_rich_prompt(&raw);
+    if !plain.is_empty() || doc.is_some() {
+        out.push(PromptSegment::Html { text: plain, doc });
+    }
+}
+
+struct FibWalker<'a> {
+    target_names: &'a [&'a str],
+    used: Vec<bool>,
+    input_ids: HashSet<String>,
+    d2l_blocks_only: bool,
+    buf: String,
+    out: Vec<PromptSegment>,
+}
+
+impl<'a> FibWalker<'a> {
+    fn claim_blank(&mut self, name: &str) -> Option<usize> {
+        for (i, &target) in self.target_names.iter().enumerate() {
+            if !self.used[i] && target == name {
+                self.used[i] = true;
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    fn walk(&mut self, node: &crate::html::Handle) {
+        match &node.data {
+            crate::html::NodeData::Document => {
+                for child in &node.children {
+                    self.walk(child);
+                }
+            }
+            crate::html::NodeData::Text(t) => {
+                if !self.d2l_blocks_only {
+                    self.buf.push_str(&escape_html_text(t));
+                }
+            }
+            crate::html::NodeData::Element { name, attrs } => {
+                if let Some(input_name) = node_is_matching_blank_input(node, self.target_names) {
+                    if let Some(blank_ix) = self.claim_blank(&input_name) {
+                        push_html_segment(&mut self.buf, &mut self.out);
+                        self.out.push(PromptSegment::Blank {
+                            index: blank_ix,
+                            suffix: String::new(),
+                        });
+                    }
+                    return;
+                }
+                if is_fib_chrome_element(name, attrs) || name == "input" {
+                    return;
+                }
+                if name == "d2l-html-block" {
+                    if let Some(raw) = dom_attr(attrs, "html") {
+                        self.buf.push_str(raw);
+                        return;
+                    }
+                    for child in &node.children {
+                        self.walk(child);
+                    }
+                    return;
+                }
+                if self.d2l_blocks_only {
+                    for child in &node.children {
+                        self.walk(child);
+                    }
+                    return;
+                }
+                if node_contains_blank_input(node, self.target_names) {
+                    let is_block = matches!(name.as_str(), "p" | "div" | "li" | "tr");
+                    if is_block && !self.buf.trim().is_empty() && !self.buf.ends_with("<br/>") {
+                        self.buf.push_str("<br/>");
+                    }
+                    for child in &node.children {
+                        self.walk(child);
+                    }
+                    if is_block && !self.buf.trim().is_empty() && !self.buf.ends_with("<br/>") {
+                        self.buf.push_str("<br/>");
+                    }
+                } else {
+                    serialize_clean_html(node, &self.input_ids, &mut self.buf);
+                }
+            }
+        }
+    }
+}
+
+fn find_lca_for_inputs<'a>(
+    node: &'a crate::html::Handle,
+    target_names: &[&str],
+) -> Option<&'a crate::html::Handle> {
+    let count_matching = |n: &crate::html::Handle| -> usize {
+        fn rec(n: &crate::html::Handle, target_names: &[&str]) -> usize {
+            let here = usize::from(node_is_matching_blank_input(n, target_names).is_some());
+            here + n
+                .children
+                .iter()
+                .map(|c| rec(c, target_names))
+                .sum::<usize>()
+        }
+        rec(n, target_names)
+    };
+    let total = count_matching(node);
+    if total == 0 {
+        return None;
+    }
+    let mut cur = node;
+    loop {
+        let mut next = None;
+        for child in &cur.children {
+            if count_matching(child) == total {
+                next = Some(child);
+                break;
+            }
+        }
+        match next {
+            Some(child) => cur = child,
+            None => return Some(cur),
+        }
+    }
+}
+
+fn extract_all_html_blocks_raw(s: &str) -> Vec<String> {
+    let mut blocks = Vec::new();
+    let mut rest = s;
+    while let Some(pos) = rest.find("<d2l-html-block") {
+        let sub = &rest[pos..];
+        let Some(tag_end) = find_html_tag_end(sub) else {
+            break;
+        };
+        let open_tag = &sub[..=tag_end];
+        if let Some(raw) = extract_attr(open_tag, "html") {
+            let unescaped = html_unescape(raw);
+            if !unescaped.trim().is_empty() {
+                blocks.push(unescaped);
+            }
+        }
+        rest = &sub[tag_end + 1..];
+    }
+    blocks
+}
+
+fn extract_fib_segments(
+    chunk: &str,
+    inputs: &[AnswerField],
+    input_ids: &HashSet<String>,
+) -> Vec<PromptSegment> {
+    if inputs.is_empty() {
+        return Vec::new();
+    }
+    let target_names: Vec<&str> = inputs.iter().map(|f| f.name.as_str()).collect();
+    let body_all = chunk.find('>').map(|i| &chunk[i + 1..]).unwrap_or(chunk);
+
+    // Check if a <fieldset>...</fieldset> encloses the first blank input.
+    let first_name = target_names[0];
+    let mut fieldset_span: Option<(usize, usize)> = None;
+    let mut scan_offset = 0usize;
+    while let Some(rel) = body_all[scan_offset..].find("<fieldset") {
+        let start = scan_offset + rel;
+        let end = body_all[start..]
+            .find("</fieldset>")
+            .map(|e| start + e + "</fieldset>".len())
+            .unwrap_or(body_all.len());
+        if body_all[start..end].contains(first_name) {
+            fieldset_span = Some((start, end));
+            break;
+        }
+        scan_offset = end;
+    }
+
+    let mut out = Vec::new();
+    if let Some((fs_start, fs_end)) = fieldset_span {
+        // Preserve any <d2l-html-block> intro placed before <fieldset>.
+        let prefix_blocks = extract_all_html_blocks_raw(&body_all[..fs_start]);
+        let mut walker = FibWalker {
+            target_names: &target_names,
+            used: vec![false; target_names.len()],
+            input_ids: input_ids.clone(),
+            d2l_blocks_only: false,
+            buf: prefix_blocks.join(""),
+            out: Vec::new(),
+        };
+        let dom = crate::html::parse_document(&body_all[fs_start..fs_end]);
+        walker.walk(&dom.document);
+        push_html_segment(&mut walker.buf, &mut walker.out);
+        out = walker.out;
+    } else if body_all.contains("<d2l-html-block") {
+        let mut walker = FibWalker {
+            target_names: &target_names,
+            used: vec![false; target_names.len()],
+            input_ids: input_ids.clone(),
+            d2l_blocks_only: true,
+            buf: String::new(),
+            out: Vec::new(),
+        };
+        let dom = crate::html::parse_document(body_all);
+        walker.walk(&dom.document);
+        push_html_segment(&mut walker.buf, &mut walker.out);
+        out = walker.out;
+    } else {
+        let dom = crate::html::parse_document(body_all);
+        if let Some(container) = find_lca_for_inputs(&dom.document, &target_names) {
+            let mut walker = FibWalker {
+                target_names: &target_names,
+                used: vec![false; target_names.len()],
+                input_ids: input_ids.clone(),
+                d2l_blocks_only: false,
+                buf: String::new(),
+                out: Vec::new(),
+            };
+            // Skip heading elements at the top level of the container (e.g. <h2>Question 1</h2>).
+            for child in &container.children {
+                if let crate::html::NodeData::Element { name, .. } = &child.data
+                    && matches!(name.as_str(), "h1" | "h2" | "h3" | "h4" | "h5" | "h6")
+                    && !node_contains_blank_input(child, &target_names)
+                {
+                    continue;
+                }
+                walker.walk(child);
+            }
+            push_html_segment(&mut walker.buf, &mut walker.out);
+            out = walker.out;
+        }
+    }
+
+    // Ensure every blank index appears at least once if any segments were parsed.
+    let blank_count = out
+        .iter()
+        .filter(|s| matches!(s, PromptSegment::Blank { .. }))
+        .count();
+    let has_html = out
+        .iter()
+        .any(|s| matches!(s, PromptSegment::Html { .. }));
+    if !has_html || blank_count != inputs.len() {
+        return Vec::new();
+    }
+    out
+}
+
+fn plain_prompt_from_segments(segments: &[PromptSegment]) -> String {
+    let mut parts = Vec::new();
+    for seg in segments {
+        match seg {
+            PromptSegment::Html { text, .. } if !text.is_empty() => parts.push(text.clone()),
+            PromptSegment::Blank { suffix, .. } => {
+                if suffix.is_empty() {
+                    parts.push("_____".into());
+                } else {
+                    parts.push(format!("_____{suffix}"));
+                }
+            }
+            _ => {}
+        }
+    }
+    parts.join(" ")
 }
 
 pub fn parse_quiz_page_html(
@@ -1655,19 +2415,20 @@ pub fn parse_quiz_page_html(
             .map(|i| &chunk[..i])
             .unwrap_or(chunk);
         let prompt_html = extract_first_html_block_raw(prompt_scope).unwrap_or_default();
-        let prompt = strip_html_plain(&prompt_html).trim().to_owned();
-        let prompt_doc = parse_rich_prompt(&prompt_html);
+        let mut prompt = strip_html_plain(&prompt_html).trim().to_owned();
+        let mut prompt_doc = parse_rich_prompt(&prompt_html);
 
         // Parse radio/checkbox options inside the chunk
         let mut options = Vec::new();
         let mut selected_values = Vec::new();
         let mut kind = QuestionKind::SingleChoice;
         let mut inputs = vec![];
+        let mut text_input_ids = HashSet::new();
 
         let mut scan = *chunk;
         while let Some(inp_pos) = scan.find("<input") {
             let after_inp = &scan[inp_pos..];
-            let Some(tag_end) = after_inp.find('>') else {
+            let Some(tag_end) = find_html_tag_end(after_inp) else {
                 break;
             };
             let tag = &after_inp[..=tag_end];
@@ -1705,13 +2466,18 @@ pub fn parse_quiz_page_html(
                 }
                 "text" | "number" if name.starts_with("tAtom") || name.starts_with("z_") => {
                     kind = QuestionKind::TextInput;
+                    if let Some(id) = extract_attr(tag, "id") {
+                        text_input_ids.insert(id.to_owned());
+                    }
                     inputs.push(AnswerField {
                         name: name.into(),
                         label: answer_label(chunk, tag, inputs.len()),
+                        label_doc: None,
                         value: extract_attr(tag, "value")
                             .map(html_unescape)
                             .unwrap_or_default(),
                         choices: vec![],
+                        multiline: false,
                     });
                 }
                 _ => {}
@@ -1720,24 +2486,29 @@ pub fn parse_quiz_page_html(
 
         if options.is_empty() {
             for part in chunk.split("<textarea").skip(1) {
-                let Some((tag, body)) = part.split_once('>') else {
+                let Some(tag_end) = find_html_tag_end(part) else {
                     continue;
                 };
+                let (tag, body) = (&part[..tag_end], &part[tag_end + 1..]);
                 if let Some(name) = extract_attr(tag, "name") {
                     inputs.push(AnswerField {
                         name: name.into(),
                         label: answer_label(chunk, tag, inputs.len()),
+                        label_doc: None,
                         value: html_unescape(body.split("</textarea>").next().unwrap_or("")),
                         choices: vec![],
+                        multiline: true,
                     });
                 }
             }
             let numbered = numbered_choices(chunk);
+            let has_numbered_choices = !numbered.is_empty();
             for (offset, _) in chunk.match_indices("<select") {
                 let part = &chunk[offset + "<select".len()..];
-                let Some((tag, body)) = part.split_once('>') else {
+                let Some(tag_end) = find_html_tag_end(part) else {
                     continue;
                 };
+                let (tag, body) = (&part[..tag_end], &part[tag_end + 1..]);
                 let Some(name) = extract_attr(tag, "name")
                     .filter(|n| n.starts_with("tAtom") || n.starts_with("z_"))
                 else {
@@ -1772,25 +2543,68 @@ pub fn parse_quiz_page_html(
                     choices.push((v, label));
                 }
                 if !choices.is_empty() {
-                    let row_label = chunk[..offset].rfind("<tr").and_then(|start| {
+                    let row_content = chunk[..offset].rfind("<tr").and_then(|start| {
                         if chunk[start..offset].contains("</tr>") {
                             return None;
                         }
                         let (row, _) = chunk[start..].split_once("</tr>")?;
-                        extract_first_html_block(row)
+                        let (label, doc) = option_content(row);
+                        (!label.is_empty() || doc.is_some()).then_some((label, doc))
                     });
+                    let (label, label_doc) = row_content
+                        .unwrap_or_else(|| (answer_label(chunk, tag, inputs.len()), None));
                     inputs.push(AnswerField {
                         name: name.into(),
-                        label: row_label.unwrap_or_else(|| answer_label(chunk, tag, inputs.len())),
+                        label,
+                        label_doc,
                         value,
                         choices,
+                        multiline: false,
                     });
                 }
             }
             if !inputs.is_empty() {
-                kind = QuestionKind::TextInput;
+                kind = if is_ordering_question(&inputs, has_numbered_choices) {
+                    QuestionKind::Ordering
+                } else {
+                    QuestionKind::TextInput
+                };
             }
         }
+
+        // Parse inline Fill-in-the-Blank prose + blank segments when text inputs are interleaved with prompt HTML.
+        let mut segments = Vec::new();
+        if options.is_empty()
+            && kind == QuestionKind::TextInput
+            && !inputs.is_empty()
+            && inputs.iter().all(|f| f.choices.is_empty() && !f.multiline)
+        {
+            let extracted = extract_fib_segments(chunk, &inputs, &text_input_ids);
+            let first_blank_ix = extracted
+                .iter()
+                .position(|s| matches!(s, PromptSegment::Blank { .. }));
+            let has_text_after_first_blank = first_blank_ix.is_some_and(|bi| {
+                extracted[bi + 1..]
+                    .iter()
+                    .any(|s| matches!(s, PromptSegment::Html { .. }))
+                    || matches!(
+                        &extracted[bi],
+                        PromptSegment::Blank { suffix, .. } if !suffix.is_empty()
+                    )
+            });
+            if !extracted.is_empty() && (prompt_html.is_empty() || has_text_after_first_blank) {
+                prompt = plain_prompt_from_segments(&extracted);
+                prompt_doc = None;
+                segments = extracted;
+            }
+        }
+
+        let order = if kind == QuestionKind::Ordering {
+            initial_order(&inputs)
+        } else {
+            Vec::new()
+        };
+
         if !prompt.is_empty() || !options.is_empty() || !inputs.is_empty() {
             questions.push(QuizQuestion {
                 number,
@@ -1800,9 +2614,11 @@ pub fn parse_quiz_page_html(
                 points,
                 prompt,
                 prompt_doc,
+                segments,
                 kind,
                 options,
                 inputs,
+                order,
                 selected_values,
                 saved,
                 flagged: false,
@@ -1842,11 +2658,22 @@ pub fn parse_quiz_page_html(
 }
 
 fn extract_first_html_block_raw(s: &str) -> Option<String> {
-    let pos = s.find("<d2l-html-block")?;
-    let sub = &s[pos..];
-    let raw = extract_attr(sub, "html")?;
-    let unescaped = html_unescape(raw);
-    (!unescaped.trim().is_empty()).then_some(unescaped)
+    let mut rest = s;
+    while let Some(pos) = rest.find("<d2l-html-block") {
+        let sub = &rest[pos..];
+        let Some(tag_end) = find_html_tag_end(sub) else {
+            break;
+        };
+        let open_tag = &sub[..=tag_end];
+        if let Some(raw) = extract_attr(open_tag, "html") {
+            let unescaped = html_unescape(raw);
+            if !unescaped.trim().is_empty() {
+                return Some(unescaped);
+            }
+        }
+        rest = &sub[tag_end + 1..];
+    }
+    None
 }
 
 fn extract_first_html_block(s: &str) -> Option<String> {
@@ -2026,8 +2853,8 @@ pub fn parse_attempt_result_html(
 
         // First <d2l-html-block> is the rich HTML question prompt (may contain tables, images, code)
         let prompt_html = extract_first_html_block_raw(body_chunk).unwrap_or_default();
-        let prompt = strip_html_plain(&prompt_html).trim().to_owned();
-        let prompt_doc = parse_rich_prompt(&prompt_html);
+        let mut prompt = strip_html_plain(&prompt_html).trim().to_owned();
+        let mut prompt_doc = parse_rich_prompt(&prompt_html);
 
         // 1. Parse Multiple-Choice / Multi-Select option rows (d2l-qc-controls-container)
         let mut options = Vec::new();
@@ -2086,6 +2913,20 @@ pub fn parse_attempt_result_html(
             }
             if matches.is_empty() {
                 answers.extend(written_answers(body_chunk).filter(|s| !s.is_empty()));
+                // Fill-in-the-blank results often split the prompt across multiple <d2l-html-block>
+                // segments interleaved with <span class="ds_d"> answers. Stitch them into the full prompt.
+                let blocks = extract_all_html_blocks_raw(body_chunk);
+                if blocks.len() > 1 && !answers.is_empty() {
+                    let mut combined = String::new();
+                    for (bi, blk) in blocks.iter().enumerate() {
+                        if bi > 0 {
+                            combined.push_str(&format!(" <strong>[Blank {bi}]</strong> "));
+                        }
+                        combined.push_str(blk);
+                    }
+                    prompt = strip_html_plain(&combined).trim().to_owned();
+                    prompt_doc = parse_rich_prompt(&combined);
+                }
             }
         }
 
@@ -2585,4 +3426,185 @@ fn parses_quiz_time_limits_and_attempt_timers() {
         parse_attempt_timer("<div>No timer on this quiz</div>"),
         (None, None)
     );
+}
+
+#[test]
+fn parses_fill_in_the_blank_with_d2l_html_blocks_inside_fieldset() {
+    let html = r#"
+        <div class="d2l-quiz-question-header-row">
+            <h2><strong>Question 1</strong> <span>(8 points)</span></h2>
+            <div class="d2l-quiz-question-object-id"><input type="hidden" value="101" /></div>
+        </div>
+        <fieldset>
+            <legend class="d2l-offscreen">Question 1</legend>
+            <d2l-html-block inline html="&lt;p&gt;Fill in the following blanks: (For O(n) write n, for O(n&lt;sup&gt;2&lt;/sup&gt;) write n2, for O(n&lt;sup&gt;3&lt;/sup&gt;) write n3).&lt;/p&gt;&lt;p&gt;The worst-case time complexity of the insertTail operation in a singly-linked list with a tail reference is &lt;/p&gt;"></d2l-html-block>
+            <input type="text" id="z_1" name="tAtom1_1" value="" title="" />
+            <d2l-button-icon text="Check Spelling"></d2l-button-icon>
+            <d2l-html-block inline html=".&lt;br/&gt;The worst-case time complexity of the deleteBefore operation in a doubly-linked list is "></d2l-html-block>
+            <input type="text" id="z_2" name="tAtom1_2" value="" title="" />
+            <d2l-button-icon text="Check Spelling"></d2l-button-icon>
+            <d2l-html-block inline html="."></d2l-html-block>
+        </fieldset>
+    "#;
+    let data = parse_quiz_page_html(html, 10, 20, 30, 1);
+    assert_eq!(data.questions.len(), 1);
+    let q = &data.questions[0];
+    assert_eq!(q.kind, QuestionKind::TextInput);
+    assert_eq!(q.inputs.len(), 2);
+    assert_eq!(q.segments.len(), 4);
+    assert!(q.prompt.contains("insertTail"));
+    assert!(q.prompt.contains("deleteBefore"));
+    match &q.segments[0] {
+        PromptSegment::Html { text, doc } => {
+            assert!(text.contains("insertTail"));
+            let rendered = doc.as_ref().unwrap().to_markdown();
+            assert!(rendered.contains("O(n²)"), "got: {rendered}");
+            assert!(rendered.contains("O(n³)"), "got: {rendered}");
+        }
+        other => panic!("expected first Html segment, got {other:?}"),
+    }
+    match &q.segments[1] {
+        PromptSegment::Blank { index, suffix } => {
+            assert_eq!(*index, 0);
+            assert_eq!(suffix, ".");
+        }
+        other => panic!("expected Blank 0, got {other:?}"),
+    }
+    match &q.segments[2] {
+        PromptSegment::Html { text, .. } => {
+            assert!(text.starts_with("The worst-case time complexity of the deleteBefore"));
+        }
+        other => panic!("expected second Html segment, got {other:?}"),
+    }
+    match &q.segments[3] {
+        PromptSegment::Blank { index, suffix } => {
+            assert_eq!(*index, 1);
+            assert_eq!(suffix, ".");
+        }
+        other => panic!("expected Blank 1, got {other:?}"),
+    }
+}
+
+#[test]
+fn parses_fill_in_the_blank_with_raw_html_and_strips_chrome() {
+    let html = r#"
+        <div class="d2l-quiz-question-header-row">
+            <h2><strong>Question 1</strong> <span>(8 points)</span></h2>
+        </div>
+        <fieldset>
+            <legend class="d2l-offscreen">Question 1</legend>
+            <div class="dco"><div class="dco_c">
+                The complexity of insertTail is
+                <label class="d2l-offscreen" for="z_a">Blank # 1</label>
+                <input type="text" id="z_a" name="tAtom9_1" value="1" />
+                <a class="d2l-imagelink" title="Check Spelling" href="javascript:void(0);"><span class="d2l-offscreen">Check Spelling</span></a>
+                .<br/>
+                The complexity of deleteBefore is
+                <label for="z_b">Blank 2:</label>
+                <input type="text" id="z_b" name="tAtom9_2" value="1" />
+                .
+            </div></div>
+        </fieldset>
+        <div class="page-footer"><button>Next Page</button></div>
+    "#;
+    let data = parse_quiz_page_html(html, 10, 20, 30, 1);
+    let q = &data.questions[0];
+    assert_eq!(q.kind, QuestionKind::TextInput);
+    assert_eq!(q.inputs.len(), 2);
+    assert!(q.is_answered());
+    assert_eq!(q.segments.len(), 4);
+    assert!(!q.prompt.contains("Check Spelling"));
+    assert!(!q.prompt.contains("Next Page"));
+    assert!(!q.prompt.contains("Blank # 1"));
+    assert!(q.prompt.contains("insertTail"));
+    assert!(q.prompt.contains("deleteBefore"));
+}
+
+#[test]
+fn parses_fill_in_the_blank_attempt_result_full_prompt() {
+    let res_html = r#"
+        <div class="dco updated-submission-question-header">
+          <td class="dlay_l"><label><strong>Question 1</strong></label></td>
+          <td class="dlay_r"><label>8 / 8 points</label></td>
+          <d2l-html-block html="Complexity of insertTail is "></d2l-html-block>
+          <label>___<span class="ds_d">1</span>___</label>
+          <d2l-html-block html=". Complexity of deleteBefore is "></d2l-html-block>
+          <label>___<span class="ds_d">1</span>___</label>
+          <d2l-html-block html="."></d2l-html-block>
+        </div>
+    "#;
+    let res = parse_attempt_result_html(res_html, 1, 2, 3);
+    assert_eq!(res.questions.len(), 1);
+    assert!(res.questions[0].prompt.contains("insertTail"));
+    assert!(res.questions[0].prompt.contains("deleteBefore"));
+    assert_eq!(res.questions[0].answers, vec!["1", "1"]);
+}
+
+#[test]
+fn parses_and_reorders_ordering_questions_without_affecting_matching() {
+    let ordering_html = r#"
+        <div class="d2l-quiz-question-header-row">
+            <h2><strong>Question 10</strong> <span>(12 points)</span></h2>
+            <d2l-html-block html="&lt;p&gt;Rearrange the statements in the code below the factorial recursive program.&lt;/p&gt;"></d2l-html-block>
+            <fieldset>
+                <table>
+                    <tr>
+                        <td><select name="tAtom10_1"><option value="" selected>--</option><option value="1">1</option><option value="2">2</option><option value="3">3</option><option value="4">4</option><option value="5">5</option></select></td>
+                        <td><d2l-html-block html="if (num == 0){"></d2l-html-block></td>
+                    </tr>
+                    <tr>
+                        <td><select name="tAtom10_2"><option value="" selected>--</option><option value="1">1</option><option value="2">2</option><option value="3">3</option><option value="4">4</option><option value="5">5</option></select></td>
+                        <td><d2l-html-block html="return 1;"></d2l-html-block></td>
+                    </tr>
+                    <tr>
+                        <td><select name="tAtom10_3"><option value="" selected>--</option><option value="1">1</option><option value="2">2</option><option value="3">3</option><option value="4">4</option><option value="5">5</option></select></td>
+                        <td><d2l-html-block html="return num * factorial(num-1); }"></d2l-html-block></td>
+                    </tr>
+                    <tr>
+                        <td><select name="tAtom10_4"><option value="" selected>--</option><option value="1">1</option><option value="2">2</option><option value="3">3</option><option value="4">4</option><option value="5">5</option></select></td>
+                        <td><d2l-html-block html="public int factorial(int num){"></d2l-html-block></td>
+                    </tr>
+                    <tr>
+                        <td><select name="tAtom10_5"><option value="" selected>--</option><option value="1">1</option><option value="2">2</option><option value="3">3</option><option value="4">4</option><option value="5">5</option></select></td>
+                        <td><d2l-html-block html="}"></d2l-html-block></td>
+                    </tr>
+                </table>
+            </fieldset>
+        </div>
+    "#;
+    let mut page = parse_quiz_page_html(ordering_html, 1, 2, 3, 1);
+    assert_eq!(page.questions.len(), 1);
+    let q = &mut page.questions[0];
+    assert_eq!(q.kind, QuestionKind::Ordering);
+    assert_eq!(q.inputs.len(), 5);
+    assert_eq!(q.order, vec![0, 1, 2, 3, 4]);
+    assert!(!q.is_answered());
+
+    // Move "public int factorial(int num){" (currently at pos 3) to top (pos 0).
+    assert!(q.move_order_item(3, 0));
+    assert_eq!(q.order, vec![3, 0, 1, 2, 4]);
+    assert!(q.is_answered());
+    // Verify each Brightspace <select> field receives its exact 1-based rank.
+    assert_eq!(q.inputs[3].value, "1");
+    assert_eq!(q.inputs[0].value, "2");
+    assert_eq!(q.inputs[1].value, "3");
+    assert_eq!(q.inputs[2].value, "4");
+    assert_eq!(q.inputs[4].value, "5");
+
+    // Reloading with saved ranks restores the saved visual order.
+    let saved_html = r#"
+        <div class="d2l-quiz-question-header-row">
+            <h2><strong>Question 10</strong></h2>
+            <d2l-html-block html="Order"></d2l-html-block>
+            <table>
+                <tr><td><select name="tAtom1"><option value="1">1</option><option value="2" selected>2</option></select></td><td><d2l-html-block html="Second"></d2l-html-block></td></tr>
+                <tr><td><select name="tAtom2"><option value="1" selected>1</option><option value="2">2</option></select></td><td><d2l-html-block html="First"></d2l-html-block></td></tr>
+            </table>
+        </div>
+    "#;
+    let reloaded = parse_quiz_page_html(saved_html, 1, 2, 3, 1);
+    let rq = &reloaded.questions[0];
+    assert_eq!(rq.kind, QuestionKind::Ordering);
+    assert_eq!(rq.order, vec![1, 0]);
+    assert!(rq.is_answered());
 }

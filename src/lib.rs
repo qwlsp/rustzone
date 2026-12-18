@@ -4498,6 +4498,8 @@ impl RustZone {
             started_at: None,
             timer: None,
             last_timer_display_secs: None,
+            order_dragging: None,
+            order_drop_target: None,
             error: None,
         });
         let Some(client) = self.client.clone() else {
@@ -4645,11 +4647,65 @@ impl RustZone {
                         q.selected_values.push(value);
                     }
                 }
-                quiz::QuestionKind::TextInput => {}
+                quiz::QuestionKind::TextInput | quiz::QuestionKind::Ordering => {}
             }
             q.saved = false;
         }
         self.save_active_quiz_page(Some(q_ix));
+    }
+
+    pub fn reorder_quiz_item(&mut self, q_ix: usize, from_pos: usize, to_pos: usize) {
+        let mut changed = false;
+        let mut synced_values: Vec<String> = Vec::new();
+        if let Some(qs) = &mut self.quiz {
+            qs.focused_question = q_ix;
+            qs.order_dragging = None;
+            qs.order_drop_target = None;
+            if let Some(data) = &mut qs.page_data
+                && let Some(q) = data.questions.get_mut(q_ix)
+                && q.move_order_item(from_pos, to_pos)
+            {
+                q.saved = false;
+                synced_values = q.inputs.iter().map(|f| f.value.clone()).collect();
+                changed = true;
+            }
+        }
+        if changed {
+            if let Some(edits) = self.quiz_text_edit.get_mut(q_ix) {
+                for (edit, val) in edits.iter_mut().zip(&synced_values) {
+                    if edit.text != *val {
+                        *edit = TextEdit::new(val);
+                    }
+                }
+            }
+            self.save_active_quiz_page(Some(q_ix));
+        }
+    }
+
+    pub fn confirm_quiz_order(&mut self, q_ix: usize) {
+        let mut changed = false;
+        let mut synced_values: Vec<String> = Vec::new();
+        if let Some(qs) = &mut self.quiz {
+            qs.focused_question = q_ix;
+            if let Some(data) = &mut qs.page_data
+                && let Some(q) = data.questions.get_mut(q_ix)
+                && q.confirm_order()
+            {
+                q.saved = false;
+                synced_values = q.inputs.iter().map(|f| f.value.clone()).collect();
+                changed = true;
+            }
+        }
+        if changed {
+            if let Some(edits) = self.quiz_text_edit.get_mut(q_ix) {
+                for (edit, val) in edits.iter_mut().zip(&synced_values) {
+                    if edit.text != *val {
+                        *edit = TextEdit::new(val);
+                    }
+                }
+            }
+            self.save_active_quiz_page(Some(q_ix));
+        }
     }
 
     pub fn toggle_quiz_flag(&mut self, q_ix: usize) {
@@ -4679,6 +4735,9 @@ impl RustZone {
                 .zip(&self.quiz_text_edit)
                 .enumerate()
             {
+                if q.kind == quiz::QuestionKind::Ordering {
+                    continue;
+                }
                 for (input, edit) in q.inputs.iter_mut().zip(edits) {
                     if input.value != edit.text {
                         input.value.clone_from(&edit.text);
@@ -7240,6 +7299,7 @@ fn build_app_spec() -> AppSpec<RustZone> {
                                 points: "4 points".into(),
                                 prompt: "What is the time complexity of pushing an element onto an array-backed stack (amortised)?".into(),
                                 prompt_doc: None,
+                                segments: vec![],
                                 kind: quiz::QuestionKind::SingleChoice,
                                 options: vec![
                                     quiz::QuizOption { label_doc: None, input_name: "t1".into(), value: "o1".into(), label: "O(1)".into() },
@@ -7247,6 +7307,7 @@ fn build_app_spec() -> AppSpec<RustZone> {
                                     quiz::QuizOption { label_doc: None, input_name: "t1".into(), value: "o3".into(), label: "O(n)".into() },
                                 ],
                                 inputs: vec![],
+                                order: vec![],
                                 selected_values: vec!["o1".into()],
                                 saved: true,
                                 flagged: false,
@@ -7261,6 +7322,7 @@ fn build_app_spec() -> AppSpec<RustZone> {
                                 points: "4 points".into(),
                                 prompt: "Which data structure follows Last-In, First-Out (LIFO) ordering?".into(),
                                 prompt_doc: None,
+                                segments: vec![],
                                 kind: quiz::QuestionKind::SingleChoice,
                                 options: vec![
                                     quiz::QuizOption { label_doc: None, input_name: "t2".into(), value: "o1".into(), label: "Queue".into() },
@@ -7268,6 +7330,7 @@ fn build_app_spec() -> AppSpec<RustZone> {
                                     quiz::QuizOption { label_doc: None, input_name: "t2".into(), value: "o3".into(), label: "Hash Map".into() },
                                 ],
                                 inputs: vec![],
+                                order: vec![],
                                 selected_values: vec![],
                                 saved: false,
                                 flagged: true,
@@ -7301,6 +7364,8 @@ fn build_app_spec() -> AppSpec<RustZone> {
                         total_limit_secs: Some(35 * 60),
                     }),
                     last_timer_display_secs: None,
+                    order_dragging: None,
+                    order_drop_target: None,
                     error: None,
                 });
             }),

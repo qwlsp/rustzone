@@ -2,7 +2,8 @@
 use crate::{
     RustZone, motion,
     quiz::{
-        QuestionKind, QuizAttemptResult, QuizAvailability, QuizNavSlot, QuizPageData, QuizSummary,
+        PromptSegment, QuestionKind, QuizAttemptResult, QuizAvailability, QuizNavSlot,
+        QuizPageData, QuizSummary,
     },
     theme::palette,
     ui::{
@@ -51,6 +52,45 @@ pub fn format_quiz_countdown(remaining_secs: i64) -> String {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct QuizOrderDrag {
+    q_ix: usize,
+    pos: usize,
+}
+
+fn ordering_looks_like_code(items: &[crate::quiz::AnswerField]) -> bool {
+    let hits = items
+        .iter()
+        .filter(|f| {
+            let s = f.label.trim();
+            s == "{"
+                || s == "}"
+                || s.ends_with(';')
+                || s.ends_with('{')
+                || s.ends_with('}')
+                || s.contains("==")
+                || s.contains("!=")
+                || s.contains("->")
+                || s.contains("=>")
+                || s.contains("()")
+                || s.starts_with("return ")
+                || s.starts_with("if ")
+                || s.starts_with("if(")
+                || s.starts_with("for ")
+                || s.starts_with("for(")
+                || s.starts_with("while ")
+                || s.starts_with("while(")
+                || s.starts_with("public ")
+                || s.starts_with("private ")
+                || s.starts_with("def ")
+                || s.starts_with("fn ")
+                || s.starts_with("int ")
+                || s.starts_with("void ")
+        })
+        .count();
+    hits * 2 >= items.len().max(1)
+}
+
 pub struct QuizSession {
     pub course_id: u64,
     pub quiz_id: u64,
@@ -66,6 +106,8 @@ pub struct QuizSession {
     pub started_at: Option<Instant>,
     pub timer: Option<QuizTimer>,
     pub last_timer_display_secs: Option<i64>,
+    pub order_dragging: Option<(usize, usize)>,
+    pub order_drop_target: Option<(usize, usize)>,
     pub error: Option<String>,
 }
 
@@ -1001,6 +1043,14 @@ impl RustZone {
                 let is_focused = q_ix == qs.focused_question;
                 let flagged = q.flagged;
                 let show_retake_badge = q.is_retake || data.retake_incorrect_only;
+                let is_inline_fib = q.kind == QuestionKind::TextInput && !q.segments.is_empty();
+                let text_dirty = q.kind == QuestionKind::TextInput
+                    && q.inputs.iter().enumerate().any(|(i, f)| {
+                        s.quiz_text_edit
+                            .get(q_ix)
+                            .and_then(|v| v.get(i))
+                            .is_some_and(|edit| edit.text != f.value)
+                    });
 
                 let mut card = col()
                     .key(format!("quiz/q/{q_ix}"))
@@ -1087,7 +1137,9 @@ impl RustZone {
                                     } else {
                                         el()
                                     })
-                                    .child(if q.saved {
+                                    .child(if text_dirty {
+                                        pill("Unsaved", p.yellow)
+                                    } else if q.saved {
                                         pill("Saved", p.green)
                                     } else if q.is_answered() {
                                         pill("Saving…", p.yellow)
@@ -1115,17 +1167,26 @@ impl RustZone {
                                         if flagged { rgb(p.yellow) } else { rgb(p.muted) },
                                     )),
                             )),
-                    )
-                    .child(if let Some(doc) = &q.prompt_doc {
-                        s.render_scoped_doc_blocks(doc, 14., &format!("quiz/prompt/{q_ix}"))
-                    } else {
-                        text(q.prompt.as_str())
-                            .w_full()
-                            .font(font_ui(14.5, 500.0).lh(22.0))
-                            .color(rgb(p.foreground))
-                            .wrap()
-                            .selectable(true)
-                    });
+                    );
+
+                if !is_inline_fib {
+                    if let Some(doc) = &q.prompt_doc {
+                        card = card.child(s.render_scoped_doc_blocks(
+                            doc,
+                            14.,
+                            &format!("quiz/prompt/{q_ix}"),
+                        ));
+                    } else if !q.prompt.is_empty() {
+                        card = card.child(
+                            text(q.prompt.as_str())
+                                .w_full()
+                                .font(font_ui(14.5, 500.0).lh(22.0))
+                                .color(rgb(p.foreground))
+                                .wrap()
+                                .selectable(true),
+                        );
+                    }
+                }
 
                 match q.kind {
                     QuestionKind::SingleChoice | QuestionKind::MultiChoice => {
@@ -1241,36 +1302,558 @@ impl RustZone {
                         }
                         card = card.child(opts_col);
                     }
+                    QuestionKind::Ordering => {
+                        let item_count = q.order.len();
+                        let committed = q.is_ordering_committed();
+                        let code_mode = ordering_looks_like_code(&q.inputs);
+                        let drag_from = qs
+                            .order_dragging
+                            .filter(|&(dq, _)| dq == q_ix)
+                            .map(|(_, pos)| pos);
+
+                        let mut order_hdr = row()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .gap(10.0)
+                            .flex_wrap()
+                            .child(
+                                row()
+                                    .items_center()
+                                    .gap(6.0)
+                                    .child(icon("question-ordering", 13.0, rgb(p.muted)))
+                                    .child(caption(if is_mobile {
+                                        format!("Drag or tap arrows to order 1–{item_count}")
+                                    } else {
+                                        format!("Drag items or use arrows to arrange from 1 to {item_count}")
+                                    })),
+                            );
+                        if !committed {
+                            order_hdr = order_hdr.child(
+                                button(format!("quiz/order-confirm/{q_ix}"), "Confirm order")
+                                    .on_press(move |s: &mut RustZone| s.confirm_quiz_order(q_ix)),
+                            );
+                        } else {
+                            order_hdr = order_hdr.child(caption(format!("1–{item_count} arranged")));
+                        }
+
+                        let mut order_col = col().w_full().gap(6.0).child(order_hdr);
+
+                        for (pos, &item_ix) in q.order.iter().enumerate() {
+                            let Some(field) = q.inputs.get(item_ix) else {
+                                continue;
+                            };
+                            let is_dragging = drag_from == Some(pos);
+                            let is_drop_target = qs.order_drop_target == Some((q_ix, pos));
+                            let insert_above =
+                                is_drop_target && drag_from.is_some_and(|from| from > pos);
+                            let insert_below =
+                                is_drop_target && drag_from.is_some_and(|from| from < pos);
+                            let can_up = pos > 0;
+                            let can_down = pos + 1 < item_count;
+                            let snippet: String = field
+                                .label
+                                .lines()
+                                .next()
+                                .unwrap_or_default()
+                                .trim()
+                                .chars()
+                                .take(40)
+                                .collect();
+
+                            let grip = col()
+                                .gap(2.5)
+                                .px(2.0)
+                                .shrink_by(0.0)
+                                .child(el().size(11.0, 1.5).radius(1.0).fill(tint(p.muted, 0x99)))
+                                .child(el().size(11.0, 1.5).radius(1.0).fill(tint(p.muted, 0x99)))
+                                .child(el().size(11.0, 1.5).radius(1.0).fill(tint(p.muted, 0x99)));
+
+                            let rank_badge = el()
+                                .size(26.0, 26.0)
+                                .shrink_by(0.0)
+                                .center()
+                                .radius(r_sm())
+                                .continuous_corners()
+                                .fill(if is_drop_target {
+                                    rgb(p.accent)
+                                } else if committed {
+                                    tint(p.accent, 0x22)
+                                } else {
+                                    rgb(p.raised)
+                                })
+                                .border(
+                                    1.0,
+                                    if is_drop_target || committed {
+                                        tint(p.accent, 0x66)
+                                    } else {
+                                        divider_subtle()
+                                    },
+                                )
+                                .motion(motion::SNAPPY)
+                                .child(
+                                    text(format!("{}", pos + 1))
+                                        .font(font_mono(12.0, 700.0))
+                                        .color(if is_drop_target {
+                                            contrast_text(p.accent)
+                                        } else if committed {
+                                            rgb(p.accent)
+                                        } else {
+                                            rgb(p.muted)
+                                        }),
+                                );
+
+                            let statement = if let Some(doc) = &field.label_doc {
+                                col().grow(1.0).min_w(0.0).child(s.render_scoped_doc_blocks(
+                                    doc,
+                                    13.5,
+                                    &format!("quiz/order/{q_ix}/{item_ix}"),
+                                ))
+                            } else {
+                                text(field.label.as_str())
+                                    .font(if code_mode {
+                                        font_mono(13.0, 500.0).lh(20.0)
+                                    } else {
+                                        font_ui(13.5, 500.0).lh(20.0)
+                                    })
+                                    .color(if is_dragging {
+                                        tint(p.foreground, 0x88)
+                                    } else {
+                                        rgb(p.foreground)
+                                    })
+                                    .grow(1.0)
+                                    .min_w(0.0)
+                                    .wrap()
+                            };
+
+                            let drag_region = row()
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .items_center()
+                                .gap(10.0)
+                                .cursor(Cursor::Grab)
+                                .drag_payload(QuizOrderDrag { q_ix, pos })
+                                .drag_preview_label(format!("{}.  {snippet}", pos + 1))
+                                .on_payload_drag_start(move |s: &mut RustZone, _, _| {
+                                    if let Some(q) = &mut s.quiz {
+                                        q.focused_question = q_ix;
+                                        q.order_dragging = Some((q_ix, pos));
+                                        q.order_drop_target = None;
+                                    }
+                                })
+                                .on_payload_drag_end(|s: &mut RustZone, _, _| {
+                                    if let Some(q) = &mut s.quiz {
+                                        q.order_dragging = None;
+                                        q.order_drop_target = None;
+                                    }
+                                })
+                                .child(grip)
+                                .child(rank_badge)
+                                .child(statement);
+
+                            let mut up_btn = el()
+                                .key(format!("quiz/order-up/{q_ix}/{pos}"))
+                                .role("button")
+                                .label(format!("Move item {} up", pos + 1))
+                                .size(28.0, 28.0)
+                                .center()
+                                .radius(r_sm())
+                                .continuous_corners()
+                                .fill(if can_up {
+                                    tint(p.foreground, 0x08)
+                                } else {
+                                    Color::TRANSPARENT
+                                })
+                                .border(
+                                    1.0,
+                                    if can_up {
+                                        divider_subtle()
+                                    } else {
+                                        Color::TRANSPARENT
+                                    },
+                                )
+                                .child(
+                                    icon(
+                                        "chevron",
+                                        13.0,
+                                        if can_up {
+                                            rgb(p.foreground)
+                                        } else {
+                                            tint(p.muted, 0x44)
+                                        },
+                                    )
+                                    .icon_rotation(-std::f32::consts::FRAC_PI_2),
+                                );
+                            if can_up {
+                                up_btn = motion::interactive(
+                                    up_btn
+                                        .hover_fill(tint(p.accent, 0x22))
+                                        .cursor(Cursor::Pointer)
+                                        .help("Move up")
+                                        .on_press(move |s: &mut RustZone| {
+                                            s.reorder_quiz_item(q_ix, pos, pos - 1);
+                                        }),
+                                );
+                            }
+
+                            let mut down_btn = el()
+                                .key(format!("quiz/order-down/{q_ix}/{pos}"))
+                                .role("button")
+                                .label(format!("Move item {} down", pos + 1))
+                                .size(28.0, 28.0)
+                                .center()
+                                .radius(r_sm())
+                                .continuous_corners()
+                                .fill(if can_down {
+                                    tint(p.foreground, 0x08)
+                                } else {
+                                    Color::TRANSPARENT
+                                })
+                                .border(
+                                    1.0,
+                                    if can_down {
+                                        divider_subtle()
+                                    } else {
+                                        Color::TRANSPARENT
+                                    },
+                                )
+                                .child(
+                                    icon(
+                                        "chevron",
+                                        13.0,
+                                        if can_down {
+                                            rgb(p.foreground)
+                                        } else {
+                                            tint(p.muted, 0x44)
+                                        },
+                                    )
+                                    .icon_rotation(std::f32::consts::FRAC_PI_2),
+                                );
+                            if can_down {
+                                down_btn = motion::interactive(
+                                    down_btn
+                                        .hover_fill(tint(p.accent, 0x22))
+                                        .cursor(Cursor::Pointer)
+                                        .help("Move down")
+                                        .on_press(move |s: &mut RustZone| {
+                                            s.reorder_quiz_item(q_ix, pos, pos + 1);
+                                        }),
+                                );
+                            }
+
+                            let item_card = row()
+                                .key(format!("quiz/order-item/{q_ix}/{item_ix}"))
+                                .w_full()
+                                .px(12.0)
+                                .py(10.0)
+                                .items_center()
+                                .gap(10.0)
+                                .radius(r_md())
+                                .continuous_corners()
+                                .fill(if is_drop_target {
+                                    tint(p.accent, 0x1a)
+                                } else if is_dragging {
+                                    tint(p.foreground, 0x08)
+                                } else {
+                                    rgb(p.panel)
+                                })
+                                .border(
+                                    if is_drop_target { 1.5 } else { 1.0 },
+                                    if is_drop_target {
+                                        rgb(p.accent)
+                                    } else if is_dragging {
+                                        tint(p.accent, 0x55)
+                                    } else {
+                                        divider_subtle()
+                                    },
+                                )
+                                .hover_fill(if is_drop_target {
+                                    tint(p.accent, 0x20)
+                                } else {
+                                    rgb(p.raised)
+                                })
+                                .motion(motion::SNAPPY)
+                                .on_payload_hover(move |s: &mut RustZone, hover, _| {
+                                    let Some(quiz) = &mut s.quiz else {
+                                        return;
+                                    };
+                                    if hover.left() {
+                                        if quiz.order_drop_target == Some((q_ix, pos)) {
+                                            quiz.order_drop_target = None;
+                                        }
+                                    } else if hover
+                                        .downcast_ref::<QuizOrderDrag>()
+                                        .is_some_and(|src| src.q_ix == q_ix && src.pos != pos)
+                                    {
+                                        quiz.order_drop_target = Some((q_ix, pos));
+                                    }
+                                })
+                                .on_payload_drop_as::<RustZone, QuizOrderDrag>(
+                                    move |s, src, _, _| {
+                                        if src.q_ix == q_ix && src.pos != pos {
+                                            s.reorder_quiz_item(q_ix, src.pos, pos);
+                                        } else if let Some(q) = &mut s.quiz {
+                                            q.order_dragging = None;
+                                            q.order_drop_target = None;
+                                        }
+                                    },
+                                )
+                                .child(drag_region)
+                                .child(
+                                    row()
+                                        .items_center()
+                                        .gap(4.0)
+                                        .shrink_by(0.0)
+                                        .child(up_btn)
+                                        .child(down_btn),
+                                );
+
+                            let mut slot_col = col().w_full().gap(4.0);
+                            if insert_above {
+                                slot_col = slot_col.child(
+                                    el().w_full().h(2.5).radius(2.0).fill(rgb(p.accent)),
+                                );
+                            }
+                            slot_col = slot_col.child(item_card);
+                            if insert_below {
+                                slot_col = slot_col.child(
+                                    el().w_full().h(2.5).radius(2.0).fill(rgb(p.accent)),
+                                );
+                            }
+                            order_col = order_col.child(slot_col);
+                        }
+                        card = card.child(order_col);
+                    }
+                    QuestionKind::TextInput if is_inline_fib => {
+                        let blank_count = q.inputs.len();
+                        let filled_count = q
+                            .inputs
+                            .iter()
+                            .enumerate()
+                            .filter(|(i, _)| {
+                                s.quiz_text_edit
+                                    .get(q_ix)
+                                    .and_then(|v| v.get(*i))
+                                    .is_some_and(|e| !e.text.trim().is_empty())
+                            })
+                            .count();
+                        let mut fib_col = col().key(format!("quiz/fib/{q_ix}")).w_full().gap(10.0);
+                        for (seg_ix, seg) in q.segments.iter().enumerate() {
+                            match seg {
+                                PromptSegment::Html {
+                                    text: seg_text,
+                                    doc,
+                                } => {
+                                    if let Some(doc) = doc {
+                                        fib_col = fib_col.child(s.render_scoped_doc_blocks(
+                                            doc,
+                                            14.0,
+                                            &format!("quiz/fib/{q_ix}/{seg_ix}"),
+                                        ));
+                                    } else if !seg_text.is_empty() {
+                                        fib_col = fib_col.child(
+                                            text(seg_text.as_str())
+                                                .w_full()
+                                                .font(font_ui(14.5, 450.0).lh(22.0))
+                                                .color(rgb(p.foreground))
+                                                .wrap()
+                                                .selectable(true),
+                                        );
+                                    }
+                                }
+                                PromptSegment::Blank { index: i, suffix } => {
+                                    let i = *i;
+                                    let Some(edit) =
+                                        s.quiz_text_edit.get(q_ix).and_then(|v| v.get(i))
+                                    else {
+                                        continue;
+                                    };
+                                    let is_filled = !edit.text.trim().is_empty();
+                                    let field_dirty = q
+                                        .inputs
+                                        .get(i)
+                                        .is_some_and(|f| f.value != edit.text);
+                                    let next_key = (i + 1 < blank_count)
+                                        .then(|| format!("quiz/input/{q_ix}/{}", i + 1));
+
+                                    let badge = el()
+                                        .size(24.0, 24.0)
+                                        .shrink_by(0.0)
+                                        .center()
+                                        .radius(r_sm())
+                                        .continuous_corners()
+                                        .fill(if is_filled {
+                                            tint(p.green, 0x24)
+                                        } else {
+                                            rgb(p.raised)
+                                        })
+                                        .border(
+                                            1.0,
+                                            if is_filled {
+                                                tint(p.green, 0x55)
+                                            } else {
+                                                divider_subtle()
+                                            },
+                                        )
+                                        .child(
+                                            text(format!("{}", i + 1))
+                                                .font(font_mono(11.5, 700.0))
+                                                .color(if is_filled {
+                                                    rgb(p.green)
+                                                } else {
+                                                    rgb(p.muted)
+                                                }),
+                                        );
+
+                                    let mut input_box = el()
+                                        .grow(1.0)
+                                        .min_w(140.0)
+                                        .px(12.0)
+                                        .py(9.0)
+                                        .radius(r_sm())
+                                        .continuous_corners()
+                                        .fill(rgb(p.background))
+                                        .border(
+                                            1.0,
+                                            if field_dirty {
+                                                tint(p.accent, 0x99)
+                                            } else if is_filled {
+                                                tint(p.green, 0x55)
+                                            } else {
+                                                divider_subtle()
+                                            },
+                                        )
+                                        .child(
+                                            text_input(edit, font_ui(13.5, 450.0))
+                                                .key(format!("quiz/input/{q_ix}/{i}"))
+                                                .label(format!("Blank {}", i + 1))
+                                                .single_line()
+                                                .w_full()
+                                                .color(rgb(p.foreground))
+                                                .placeholder(
+                                                    &format!("Blank {}…", i + 1),
+                                                    rgb(p.muted),
+                                                )
+                                                .on_edit(move |s: &mut RustZone| {
+                                                    &mut s.quiz_text_edit[q_ix][i]
+                                                })
+                                                .on_submit(move |s: &mut RustZone, tx| {
+                                                    s.save_active_quiz_page(Some(q_ix));
+                                                    if let Some(next) = &next_key {
+                                                        tx.focus(next, false);
+                                                    }
+                                                }),
+                                        );
+                                    if !is_mobile {
+                                        input_box = input_box.max_w(360.0);
+                                    }
+
+                                    let mut blank_row = row()
+                                        .key(format!("quiz/fib-blank/{q_ix}/{i}"))
+                                        .w_full()
+                                        .items_center()
+                                        .gap(8.0)
+                                        .child(badge)
+                                        .child(input_box);
+                                    if !suffix.is_empty() {
+                                        blank_row = blank_row.child(
+                                            text(suffix.as_str())
+                                                .font(font_ui(15.0, 600.0))
+                                                .color(rgb(p.foreground)),
+                                        );
+                                    }
+                                    fib_col = fib_col.child(blank_row);
+                                }
+                            }
+                        }
+
+                        let status_text = if text_dirty {
+                            format!("{filled_count} of {blank_count} blanks filled — press Enter or save")
+                        } else if filled_count == blank_count && blank_count > 0 {
+                            format!("All {blank_count} blanks filled")
+                        } else {
+                            format!("{filled_count} of {blank_count} blanks filled")
+                        };
+                        let save_btn = if text_dirty {
+                            button_accent(format!("quiz/save-text/{q_ix}"), "Save answer")
+                        } else {
+                            button(format!("quiz/save-text/{q_ix}"), "Save answer")
+                        }
+                        .on_press(move |s: &mut RustZone| s.save_active_quiz_page(Some(q_ix)));
+
+                        fib_col = fib_col.child(
+                            row()
+                                .w_full()
+                                .pt(4.0)
+                                .items_center()
+                                .justify_between()
+                                .gap(10.0)
+                                .flex_wrap()
+                                .child(caption(status_text))
+                                .child(save_btn),
+                        );
+                        card = card.child(fib_col);
+                    }
                     QuestionKind::TextInput => {
+                        let input_count = q.inputs.len();
                         for (i, field) in q.inputs.iter().enumerate() {
                             let Some(edit) = s.quiz_text_edit.get(q_ix).and_then(|v| v.get(i))
                             else {
                                 continue;
                             };
-                            card = card.child(
-                                text(field.label.as_str())
-                                    .w_full()
-                                    .wrap()
-                                    .font(font_ui(13.5, 550.))
-                                    .color(rgb(p.foreground)),
-                            );
+                            if let Some(doc) = &field.label_doc {
+                                card = card.child(s.render_scoped_doc_blocks(
+                                    doc,
+                                    13.5,
+                                    &format!("quiz/field-label/{q_ix}/{i}"),
+                                ));
+                            } else {
+                                card = card.child(
+                                    text(field.label.as_str())
+                                        .w_full()
+                                        .wrap()
+                                        .font(font_ui(13.5, 550.))
+                                        .color(rgb(p.foreground)),
+                                );
+                            }
                             if field.choices.is_empty() {
+                                let field_dirty = field.value != edit.text;
+                                let next_key = (!field.multiline && i + 1 < input_count)
+                                    .then(|| format!("quiz/input/{q_ix}/{}", i + 1));
+                                let mut ti = text_input(edit, font_ui(13.5, 400.0))
+                                    .key(format!("quiz/input/{q_ix}/{i}"))
+                                    .label(field.label.as_str())
+                                    .w_full()
+                                    .color(rgb(p.foreground))
+                                    .placeholder("Type your answer…", rgb(p.muted))
+                                    .on_edit(move |s: &mut RustZone| {
+                                        &mut s.quiz_text_edit[q_ix][i]
+                                    });
+                                if field.multiline {
+                                    ti = ti.min_h(110.0);
+                                } else {
+                                    ti = ti.single_line().on_submit(move |s: &mut RustZone, tx| {
+                                        s.save_active_quiz_page(Some(q_ix));
+                                        if let Some(next) = &next_key {
+                                            tx.focus(next, false);
+                                        }
+                                    });
+                                }
                                 card = card.child(
                                     el().w_full()
                                         .padding(10.0)
                                         .radius(r_sm())
+                                        .continuous_corners()
                                         .fill(rgb(p.background))
-                                        .child(
-                                            text_input(edit, font_ui(13.5, 400.0))
-                                                .key(format!("quiz/input/{q_ix}/{i}"))
-                                                .label("Quiz answer")
-                                                .w_full()
-                                                .color(rgb(p.foreground))
-                                                .placeholder("Type your answer…", rgb(p.muted))
-                                                .on_edit(move |s: &mut RustZone| {
-                                                    &mut s.quiz_text_edit[q_ix][i]
-                                                }),
-                                        ),
+                                        .border(
+                                            1.0,
+                                            if field_dirty {
+                                                tint(p.accent, 0x99)
+                                            } else {
+                                                divider_subtle()
+                                            },
+                                        )
+                                        .child(ti),
                                 );
                             } else {
                                 let open = s.quiz_picker == Some((q_ix, i));
@@ -1351,11 +1934,13 @@ impl RustZone {
                             }
                         }
                         if q.inputs.iter().any(|input| input.choices.is_empty()) {
-                            card = card.child(row().justify_end().child(
-                                button(format!("quiz/save-text/{q_ix}"), "Save answer").on_press(
-                                    move |s: &mut RustZone| s.save_active_quiz_page(Some(q_ix)),
-                                ),
-                            ));
+                            let save_btn = if text_dirty {
+                                button_accent(format!("quiz/save-text/{q_ix}"), "Save answer")
+                            } else {
+                                button(format!("quiz/save-text/{q_ix}"), "Save answer")
+                            }
+                            .on_press(move |s: &mut RustZone| s.save_active_quiz_page(Some(q_ix)));
+                            card = card.child(row().justify_end().child(save_btn));
                         }
                     }
                 }
@@ -2302,6 +2887,96 @@ fn quiz_taking_shows_countdown_timer_and_formats_remaining_time() {
         assert!(
             badge[2] > 0. && badge[0] + badge[2] <= width,
             "{width} {badge:?}"
+        );
+    }
+}
+
+#[test]
+fn quiz_fib_and_ordering_render_and_reorder_cleanly() {
+    let page_html = r#"
+        <div class="d2l-quiz-question-header-row">
+            <h2><strong>Question 1</strong> <span>(8 points)</span></h2>
+            <fieldset>
+                <d2l-html-block inline html="&lt;p&gt;Fill in the following blanks: (For O(n&lt;sup&gt;2&lt;/sup&gt;) write n2).&lt;/p&gt;&lt;p&gt;The insertTail complexity is &lt;/p&gt;"></d2l-html-block>
+                <input type="text" name="tAtom1_1" value="" />
+                <d2l-html-block inline html=".&lt;br/&gt;The deleteBefore complexity is "></d2l-html-block>
+                <input type="text" name="tAtom1_2" value="" />
+                <d2l-html-block inline html="."></d2l-html-block>
+            </fieldset>
+        </div>
+        <div class="d2l-quiz-question-header-row">
+            <h2><strong>Question 2</strong> <span>(12 points)</span></h2>
+            <d2l-html-block html="&lt;p&gt;Rearrange the statements in the factorial recursive program.&lt;/p&gt;"></d2l-html-block>
+            <fieldset>
+                <table>
+                    <tr><td><select name="tAtom2_1"><option value="" selected>--</option><option value="1">1</option><option value="2">2</option><option value="3">3</option></select></td><td><d2l-html-block html="if (num == 0){"></d2l-html-block></td></tr>
+                    <tr><td><select name="tAtom2_2"><option value="" selected>--</option><option value="1">1</option><option value="2">2</option><option value="3">3</option></select></td><td><d2l-html-block html="return 1;"></d2l-html-block></td></tr>
+                    <tr><td><select name="tAtom2_3"><option value="" selected>--</option><option value="1">1</option><option value="2">2</option><option value="3">3</option></select></td><td><d2l-html-block html="public int factorial(int num){"></d2l-html-block></td></tr>
+                </table>
+            </fieldset>
+        </div>
+    "#;
+
+    for width in [390., 1280.] {
+        let mut rt = crate::assignment_submission_tests::runtime();
+        rt.set_viewport((width, 1400.), 1.);
+        rt.update(|s, tx| {
+            s.open_quiz(101, 22);
+            let data = crate::quiz::parse_quiz_page_html(page_html, 101, 22, 7, 1);
+            s.quiz_text_edit = data
+                .questions
+                .iter()
+                .map(|q| {
+                    q.inputs
+                        .iter()
+                        .map(|f| rune::TextEdit::new(&f.value))
+                        .collect()
+                })
+                .collect();
+            let quiz = s.quiz.as_mut().unwrap();
+            quiz.loading = false;
+            quiz.error = None;
+            quiz.page_data = Some(data);
+            tx.instant();
+        });
+        rt.frame(0.);
+
+        for key in [
+            "quiz/fib/0",
+            "quiz/fib-blank/0/0",
+            "quiz/fib-blank/0/1",
+            "quiz/order-item/1/0",
+            "quiz/order-item/1/1",
+            "quiz/order-item/1/2",
+            "quiz/order-up/1/2",
+            "quiz/order-down/1/0",
+        ] {
+            let b = rt
+                .presented(key)
+                .unwrap_or_else(|| panic!("missing {key} at {width}"))
+                .0;
+            assert!(
+                b[2] > 0. && b[3] > 0. && b[0] + b[2] <= width + 1.0,
+                "overflow for {key} at {width}: {b:?}"
+            );
+        }
+
+        // Verify moving item 2 ("public int factorial(int num){") to top updates visual Y position and inputs.
+        let y_item2_before = rt.presented("quiz/order-item/1/2").unwrap().0[1];
+        let y_item0_before = rt.presented("quiz/order-item/1/0").unwrap().0[1];
+        assert!(y_item2_before > y_item0_before);
+
+        rt.update(|s, tx| {
+            s.reorder_quiz_item(1, 2, 0);
+            tx.instant();
+        });
+        rt.frame(0.5);
+
+        let y_item2_after = rt.presented("quiz/order-item/1/2").unwrap().0[1];
+        let y_item0_after = rt.presented("quiz/order-item/1/0").unwrap().0[1];
+        assert!(
+            y_item2_after < y_item0_after,
+            "expected moved item above item 0 at {width}: {y_item2_after} vs {y_item0_after}"
         );
     }
 }

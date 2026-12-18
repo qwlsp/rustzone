@@ -448,6 +448,57 @@ fn clean(text: &mut RichText) {
     }
     text.retain(|s| !s.text.is_empty());
 }
+fn map_script_text(s: &str, superscript: bool) -> Option<String> {
+    let mut out = String::with_capacity(s.len() * 3);
+    for ch in s.chars() {
+        let mapped = if superscript {
+            match ch {
+                '0' => '⁰',
+                '1' => '¹',
+                '2' => '²',
+                '3' => '³',
+                '4' => '⁴',
+                '5' => '⁵',
+                '6' => '⁶',
+                '7' => '⁷',
+                '8' => '⁸',
+                '9' => '⁹',
+                '+' => '⁺',
+                '-' | '−' => '⁻',
+                '=' => '⁼',
+                '(' => '⁽',
+                ')' => '⁾',
+                'n' => 'ⁿ',
+                'i' => 'ⁱ',
+                ' ' => ' ',
+                _ => return None,
+            }
+        } else {
+            match ch {
+                '0' => '₀',
+                '1' => '₁',
+                '2' => '₂',
+                '3' => '₃',
+                '4' => '₄',
+                '5' => '₅',
+                '6' => '₆',
+                '7' => '₇',
+                '8' => '₈',
+                '9' => '₉',
+                '+' => '₊',
+                '-' | '−' => '₋',
+                '=' => '₌',
+                '(' => '₍',
+                ')' => '₎',
+                ' ' => ' ',
+                _ => return None,
+            }
+        };
+        out.push(mapped);
+    }
+    Some(out)
+}
+
 fn styled(node: &Handle, parent: &InlineStyle, base: &Url, output: &mut RichText, depth: usize) {
     if depth > 128 || hidden(node) {
         return;
@@ -468,6 +519,16 @@ fn styled(node: &Handle, parent: &InlineStyle, base: &Url, output: &mut RichText
             style: parent.clone(),
         });
         return;
+    }
+    if matches!(tag(node), "sup" | "sub") {
+        let raw = raw_text(node);
+        let trimmed = raw.trim();
+        if !trimmed.is_empty()
+            && let Some(mapped) = map_script_text(trimmed, tag(node) == "sup")
+        {
+            push(&mapped, parent, output);
+            return;
+        }
     }
     let mut style = parent.clone();
     match tag(node) {
