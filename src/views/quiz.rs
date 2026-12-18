@@ -2052,12 +2052,7 @@ impl RustZone {
                         text(format!("Page {}", data.page))
                             .font(font_ui(13.0, 700.0))
                             .color(rgb(p.foreground)),
-                    )
-                    .child(if flagged_count > 0 {
-                        pill(format!("{flagged_count} flagged"), p.yellow)
-                    } else {
-                        el()
-                    }),
+                    ),
             );
             if locked_count > 0 {
                 left_hdr = left_hdr.child(
@@ -2118,34 +2113,57 @@ impl RustZone {
                         .scroll(scroll_spec())
                         .child(nav_grid),
                 );
-            if unanswered_count > 0 {
+            for (kind, title, count, flagged) in [
+                ("unanswered", "Unanswered", unanswered_count, false),
+                ("flagged", "Flagged", flagged_count, true),
+            ] {
+                if count == 0 {
+                    continue;
+                }
+                let color = if flagged { p.yellow } else { p.foreground };
+                let mut controls = row().w_full().gap(6.);
+                for (direction, backwards) in [("previous", true), ("next", false)] {
+                    let hint = format!("{direction} {kind} question on this page");
+                    controls = controls.child(
+                        crate::ui::icon_control(
+                            format!("quiz/{direction}-{kind}"),
+                            &hint,
+                            icon("chevron", 14., rgb(color))
+                                .icon_rotation(if backwards { std::f32::consts::PI } else { 0. }),
+                        )
+                        .grow(1.)
+                        .fill(tint(color, 0x0e))
+                        .border(1., divider_subtle())
+                        .on_press_tx(move |s: &mut RustZone, tx: &mut Tx| {
+                            let Some(qs) = &mut s.quiz else { return };
+                            let Some(data) = &qs.page_data else { return };
+                            let len = data.questions.len();
+                            let target = (1..=len)
+                                .map(|step| {
+                                    let delta = if backwards { len - step } else { step };
+                                    (qs.focused_question + delta) % len
+                                })
+                                .find(|&i| {
+                                    let q = &data.questions[i];
+                                    if flagged { q.flagged } else { !q.is_answered() }
+                                });
+                            if let Some(ix) = target {
+                                qs.focused_question = ix;
+                                tx.scroll_center_in("scroll/quiz-questions", format!("quiz/q/{ix}"));
+                                tx.scroll_into_view_in("scroll/quiz-nav", format!("quiz/nav/{ix}"));
+                            }
+                        }),
+                    );
+                }
                 left_rail = left_rail.child(
-                    button(
-                        "quiz/next-unanswered",
-                        format!("Next unanswered ({unanswered_count})"),
-                    )
-                    .w_full()
-                    .on_press_tx(|s: &mut RustZone, tx: &mut Tx| {
-                        let Some(qs) = &mut s.quiz else {
-                            return;
-                        };
-                        let Some(data) = qs.page_data.as_ref() else {
-                            return;
-                        };
-                        let len = data.questions.len();
-                        if len == 0 {
-                            return;
-                        }
-                        let start = (qs.focused_question + 1) % len;
-                        let target = (0..len)
-                            .map(|off| (start + off) % len)
-                            .find(|&i| !data.questions[i].is_answered());
-                        if let Some(ix) = target {
-                            qs.focused_question = ix;
-                            tx.scroll_center_in("scroll/quiz-questions", format!("quiz/q/{ix}"));
-                            tx.scroll_into_view_in("scroll/quiz-nav", format!("quiz/nav/{ix}"));
-                        }
-                    }),
+                    col().w_full().gap(6.).shrink_by(0.)
+                        .child(
+                            row().w_full().items_center().justify_between()
+                                .child(text(title).font(font_ui(12., 600.)).color(rgb(color)))
+                                .child(text(count.to_string()).key(format!("quiz/count-{kind}"))
+                                    .font(font_ui(12., 600.)).color(rgb(color))),
+                        )
+                        .child(controls),
                 );
             }
 
@@ -2949,10 +2967,36 @@ fn quiz_typing_drag_rank_picker_and_submit_dialog() {
             let quiz = s.quiz.as_mut().unwrap();
             quiz.loading = false;
             quiz.error = None;
+            s.state.quiz_nav_ratio = 0.1;
             quiz.page_data = Some(data);
             tx.instant();
         });
         rt.frame(0.);
+
+        if width > 1000. {
+            rt.update(|s, tx| {
+                s.quiz.as_mut().unwrap().page_data.as_mut().unwrap().questions[1].flagged = true;
+                tx.instant();
+            });
+            rt.frame(0.01);
+            let rail = rt.presented("quiz/nav-rail").unwrap().0;
+            for kind in ["unanswered", "flagged"] {
+                for action in ["count", "previous", "next"] {
+                    let key = format!("quiz/{action}-{kind}");
+                    let b = rt.presented(&key).unwrap().0;
+                    assert!(b[0] >= rail[0] && b[0] + b[2] <= rail[0] + rail[2], "{key} {b:?}");
+                }
+            }
+            rt.click("quiz/previous-unanswered");
+            rt.frame(0.02);
+            assert_eq!(rt.state.quiz.as_ref().unwrap().focused_question, 1);
+            rt.click("quiz/next-unanswered");
+            rt.frame(0.03);
+            assert_eq!(rt.state.quiz.as_ref().unwrap().focused_question, 0);
+            rt.click("quiz/next-flagged");
+            rt.frame(0.04);
+            assert_eq!(rt.state.quiz.as_ref().unwrap().focused_question, 1);
+        }
 
         for key in [
             "quiz/fib/0",

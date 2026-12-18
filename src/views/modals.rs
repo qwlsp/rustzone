@@ -1047,6 +1047,11 @@ impl RustZone {
                             .child(caption("Open")),
                     ),
             )
+            .child(if results.is_empty() {
+                el()
+            } else {
+                caption(format!("{} / {}", selected + 1, results.len()))
+            })
             .child(
                 row()
                     .items_center()
@@ -1125,6 +1130,7 @@ impl RustZone {
         RustZone::with_ui_zoom(
             col()
                 .key("modal/palette")
+                .on_key_preview(|s: &mut RustZone, ev, tx| s.on_key_preview(ev, tx))
                 .absolute(0.0, 0.0)
                 .w_full()
                 .h_full()
@@ -2944,6 +2950,36 @@ mod fuzzy_palette_tests {
     #[test]
     fn fuzzy_match_rejects_missing_tokens() {
         assert!(fuzzy_match("Settings", "xyz").is_none());
+    }
+
+    #[test]
+    fn palette_navigation_with_search_focused() {
+        use rune::Key;
+        let mut rt = crate::assignment_submission_tests::runtime();
+        rt.set_viewport((1200.0, 800.0), 1.0);
+        rt.update(|s, tx| {
+            s.assignment = None;
+            s.palette_open = true;
+            s.palette_edit.text = ">".into();
+            tx.instant();
+        });
+        rt.frame(0.0);
+        rt.update(|_, tx| tx.focus("palette/input", false));
+        rt.frame(0.1);
+        let last = rt.state.palette_results().len() - 1;
+        for (i, (key, expected)) in [
+            (Key::Down, 1),
+            (Key::Up, 0),
+            (Key::Up, last),
+            (Key::Down, 0),
+            (Key::PageDown, 6),
+            (Key::PageUp, 0),
+        ].into_iter().enumerate() {
+            rt.key(rune::KeyEvent { key, mods: Default::default() });
+            rt.frame(0.2 + i as f64 * 0.1);
+            assert_eq!(rt.state.palette_selected, expected, "step {i}");
+            assert_eq!(rt.state.palette_query(), ">");
+        }
     }
 
     #[test]

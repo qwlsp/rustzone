@@ -102,6 +102,50 @@ impl RustZone {
             }
         }
 
+        // Handle result navigation before the focused search field consumes arrows
+        // or Rune moves focus on Tab.
+        if self.palette_open {
+            if event.key == Key::Tab && !event.mods.shift {
+                let results = self.palette_results();
+                if let Some(item) = results.get(self.palette_selected) {
+                    if let PaletteAction::Course(cid) = item.action {
+                        let title = item.title.clone();
+                        self.push_palette_scope(PaletteScope::Course { id: cid, title });
+                        tx.focus("palette/input", false);
+                        return true;
+                    }
+                    if let PaletteAction::PushScope(scope) = &item.action {
+                        self.push_palette_scope(scope.clone());
+                        tx.focus("palette/input", false);
+                        return true;
+                    }
+                }
+            }
+            let move_next = event.key == Key::Down
+                || (event.key == Key::Tab && !event.mods.shift)
+                || (event.mods.ctrl && matches!(&event.key, Key::Text(c) if c.eq_ignore_ascii_case("n")));
+            let move_prev = event.key == Key::Up
+                || (event.key == Key::Tab && event.mods.shift)
+                || (event.mods.ctrl && matches!(&event.key, Key::Text(c) if c.eq_ignore_ascii_case("p")));
+            if move_next || move_prev || matches!(event.key, Key::PageDown | Key::PageUp) {
+                let len = self.palette_results().len();
+                if len > 0 {
+                    // Six full rows fit in the 340px result viewport.
+                    const PAGE: usize = 6;
+                    let current = self.palette_selected.min(len - 1);
+                    self.palette_selected = match event.key {
+                        Key::PageDown => (current + PAGE).min(len - 1),
+                        Key::PageUp => current.saturating_sub(PAGE),
+                        _ if move_next => (current + 1) % len,
+                        _ => (current + len - 1) % len,
+                    };
+                    self.sync_palette_theme_preview();
+                    tx.scroll_into_view_in("scroll/palette", format!("pal/item/{}", self.palette_selected));
+                }
+                return true;
+            }
+        }
+
         // Ctrl+Tab MRU quick-flip / switcher overlay (must run before Rune's Tab focus traversal)
         if event.key == Key::Tab
             && event.mods.ctrl
@@ -451,47 +495,6 @@ impl RustZone {
                 && self.pop_palette_scope()
             {
                 tx.focus("palette/input", false);
-                return true;
-            }
-            if event.key == Key::Tab && !event.mods.shift {
-                let results = self.palette_results();
-                if let Some(item) = results.get(self.palette_selected) {
-                    if let PaletteAction::Course(cid) = item.action {
-                        let title = item.title.clone();
-                        self.push_palette_scope(PaletteScope::Course { id: cid, title });
-                        tx.focus("palette/input", false);
-                        return true;
-                    }
-                    if let PaletteAction::PushScope(scope) = &item.action {
-                        self.push_palette_scope(scope.clone());
-                        tx.focus("palette/input", false);
-                        return true;
-                    }
-                }
-            }
-            let move_next = event.key == Key::Down
-                || (event.key == Key::Tab && !event.mods.shift)
-                || (event.mods.ctrl && matches!(&event.key, Key::Text(c) if c.eq_ignore_ascii_case("n")));
-            let move_prev = event.key == Key::Up
-                || (event.key == Key::Tab && event.mods.shift)
-                || (event.mods.ctrl && matches!(&event.key, Key::Text(c) if c.eq_ignore_ascii_case("p")));
-            if move_next {
-                let results = self.palette_results();
-                if !results.is_empty() {
-                    self.palette_selected = (self.palette_selected + 1) % results.len();
-                    self.sync_palette_theme_preview();
-                    tx.scroll_into_view_in("scroll/palette", format!("pal/item/{}", self.palette_selected));
-                }
-                return true;
-            }
-            if move_prev {
-                let results = self.palette_results();
-                if !results.is_empty() {
-                    self.palette_selected =
-                        (self.palette_selected + results.len() - 1) % results.len();
-                    self.sync_palette_theme_preview();
-                    tx.scroll_into_view_in("scroll/palette", format!("pal/item/{}", self.palette_selected));
-                }
                 return true;
             }
             if event.key == Key::Enter {

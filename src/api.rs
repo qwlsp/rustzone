@@ -3417,11 +3417,16 @@ impl Client {
         result.map(|_| etag)
     }
 
-    pub fn page_image(&self, url: &str) -> Result<PathBuf> {
+    pub(crate) fn page_image_path(&self, url: &str) -> PathBuf {
         let hash = crate::cache::assignment_file_id(url);
-        let dir = self.cache.join("page-images");
-        private_dir(&dir)?;
-        let target = dir.join(format!("page-image-{:x}.image", hash));
+        self.cache
+            .join("page-images")
+            .join(format!("page-image-{hash:x}.image"))
+    }
+
+    pub fn page_image(&self, url: &str) -> Result<PathBuf> {
+        let target = self.page_image_path(url);
+        private_dir(&self.cache.join("page-images"))?;
         let lock = lock_download_target(&target);
         let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         if target.is_file() {

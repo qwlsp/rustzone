@@ -52,57 +52,111 @@ impl RustZone {
         let (Some(toc), Ok(base)) = (&self.toc, url::Url::parse(crate::instance::origin())) else {
             return;
         };
+        let mut seen = std::collections::HashSet::new();
+        let mut urls = Vec::new();
         for module in &toc.modules {
             if let Some(url) = crate::reader::module_banner(&module.description.html, &base) {
-                self.module_banners.insert(module.module_id, url);
+                self.module_banners.insert(module.module_id, url.clone());
+                if seen.insert(url.clone()) {
+                    urls.push(url);
+                }
             }
         }
-        let mut missing = std::collections::HashSet::new();
-        for url in self.module_banners.values().cloned().collect::<Vec<_>>() {
+        if self.module_banners.len() < toc.modules.len()
+            && let Some(path) = self.course.as_ref()
+                .and_then(|c| self.images.get(&c.id))
+                .cloned()
+        {
+            self.ensure_course_image_loaded(path);
+        }
+        let mut missing = Vec::new();
+        for url in urls {
             if let Some(path) = self.page_images.get(&url).cloned() {
                 self.ensure_image_loaded(path);
             } else {
-                missing.insert(url);
+                missing.push(url);
             }
         }
         let Some(client) = self.client.clone() else {
             return;
         };
-        if missing.is_empty() || self.offline || self.is_demo_scene {
+        if missing.is_empty() || self.is_demo_scene {
             return;
         }
-        // Independent of reader_gen, so opening a topic cannot cancel its module tiles.
+        let offline = self.offline;
+        // Keep disk hits independent of slow downloads, even on a cold app start.
         self.spawn_bulk(move |tx, waker| {
+            static DOWNLOADS: std::sync::OnceLock<crate::fetch::Pool> = std::sync::OnceLock::new();
             for url in missing {
                 if tx.is_closed() {
                     break;
                 }
-                if let Ok(path) = client.page_image(&url) {
-                    let _ = tx.send_blocking(AppMsg::ReaderImageLoaded { url, path });
-                    if let Some(wake) = &waker {
+                let path = client.page_image_path(&url);
+                let tx = tx.clone();
+                let waker = waker.clone();
+                let deliver = move |url, path| {
+                    if tx
+                        .send_blocking(AppMsg::ReaderImageLoaded { url, path })
+                        .is_ok()
+                        && let Some(wake) = waker
+                    {
                         wake();
                     }
+                };
+                if path.is_file() {
+                    deliver(url, path);
+                } else if !offline {
+                    let client = client.clone();
+                    DOWNLOADS
+                        .get_or_init(|| crate::fetch::Pool::new(3))
+                        .submit(move || {
+                            if let Ok(path) = client.page_image(&url) {
+                                deliver(url, path);
+                            }
+                        });
                 }
             }
         });
     }
 
+    fn module_cover(&self, mid: u64) -> Option<&std::path::PathBuf> {
+        let path = self.images.get(&self.course.as_ref()?.id)?;
+        self.toc.as_ref()?.modules.iter().any(|m| m.module_id == mid).then_some(path)
+    }
+
     fn module_art(&self, mid: u64) -> Option<El> {
-        let url = self.module_banners.get(&mid)?;
-        let image = self.cached_image(self.page_images.get(url)?)?;
-        let [w, h] = image.size()?;
-        if w == 0 || h == 0 {
-            return None;
-        }
-        Some(
-            el().key(format!("module/art/{mid}"))
-                .w_full()
-                .aspect_ratio((w as f32 / h as f32).clamp(1.5, 3.5))
-                .max_h(180.)
-                .radius(r_sm())
-                .clip_rounded(r_sm())
-                .pixels_fit(image.pixels(), SurfaceFit::Fit),
-        )
+        let path = match self.module_banners.get(&mid) {
+            Some(url) => self.page_images.get(url),
+            None => Some(self.module_cover(mid)?),
+        };
+        let image = path
+            .and_then(|path| self.cached_image(path))
+            .filter(|image| matches!(image.size(), Some([w, h]) if w > 0 && h > 0));
+        // Reserve the standard 5:2 banner slot before the image is decoded.
+        let slot = el()
+            .key(format!("module/art/{mid}"))
+            .w_full()
+            .aspect_ratio(2.5)
+            .max_h(180.)
+            .radius(r_sm())
+            .clip_rounded(r_sm())
+            .fill(tint(palette().foreground, 0x0c));
+        Some(if let Some(image) = image {
+            slot.child(
+                el().key(format!("module/image/{mid}"))
+                    .w_full()
+                    .h_full()
+                    .transition(motion::backdrop_transition())
+                    .transition_motion(motion::snappy(), motion::snappy())
+                    .pixels_fit(image.pixels(), SurfaceFit::Fit),
+            )
+        } else {
+            slot.items_center().justify_center().child(icon(
+                "layers",
+                22.,
+                tint(palette().muted, 0x80),
+            ))
+        })
     }
 
     fn module_tile(
@@ -1148,7 +1202,9 @@ impl RustZone {
                     match entry {
                         Entry::Module(sub) => {
                             let sid = sub.module_id;
-                            if show_tiles && s.module_banners.contains_key(&sid) && !s.has_teaching_access(course_id) {
+                            if show_tiles && !s.has_teaching_access(course_id)
+                                && (s.module_banners.contains_key(&sid) || s.module_cover(sid).is_some())
+                            {
                                 return s.module_tile(sid, &sub.title, sub.completion, selected, false);
                             }
                             let count = sub.completion.1;
@@ -2129,6 +2185,14 @@ fn cached_html_renders_in_inspector_and_opens_offline() {
     rt.frame(0.1);
     assert!(rt.presented("reader/block/0").is_some());
     let topic = rt.state.selected_content_topic().unwrap();
+    let mut linked = (*topic).clone();
+    linked.topic_id = 2002;
+    linked.url = "/content/course/slides.pdf".into();
+    rt.state.open_doc_preview(Arc::new(linked));
+    assert!(rt.state.doc_preview.is_some());
+    rt.state.navigate_back();
+    rt.frame(0.2);
+    assert!(rt.presented("reader/block/0").is_some());
     rt.state.open_topic(topic);
     assert!(rt.state.reader.as_ref().unwrap().document.is_some());
 }
@@ -2157,6 +2221,11 @@ fn inline_pages_fill_the_inspector() {
             tx.instant();
         });
         rt.frame(0.1);
+        let topic = rt.state.selected_content_topic().unwrap();
+        rt.state.open_doc_preview(topic);
+        assert!(rt.state.doc_preview.is_some());
+        rt.state.navigate_back();
+        rt.frame(0.2);
         let (pane, _) = rt.presented("content/inspector").unwrap();
         let (page, _) = rt.presented("inline-pdf/1001/0").unwrap();
         assert!(
@@ -2282,25 +2351,38 @@ fn module_tiles_render_art_progress_and_open_the_module() {
                     "Modules": [{"ModuleId": 11, "Title": "Welcome",
                         "Description": {"Html": "<img src='/shared/Welcome.png'>"},
                         "Topics": [{"TopicId": 122, "Title": "Intro", "Unread": false},
-                                   {"TopicId": 123, "Title": "Next", "Unread": true}]}]
+                                   {"TopicId": 123, "Title": "Next", "Unread": true}]},
+                        {"ModuleId": 12, "Title": "Mock Tests", "Topics": []},
+                        {"ModuleId": 13, "Title": "Module Assessment",
+                         "Description": {"Html": "<p>Assessment details</p>"}, "Topics": []}]
                 }))
                 .unwrap(),
             ));
             s.rebuild_rows();
             s.select_module(None);
             s.load_module_banners();
+            tx.instant();
+        });
+        rt.frame(0.);
+        rt.frame(0.2);
+        let before = rt.presented("mod/progress/11").unwrap().0;
+        assert!(rt.presented("module/art/11").is_some());
+        assert!(rt.presented("module/image/11").is_none());
+        rt.update(|s, _| {
             let url = s.module_banners[&11].clone();
             let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
                 .join("packaging/msix/logo-150.png");
             s.image_cache = Some(rune::ImageCache::new(Arc::new(|| {})));
+            s.images.insert(s.course.as_ref().unwrap().id, path.clone());
             s.page_images.insert(url, path.clone());
             s.load_module_banners();
             s.cached_image(&path).unwrap().wait().unwrap();
-            tx.instant();
         });
-        rt.frame(0.);
-        rt.frame(0.5);
-        for key in ["module/art/11", "mod/progress/11"] {
+        rt.frame(0.3);
+        rt.frame(0.8);
+        assert_eq!(before, rt.presented("mod/progress/11").unwrap().0);
+        for key in ["module/art/11", "module/image/11", "mod/progress/11",
+                    "module/image/12", "module/image/13"] {
             let b = rt
                 .presented(key)
                 .unwrap_or_else(|| panic!("missing {key} at {width} sidebar={sidebar}"))

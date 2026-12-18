@@ -6,7 +6,7 @@ use rune::{Cursor, El, Key, KeyEvent, PointerEvent, Tx, col, el, row, text};
 use crate::{
     Course, RustZone, Topic, View,
     api::BASE,
-    cache, motion, platform,
+    cache, platform,
     theme::palette,
     ui::{divider_subtle, font_ui, fs, icon, modal_shadow, r_md, r_sm, rgb, tint},
 };
@@ -42,7 +42,6 @@ enum Action {
     Notes,
     Refresh,
     Settings,
-    Help,
     Home,
 }
 
@@ -130,7 +129,7 @@ fn placement(
     let y0 = top + 12.0;
     let available_w = (size[0] - x0 - right - 12.0).max(1.0);
     let available_h = (size[1] - y0 - bottom - 12.0).max(1.0);
-    let w = available_w.min(if sheet { 480.0 } else { 292.0 });
+    let w = available_w.min(if sheet { 480.0 } else { 232.0 });
     let h = height.min(available_h);
     let (x, y) = if sheet {
         (x0 + (available_w - w) * 0.5, y0 + available_h - h)
@@ -155,12 +154,12 @@ fn placement(
 
 impl RustZone {
     pub fn open_context_menu(&mut self, target: Target, point: PointerEvent, tx: &mut Tx) {
-        let zoom = self.ui_zoom.value();
         let entries = self.context_entries(&target);
         self.context_menu = Some(ContextMenu {
             target,
             entries,
-            point: [point.window_x / zoom, point.window_y / zoom],
+            // Rune already reports window points in the zoomed layout coordinate space.
+            point: [point.window_x, point.window_y],
             touch: point.touch(),
             selected: 0,
         });
@@ -215,11 +214,11 @@ impl RustZone {
                 if !topic.url.is_empty() {
                     entries.push(Entry::new(Browser, "Open in browser", "external", 0));
                 }
-                let cached = self
-                    .downloads
-                    .get_existing(topic.topic_id, &cache::topic_revision(topic))
-                    .is_some();
                 if topic.file() && !topic.is_locked {
+                    // File actions validate the path on use. Avoid filesystem I/O on right-click.
+                    let cached = self.downloads
+                        .get_recorded(topic.topic_id, &cache::topic_revision(topic))
+                        .is_some();
                     if !cached
                         && !self.downloading.contains(&topic.topic_id)
                         && self.client.is_some()
@@ -240,7 +239,9 @@ impl RustZone {
                 if !topic.url.is_empty() {
                     entries.push(Entry::new(CopyLink, "Copy link", "link", 1));
                 }
-                entries.push(Entry::new(CopyTitle, "Copy title", "file_text", 1));
+                if topic.url.is_empty() || topic.is_locked {
+                    entries.push(Entry::new(CopyTitle, "Copy title", "file_text", 1));
+                }
                 if *cid != 0 {
                     entries.push(Entry::new(
                         Pin,
@@ -281,13 +282,13 @@ impl RustZone {
                     1,
                 ));
                 entries.push(Entry::new(CopyLink, "Copy course link", "link", 1));
-                entries.push(Entry::new(CopyTitle, "Copy course name", "copy", 1));
             }
             Target::Workspace => {
-                entries.push(Entry::new(Home, "All courses", "layers", 0));
+                if self.view != View::Courses {
+                    entries.push(Entry::new(Home, "All courses", "layers", 0));
+                }
                 entries.push(Entry::new(Refresh, "Refresh", "refresh", 0));
                 entries.push(Entry::new(Settings, "Settings", "settings", 1));
-                entries.push(Entry::new(Help, "Keyboard shortcuts", "help", 1));
             }
         }
         entries
@@ -390,17 +391,12 @@ impl RustZone {
                     tx.copy(format!("{BASE}/d2l/home/{}", course.id));
                     self.push_toast("Course link copied");
                 }
-                CopyTitle => {
-                    tx.copy(course.name);
-                    self.push_toast("Course name copied");
-                }
                 _ => {}
             },
             Target::Workspace => match entry {
                 Home => self.set_view(View::Courses),
                 Refresh => self.refresh(),
                 Settings => self.open_settings(),
-                Help => self.help_open = true,
                 _ => {}
             },
         }
@@ -447,8 +443,8 @@ impl RustZone {
         let menu = self.context_menu.as_ref()?;
         let p = palette();
         let entries = &menu.entries;
-        let sheet = mobile;
-        let row_h = (fs(13.0) * 1.4 + 18.0).max(if sheet || menu.touch { 48.0 } else { 38.0 });
+        let sheet = mobile && menu.touch;
+        let row_h = (fs(13.0) * 1.4 + 12.0).max(if sheet || menu.touch { 48.0 } else { 32.0 });
         let groups = entries
             .windows(2)
             .filter(|pair| pair[0].group != pair[1].group)
@@ -477,7 +473,6 @@ impl RustZone {
                     .key(format!("context/item/{index}"))
                     .role("menuitem")
                     .label(entry.label)
-                    .help(entry.label)
                     .focusable(true)
                     .w_full()
                     .h(row_h)
@@ -515,8 +510,6 @@ impl RustZone {
             .continuous_corners()
             .box_shadow(modal_shadow())
             .clip_rounded(r_md() + 3.0)
-            .transition(motion::modal_transition())
-            .transition_motion(motion::snappy(), motion::snappy())
             .modal(true, |s: &mut RustZone| s.context_menu = None)
             .modal_secondary_repost(true)
             .modal_wheel_outside(true)
@@ -1291,9 +1284,6 @@ mod tests {
             .iter()
             .position(|entry| entry.action == Action::Notes)
             .unwrap();
-        for _ in 0..30 {
-            rt.frame(1.0 / 60.0);
-        }
         let (nx, ny) = rt.find(&format!("context/item/{notes}")).unwrap();
         rt.pointer_down(nx, ny);
         rt.pointer_up(nx, ny);
@@ -1334,6 +1324,31 @@ mod tests {
         );
         assert!(entries.iter().any(|e| e.action == Action::CopyTitle));
         assert!(entries.iter().any(|e| e.action == Action::Notes));
+    }
+
+    #[test]
+    fn mouse_menu_tracks_pointer_at_display_scale_and_ui_zoom() {
+        for (scale, zoom) in [(1.0, 1.0), (1.5, 1.25), (2.0, 2.0)] {
+            let mut state = app();
+            state.ui_zoom = crate::zoom::UiZoom::new(zoom);
+            let mut rt = rune::Runtime::new(
+                state, crate::view, (1200.0, 900.0), rune::Env::new(true, scale),
+            );
+            rt.frame(0.0);
+            for (x, y) in [(180.0, 120.0), (1140.0 / zoom, 855.0 / zoom)] {
+                rt.secondary_down(x, y);
+                rt.secondary_up(x, y);
+                rt.frame(0.0);
+                let ([left, top, w, h], _) = rt.presented("context/card").unwrap();
+                if x == 180.0 {
+                    assert!((left - x - 4.0).abs() < 1.0);
+                    assert!((top - y - 4.0).abs() < 1.0);
+                } else {
+                    assert!((left + w - x).abs() < 1.0);
+                    assert!((top + h - y).abs() < 1.0);
+                }
+            }
+        }
     }
 
     #[test]

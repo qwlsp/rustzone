@@ -2330,9 +2330,14 @@ impl RustZone {
             if let Some((archive, _, _)) = parent {
                 self.navigation += 1;
                 self.doc_preview = Some(*archive);
+            } else if self.reader.is_none() && self.view == View::Course {
+                self.ensure_content_preview_for_selected();
             }
         } else if self.reader.is_some() {
             self.close_reader();
+            if self.view == View::Course {
+                self.ensure_content_preview_for_selected();
+            }
         } else if let Some(quiz) = self.quiz.as_mut().filter(|q| q.confirm_submit) {
             quiz.confirm_submit = false;
         } else if self
@@ -3240,6 +3245,22 @@ impl RustZone {
         self.clear_active_scroll();
         self.navigation += 1;
         let nav = self.navigation;
+        // Keep only the visible, completed inspector preview. A linked file can
+        // have a different topic ID. Interrupted page windows must reload on Back.
+        let inspector = (self.view == View::Course && self.course_tab == CourseTab::Content)
+            .then(|| self.selected_content_topic())
+            .flatten()
+            .and_then(|selected| {
+                let id = selected.topic_id;
+                match self.content_previews.get(&id)? {
+                    ContentPreview::Html(_) | ContentPreview::Pages {
+                        source: preview::PageDocument::Pdf(_),
+                        loading_more: false,
+                        ..
+                    } => self.content_previews.remove_entry(&id),
+                    _ => None,
+                }
+            });
         // Stop any competing inline content preview renders or previous DocPreview worker jobs
         // so PdfRenderer / CPU aren't contended during inspectAspects.
         let (promoted, promoted_slides) = match self.content_previews.remove(&topic.topic_id) {
@@ -3254,6 +3275,9 @@ impl RustZone {
             _ => (None, None),
         };
         self.clear_inline_previews();
+        if let Some((id, preview)) = inspector {
+            self.content_previews.insert(id, preview);
+        }
         if let Some(prev) = &self.doc_preview {
             prev.active_render_gen.store(0, Ordering::Relaxed);
         }
