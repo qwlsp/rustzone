@@ -176,7 +176,7 @@ fn first_weekday_mon0(year: i32, month: u32) -> u32 {
     (sun0 + 6) % 7
 }
 
-fn add_months(year: i32, month: u32, offset: i32) -> (i32, u32) {
+pub(super) fn add_months(year: i32, month: u32, offset: i32) -> (i32, u32) {
     let total = year * 12 + (month as i32 - 1) + offset;
     let y = total.div_euclid(12);
     let m = (total.rem_euclid(12) + 1) as u32;
@@ -745,15 +745,14 @@ impl RustZone {
         )
     }
 
-    fn mini_calendar_panel(
-        &self,
-        now: i64,
-        upcoming_deadlines: &[(u64, String, Deadline)],
-        recent_graded: &[(u64, String, Deadline)],
-    ) -> El {
+    pub(super) fn calendar_grid(&self, now: i64, year: i32, month: u32, course: Option<u64>) -> El {
         let p = palette();
         let (today_y, today_m, today_d) = today_local_ymd();
-        let (year, month) = add_months(today_y, today_m, self.cal_month_offset);
+        let (scope, selected) = if course.is_some() {
+            ("activity", self.course_calendar_day)
+        } else {
+            ("dash", self.cal_selected_day)
+        };
         let total_days = days_in_month(year, month);
         let offset = first_weekday_mon0(year, month);
         let month_prefix = format!("{year:04}-{month:02}-");
@@ -779,11 +778,17 @@ impl RustZone {
         let empty = super::feeds::CalendarMonth::default();
         let grouped = index.calendar.get(&month_prefix).unwrap_or(&empty);
         let day_events = &grouped.days;
-        let month_deadlines = &grouped.all;
-        let color = |&(cid, _, ix): &(u64, usize, usize)| deadline_color(&index.records[&cid][ix]);
-        let selected_day_in_month = self
-            .cal_selected_day
-            .and_then(|(sy, sm, sd)| (sy == year && sm == month).then_some(sd));
+
+        let color = |&(cid, _, ix): &(u64, usize, usize)| {
+            let deadline = &index.records[&cid][ix];
+            if course.is_some() && self.deadline_status(cid, deadline).1.is_some() {
+                p.green
+            } else {
+                deadline_color(deadline)
+            }
+        };
+        let selected_day_in_month =
+            selected.and_then(|(sy, sm, sd)| (sy == year && sm == month).then_some(sd));
 
         let mut cal_grid = col().w_full().gap(4.0);
         let mut dow_row = row().w_full().gap(4.0);
@@ -810,7 +815,19 @@ impl RustZone {
                     let day = idx - offset + 1;
                     let is_today = year == today_y && month == today_m && day == today_d;
                     let is_selected = selected_day_in_month == Some(day);
-                    let evs = day_events.get(&day);
+                    let events;
+                    let evs = if let Some(cid) = course {
+                        events = day_events
+                            .get(&day)
+                            .into_iter()
+                            .flatten()
+                            .filter(|entry| entry.0 == cid)
+                            .copied()
+                            .collect::<Vec<_>>();
+                        (!events.is_empty()).then_some(&events)
+                    } else {
+                        day_events.get(&day)
+                    };
 
                     let primary_color = evs.and_then(|list| {
                         list.iter()
@@ -876,7 +893,7 @@ impl RustZone {
 
                     let cell = motion::interactive(
                         col()
-                            .key(format!("dash/cal-day/{year}-{month}-{day}"))
+                            .key(format!("{scope}/cal-day/{year}-{month}-{day}"))
                             .grow(1.0)
                             .min_w(0.0)
                             .h(34.0)
@@ -891,11 +908,13 @@ impl RustZone {
                             .cursor(Cursor::Pointer)
                             .help(tip)
                             .on_press(move |s: &mut RustZone| {
-                                if s.cal_selected_day == Some((year, month, day)) {
-                                    s.cal_selected_day = None;
+                                let selection = if course.is_some() {
+                                    &mut s.course_calendar_day
                                 } else {
-                                    s.cal_selected_day = Some((year, month, day));
-                                }
+                                    &mut s.cal_selected_day
+                                };
+                                let date = (year, month, day);
+                                *selection = (*selection != Some(date)).then_some(date);
                             })
                             .child(
                                 text(format!("{day}"))
@@ -916,6 +935,26 @@ impl RustZone {
             }
             cal_grid = cal_grid.child(week_row);
         }
+
+        cal_grid
+    }
+
+    fn mini_calendar_panel(
+        &self,
+        now: i64,
+        upcoming_deadlines: &[(u64, String, Deadline)],
+        recent_graded: &[(u64, String, Deadline)],
+    ) -> El {
+        let p = palette();
+        let (today_y, today_m, today_d) = today_local_ymd();
+        let (year, month) = add_months(today_y, today_m, self.cal_month_offset);
+        let cal_grid = self.calendar_grid(now, year, month, None);
+        let index = self.feed_index();
+        let month_deadlines = index
+            .calendar
+            .get(&format!("{year:04}-{month:02}-"))
+            .map(|group| group.all.as_slice())
+            .unwrap_or_default();
 
         // Helper to build a clickable deadline row
         let make_dl_row = |key: String, cid: u64, cname: &str, d: &Deadline, show_date: bool| {
@@ -1795,14 +1834,14 @@ impl RustZone {
         };
 
         let courses_section = if self.visible_courses_cache.is_empty() {
-            if self.loading {
+            if self.session_pending() {
                 col()
                     .w_full()
                     .py(60.0)
                     .center()
                     .child(crate::ui::loading_state(
                         "spinner/courses",
-                        "Loading courses…",
+                        self.session_progress_label(),
                     ))
             } else {
                 let is_dmu = crate::instance::dmu();
@@ -2242,7 +2281,6 @@ impl RustZone {
         } else {
             24.0
         };
-        let pad_y = if is_narrow { 6.0 } else { 24.0 };
 
         let content = if is_wide {
             let avail_w = (viewport_w - pad_x * 2.0 - 20.0).max(600.0);
@@ -2297,7 +2335,7 @@ impl RustZone {
                 .child(news_panel)
         };
 
-        let scroll = self.attach_pull_to_refresh(
+        self.attach_pull_to_refresh(
             col()
                 .key("scroll/courses")
                 .w_full()
@@ -2310,22 +2348,12 @@ impl RustZone {
                     col()
                         .w_full()
                         .px(pad_x)
-                        .pt(pad_y)
-                        .pb(if is_narrow { 96.0 } else { pad_y })
+                        .pt(if is_narrow { 6.0 } else { 10.0 })
+                        .pb(if is_narrow { 96.0 } else { 24.0 })
                         .child(content)
                         .child(spacer().h(20.0)),
                 ),
-        );
-        if (self.fetches.refreshing || self.fetches.listing) && !self.courses.is_empty() {
-            col()
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .child(crate::ui::stale_loading_bar("dashboard/revalidate", None))
-                .child(scroll)
-        } else {
-            scroll
-        }
+        )
     }
 }
 

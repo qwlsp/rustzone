@@ -37,6 +37,7 @@ mod platform;
 mod preview;
 pub mod prof;
 mod quiz;
+mod quiz_export;
 mod read_queue;
 mod reader;
 mod reader_ui;
@@ -807,8 +808,9 @@ pub enum AppMsg {
     },
     QuizSubmitted {
         nav: u64,
-        result: Result<(), String>,
+        result: Result<u64, String>,
     },
+    QuizHistoryLoaded(u64, u64, quiz::QuizHistory),
     CourseQuizzesLoaded {
         course_id: u64,
         items: Vec<quiz::QuizListItem>,
@@ -936,6 +938,8 @@ pub struct RustZone {
     pub activity_cache: HashMap<u64, Vec<ActivityPost>>,
     pub grades_cache: HashMap<u64, Vec<GradeValue>>,
     pub deadlines_cache: HashMap<u64, Vec<Deadline>>,
+    course_month_offset: i32,
+    course_calendar_day: Option<(i32, u32, u32)>,
     pub cal_month_offset: i32,
     pub cal_selected_day: Option<(i32, u32, u32)>,
 
@@ -947,6 +951,7 @@ pub struct RustZone {
     pub quiz: Option<views::quiz::QuizSession>,
     quiz_writes: quiz::Writes,
     quiz_pending: HashMap<usize, u64>,
+    quiz_failed: HashSet<usize>,
     quiz_save_revision: u64,
     pub quiz_text_edit: Vec<Vec<TextEdit>>,
     pub quiz_picker: Option<(usize, usize)>,
@@ -958,6 +963,7 @@ pub struct RustZone {
     pub lightbox_image: Option<(PathBuf, String)>,
     pub page_cache: HashMap<String, Arc<reader::Document>>,
     pub page_images: HashMap<String, PathBuf>,
+    module_banners: HashMap<u64, String>,
 
     pub rows: Vec<ResourceRow>,
     pub expanded: HashSet<u64>,
@@ -1028,6 +1034,7 @@ pub struct RustZone {
     pub show_past_deadlines: bool,
     pub show_other_deadlines: bool,
     pub show_course_done_deadlines: bool,
+    pub show_course_submitted: bool,
 
     pub note_editor: Option<NoteEditor>,
     pub note_edit: TextEdit,
@@ -1171,6 +1178,8 @@ impl RustZone {
             activity_cache: HashMap::new(),
             grades_cache: HashMap::new(),
             deadlines_cache: HashMap::new(),
+            course_month_offset: 0,
+            course_calendar_day: None,
             cal_month_offset: 0,
             cal_selected_day: None,
             reader: None,
@@ -1181,6 +1190,7 @@ impl RustZone {
             quiz: None,
             quiz_writes: Default::default(),
             quiz_pending: Default::default(),
+            quiz_failed: Default::default(),
             quiz_save_revision: 0,
             quiz_text_edit: Vec::new(),
             quiz_picker: None,
@@ -1192,6 +1202,7 @@ impl RustZone {
             reader_forward: Vec::new(),
             lightbox_image: None,
             page_cache: HashMap::new(),
+            module_banners: HashMap::new(),
             page_images: HashMap::new(),
             rows: Vec::new(),
             expanded: HashSet::new(),
@@ -1262,6 +1273,7 @@ impl RustZone {
             course_grade_sort: Default::default(),
             expanded_grade: None,
             show_course_done_deadlines: false,
+            show_course_submitted: false,
             note_editor: None,
             note_edit: TextEdit::default(),
             assignment_comment_edit: TextEdit::default(),
@@ -1567,7 +1579,12 @@ impl RustZone {
                                 if let Some((deadlines, mtime)) =
                                     cache::load_deadlines_with_mtime(cid)
                                 {
-                                    if mark_fresh && is_fresh(mtime, 600) {
+                                    if mark_fresh
+                                        && is_fresh(mtime, 600)
+                                        && !deadlines
+                                            .iter()
+                                            .any(api::Deadline::needs_submission_status)
+                                    {
                                         h.fresh.insert((cid, fetch::Resource::Deadlines));
                                     }
                                     h.deadlines.insert(cid, deadlines);
@@ -1735,13 +1752,27 @@ impl RustZone {
         self.state.save();
     }
 
+    fn session_pending(&self) -> bool {
+        self.checking_reauth || self.auth_in_progress || self.fetches.listing || self.loading
+    }
+
+    fn session_progress_label(&self) -> &str {
+        if self.checking_reauth {
+            "Checking sign-in…"
+        } else if self.auth_in_progress {
+            self.status_message.as_deref().unwrap_or("Signing in…")
+        } else {
+            "Loading courses…"
+        }
+    }
+
     pub fn refresh(&mut self) {
         #[cfg(debug_assertions)]
         if self.lecturer_ui {
             self.push_toast("Lecturer UI preview — live requests are disabled");
             return;
         }
-        if self.auth_in_progress || self.fetches.listing || self.fetches.refreshing {
+        if self.checking_reauth || self.auth_in_progress || self.fetches.listing || self.fetches.refreshing {
             return;
         }
         self.fetches.listing = true;
@@ -2542,7 +2573,10 @@ impl RustZone {
             match tab {
                 CourseTab::Quizzes | CourseTab::Grades => self.fetch_course_quizzes(id),
                 CourseTab::Files => self.rebuild_rows(),
-                CourseTab::Content => self.ensure_content_preview_for_selected(),
+                CourseTab::Content => {
+                    self.load_module_banners();
+                    self.ensure_content_preview_for_selected();
+                }
                 _ => {}
             }
             self.prefetch_course_files();
@@ -2741,6 +2775,9 @@ impl RustZone {
 
     fn show_course(&mut self, course: Course, tab: CourseTab) {
         self.course_tools.reset();
+        self.course_month_offset = 0;
+        self.course_calendar_day = None;
+        self.show_course_submitted = false;
         let id = course.id;
         self.record_mru(MruEntry {
             target: MruTarget::Course(id),
@@ -2884,8 +2921,10 @@ impl RustZone {
         }
         if kind == "HTML" || kind == "HTM" {
             self.read_page_in_course(course_id, topic, true);
+        } else if let Some(url) = topic.learning_tool_url() {
+            self.open_embed(&url, &topic.title);
         } else if !topic.file() && !topic.url.is_empty() {
-            self.open_url(&topic.url.clone());
+            self.open_url(&topic.url);
         } else if preview::is_previewable(&kind) {
             self.open_doc_preview_in_course(course_id, topic);
         } else {
@@ -4449,6 +4488,10 @@ impl RustZone {
     }
 
     pub fn open_quiz(&mut self, course_id: u64, quiz_id: u64) {
+        self.open_quiz_view(course_id, quiz_id, None);
+    }
+
+    pub(crate) fn open_quiz_view(&mut self, course_id: u64, quiz_id: u64, review: Option<u64>) {
         let mru_title = self
             .course_quizzes
             .get(&course_id)
@@ -4481,6 +4524,8 @@ impl RustZone {
         self.reader = None;
         self.close_doc_preview();
         self.assignment = None;
+        self.quiz_pending.clear();
+        self.quiz_failed.clear();
         self.quiz_text_edit.clear();
         self.quiz_picker = None;
         self.quiz = Some(views::quiz::QuizSession {
@@ -4494,12 +4539,12 @@ impl RustZone {
             submitting: false,
             submitted: false,
             confirm_submit: false,
+            order_target: None,
+            export_open: false,
             focused_question: 0,
             started_at: None,
             timer: None,
             last_timer_display_secs: None,
-            order_dragging: None,
-            order_drop_target: None,
             error: None,
         });
         let Some(client) = self.client.clone() else {
@@ -4509,6 +4554,10 @@ impl RustZone {
             }
             return;
         };
+        if let Some(id) = review {
+            self.open_quiz_attempt_result(id);
+            return;
+        }
         self.spawn_dedicated(move |tx, waker| {
             let res = client
                 .quiz_summary(
@@ -4525,20 +4574,21 @@ impl RustZone {
     }
 
     pub fn close_quiz(&mut self) {
-        if let Some(qs) = &mut self.quiz
-            && qs.attempt_result.is_some()
+        if self
+            .quiz
+            .as_ref()
+            .is_some_and(|q| q.attempt_result.is_some())
         {
-            qs.attempt_result = None;
-            qs.error = None;
-            return;
+            self.close_quiz_attempt_result();
+        } else {
+            self.quiz = None;
         }
-        self.quiz = None;
     }
 
     pub fn open_quiz_attempt_result(&mut self, attempt_id: u64) {
         let Some(qs) = &mut self.quiz else { return };
         let Some(client) = self.client.clone() else {
-            qs.error = Some("Offline — cannot load attempt results.".into());
+            qs.error = Some("Offline. Cannot load attempt results.".into());
             return;
         };
         let course_id = qs.course_id;
@@ -4566,17 +4616,31 @@ impl RustZone {
 
     pub fn close_quiz_attempt_result(&mut self) {
         if let Some(qs) = &mut self.quiz {
+            if qs.summary.is_none() {
+                self.quiz = None;
+                return;
+            }
+            if qs.submitted {
+                // The cached summary predates this submission.
+                let ids = (qs.course_id, qs.quiz_id);
+                self.open_quiz(ids.0, ids.1);
+                return;
+            }
+            qs.export_open = false;
             qs.attempt_result = None;
             qs.error = None;
         }
     }
 
     pub fn start_or_continue_quiz(&mut self, page: usize) {
+        if self.quiz.as_ref().is_some_and(|q| q.loading) {
+            return;
+        }
         self.sync_quiz_inputs();
         self.quiz_pending.clear();
         let Some(qs) = &mut self.quiz else { return };
         let Some(client) = self.client.clone() else {
-            qs.error = Some("Offline — cannot load quiz attempt.".into());
+            qs.error = Some("Offline. Cannot load quiz attempt.".into());
             return;
         };
         let course_id = qs.course_id;
@@ -4586,6 +4650,7 @@ impl RustZone {
             .as_ref()
             .map(|d| d.attempt_id)
             .or_else(|| qs.summary.as_ref().and_then(|s| s.in_progress_attempt_id));
+        let start_form = qs.summary.as_mut().and_then(|s| s.start_form.take());
         let unsaved = qs
             .page_data
             .as_ref()
@@ -4618,6 +4683,7 @@ impl RustZone {
                     course_id,
                     quiz_id,
                     attempt_id,
+                    start_form,
                     page,
                     assessment_progress_reporter(nav, tx.clone(), waker.clone()),
                 )
@@ -4654,56 +4720,17 @@ impl RustZone {
         self.save_active_quiz_page(Some(q_ix));
     }
 
-    pub fn reorder_quiz_item(&mut self, q_ix: usize, from_pos: usize, to_pos: usize) {
-        let mut changed = false;
-        let mut synced_values: Vec<String> = Vec::new();
-        if let Some(qs) = &mut self.quiz {
-            qs.focused_question = q_ix;
-            qs.order_dragging = None;
-            qs.order_drop_target = None;
-            if let Some(data) = &mut qs.page_data
-                && let Some(q) = data.questions.get_mut(q_ix)
-                && q.move_order_item(from_pos, to_pos)
-            {
-                q.saved = false;
-                synced_values = q.inputs.iter().map(|f| f.value.clone()).collect();
-                changed = true;
-            }
-        }
-        if changed {
-            if let Some(edits) = self.quiz_text_edit.get_mut(q_ix) {
-                for (edit, val) in edits.iter_mut().zip(&synced_values) {
-                    if edit.text != *val {
-                        *edit = TextEdit::new(val);
-                    }
-                }
-            }
-            self.save_active_quiz_page(Some(q_ix));
-        }
-    }
-
-    pub fn confirm_quiz_order(&mut self, q_ix: usize) {
-        let mut changed = false;
-        let mut synced_values: Vec<String> = Vec::new();
-        if let Some(qs) = &mut self.quiz {
-            qs.focused_question = q_ix;
-            if let Some(data) = &mut qs.page_data
-                && let Some(q) = data.questions.get_mut(q_ix)
-                && q.confirm_order()
-            {
-                q.saved = false;
-                synced_values = q.inputs.iter().map(|f| f.value.clone()).collect();
-                changed = true;
-            }
-        }
-        if changed {
-            if let Some(edits) = self.quiz_text_edit.get_mut(q_ix) {
-                for (edit, val) in edits.iter_mut().zip(&synced_values) {
-                    if edit.text != *val {
-                        *edit = TextEdit::new(val);
-                    }
-                }
-            }
+    pub fn assign_quiz_rank(&mut self, q_ix: usize, item: usize, rank: usize) {
+        self.quiz_picker = None;
+        let Some(qs) = &mut self.quiz else { return };
+        qs.focused_question = q_ix;
+        qs.order_target = None;
+        if let Some(q) = qs
+            .page_data
+            .as_mut()
+            .and_then(|d| d.questions.get_mut(q_ix))
+            && q.assign_rank(item, rank)
+        {
             self.save_active_quiz_page(Some(q_ix));
         }
     }
@@ -4761,10 +4788,16 @@ impl RustZone {
     pub fn save_active_quiz_page(&mut self, question_ix: Option<usize>) {
         self.sync_quiz_inputs();
         let Some(qs) = &mut self.quiz else { return };
+        if qs.loading || qs.submitting || qs.submitted {
+            return;
+        }
         let Some(data) = qs.page_data.clone() else {
             return;
         };
         let Some(client) = self.client.clone() else {
+            if let Some(ix) = question_ix {
+                self.quiz_failed.insert(ix);
+            }
             return;
         };
         qs.saving = true;
@@ -4779,6 +4812,7 @@ impl RustZone {
             .enumerate()
         {
             if question_ix.is_none_or(|i| i == ix) {
+                self.quiz_failed.remove(&ix);
                 self.quiz_pending.insert(ix, revision);
                 q.saved = false;
             }
@@ -4812,14 +4846,17 @@ impl RustZone {
             return;
         };
         let Some(client) = self.client.clone() else {
-            qs.error = Some("Offline — cannot submit quiz.".into());
+            qs.error = Some("Offline. Cannot submit quiz.".into());
             return;
         };
         qs.submitting = true;
         qs.error = None;
         let nav = self.navigation;
         self.queue_quiz_write(None, move |tx, waker| {
-            let res = client.quiz_submit(&data).map_err(|e| e.to_string());
+            let res = client
+                .quiz_submit(&data)
+                .map(|()| data.attempt_id)
+                .map_err(|e| e.to_string());
             let _ = tx.send_blocking(AppMsg::QuizSubmitted { nav, result: res });
             if let Some(w) = &waker {
                 w();
@@ -4860,19 +4897,22 @@ impl RustZone {
         });
     }
 
-    fn update_assignment_status(
+    fn update_assessment_status(
         &mut self,
+        kind: api::DeadlineKind,
         course_id: u64,
-        folder_id: u64,
+        id: u64,
         submitted: bool,
         score: Option<String>,
     ) {
         if let Some(list) = self.deadlines_cache.get_mut(&course_id)
-            && let Some(deadline) = list
-                .iter_mut()
-                .find(|d| d.kind == api::DeadlineKind::Assignment && d.id == folder_id)
+            && let Some(deadline) = list.iter_mut().find(|d| d.kind == kind && d.id == id)
         {
-            deadline.submitted = Some(submitted);
+            let confirmed = Some(submitted || deadline.submitted == Some(true));
+            if deadline.submitted == confirmed && (score.is_none() || deadline.score == score) {
+                return;
+            }
+            deadline.submitted = confirmed;
             if score.is_some() {
                 deadline.score = score;
             }
@@ -5275,26 +5315,11 @@ impl RustZone {
             }
             controls
         };
-        let mobile_course_title = if is_mobile
-            && !has_subview
-            && self.view == View::Course
-            && let Some(course) = &self.course
-        {
-            Some(
-                text(course.title())
-                    .key("header/course-title")
-                    .help(format!("{}\n{}", course.title(), course.label()))
-                    .font(font_ui(20.0, 700.0))
-                    .color(rgb(p.foreground))
-                    .wrap()
-                    .max_lines(2)
-                    .grow(1.0)
-                    .min_w(0.0),
-            )
-        } else {
-            None
-        };
-        let left = if mobile_course_title.is_some() {
+        let mobile_course = self
+            .course
+            .as_ref()
+            .filter(|_| is_mobile && !has_subview && self.view == View::Course);
+        let left = if mobile_course.is_some() {
             navigation_controls(true)
         } else if let Some(course) = &self.course
             && (self.view == View::Course || has_subview)
@@ -5532,9 +5557,9 @@ impl RustZone {
         };
 
         let fetch = self.visible_fetch();
+        let show_signin = self.offline && !self.session_pending();
         let is_refreshing = fetch.is_some()
-            || self.loading
-            || self.auth_in_progress
+            || self.session_pending()
             || self.reader.as_ref().is_some_and(|r| r.loading)
             || self.doc_preview.as_ref().is_some_and(|p| p.loading)
             || self.assignment.as_ref().is_some_and(|a| a.loading)
@@ -5545,7 +5570,9 @@ impl RustZone {
                 .key("header/fetch")
                 .looping(LoopSpec::rotation(1.0))
                 .role("progressbar");
-            if let Some(progress) = fetch {
+            if self.session_pending() {
+                refresh_hint = self.session_progress_label().to_owned();
+            } else if let Some(progress) = fetch {
                 refresh_hint = progress.label;
                 if let Some(course) = progress.detail {
                     refresh_hint.push(' ');
@@ -5596,7 +5623,27 @@ impl RustZone {
             .on_press(|s: &mut RustZone| s.open_notifications())
         };
 
-        let (right, mobile_search_row) = if is_mobile {
+        let refresh = icon_control("header/refresh", &refresh_hint, refresh_icon)
+            .on_press(|s: &mut RustZone| s.refresh());
+        let (right, mobile_search_row) = if let Some(course) = mobile_course {
+            let title = text(course.title())
+                .key("header/course-title")
+                .help(course.title())
+                .font(font_ui(13.5, 600.0).lh(17.0))
+                .color(rgb(p.foreground))
+                .wrap()
+                .max_lines(2)
+                .grow(1.0)
+                .min_w(0.0);
+            let controls = row()
+                .grow(1.0)
+                .min_w(0.0)
+                .items_center()
+                .gap(8.0)
+                .child(title)
+                .child(ui::glass_capsule(row()).child(refresh));
+            (controls, None)
+        } else if is_mobile {
             let mut glass_group = ui::glass_capsule(row().key("header/actions"));
             let search_row = if mobile_search_active {
                 Some(search_box)
@@ -5604,7 +5651,7 @@ impl RustZone {
                 glass_group = glass_group.child(search_box);
                 None
             };
-            if self.offline {
+            if show_signin {
                 glass_group = glass_group.child(
                     icon_control("header/signin", "Sign in", icon("key", 15.0, rgb(p.yellow)))
                         .fill(tint(p.yellow, 0x22))
@@ -5617,10 +5664,7 @@ impl RustZone {
             }
             (
                 glass_group
-                    .child(
-                        icon_control("header/refresh", &refresh_hint, refresh_icon)
-                            .on_press(|s: &mut RustZone| s.refresh()),
-                    )
+                    .child(refresh)
                     .child(
                         icon_button("header/settings", "settings", "Settings")
                             .on_press(|s: &mut RustZone| s.open_settings()),
@@ -5629,7 +5673,7 @@ impl RustZone {
             )
         } else {
             let mut r = row().items_center().gap(6.0).child(search_box);
-            if self.offline {
+            if show_signin {
                 r = r.child(motion::interactive(
                     row()
                         .key("header/signin")
@@ -5653,11 +5697,7 @@ impl RustZone {
             }
             (
                 r.child(notifications)
-                    .child(
-                        icon_control("header/refresh", &refresh_hint, refresh_icon)
-                            .help_keys([ui::cmd_key(), "R"])
-                            .on_press(|s: &mut RustZone| s.refresh()),
-                    )
+                    .child(refresh.help_keys([ui::cmd_key(), "R"]))
                     .child(
                         icon_button("header/settings", "settings", "Settings")
                             .help_keys([ui::cmd_key(), ","])
@@ -5739,12 +5779,11 @@ impl RustZone {
             .window_drag();
         if is_mobile {
             let inset = 16.0;
-            let has_second_row = mobile_course_title.is_some() || mobile_search_row.is_some();
             hdr = hdr.fill(rgb(p.background)).child(
                 row()
                     .w_full()
                     .pt(10.0)
-                    .pb(if has_second_row { 4.0 } else { 6.0 })
+                    .pb(if mobile_search_row.is_some() { 4.0 } else { 6.0 })
                     .pl(inset + chrome_insets.leading)
                     .pr(inset + chrome_insets.trailing)
                     .items_center()
@@ -5753,21 +5792,6 @@ impl RustZone {
                     .child(left)
                     .child(right),
             );
-            if let Some(course_title) = mobile_course_title {
-                hdr = hdr.child(
-                    row()
-                        .w_full()
-                        .pt(4.0)
-                        .pb(if mobile_search_row.is_some() {
-                            4.0
-                        } else {
-                            6.0
-                        })
-                        .pl(inset + chrome_insets.leading)
-                        .pr(inset + chrome_insets.trailing)
-                        .child(course_title),
-                );
-            }
             if let Some(search_row) = mobile_search_row {
                 hdr = hdr.child(
                     row()
@@ -7263,6 +7287,7 @@ fn build_app_spec() -> AppSpec<RustZone> {
                     course_id: 101,
                     quiz_id: 443997,
                     summary: Some(quiz::QuizSummary {
+                        start_form: None,
                         course_id: 101,
                         quiz_id: 443997,
                         name: "CTEC2711 Mock Quiz — Stacks & Big O".into(),
@@ -7307,7 +7332,6 @@ fn build_app_spec() -> AppSpec<RustZone> {
                                     quiz::QuizOption { label_doc: None, input_name: "t1".into(), value: "o3".into(), label: "O(n)".into() },
                                 ],
                                 inputs: vec![],
-                                order: vec![],
                                 selected_values: vec!["o1".into()],
                                 saved: true,
                                 flagged: false,
@@ -7330,7 +7354,6 @@ fn build_app_spec() -> AppSpec<RustZone> {
                                     quiz::QuizOption { label_doc: None, input_name: "t2".into(), value: "o3".into(), label: "Hash Map".into() },
                                 ],
                                 inputs: vec![],
-                                order: vec![],
                                 selected_values: vec![],
                                 saved: false,
                                 flagged: true,
@@ -7355,6 +7378,8 @@ fn build_app_spec() -> AppSpec<RustZone> {
                     submitting: false,
                     submitted: false,
                     confirm_submit: false,
+            order_target: None,
+            export_open: false,
                     focused_question: 1,
                     started_at: Some(Instant::now()),
                     timer: Some(views::quiz::QuizTimer {
@@ -7364,8 +7389,6 @@ fn build_app_spec() -> AppSpec<RustZone> {
                         total_limit_secs: Some(35 * 60),
                     }),
                     last_timer_display_secs: None,
-                    order_dragging: None,
-                    order_drop_target: None,
                     error: None,
                 });
             }),
@@ -7584,12 +7607,13 @@ mod assignment_submission_tests {
     }
 
     #[test]
-    fn mobile_course_header_places_title_below_non_overlapping_controls() {
+    fn mobile_course_header_stays_on_one_row() {
         for width in [360., 390., 412., 496.] {
             for with_forward in [false, true] {
                 let mut rt = runtime();
                 rt.set_viewport((width, 800.), 1.);
                 rt.update(|s, tx| {
+                    s.courses[0].name = "Data Structures and Algorithms".into();
                     s.open_course(s.courses[0].clone());
                     if with_forward {
                         s.set_course_tab(CourseTab::Grades);
@@ -7599,16 +7623,15 @@ mod assignment_submission_tests {
                 });
                 rt.frame(0.1);
                 let (nav, _) = rt.presented("header/navigation").unwrap();
-                let (actions, _) = rt.presented("header/actions").unwrap();
+                assert!(rt.find("header/actions").is_none());
+                let (refresh, _) = rt.presented("header/refresh").unwrap();
+                assert!(refresh[0] + refresh[2] <= width - 15.0);
                 let (title, _) = rt.presented("header/course-title").unwrap();
-                assert_eq!(nav[3], actions[3]);
+                let (header, _) = rt.presented("app/header").unwrap();
+                assert!(header[3] <= nav[3] + 17.0, "width={width} header={header:?}");
+
                 assert!(
-                    (nav[1] - actions[1]).abs() < 1.0 && nav[0] + nav[2] < actions[0],
-                    "width={width} with_forward={with_forward} nav={nav:?} actions={actions:?}"
-                );
-                assert!(actions[0] + actions[2] <= width);
-                assert!(
-                    title[1] >= nav[1] + nav[3] && title[2] >= width - 40.0,
+                    nav[0] + nav[2] < title[0] && title[0] + title[2] < refresh[0],
                     "width={width} with_forward={with_forward} nav={nav:?} title={title:?}"
                 );
             }
@@ -8201,7 +8224,7 @@ mod assignment_submission_tests {
     }
 
     #[test]
-    fn activity_deadlines_open_course_grades() {
+    fn activity_calendar_browses_independently() {
         for width in [412.0, 1280.0] {
             let mut rt = runtime();
             rt.set_viewport((width, 740.), 1.);
@@ -8216,11 +8239,32 @@ mod assignment_submission_tests {
             });
             rt.frame(0.1);
             rt.frame(0.8);
-            rt.click("activity/open-deadlines");
+            assert!(rt.presented("course-dl/active/0").is_some());
+            rt.click("activity/cal-next");
             rt.frame(1.0);
             rt.frame(1.8);
-            assert!(rt.presented("grades/deadlines").is_some());
-            assert!(rt.presented("course-dl/active/0").is_some());
+            assert_eq!(rt.state.course_month_offset, 1);
+            assert_eq!(rt.state.cal_month_offset, 0);
+            rt.click("activity/cal-reset");
+            rt.frame(2.);
+            assert_eq!(rt.state.course_month_offset, 0);
+            let (year, month, _) = crate::api::today_local_ymd();
+            rt.update(|s, tx| {
+                let item = &mut s.deadlines_cache.get_mut(&101).unwrap()[0];
+                item.due_date = Some(format!("{year:04}-{month:02}-15"));
+                item.submitted = Some(true);
+                s.bump_data_rev();
+                tx.instant();
+            });
+            rt.frame(2.8);
+            for (day, time) in [(14, 3.), (15, 4.)] {
+                rt.click(&format!("activity/cal-day/{year}-{month}-{day}"));
+                rt.frame(time);
+                rt.frame(time + 0.8);
+                assert_eq!(rt.state.course_calendar_day, Some((year, month, day)));
+                assert_eq!(rt.state.cal_selected_day, None);
+                assert_eq!(rt.presented("course-dl/active/0").is_some(), day == 15);
+            }
         }
     }
 
@@ -8745,6 +8789,44 @@ mod assignment_submission_tests {
     }
 
     #[test]
+    fn manual_sign_in_waits_for_automatic_login_and_course_reload() {
+        for width in [390., 1280.] {
+            let mut rt = runtime();
+            rt.set_viewport((width, 900.), 1.);
+            rt.update(|s, tx| {
+                s.assignment = None;
+                s.view = View::Courses;
+                s.courses.clear();
+                s.visible_courses_cache.clear();
+                s.offline = true;
+                s.loading = false;
+                s.checking_reauth = true;
+                tx.instant();
+            });
+            for stage in 0..3 {
+                rt.update(|s, tx| {
+                    s.checking_reauth = stage == 0;
+                    s.auth_in_progress = stage == 1;
+                    s.fetches.listing = stage == 2;
+                    tx.instant();
+                });
+                rt.frame(stage as f64);
+                assert!(rt.find("header/fetch").is_some());
+                for key in ["header/signin", "courses/sign-in", "courses/paste-cookie"] {
+                    assert!(rt.find(key).is_none(), "{width} {stage} {key}");
+                }
+            }
+            rt.update(|s, tx| {
+                s.fetches.listing = false;
+                tx.instant();
+            });
+            rt.frame(4.);
+            assert!(rt.find("header/signin").is_some());
+            assert!(rt.find("courses/sign-in").is_some());
+        }
+    }
+
+    #[test]
     fn refresh_progress_stays_inside_header() {
         let mut rt = runtime();
         rt.update(|s, _| {
@@ -8762,6 +8844,7 @@ mod assignment_submission_tests {
             .rect;
         assert!(spinner[2] <= 16.0 && spinner[3] <= 16.0);
         assert!(rt.find("fetch/status").is_none());
+        assert!(rt.find("dashboard/revalidate/track").is_none());
         rt.update(|s, _| s.fetches.listing = false);
         rt.frame(1.0);
         assert!(rt.find("header/fetch").is_none());

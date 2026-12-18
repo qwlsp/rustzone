@@ -47,8 +47,10 @@ impl CachedCourseHydration {
         for &id in self.news.keys() {
             mark(id, News, "news", 600);
         }
-        for &id in self.deadlines.keys() {
-            mark(id, Deadlines, "deadlines", 600);
+        for (&id, items) in &self.deadlines {
+            if !items.iter().any(api::Deadline::needs_submission_status) {
+                mark(id, Deadlines, "deadlines", 600);
+            }
         }
         for &id in self.grades.keys() {
             mark(id, Grades, "grades", 1800);
@@ -170,7 +172,8 @@ impl Resource {
         course: &Course,
         batch: Option<&api::CalendarBatch>,
         overlap_statuses: bool,
-        early: impl FnOnce(api::DeadlineUpdate),
+        confirmed: &HashSet<u64>,
+        early: impl FnMut(api::DeadlineUpdate),
     ) -> Option<AppMsg> {
         let _span = crate::prof_span!("fetch::resource");
         let id = course.id;
@@ -186,13 +189,8 @@ impl Resource {
                 AppMsg::NewsLoaded(id, news)
             }
             Deadlines => {
-                let update = client.progressive_deadlines(id, batch, overlap_statuses, early);
-                // A successful empty result clears removed deadlines and gets
-                // the normal TTL. A partial response must not overwrite a
-                // complete snapshot or mark a failed endpoint fresh on disk.
-                if update.complete() {
-                    cache::save_deadlines(id, &update.items);
-                }
+                let update =
+                    client.progressive_deadlines(id, batch, overlap_statuses, confirmed, early);
                 AppMsg::DeadlinesLoaded(id, update)
             }
             Grades => {
@@ -497,6 +495,15 @@ impl RustZone {
                         .iter()
                         .any(|d| d.kind == api::DeadlineKind::Assignment)
                 });
+            let confirmed = self
+                .deadlines_cache
+                .get(&id)
+                .filter(|_| kind == Deadlines)
+                .into_iter()
+                .flatten()
+                .filter(|d| d.kind == api::DeadlineKind::Assignment && d.submitted == Some(true))
+                .map(|d| d.id)
+                .collect();
             if !self.fetches.pending.iter().any(|job| job.1 == Deadlines) {
                 self.fetches.calendar = None;
             }
@@ -511,6 +518,7 @@ impl RustZone {
                         &course,
                         batch.as_deref(),
                         overlap_statuses,
+                        &confirmed,
                         |update| {
                             let _ = tx.try_send(AppMsg::DeadlinesLoaded(id, update));
                             if let Some(w) = &waker {

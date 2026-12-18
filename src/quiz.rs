@@ -18,7 +18,37 @@ pub enum QuizAvailability {
 }
 
 #[derive(Clone, Debug)]
+pub struct QuizHistory {
+    pub fetched: std::time::Instant,
+    pub used: usize,
+    pub ongoing: bool,
+    pub review: Option<u64>,
+    pub grade: Option<String>,
+}
+
+impl QuizHistory {
+    pub fn from_records(records: &[QuizAttemptRecord], grade: Option<String>) -> Self {
+        let latest = records
+            .iter()
+            .filter(|r| !r.in_progress)
+            .max_by_key(|r| r.attempt_id);
+        Self {
+            fetched: std::time::Instant::now(),
+            used: records.len(),
+            ongoing: records.iter().any(|r| r.in_progress),
+            review: latest.map(|r| r.attempt_id),
+            grade: grade.filter(|g| !g.is_empty()).or_else(|| {
+                latest
+                    .filter(|r| !r.score.is_empty())
+                    .map(|r| r.score.clone())
+            }),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
 pub struct QuizListItem {
+    pub history: Option<QuizHistory>,
     pub grade_item_id: Option<u64>,
     pub course_id: u64,
     pub quiz_id: u64,
@@ -84,8 +114,28 @@ pub struct QuizAttemptResult {
     pub questions: Vec<QuizResultQuestion>,
 }
 
+// Keep the already downloaded form in memory only until Start is pressed.
+#[derive(Clone)]
+pub(crate) struct StartForm {
+    fetched: std::time::Instant,
+    html: String,
+}
+
+impl std::fmt::Debug for StartForm {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("StartForm")
+    }
+}
+
+impl StartForm {
+    fn fresh(self) -> Option<String> {
+        (self.fetched.elapsed() < std::time::Duration::from_secs(60)).then_some(self.html)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct QuizSummary {
+    pub(crate) start_form: Option<StartForm>,
     pub course_id: u64,
     pub quiz_id: u64,
     pub name: String,
@@ -159,7 +209,6 @@ pub struct QuizQuestion {
     pub kind: QuestionKind,
     pub options: Vec<QuizOption>,
     pub inputs: Vec<AnswerField>,
-    pub order: Vec<usize>,
     pub selected_values: Vec<String>,
     pub saved: bool,
     pub flagged: bool,
@@ -198,38 +247,53 @@ impl QuizQuestion {
         seen.into_iter().all(|ok| ok)
     }
 
-    pub fn apply_order_to_inputs(&mut self) {
-        if self.kind != QuestionKind::Ordering {
-            return;
-        }
-        for (pos, &item_ix) in self.order.iter().enumerate() {
-            if let Some(field) = self.inputs.get_mut(item_ix)
-                && let Some(val) = field_value_for_rank(field, pos + 1)
+    pub fn rank(&self, item: usize) -> Option<usize> {
+        field_order_rank(self.inputs.get(item)?, self.inputs.len())
+    }
+
+    // Place saved ranks in their exact slots, with unranked items filling the gaps.
+    pub fn display_order(&self) -> Vec<usize> {
+        let mut slots = vec![None; self.inputs.len()];
+        let mut remaining = Vec::new();
+        for item in 0..self.inputs.len() {
+            if let Some(rank) = self.rank(item)
+                && slots[rank - 1].is_none()
             {
-                field.value = val;
+                slots[rank - 1] = Some(item);
+            } else {
+                remaining.push(item);
             }
         }
+        let mut remaining = remaining.into_iter();
+        slots
+            .into_iter()
+            .map(|slot| slot.or_else(|| remaining.next()).unwrap())
+            .collect()
     }
 
-    pub fn move_order_item(&mut self, from_pos: usize, to_pos: usize) -> bool {
-        if self.kind != QuestionKind::Ordering
-            || from_pos >= self.order.len()
-            || to_pos >= self.order.len()
-            || from_pos == to_pos
-        {
+    pub fn assign_rank(&mut self, item: usize, rank: usize) -> bool {
+        let n = self.inputs.len();
+        if self.kind != QuestionKind::Ordering || item >= n || !(1..=n).contains(&rank) {
             return false;
         }
-        let item = self.order.remove(from_pos);
-        self.order.insert(to_pos, item);
-        self.apply_order_to_inputs();
-        true
-    }
-
-    pub fn confirm_order(&mut self) -> bool {
-        if self.kind != QuestionKind::Ordering || self.order.is_empty() {
+        let mut order = self.display_order();
+        let from = order.iter().position(|&i| i == item).unwrap();
+        if from == rank - 1 && self.is_ordering_committed() {
             return false;
         }
-        self.apply_order_to_inputs();
+        order.remove(from);
+        order.insert(rank - 1, item);
+        // Encode every position with that field's own Brightspace option value.
+        let values: Option<Vec<_>> = order
+            .iter()
+            .enumerate()
+            .map(|(pos, &i)| field_value_for_rank(&self.inputs[i], pos + 1))
+            .collect();
+        let Some(values) = values else { return false };
+        for (i, value) in order.into_iter().zip(values) {
+            self.inputs[i].value = value;
+        }
+        self.saved = false;
         true
     }
 }
@@ -342,7 +406,18 @@ fn cached_detail(text: &str, quiz_id: u64) -> Option<QuizApiDetail> {
 }
 
 impl Client {
-    /// Fetches the list of all quizzes in a course from the LE API.
+    pub fn quiz_history(&self, course: u64, quiz: u64) -> Result<Option<QuizHistory>> {
+        let path = format!("/d2l/lms/quizzing/user/quiz_submissions.d2l?qi={quiz}&ou={course}");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        let html = self
+            .quiz_response(&path, deadline)?
+            .body_mut()
+            .read_to_string()?;
+        let (records, grade) = parse_submissions_html(&html);
+        Ok((!records.is_empty() || grade.is_some())
+            .then(|| QuizHistory::from_records(&records, grade)))
+    }
+
     pub fn course_quizzes(&self, course_id: u64) -> Result<Vec<QuizListItem>> {
         let resp: QuizListResponse = self
             .quiz_list(course_id)
@@ -373,6 +448,7 @@ impl Client {
                 .map(|a| (a.is_unlimited, a.number_of_attempts_allowed))
                 .unwrap_or((false, Some(1)));
             items.push(QuizListItem {
+                history: None,
                 grade_item_id: d.grade_item_id,
                 course_id,
                 quiz_id: d.quiz_id,
@@ -545,6 +621,10 @@ impl Client {
             parse_summary_retake_info(&summary_html);
 
         Ok(QuizSummary {
+            start_form: (can_take && !in_progress).then_some(StartForm {
+                fetched: std::time::Instant::now(),
+                html: summary_html,
+            }),
             course_id,
             quiz_id,
             name: detail.name.trim().to_owned(),
@@ -569,15 +649,16 @@ impl Client {
     }
 
     /// Loads (or starts) an active quiz attempt page and parses its questions.
-    pub fn quiz_load_page(
+    pub(crate) fn quiz_load_page(
         &self,
         course_id: u64,
         quiz_id: u64,
         attempt_id: Option<u64>,
+        start_form: Option<StartForm>,
         page: usize,
         mut progress: impl FnMut(&str, usize, usize),
     ) -> Result<QuizPageData> {
-        progress("Opening quiz attempt…", 0, 3);
+        progress("Opening quiz attempt…", 0, 6);
         let ai = match attempt_id {
             Some(id) => id,
             None => {
@@ -595,12 +676,17 @@ impl Client {
                     let summary_path = format!(
                         "/d2l/lms/quizzing/user/quiz_summary.d2l?qi={quiz_id}&ou={course_id}"
                     );
-                    if let Ok(summary_html) = self.get_text(&summary_path) {
+                    progress("Opening quiz start form…", 1, 6);
+                    let summary = start_form
+                        .and_then(StartForm::fresh)
+                        .map_or_else(|| self.get_text(&summary_path), Ok);
+                    if let Ok(summary_html) = summary {
                         let mut fields: HashMap<String, Vec<String>> = HashMap::new();
-                        for (k, v) in extract_hidden_inputs(&summary_html) {
+                        let hidden = extract_hidden_inputs(&summary_html);
+                        let xsrf = extract_xsrf_from(&summary_html, &hidden).unwrap_or_default();
+                        for (k, v) in hidden {
                             fields.entry(k).or_default().push(v);
                         }
-                        let xsrf = extract_xsrf(&summary_html).unwrap_or_default();
                         let seed = extract_hit_code_seed(&summary_html);
                         let in_progress_flag = if summary_html.contains("Continue Quiz") {
                             "true"
@@ -642,7 +728,10 @@ impl Client {
                                                 "quiz_start_iframe_2_auto.d2l",
                                             )
                                         {
-                                            let _ = self.get_text(&iframe_src);
+                                            found = self
+                                                .get_text(&iframe_src)
+                                                .ok()
+                                                .and_then(|html| extract_goto_attempt_id(&html));
                                         }
                                     }
                                 }
@@ -654,6 +743,7 @@ impl Client {
                     }
                     // After starting, fetch quiz_start_process_auto.d2l (creates attempt & returns GoToAttemptQuizAuto)
                     if found.is_none() {
+                        progress("Opening quiz attempt…", 2, 6);
                         let proc2 = self.get_text(&proc_url).unwrap_or_default();
                         found = extract_goto_attempt_id(&proc2)
                             .or_else(|| extract_attempt_ids(&proc2).last().copied());
@@ -676,7 +766,7 @@ impl Client {
             }
         };
 
-        progress("Loading questions…", 1, 3);
+        progress("Loading questions…", 3, 6);
         let page = page.max(1);
         let page_url = format!(
             "/d2l/lms/quizzing/user/attempt/quiz_attempt_page_auto.d2l?ou={course_id}&isprv=&impcf=&qi={quiz_id}&ai={ai}&dnb=0&cfql=0&fromQB=0&showIncorrectOnly=1&cft=&pg={page}&d2l_body_type=3"
@@ -687,19 +777,21 @@ impl Client {
         let iframe_url = format!(
             "/d2l/lms/quizzing/user/attempt/quiz_attempt_iframe_auto.d2l?ou={course_id}&qi={quiz_id}&ai={ai}&isprv=&dnb=0&drc=&pg={page}&cfql=0&fromQB=0&d2l_body_type=1"
         );
-        let (html, info_html, iframe_html) = std::thread::scope(|scope| {
+        let (parsed, info_html, iframe_html) = std::thread::scope(|scope| {
             let info = scope.spawn(|| self.get_text(&info_url).ok());
             let iframe = scope.spawn(|| self.get_text(&iframe_url).ok());
             let page_res = self.get_text(&page_url);
-            progress("Preparing question navigation…", 2, 3);
+            progress("Preparing question navigation…", 4, 6);
+            let parsed =
+                page_res.map(|html| parse_quiz_page_html(&html, course_id, quiz_id, ai, page));
             (
-                page_res,
+                parsed,
                 info.join().unwrap_or(None),
                 iframe.join().unwrap_or(None),
             )
         });
-        let html = html?;
-        let mut parsed = parse_quiz_page_html(&html, course_id, quiz_id, ai, page);
+        progress("Preparing question navigation…", 5, 6);
+        let mut parsed = parsed?;
         // Check infoFrame for total pages, full question navigator slots (including locked questions), and timer
         if let Some(info_html) = &info_html {
             let max_pg = extract_max_page(info_html);
@@ -1078,11 +1170,6 @@ fn extract_xsrf_from(html: &str, hidden_fields: &[(String, String)]) -> Option<S
     let start = html.find(needle)? + needle.len();
     let end = html[start..].find('\'')? + start;
     Some(html[start..end].to_owned())
-}
-
-fn extract_xsrf(html: &str) -> Option<String> {
-    let hidden = extract_hidden_inputs(html);
-    extract_xsrf_from(html, &hidden)
 }
 
 /// Extracts the 3rd parameter (`hitCodeSeed`, a signed 32-bit integer) from Brightspace's
@@ -1691,15 +1778,6 @@ fn field_value_for_rank(field: &AnswerField, rank: usize) -> Option<String> {
         .iter()
         .find(|(_, label)| parse_order_rank(label) == Some(rank))
         .map(|(v, _)| v.clone())
-}
-
-fn initial_order(inputs: &[AnswerField]) -> Vec<usize> {
-    let n = inputs.len();
-    let mut indices: Vec<usize> = (0..n).collect();
-    if inputs.iter().any(|f| field_order_rank(f, n).is_some()) {
-        indices.sort_by_key(|&i| (field_order_rank(&inputs[i], n).unwrap_or(usize::MAX), i));
-    }
-    indices
 }
 
 fn find_html_tag_end(s: &str) -> Option<usize> {
@@ -2599,12 +2677,6 @@ pub fn parse_quiz_page_html(
             }
         }
 
-        let order = if kind == QuestionKind::Ordering {
-            initial_order(&inputs)
-        } else {
-            Vec::new()
-        };
-
         if !prompt.is_empty() || !options.is_empty() || !inputs.is_empty() {
             questions.push(QuizQuestion {
                 number,
@@ -2618,7 +2690,6 @@ pub fn parse_quiz_page_html(
                 kind,
                 options,
                 inputs,
-                order,
                 selected_values,
                 saved,
                 flagged: false,
@@ -2678,18 +2749,40 @@ fn extract_first_html_block_raw(s: &str) -> Option<String> {
 
 fn extract_first_html_block(s: &str) -> Option<String> {
     let raw = extract_first_html_block_raw(s)?;
-    let plain = strip_html_plain(&raw);
-    let trimmed = plain.trim().to_owned();
-    (!trimmed.is_empty()).then_some(trimmed)
+    let (label, _) = quiz_label(&raw);
+    (!label.is_empty()).then_some(label)
 }
 
 fn option_content(html: &str) -> (String, Option<std::sync::Arc<crate::reader::Document>>) {
-    let raw = extract_first_html_block_raw(html).unwrap_or_default();
-    let label = strip_html_plain(&raw).trim().to_owned();
-    let rich = ["<table", "<pre", "<img", "<ul", "<ol", "<code"]
-        .iter()
-        .any(|tag| raw.contains(tag));
-    (label, if rich { parse_rich_prompt(&raw) } else { None })
+    quiz_label(&extract_first_html_block_raw(html).unwrap_or_default())
+}
+
+fn quiz_label(raw: &str) -> (String, Option<std::sync::Arc<crate::reader::Document>>) {
+    let lower = raw.to_ascii_lowercase();
+    let rich = [
+        "<table",
+        "<pre",
+        "<img",
+        "<ul",
+        "<ol",
+        "<code",
+        "<sup",
+        "<sub",
+        "vertical-align",
+    ]
+    .iter()
+    .any(|tag| lower.contains(tag));
+    let doc = if rich { parse_rich_prompt(raw) } else { None };
+    let label = match &doc {
+        Some(doc) => doc
+            .blocks
+            .iter()
+            .map(crate::reader::Block::plain)
+            .collect::<Vec<_>>()
+            .join(" "),
+        None => strip_html_plain(raw),
+    };
+    (label.trim().to_owned(), doc)
 }
 
 fn parse_rich_prompt(raw_html: &str) -> Option<std::sync::Arc<crate::reader::Document>> {
@@ -2783,7 +2876,7 @@ pub fn parse_submissions_html(html: &str) -> (Vec<QuizAttemptRecord>, Option<Str
                 attempt_id: ai,
                 label,
                 score: score.unwrap_or_default(),
-                in_progress: row.contains("in progress"),
+                in_progress: row.to_ascii_lowercase().contains("in progress"),
             });
         }
     }
@@ -2902,7 +2995,7 @@ pub fn parse_attempt_result_html(
                     matches.push(QuizResultMatch {
                         choice_label: choices.get(&number).cloned().unwrap_or_default(),
                         choice_num: if number.is_empty() {
-                            "—".into()
+                            "Unanswered".into()
                         } else {
                             number
                         },
@@ -2984,6 +3077,29 @@ pub fn parse_attempt_result_html(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quiz_start_reuses_only_recent_forms() {
+        let form = StartForm {
+            fetched: std::time::Instant::now(),
+            html: "start form".into(),
+        };
+        assert_eq!(form.clone().fresh().as_deref(), Some("start form"));
+        let expired = StartForm {
+            fetched: form.fetched - std::time::Duration::from_secs(61),
+            ..form
+        };
+        assert!(expired.fresh().is_none());
+    }
+
+    #[test]
+    fn quiz_start_frame_requires_an_explicit_attempt_target() {
+        assert_eq!(extract_goto_attempt_id("previous?ai=123"), None);
+        assert_eq!(
+            extract_goto_attempt_id("GoToAttemptQuizAuto(456, 1)"),
+            Some(456)
+        );
+    }
 
     #[test]
     fn cached_quiz_details_require_a_matching_id() {
@@ -3208,7 +3324,7 @@ impl Writes {
                     while let Some((key, mut run)) = next.take().or_else(|| rx.recv().ok()) {
                         if key.is_some() {
                             while let Ok(item) =
-                                rx.recv_timeout(std::time::Duration::from_millis(100))
+                                rx.recv_timeout(std::time::Duration::from_millis(300))
                             {
                                 if key != item.0 {
                                     next = Some(item);
@@ -3577,12 +3693,10 @@ fn parses_and_reorders_ordering_questions_without_affecting_matching() {
     let q = &mut page.questions[0];
     assert_eq!(q.kind, QuestionKind::Ordering);
     assert_eq!(q.inputs.len(), 5);
-    assert_eq!(q.order, vec![0, 1, 2, 3, 4]);
     assert!(!q.is_answered());
-
-    // Move "public int factorial(int num){" (currently at pos 3) to top (pos 0).
-    assert!(q.move_order_item(3, 0));
-    assert_eq!(q.order, vec![3, 0, 1, 2, 4]);
+    assert!(q.assign_rank(3, 1));
+    assert_eq!(q.display_order(), [3, 0, 1, 2, 4]);
+    assert!(!q.assign_rank(3, 1));
     assert!(q.is_answered());
     // Verify each Brightspace <select> field receives its exact 1-based rank.
     assert_eq!(q.inputs[3].value, "1");
@@ -3591,7 +3705,7 @@ fn parses_and_reorders_ordering_questions_without_affecting_matching() {
     assert_eq!(q.inputs[2].value, "4");
     assert_eq!(q.inputs[4].value, "5");
 
-    // Reloading with saved ranks restores the saved visual order.
+    // Reloading with saved ranks restores the assigned ranks.
     let saved_html = r#"
         <div class="d2l-quiz-question-header-row">
             <h2><strong>Question 10</strong></h2>
@@ -3605,6 +3719,28 @@ fn parses_and_reorders_ordering_questions_without_affecting_matching() {
     let reloaded = parse_quiz_page_html(saved_html, 1, 2, 3, 1);
     let rq = &reloaded.questions[0];
     assert_eq!(rq.kind, QuestionKind::Ordering);
-    assert_eq!(rq.order, vec![1, 0]);
+    assert_eq!((rq.rank(0), rq.rank(1)), (Some(2), Some(1)));
+    let mut swapped = rq.clone();
+    assert!(swapped.assign_rank(0, 1));
+    assert_eq!((swapped.rank(0), swapped.rank(1)), (Some(1), Some(2)));
     assert!(rq.is_answered());
+}
+
+#[test]
+fn quiz_labels_preserve_scripts() {
+    for (raw, expected) in [
+        ("O(2&lt;sup&gt;n&lt;/sup&gt;)", "O(2ⁿ)"),
+        ("O(n&lt;SUP&gt;6&lt;/SUP&gt;)", "O(n⁶)"),
+        ("a&lt;sub&gt;i+1&lt;/sub&gt;", "aᵢ₊₁"),
+        (
+            "x&lt;span style='vertical-align: super'&gt;4&lt;/span&gt;",
+            "x⁴",
+        ),
+        ("b&lt;sub&gt;XYZ&lt;/sub&gt;", "b_(XYZ)"),
+    ] {
+        let html = format!(r#"<d2l-html-block html="{raw}"></d2l-html-block>"#);
+        let (label, doc) = option_content(&html);
+        assert_eq!(label, expected);
+        assert_eq!(doc.unwrap().to_markdown(), expected);
+    }
 }

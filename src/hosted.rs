@@ -128,7 +128,7 @@ impl RustZone {
                 "{}/d2l/lms/quizzing/admin/quizzes_manage.d2l?ou={course}",
                 instance::origin()
             ),
-            format!("Grade · Quiz {quiz} · Learner {user} · Attempt {attempt}"),
+            format!("Grade quiz {quiz}, learner {user}, attempt {attempt}"),
             format!("qi={quiz}"),
         );
     }

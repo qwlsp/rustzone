@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs,
     io::{Read, Write},
     path::{Path, PathBuf},
@@ -302,6 +302,20 @@ impl Topic {
             None
         }
     }
+    pub(crate) fn learning_tool_url(&self) -> Option<String> {
+        if self.is_locked || self.type_identifier != "Link" {
+            return None;
+        }
+        let base = Url::parse(crate::instance::origin()).ok()?;
+        let url = base.join(&self.url).ok()?;
+        (url.origin() == base.origin()
+            && url.path().eq_ignore_ascii_case("/d2l/common/dialogs/quickLink/quickLink.d2l")
+            && url.query_pairs().any(|(key, value)| {
+                key.eq_ignore_ascii_case("type") && value.eq_ignore_ascii_case("lti")
+            }))
+        .then(|| url.into())
+    }
+
     pub fn file(&self) -> bool {
         self.hosted_video()
             || self.type_identifier == "File"
@@ -682,6 +696,12 @@ pub struct Deadline {
     pub score: Option<String>,
 }
 
+impl Deadline {
+    pub(crate) fn needs_submission_status(&self) -> bool {
+        self.kind == DeadlineKind::Assignment && self.submitted.is_none() && self.score.is_none()
+    }
+}
+
 #[derive(Clone)]
 pub struct DeadlineUpdate {
     pub(crate) items: Vec<Deadline>,
@@ -695,25 +715,79 @@ impl DeadlineUpdate {
     }
 
     pub(crate) fn merge(mut self, previous: &[Deadline]) -> Vec<Deadline> {
-        if self.complete() {
-            return self.items;
-        }
         for old in previous {
             if self.missing.contains(&old.kind) {
                 self.items.push(old.clone());
-            } else if !self.statuses_ok
-                && old.kind == DeadlineKind::Assignment
+            } else if matches!(old.kind, DeadlineKind::Assignment | DeadlineKind::Quiz)
                 && let Some(new) = self
                     .items
                     .iter_mut()
                     .find(|d| d.kind == old.kind && d.id == old.id)
             {
-                new.submitted = old.submitted;
-                new.score.clone_from(&old.score);
+                // An omitted row or stale list must not undo a confirmed submission.
+                if new.submitted.is_none() {
+                    new.submitted = old.submitted;
+                    if new.score.is_none() {
+                        new.score.clone_from(&old.score);
+                    }
+                } else if old.submitted == Some(true) && new.submitted == Some(false) {
+                    new.submitted = Some(true);
+                }
             }
         }
         self.sort();
         self.items
+    }
+
+    fn resolve_missing_statuses(
+        &mut self,
+        confirmed: &HashSet<u64>,
+        early: &mut impl FnMut(DeadlineUpdate),
+        lookup: &(impl Fn(u64) -> Option<bool> + Sync),
+    ) {
+        // Reuse only positive evidence from this course. An old negative
+        // may have changed since the user last opened the assignment.
+        let mut gaps = Vec::new();
+        for (i, item) in self.items.iter_mut().enumerate() {
+            if item.needs_submission_status() {
+                if confirmed.contains(&item.id) {
+                    item.submitted = Some(true);
+                } else {
+                    gaps.push((i, item.id));
+                }
+            }
+        }
+        if !gaps.is_empty() {
+            early(self.clone());
+            let count = gaps.len();
+            let queue = Mutex::new(gaps.into_iter());
+            std::thread::scope(|scope| {
+                let (tx, rx) = std::sync::mpsc::channel();
+                // Keep two requests in flight without waiting for the slower
+                // member of a pair before starting the next lookup.
+                for _ in 0..count.min(2) {
+                    let tx = tx.clone();
+                    let queue = &queue;
+                    scope.spawn(move || {
+                        loop {
+                            let next = queue.lock().unwrap().next();
+                            let Some((i, id)) = next else { break };
+                            if tx.send((i, lookup(id))).is_err() {
+                                break;
+                            }
+                        }
+                    });
+                }
+                drop(tx);
+                for (received, (i, status)) in rx.into_iter().enumerate() {
+                    self.items[i].submitted = status;
+                    if status.is_some() && received + 1 < count {
+                        early(self.clone());
+                    }
+                }
+            });
+        }
+        self.statuses_ok = !self.items.iter().any(Deadline::needs_submission_status);
     }
 
     fn sort(&mut self) {
@@ -2478,11 +2552,7 @@ impl Client {
                     });
                 }
             }
-            submitted = entry["Status"].as_u64().is_some_and(|v| v > 0)
-                || matches!(
-                    entry["Status"].as_str(),
-                    Some("Submitted" | "Published" | "1" | "2" | "3")
-                );
+            submitted = submission_status(&subs_json).unwrap_or(false);
         }
 
         // A successful API response can still omit attempts, files or Turnitin metadata.
@@ -2691,6 +2761,23 @@ impl Client {
         Ok(html)
     }
 
+    fn assignment_history_status(&self, course_id: u64, folder_id: u64) -> Option<bool> {
+        let history =
+            format!("/d2l/lms/dropbox/user/folders_history.d2l?db={folder_id}&ou={course_id}");
+        if let Ok(html) = self.get_text(&history)
+            && !parse_submission_history_html(&html).is_empty()
+        {
+            return Some(true);
+        }
+        let entries = self
+            .json::<Vec<serde_json::Value>>(&format!(
+                "/d2l/api/le/{}/{course_id}/dropbox/folders/{folder_id}/submissions/mysubmissions/",
+                self.le
+            ))
+            .ok()?;
+        submission_status(&entries)
+    }
+
     pub fn deadlines(&self, course_id: u64) -> Vec<Deadline> {
         self.deadlines_batch(course_id, None).items
     }
@@ -2700,7 +2787,7 @@ impl Client {
         course_id: u64,
         batch: Option<&CalendarBatch>,
     ) -> DeadlineUpdate {
-        self.progressive_deadlines(course_id, batch, true, |_| {})
+        self.progressive_deadlines(course_id, batch, true, &HashSet::new(), |_| {})
     }
 
     pub(crate) fn progressive_deadlines(
@@ -2708,7 +2795,8 @@ impl Client {
         course_id: u64,
         batch: Option<&CalendarBatch>,
         overlap_statuses: bool,
-        early: impl FnOnce(DeadlineUpdate),
+        confirmed: &HashSet<u64>,
+        mut early: impl FnMut(DeadlineUpdate),
     ) -> DeadlineUpdate {
         let cached = self.caches.lock().unwrap().calendar.clone();
         let batch = batch.or_else(|| {
@@ -2812,7 +2900,6 @@ impl Client {
                     early(update.clone());
                 }
                 if let Ok(Ok(mut map)) = task.join() {
-                    update.statuses_ok = true;
                     for item in &mut update.items {
                         if item.kind == DeadlineKind::Assignment
                             && let Some((sent, score)) = map.remove(&item.id)
@@ -2821,6 +2908,9 @@ impl Client {
                             item.score = score;
                         }
                     }
+                    update.resolve_missing_statuses(confirmed, &mut early, &|id| {
+                        self.assignment_history_status(course_id, id)
+                    });
                 }
             }
             update
@@ -3486,6 +3576,27 @@ fn merge_submission_reports(submissions: &mut Vec<SubmissionRecord>, history: &[
     }
 }
 
+fn submission_status(entries: &[serde_json::Value]) -> Option<bool> {
+    let mut status = None;
+    for entry in entries {
+        if entry["Submissions"]
+            .as_array()
+            .is_some_and(|v| !v.is_empty())
+            || entry["Status"].as_u64().is_some_and(|v| v > 0)
+            || matches!(
+                entry["Status"].as_str(),
+                Some("Submitted" | "Published" | "1" | "2" | "3")
+            )
+        {
+            return Some(true);
+        }
+        if entry["Status"].as_u64() == Some(0) || entry["Status"].as_str() == Some("0") {
+            status = Some(false);
+        }
+    }
+    status
+}
+
 fn folder_dom(html: &str) -> crate::html::Dom {
     crate::html::parse_document(html)
 }
@@ -3893,9 +4004,9 @@ fn folder_status(dom: &crate::html::Dom) -> HashMap<u64, (bool, Option<String>)>
         };
         let sub_text = clean_text(&cells[1]);
         let sub_lower = sub_text.to_ascii_lowercase();
-        let submitted = if sub_lower.contains("not submitted") {
+        let submitted = if sub_lower.contains("not submitted") || sub_lower.starts_with("0 submissions") {
             false
-        } else if sub_lower.contains("submission") {
+        } else if sub_lower.contains("submission") || sub_lower.contains("submitted") {
             true
         } else {
             continue;
@@ -4113,6 +4224,91 @@ mod tests {
         assert_eq!(client.clone().csrf_token().unwrap(), "current");
         client.check_session_status(403, "current");
         assert!(slot.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn deadline_history_only_checks_gaps_and_preserves_confirmed_submissions() {
+        let assignment = Deadline {
+            kind: DeadlineKind::Assignment,
+            course_id: 9,
+            id: 1,
+            title: "Lab".into(),
+            submitted: None,
+            score: None,
+            start_date: None,
+            due_date: None,
+            end_date: None,
+            url: String::new(),
+        };
+        let mut update = DeadlineUpdate {
+            items: vec![
+                assignment.clone(),
+                Deadline {
+                    id: 2,
+                    submitted: Some(false),
+                    ..assignment.clone()
+                },
+                Deadline {
+                    id: 3,
+                    kind: DeadlineKind::Quiz,
+                    ..assignment.clone()
+                },
+                Deadline {
+                    id: 4,
+                    ..assignment.clone()
+                },
+            ],
+            missing: vec![],
+            statuses_ok: false,
+        };
+        let mut repeat = update.clone();
+        repeat.resolve_missing_statuses(&HashSet::from([1, 4]), &mut |_| {}, &|_| {
+            panic!("confirmed assignments should skip individual requests")
+        });
+        assert!(repeat.complete());
+        assert_eq!(repeat.items[0].submitted, Some(true));
+        assert_eq!(repeat.items[3].submitted, Some(true));
+        let mut early = Vec::new();
+        update.resolve_missing_statuses(&HashSet::new(), &mut |u| early.push(u), &|id| match id {
+            1 => Some(true),
+            4 => None,
+            _ => panic!("unnecessary lookup for {id}"),
+        });
+        assert!(!early.is_empty());
+        assert!(!early[0].complete());
+        assert_eq!(early[0].items[1].submitted, Some(false));
+        assert_eq!(update.items[0].submitted, Some(true));
+        assert!(!update.complete());
+        update.resolve_missing_statuses(&HashSet::new(), &mut |_| {}, &|id| {
+            assert_eq!(id, 4);
+            Some(false)
+        });
+        assert!(update.complete());
+        let confirmed = Deadline {
+            id: 2,
+            submitted: Some(true),
+            ..assignment
+        };
+        let merged = update.merge(&[confirmed]);
+        assert_eq!(
+            merged.iter().find(|d| d.id == 2).unwrap().submitted,
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn submission_status_checks_all_attempts_and_distinguishes_unknown() {
+        use serde_json::json;
+        assert_eq!(submission_status(&[]), None);
+        assert_eq!(submission_status(&[json!({})]), None);
+        assert_eq!(submission_status(&[json!({"Status":0})]), Some(false));
+        assert_eq!(
+            submission_status(&[
+                json!({"Status":0}),
+                json!({"Submissions":[{"Id":5},{"Id":6}]}),
+            ]),
+            Some(true)
+        );
     }
 
     #[test]

@@ -165,7 +165,7 @@ impl RustZone {
                 view = view.child(caption(format!("Learner {}", edit.user.text)))
             }
             view = view
-                .child(caption("Time limit in minutes · 0 allows unlimited time"))
+                .child(caption("Time limit in minutes (0 for unlimited time)"))
                 .child(
                     input("minutes", &edit.minutes, "Minutes")
                         .single_line()
@@ -225,13 +225,13 @@ impl RustZone {
         for (i, v) in panel.rows.iter().enumerate() {
             let label = match tool {
                 Questions(_) => format!(
-                    "{}. {}  ·  {} points",
+                    "{}. {} ({} points)",
                     i + 1,
                     plain(&v["QuestionText"]),
                     v["Points"]
                 ),
                 Attempts(_) => format!(
-                    "Learner {} · Attempt {}\n{}  ·  {}\n{}",
+                    "Learner {}, attempt {}\n{}  {}\n{}",
                     v["UserId"],
                     v["AttemptNumber"],
                     v["Completed"].as_str().unwrap_or("In progress"),
@@ -242,7 +242,7 @@ impl RustZone {
                     plain(&v["AttemptFeedback"])
                 ),
                 Access(_) => format!(
-                    "Learner {} · {}",
+                    "Learner {} ({})",
                     v["UserId"],
                     v["SpecialAccess"]["SubmissionTimeLimit"]["TimeLimitValue"]
                         .as_u64()

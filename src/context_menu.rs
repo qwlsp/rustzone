@@ -1201,7 +1201,13 @@ mod tests {
         let mut rt =
             rune::Runtime::new(state, crate::view, (1280., 1500.), rune::Env::new(true, 1.));
         rt.frame(0.);
-        assert!(rt.find("course-dl/active/11").is_some());
+        assert!(rt.find("course-dl/active/10").is_some());
+        assert!(rt.find("course-dl/active/11").is_none());
+        assert!(rt.find("course-dl/submitted/0").is_none());
+        rt.click("course-dl/toggle-submitted");
+        rt.frame(0.1);
+        assert!(rt.find("course-dl/submitted/0").is_some());
+        assert!(rt.find("course-dl/submitted/1").is_none());
         assert!(rt.find("course-dl/toggle-done").is_none());
     }
 

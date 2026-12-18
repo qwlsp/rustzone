@@ -464,53 +464,6 @@ pub fn pane_drag_handle(
         })
 }
 
-/// Clean, uniform 28px draggable header strip for split-tree panes.
-///
-/// The entire header bar acts as the drag handle (no stray grip icon needed),
-/// keeping every pane visually aligned at the top.
-pub fn pane_header(
-    workspace: &'static str,
-    pane_id: &'static str,
-    title: &'static str,
-    trailing: Option<El>,
-) -> El {
-    let p = palette();
-    let glyph = match pane_id {
-        "modules" => "layers",
-        "topics" => "list",
-        "inspector" => "eye",
-        _ => "sidebar",
-    };
-    let mut bar = row()
-        .key(format!("pane/hdr/{workspace}/{pane_id}"))
-        .w_full()
-        .h(32.0)
-        .shrink_by(0.0)
-        .px(12.0)
-        .items_center()
-        .justify_between()
-        .gap(8.0)
-        .fill(tint(p.foreground, 0x04))
-        .border_sides([0.0, 0.0, 1.0, 0.0], divider_subtle())
-        .hover_fill(tint(p.foreground, 0x0a))
-        .help(format!("Drag to move {title}"))
-        .child(
-            row()
-                .items_center()
-                .gap(7.0)
-                .child(crate::ui::icon(glyph, 12.5, tint(p.foreground, 0x7a)))
-                .child(
-                    text(title.to_ascii_uppercase())
-                        .font(font_ui(10.5, 650.0))
-                        .color(tint(p.foreground, 0x88)),
-                ),
-        );
-    if let Some(right) = trailing {
-        bar = bar.child(right);
-    }
-    pane_drag_handle(workspace, pane_id, title, bar)
-}
-
 /// Draggable column divider for table headers (7px hit target over a centered 1px hairline).
 pub fn col_resize_handle(key: &'static str) -> El {
     let p = palette();

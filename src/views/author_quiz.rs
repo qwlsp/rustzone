@@ -379,7 +379,7 @@ impl RustZone {
         };
         let clock = q.due_clock().unwrap_or_else(|_| "Set time".into());
         let due_time_label = if due_date.is_empty() {
-            "—"
+            "Unset"
         } else if clock.is_empty() {
             "17:00"
         } else {
@@ -395,7 +395,7 @@ impl RustZone {
             start_date
         };
         let start_time_label = if start_date.is_empty() {
-            "—"
+            "Unset"
         } else if start_time.is_empty() {
             "09:00"
         } else {
@@ -411,7 +411,7 @@ impl RustZone {
             end_date
         };
         let end_time_label = if end_date.is_empty() {
-            "—"
+            "Unset"
         } else if end_time.is_empty() {
             "17:00"
         } else {

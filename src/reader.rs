@@ -346,6 +346,30 @@ pub fn resolve(base: &Url, value: &str) -> Option<String> {
     matches!(url.scheme(), "https" | "http" | "mailto").then(|| url.to_string())
 }
 
+/// Module tiles often have unescaped spaces in their quoted image paths.
+pub(crate) fn module_banner(html: &str, base: &Url) -> Option<String> {
+    if html.is_empty() {
+        return None;
+    }
+    let dom = parse_document(html);
+    let mut nodes = vec![&dom.document];
+    while let Some(node) = nodes.pop() {
+        if hidden(node) {
+            continue;
+        }
+        if tag(node) == "img"
+            && let Some(src) = attr(node, "src")
+            && !src.trim().is_empty()
+            && let Ok(url) = base.join(src.trim())
+            && url.origin() == base.origin()
+        {
+            return Some(url.to_string());
+        }
+        nodes.extend(node.children.iter().rev());
+    }
+    None
+}
+
 fn clean_url_attr(raw: &str) -> &str {
     let s = raw.trim();
     // Guard against malformed HTML attributes where an unclosed quote leaked trailing
@@ -470,6 +494,29 @@ fn map_script_text(s: &str, superscript: bool) -> Option<String> {
                 ')' => '⁾',
                 'n' => 'ⁿ',
                 'i' => 'ⁱ',
+                'a' => 'ᵃ',
+                'b' => 'ᵇ',
+                'c' => 'ᶜ',
+                'd' => 'ᵈ',
+                'e' => 'ᵉ',
+                'f' => 'ᶠ',
+                'g' => 'ᵍ',
+                'h' => 'ʰ',
+                'j' => 'ʲ',
+                'k' => 'ᵏ',
+                'l' => 'ˡ',
+                'm' => 'ᵐ',
+                'o' => 'ᵒ',
+                'p' => 'ᵖ',
+                'r' => 'ʳ',
+                's' => 'ˢ',
+                't' => 'ᵗ',
+                'u' => 'ᵘ',
+                'v' => 'ᵛ',
+                'w' => 'ʷ',
+                'x' => 'ˣ',
+                'y' => 'ʸ',
+                'z' => 'ᶻ',
                 ' ' => ' ',
                 _ => return None,
             }
@@ -490,6 +537,23 @@ fn map_script_text(s: &str, superscript: bool) -> Option<String> {
                 '=' => '₌',
                 '(' => '₍',
                 ')' => '₎',
+                'a' => 'ₐ',
+                'e' => 'ₑ',
+                'h' => 'ₕ',
+                'i' => 'ᵢ',
+                'j' => 'ⱼ',
+                'k' => 'ₖ',
+                'l' => 'ₗ',
+                'm' => 'ₘ',
+                'n' => 'ₙ',
+                'o' => 'ₒ',
+                'p' => 'ₚ',
+                'r' => 'ᵣ',
+                's' => 'ₛ',
+                't' => 'ₜ',
+                'u' => 'ᵤ',
+                'v' => 'ᵥ',
+                'x' => 'ₓ',
                 ' ' => ' ',
                 _ => return None,
             }
@@ -520,12 +584,28 @@ fn styled(node: &Handle, parent: &InlineStyle, base: &Url, output: &mut RichText
         });
         return;
     }
-    if matches!(tag(node), "sup" | "sub") {
+    let script = match tag(node) {
+        "sup" => Some(true),
+        "sub" => Some(false),
+        "span" => attr(node, "style").and_then(|css| {
+            if contains_css_token(&css, b"vertical-align:super") {
+                Some(true)
+            } else if contains_css_token(&css, b"vertical-align:sub") {
+                Some(false)
+            } else {
+                None
+            }
+        }),
+        _ => None,
+    };
+    if let Some(raised) = script {
         let raw = raw_text(node);
         let trimmed = raw.trim();
-        if !trimmed.is_empty()
-            && let Some(mapped) = map_script_text(trimmed, tag(node) == "sup")
-        {
+        if !trimmed.is_empty() {
+            let mapped = map_script_text(trimmed, raised).unwrap_or_else(|| {
+                let marker = if raised { '^' } else { '_' };
+                format!("{marker}({trimmed})")
+            });
             push(&mapped, parent, output);
             return;
         }
@@ -535,7 +615,11 @@ fn styled(node: &Handle, parent: &InlineStyle, base: &Url, output: &mut RichText
         "b" | "strong" | "th" => style.bold = true,
         "i" | "em" => style.italic = true,
         "code" | "kbd" | "samp" => style.code = true,
-        "a" => style.link = attr(node, "href").and_then(|s| resolve(base, &s)).map(Arc::from),
+        "a" => {
+            style.link = attr(node, "href")
+                .and_then(|s| resolve(base, &s))
+                .map(Arc::from)
+        }
         _ => {}
     }
     if let NodeData::Element { attrs, .. } = &node.data {
@@ -914,6 +998,14 @@ mod tests {
         );
         assert!(!brightspace.interactive);
         assert!(!brightspace.blocks.iter().any(|b| b.plain() == "Accordion"));
+    }
+
+    #[test]
+    fn malformed_iframe_style_still_produces_a_video_card() {
+        let doc = parse(r#"<div><iframe src="https://school.panopto.eu/Panopto/Pages/Embed.aspx?pid=123&amp;interactivity=all%22 style=" border:="" 1px="" border-box;"="" allow="autoplay" aria-description="Using LearningZone"></iframe></div><p title = "a > b">Next</p>"#);
+        assert!(matches!(&doc.blocks[..], [Block::Embed { url, title }, Block::Paragraph(_)]
+            if url.ends_with("?pid=123&interactivity=all") && title == "Using LearningZone"));
+        assert_eq!(doc.blocks[1].plain(), "Next");
     }
 
     #[test]

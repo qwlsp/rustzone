@@ -396,6 +396,7 @@ impl RustZone {
                     if let Some(cid) = self.course.as_ref().map(|c| c.id) {
                         if self.toc.is_none() {
                             self.toc = self.content_cache.get(&cid).cloned();
+                            self.load_module_banners();
                         }
                         self.rebuild_rows();
                         if let Some(posts) = self.activity_cache.get(&cid) {
@@ -492,6 +493,7 @@ impl RustZone {
                     self.bump_data_rev();
                     if self.course.as_ref().map(|c| c.id) == Some(id) {
                         self.toc = Some(Arc::clone(&toc));
+                        self.load_module_banners();
                         self.rebuild_rows();
                         self.ensure_content_preview_for_selected();
                         self.prefetch_course_files();
@@ -532,8 +534,12 @@ impl RustZone {
                     }
                 }
                 AppMsg::DeadlinesLoaded(id, update) => {
+                    let complete = update.complete();
                     let deadlines =
                         update.merge(self.deadlines_cache.get(&id).map_or(&[], Vec::as_slice));
+                    if complete && !self.is_demo_scene {
+                        cache::save_deadlines(id, &deadlines);
+                    }
                     self.deadlines_cache.insert(id, deadlines);
                     self.bump_data_rev();
                     if self.course.as_ref().is_some_and(|c| c.id == id) {
@@ -1079,7 +1085,8 @@ impl RustZone {
                     result,
                 } => {
                     if let Ok(detail) = &result {
-                        self.update_assignment_status(
+                        self.update_assessment_status(
+                            api::DeadlineKind::Assignment,
                             detail.course_id,
                             detail.id,
                             detail.submitted,
@@ -1116,7 +1123,13 @@ impl RustZone {
                     }
                     match result {
                         Ok(()) => {
-                            self.update_assignment_status(course_id, folder_id, true, None);
+                            self.update_assessment_status(
+                                api::DeadlineKind::Assignment,
+                                course_id,
+                                folder_id,
+                                true,
+                                None,
+                            );
                             if let Some(a) = &mut self.assignment
                                 && a.course_id == course_id
                                 && a.folder_id == folder_id
@@ -1155,7 +1168,8 @@ impl RustZone {
                             // A successful POST confirms submission even if the history endpoint
                             // has not caught up yet.
                             detail.submitted = true;
-                            self.update_assignment_status(
+                            self.update_assessment_status(
+                                api::DeadlineKind::Assignment,
                                 course_id,
                                 folder_id,
                                 true,
@@ -1190,7 +1204,31 @@ impl RustZone {
                     {
                         qs.loading = false;
                         match result {
-                            Ok(summary) => qs.summary = Some(summary),
+                            Ok(summary) => {
+                                let completed = summary.completed_attempts > 0;
+                                let (course, quiz) = (summary.course_id, summary.quiz_id);
+                                if !summary.attempts.is_empty()
+                                    && let Some(item) =
+                                        self.course_quizzes.get_mut(&course).and_then(|list| {
+                                            list.iter_mut().find(|q| q.quiz_id == quiz)
+                                        })
+                                {
+                                    item.history = Some(crate::quiz::QuizHistory::from_records(
+                                        &summary.attempts,
+                                        summary.overall_grade.clone(),
+                                    ));
+                                }
+                                qs.summary = Some(summary);
+                                if completed {
+                                    self.update_assessment_status(
+                                        api::DeadlineKind::Quiz,
+                                        course,
+                                        quiz,
+                                        true,
+                                        None,
+                                    );
+                                }
+                            }
                             Err(e) => qs.error = Some(e),
                         }
                     }
@@ -1273,6 +1311,8 @@ impl RustZone {
                                 qs.last_timer_display_secs = None;
                                 qs.focused_question = 0;
                                 self.quiz_picker = None;
+                                self.quiz_failed.clear();
+                                qs.saving = false;
                                 self.quiz_text_edit = data
                                     .questions
                                     .iter()
@@ -1309,13 +1349,17 @@ impl RustZone {
                                     qs.page_data.as_mut().and_then(|d| d.questions.get_mut(ix))
                             {
                                 q.saved = true;
+                            } else if result.is_err() {
+                                self.quiz_failed.insert(ix);
                             }
                             false
                         });
                         qs.saving = !self.quiz_pending.is_empty();
-                    }
-                    if let Err(e) = result {
-                        self.push_toast(format!("Auto-save error: {e}"));
+                        if let Err(e) = result
+                            && !self.quiz_failed.is_empty()
+                        {
+                            self.push_toast(format!("Auto-save error: {e}"));
+                        }
                     }
                 }
                 AppMsg::QuizSubmitted { nav, result } => {
@@ -1325,8 +1369,34 @@ impl RustZone {
                         qs.submitting = false;
                         qs.confirm_submit = false;
                         match result {
-                            Ok(()) => {
+                            Ok(attempt_id) => {
                                 qs.submitted = true;
+                                qs.page_data = None;
+                                qs.timer = None;
+                                let (course, quiz) = (qs.course_id, qs.quiz_id);
+                                if let Some(item) = self
+                                    .course_quizzes
+                                    .get_mut(&course)
+                                    .and_then(|list| list.iter_mut().find(|q| q.quiz_id == quiz))
+                                {
+                                    if let Some(summary) = &qs.summary {
+                                        item.history = Some(crate::quiz::QuizHistory {
+                                            fetched: std::time::Instant::now(),
+                                            used: summary.completed_attempts + 1,
+                                            ongoing: false,
+                                            review: Some(attempt_id),
+                                            grade: None,
+                                        });
+                                    }
+                                }
+                                self.update_assessment_status(
+                                    api::DeadlineKind::Quiz,
+                                    course,
+                                    quiz,
+                                    true,
+                                    None,
+                                );
+                                self.open_quiz_attempt_result(attempt_id);
                                 self.push_toast("Quiz submitted!");
                             }
                             Err(e) => {
@@ -1336,8 +1406,66 @@ impl RustZone {
                         }
                     }
                 }
-                AppMsg::CourseQuizzesLoaded { course_id, items } => {
+                AppMsg::QuizHistoryLoaded(course, id, history) => {
+                    if let Some(item) = self
+                        .course_quizzes
+                        .get_mut(&course)
+                        .and_then(|list| list.iter_mut().find(|q| q.quiz_id == id))
+                        && item
+                            .history
+                            .as_ref()
+                            .is_none_or(|h| h.fetched < history.fetched)
+                    {
+                        item.history = Some(history);
+                    }
+                }
+                AppMsg::CourseQuizzesLoaded {
+                    course_id,
+                    mut items,
+                } => {
                     self.course_quizzes_loading.remove(&course_id);
+                    if let Some(previous) = self.course_quizzes.get(&course_id) {
+                        for item in &mut items {
+                            item.history = previous
+                                .iter()
+                                .find(|q| q.quiz_id == item.quiz_id)
+                                .and_then(|q| q.history.clone());
+                        }
+                    }
+                    if self.course_tab == CourseTab::Quizzes
+                        && self.course.as_ref().is_some_and(|c| c.id == course_id)
+                        && let Some(client) = self.client.clone()
+                    {
+                        let ids: Vec<_> = items
+                            .iter()
+                            .filter(|q| {
+                                q.history
+                                    .as_ref()
+                                    .is_none_or(|h| h.fetched.elapsed().as_secs() >= 60)
+                            })
+                            .map(|q| q.quiz_id)
+                            .collect();
+                        for lane in ids.chunks(ids.len().div_ceil(2).max(1)) {
+                            let lane = lane.to_vec();
+                            let client = client.clone();
+                            self.spawn_bg(move |tx, waker| {
+                                for id in lane {
+                                    let started = std::time::Instant::now();
+                                    if let Ok(Some(mut history)) =
+                                        client.quiz_history(course_id, id)
+                                    {
+                                        history.fetched = started;
+                                        let _ = tx.send_blocking(AppMsg::QuizHistoryLoaded(
+                                            course_id, id, history,
+                                        ));
+                                        if let Some(w) = &waker {
+                                            w();
+                                        }
+                                    }
+                                }
+                            });
+                        }
+                    }
                     self.course_quizzes.insert(course_id, items);
                     self.bump_data_rev();
                 }
@@ -1360,6 +1488,21 @@ impl RustZone {
                                         _ => None,
                                     })
                                     .collect();
+                                if let Some(history) = self
+                                    .course_quizzes
+                                    .get_mut(&res.course_id)
+                                    .and_then(|list| {
+                                        list.iter_mut().find(|q| q.quiz_id == res.quiz_id)
+                                    })
+                                    .and_then(|q| q.history.as_mut())
+                                    && history.review == Some(res.attempt_id)
+                                {
+                                    history.grade = [&res.overall_grade, &res.attempt_score]
+                                        .into_iter()
+                                        .find(|g| !g.trim().is_empty())
+                                        .cloned()
+                                        .or_else(|| history.grade.clone());
+                                }
                                 qs.attempt_result = Some(res);
                                 qs.error = None;
                                 if !imgs.is_empty() {

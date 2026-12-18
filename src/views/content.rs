@@ -40,10 +40,159 @@ pub(crate) struct ContentIndex {
     module: Option<u64>,
     query: String,
     path: Vec<(u64, String)>,
-    counts: std::collections::HashMap<u64, usize>,
+    progress: std::collections::HashMap<u64, (usize, usize)>,
     rows: Arc<Vec<Entry>>,
 }
 impl RustZone {
+    pub(crate) fn load_module_banners(&mut self) {
+        self.module_banners.clear();
+        if self.course_tab != crate::CourseTab::Content || self.clearing_file_cache {
+            return;
+        }
+        let (Some(toc), Ok(base)) = (&self.toc, url::Url::parse(crate::instance::origin())) else {
+            return;
+        };
+        for module in &toc.modules {
+            if let Some(url) = crate::reader::module_banner(&module.description.html, &base) {
+                self.module_banners.insert(module.module_id, url);
+            }
+        }
+        let mut missing = std::collections::HashSet::new();
+        for url in self.module_banners.values().cloned().collect::<Vec<_>>() {
+            if let Some(path) = self.page_images.get(&url).cloned() {
+                self.ensure_image_loaded(path);
+            } else {
+                missing.insert(url);
+            }
+        }
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        if missing.is_empty() || self.offline || self.is_demo_scene {
+            return;
+        }
+        // Independent of reader_gen, so opening a topic cannot cancel its module tiles.
+        self.spawn_bulk(move |tx, waker| {
+            for url in missing {
+                if tx.is_closed() {
+                    break;
+                }
+                if let Ok(path) = client.page_image(&url) {
+                    let _ = tx.send_blocking(AppMsg::ReaderImageLoaded { url, path });
+                    if let Some(wake) = &waker {
+                        wake();
+                    }
+                }
+            }
+        });
+    }
+
+    fn module_art(&self, mid: u64) -> Option<El> {
+        let url = self.module_banners.get(&mid)?;
+        let image = self.cached_image(self.page_images.get(url)?)?;
+        let [w, h] = image.size()?;
+        if w == 0 || h == 0 {
+            return None;
+        }
+        Some(
+            el().key(format!("module/art/{mid}"))
+                .w_full()
+                .aspect_ratio((w as f32 / h as f32).clamp(1.5, 3.5))
+                .max_h(180.)
+                .radius(r_sm())
+                .clip_rounded(r_sm())
+                .pixels_fit(image.pixels(), SurfaceFit::Fit),
+        )
+    }
+
+    fn module_tile(
+        &self,
+        mid: u64,
+        title: &str,
+        (done, total): (usize, usize),
+        active: bool,
+        sidebar: bool,
+    ) -> El {
+        let p = palette();
+        let key = if sidebar {
+            format!("mod/{mid}")
+        } else {
+            format!("entry/mod/{mid}")
+        };
+        let mut tile = col()
+            .key(key)
+            .role("button")
+            .label(format!("{title}, {done} of {total} topics completed"))
+            .w_full()
+            .padding(7.)
+            .gap(8.)
+            .radius(r_md())
+            .continuous_corners()
+            .fill(if active {
+                tint(p.accent, 0x16)
+            } else {
+                rgb(p.panel)
+            })
+            .border(
+                1.,
+                if active {
+                    tint(p.accent, 0x99)
+                } else {
+                    divider_subtle()
+                },
+            )
+            .hover_fill(rgb(p.raised))
+            .hover_border(tint(p.accent, 0x66))
+            .cursor(Cursor::Pointer)
+            .on_press(move |s: &mut RustZone| {
+                s.content_pane = if sidebar {
+                    ContentPane::Modules
+                } else {
+                    ContentPane::Topics
+                };
+                s.select_module(Some(mid));
+            });
+        if let Some(art) = self.module_art(mid) {
+            tile = tile.child(art);
+        }
+        let mut details = col().w_full().px(3.).py(3.).gap(7.).child(
+            text(title)
+                .font(font_ui(13., 600.))
+                .color(rgb(p.foreground))
+                .w_full()
+                .wrap(),
+        );
+        if total > 0 {
+            let color = if done == total { p.green } else { p.accent };
+            details = details.child(
+                row()
+                    .w_full()
+                    .gap(9.)
+                    .items_center()
+                    .child(
+                        el().key(format!("mod/progress/{mid}"))
+                            .grow(1.)
+                            .min_w(0.)
+                            .h(4.)
+                            .radius(2.)
+                            .fill(tint(p.foreground, 0x18))
+                            .child(
+                                el().h(4.)
+                                    .w_frac(done as f32 / total as f32)
+                                    .radius(2.)
+                                    .fill(rgb(color)),
+                            ),
+                    )
+                    .child(
+                        text(format!("{done}/{total}"))
+                            .font(font_ui(11., 500.))
+                            .color(rgb(p.muted)),
+                    ),
+            );
+        }
+        motion::interactive_row(tile.child(details))
+    }
+
     fn content_rows(&self, toc: &Toc) -> Arc<Vec<Entry>> {
         let mut cache = self.content_index.borrow_mut();
         let course = self.course.as_ref().map(|c| c.id);
@@ -90,10 +239,10 @@ impl RustZone {
             course,
             module: self.module,
             query: self.course_search.query().to_owned(),
-            counts: toc
+            progress: toc
                 .modules
                 .iter()
-                .map(|m| (m.module_id, m.count()))
+                .map(|m| (m.module_id, m.completion(&self.state.completed_topics)))
                 .collect(),
             rows: rows.clone(),
         });
@@ -117,6 +266,17 @@ fn module_path<'a>(
         }
     }
     None
+}
+
+fn pane_icon(id: &'static str, title: &'static str, glyph: El) -> El {
+    let handle = el()
+        .key(format!("content/drag/{id}"))
+        .shrink_by(0.)
+        .center()
+        .label(format!("Move {title}"))
+        .help(format!("Drag to move {title}"))
+        .child(glyph);
+    crate::layout::pane_drag_handle("content", id, title, handle)
 }
 
 fn content_path(index: &ContentIndex, mobile: bool) -> El {
@@ -154,7 +314,12 @@ fn content_path(index: &ContentIndex, mobile: bool) -> El {
                 tx.scroll_to_instant("scroll/content-list", 0., 0.);
             });
         if id.is_none() {
-            crumb = crumb.child(icon("layers", 13., rgb(p.muted)));
+            let layers = icon("layers", 13., rgb(p.muted));
+            crumb = crumb.child(if mobile {
+                layers
+            } else {
+                pane_icon("topics", "Topics", layers)
+            });
         } else {
             trail = trail.child(icon("chevron", 11., rgb(p.muted)));
         }
@@ -849,7 +1014,7 @@ impl RustZone {
         let course_id = self.course.as_ref().map_or(0, |c| c.id);
 
         // Left sidebar: top-level modules
-        let mut sidebar_items = col().w_full().gap(4.0).padding(12.0);
+        let mut sidebar_items = col().w_full().gap(10.).px(12.).pt(8.).pb(20.);
         let searching = !self.course_search.query().is_empty();
         let all_active = searching || self.module.is_none();
         sidebar_items = sidebar_items.child(motion::interactive_row(
@@ -892,14 +1057,10 @@ impl RustZone {
                     row()
                         .items_center()
                         .gap(8.0)
-                        .child(icon(
-                            "layers",
-                            14.0,
-                            if all_active {
-                                rgb(p.accent)
-                            } else {
-                                rgb(p.muted)
-                            },
+                        .child(pane_icon(
+                            "modules",
+                            "Modules",
+                            icon("layers", 14., rgb(if all_active { p.accent } else { p.muted })),
                         ))
                         .child(
                             text("All Modules")
@@ -923,71 +1084,12 @@ impl RustZone {
         for m in &toc.modules {
             let mid = m.module_id;
             let active = !searching && self.module == Some(mid);
-            let count = index.counts[&mid];
-            sidebar_items = sidebar_items.child(motion::interactive_row(
-                row()
-                    .key(format!("mod/{mid}"))
-                    .w_full()
-                    .px(10.0)
-                    .py(8.0)
-                    .items_center()
-                    .justify_between()
-                    .gap(8.0)
-                    .radius(r_sm())
-                    .continuous_corners()
-                    .fill(if active {
-                        tint(p.accent, 0x26)
-                    } else {
-                        Color::TRANSPARENT
-                    })
-                    .border(
-                        1.0,
-                        if active {
-                            tint(p.accent, 0x55)
-                        } else {
-                            Color::TRANSPARENT
-                        },
-                    )
-                    .hover_fill(if active {
-                        tint(p.accent, 0x30)
-                    } else {
-                        tint(p.foreground, 0x10)
-                    })
-                    .hover_border(if active {
-                        tint(p.accent, 0x66)
-                    } else {
-                        tint(p.foreground, 0x1c)
-                    })
-                    .motion(motion::snappy())
-                    .cursor(Cursor::Pointer)
-                    .on_press(move |s: &mut RustZone| {
-                        s.content_pane = ContentPane::Modules;
-                        s.select_module(Some(mid));
-                    })
-                    .child(
-                        row()
-                            .items_center()
-                            .gap(8.0)
-                            .grow(1.0)
-                            .min_w(0.0)
-                            .child(icon(
-                                if active { "folder_open" } else { "folder" },
-                                14.0,
-                                if active { rgb(p.accent) } else { rgb(p.muted) },
-                            ))
-                            .child(
-                                text(m.title.as_str())
-                                    .font(font_ui(12.5, if active { 600.0 } else { 400.0 }))
-                                    .color(if active {
-                                        rgb(p.foreground)
-                                    } else {
-                                        rgb(p.muted)
-                                    })
-                                    .help_when_truncated(m.title.as_str())
-                                    .truncate(),
-                            ),
-                    )
-                    .child(crate::ui::count_badge(format!("{count}"), active)),
+            sidebar_items = sidebar_items.child(self.module_tile(
+                mid,
+                &m.title,
+                index.progress[&mid],
+                active,
+                true,
             ));
         }
 
@@ -997,12 +1099,6 @@ impl RustZone {
             .min_w(0.0)
             .min_h(0.0)
             .fill(rgb(p.sidebar))
-            .child(crate::layout::pane_header(
-                "content",
-                "modules",
-                "Modules",
-                None,
-            ))
             .child(
                 col()
                     .key("scroll/modules")
@@ -1037,6 +1133,7 @@ impl RustZone {
                 },
             )));
         } else {
+            let show_tiles = is_mobile || !self.state.sidebar_open;
             let rows = entries.clone();
             list_col = list_col.child(self.windowed_rows(
                 col().w_full().gap(6.),
@@ -1051,6 +1148,9 @@ impl RustZone {
                     match entry {
                         Entry::Module(sub) => {
                             let sid = sub.module_id;
+                            if show_tiles && s.module_banners.contains_key(&sid) && !s.has_teaching_access(course_id) {
+                                return s.module_tile(sid, &sub.title, sub.completion, selected, false);
+                            }
                             let count = sub.completion.1;
                             motion::interactive_row(
                                 row()
@@ -1339,34 +1439,9 @@ impl RustZone {
                 }
             })
             .child(list_col);
-        let course_revalidating = self.fetches.refreshing
-            || self
-                .course_sync
-                .as_ref()
-                .is_some_and(|sync| sync.course_id == course_id);
-        let sync_frac = self.course_sync.as_ref().and_then(|sync| {
-            if sync.course_id == course_id && sync.total > 0 {
-                Some(sync.completed as f32 / sync.total as f32)
-            } else {
-                None
-            }
-        });
-        let mut middle = col().grow(1.).min_h(0.);
-        if !is_mobile {
-            middle = middle.child(crate::layout::pane_header(
-                "content",
-                "topics",
-                "Topics",
-                None,
-            ));
-        }
-        if course_revalidating {
-            middle = middle.child(crate::ui::stale_loading_bar(
-                format!("content/revalidate/{course_id}"),
-                sync_frac,
-            ));
-        }
-        let middle = middle
+        let middle = col()
+            .grow(1.)
+            .min_h(0.)
             .child(content_path(index, is_mobile))
             .child(search);
         if is_mobile {
@@ -1480,7 +1555,6 @@ impl RustZone {
         pane_width: f32,
     ) -> El {
         let p = palette();
-        let inspector_header = crate::layout::pane_header("content", "inspector", "Preview", None);
         let Some(entry) = entries.get(self.content_selected) else {
             return col()
                 .key("content/inspector")
@@ -1488,8 +1562,7 @@ impl RustZone {
                 .h_full()
                 .min_w(0.0)
                 .min_h(0.0)
-                .fill(rgb(p.panel))
-                .child(inspector_header);
+                .fill(rgb(p.panel));
         };
 
         let mut pane = col()
@@ -1501,8 +1574,7 @@ impl RustZone {
             .fill(rgb(p.panel))
             .on_press(|s: &mut RustZone| {
                 s.content_pane = ContentPane::Inspector;
-            })
-            .child(inspector_header);
+            });
         if let Entry::Topic(t) = entry
             && self.content_preview_pending.contains(&t.topic_id)
         {
@@ -1519,7 +1591,6 @@ impl RustZone {
         match entry {
             Entry::Module(m) => {
                 let mid = m.module_id;
-                let (done, total) = m.completion;
                 let open = button_accent("inspector/open-mod", "Open module")
                     .shrink_by(0.)
                     .on_press(move |s: &mut RustZone| s.select_module(Some(mid)));
@@ -1527,14 +1598,16 @@ impl RustZone {
                     .w_full()
                     .items_center()
                     .gap(12.)
-                    .child(
+                    .child(pane_icon(
+                        "inspector",
+                        "Preview",
                         el().size(38., 38.)
                             .shrink_by(0.)
                             .radius(r_md())
                             .fill(tint(p.accent, 0x20))
                             .center()
                             .child(icon("folder_open", 20., rgb(p.accent))),
-                    )
+                    ))
                     .child(
                         text(breakable_name(&m.title))
                             .font(font_ui(16., 650.))
@@ -1544,77 +1617,13 @@ impl RustZone {
                             .wrap(),
                     )
                     .child(open);
-                let mut summary = col().w_full().padding(20.).gap(16.).child(header);
-                if total > 0 {
-                    let fraction = done as f32 / total as f32;
-                    let complete = done == total;
-                    let pct_color = if complete {
-                        p.green
-                    } else if done > 0 {
-                        p.accent
-                    } else {
-                        p.muted
-                    };
-                    let pct_badge = el()
-                        .px(8.0)
-                        .py(2.0)
-                        .center()
-                        .shrink_by(0.0)
-                        .radius(crate::ui::r_pill())
-                        .continuous_corners()
-                        .fill(tint(pct_color, 0x22))
-                        .border(1.0, tint(pct_color, 0x44))
-                        .child(
-                            text(format!("{:.0}%", fraction * 100.))
-                                .font(crate::ui::font_mono(11.0, 650.0))
-                                .color(rgb(pct_color)),
-                        );
-                    summary = summary.child(
-                        col()
-                            .w_full()
-                            .padding(12.)
-                            .gap(10.)
-                            .radius(r_md())
-                            .continuous_corners()
-                            .fill(tint(p.foreground, 0x06))
-                            .border(1.0, divider_subtle())
-                            .child(
-                                row()
-                                    .w_full()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(8.)
-                                    .child(
-                                        row()
-                                            .items_center()
-                                            .gap(6.)
-                                            .child(icon(
-                                                if complete { "check" } else { "clock" },
-                                                13.0,
-                                                rgb(if complete { p.green } else { p.muted }),
-                                            ))
-                                            .child(
-                                                text(format!("{done} of {total} completed"))
-                                                    .font(font_ui(12.0, 500.0))
-                                                    .color(rgb(p.foreground)),
-                                            ),
-                                    )
-                                    .child(pct_badge),
-                            )
-                            .child(crate::ui::progress_bar(
-                                "inspector/progress",
-                                Some(fraction),
-                                6.,
-                            )),
-                    );
-                }
                 let mut body = col()
                     .key(format!("inspector/module/{mid}"))
                     .w_full()
                     .grow(1.)
                     .min_h(0.)
                     .scroll(scroll_spec())
-                    .child(summary)
+                    .child(header.px(20.).py(16.))
                     .child(h_divider());
                 if let Some(module) = self
                     .toc
@@ -1622,28 +1631,10 @@ impl RustZone {
                     .and_then(|toc| toc.modules.iter().find_map(|m| m.find(mid)))
                 {
                     const LIMIT: usize = 10;
-                    let count = module.modules.len() + module.topics.len();
                     let mut contents = col().w_full().padding(12.).gap(2.);
-                    let mut section_hdr = row()
-                        .w_full()
-                        .px(8.)
-                        .py(8.)
-                        .items_center()
-                        .justify_between()
-                        .child(caption(if count == 0 {
-                            "This module is empty"
-                        } else {
-                            "In this module"
-                        }));
-                    if count > 0 {
-                        let badge_label = if count > LIMIT {
-                            format!("{LIMIT} of {count}")
-                        } else {
-                            format!("{count} {}", if count == 1 { "item" } else { "items" })
-                        };
-                        section_hdr = section_hdr.child(crate::ui::count_badge(badge_label, false));
+                    if module.modules.is_empty() && module.topics.is_empty() {
+                        contents = contents.child(caption("This module is empty"));
                     }
-                    contents = contents.child(section_hdr);
                     let line = |key: String, title: &str, glyph: El| {
                         row()
                             .key(key)
@@ -1862,7 +1853,7 @@ impl RustZone {
                             .w_full()
                             .items_center()
                             .gap(10.0)
-                            .child(file_icon)
+                            .child(pane_icon("inspector", "Preview", file_icon))
                             .child(
                                 text(breakable_name(&title))
                                     .grow(1.0)
@@ -2025,6 +2016,12 @@ impl RustZone {
                         detail,
                         frac,
                         true,
+                    ));
+                } else if let Some(url) = topic.learning_tool_url() {
+                    inner = inner.child(crate::reader_ui::reader_embed_card(
+                        format!("inspector/tool/{tid}"),
+                        &url,
+                        &topic.title,
                     ));
                 } else if preview::is_previewable(&kind) || office::is_native_office(&kind) {
                     inner = inner.child(caption(if self.client.is_none() {
@@ -2217,7 +2214,7 @@ fn breadcrumbs_navigate_nested_modules_and_clear_search() {
 }
 
 #[test]
-fn module_inspector_shows_progress_and_opens_nested_folders() {
+fn module_inspector_opens_nested_folders_without_extra_headers() {
     let mut rt = crate::assignment_submission_tests::runtime();
     rt.set_viewport((1100., 800.), 1.);
     rt.update(|s, _| {
@@ -2237,9 +2234,113 @@ fn module_inspector_shows_progress_and_opens_nested_folders() {
     rt.frame(0.8);
     let (button, _) = rt.presented("inspector/open-mod").unwrap();
     assert!(button[2] < 180. && button[0] + button[2] <= 1100.);
-    assert!(rt.presented("inspector/progress/track").is_some());
+    assert!(rt.presented("inspector/progress/track").is_none());
+    for id in ["topics", "inspector"] {
+        assert!(rt.presented(&format!("pane/hdr/content/{id}")).is_none());
+        let bounds = rt.presented(&format!("content/drag/{id}")).unwrap().0;
+        assert!(bounds[2] > 0. && bounds[3] > 0.);
+    }
     assert!(rt.presented("inspector/topic/123").is_some());
+    let [x, y, w, h] = rt.presented("content/drag/inspector").unwrap().0;
+    let (x, y) = (x + w / 2., y + h / 2.);
+    rt.pointer_down(x, y);
+    rt.pointer_move(x + 15., y);
+    rt.frame(0.85);
+    assert!(rt.state.pane_drag.active.is_some());
+    rt.pointer_up(x + 15., y);
+    rt.frame(0.9);
+    assert!(rt.state.pane_drag.active.is_none());
     rt.click("inspector/folder/12");
     rt.frame(1.);
     assert_eq!(rt.state.module, Some(12));
+}
+
+#[test]
+fn module_banner_preserves_spaces_and_skips_external_images() {
+    let base = url::Url::parse("https://school.example/").unwrap();
+    let html = r#"<img src="https://elsewhere.example/image"><p><img src="/shared/Template Media/Module/Tiles/Module Information.png"></p>"#;
+    assert_eq!(
+        crate::reader::module_banner(html, &base).as_deref(),
+        Some(
+            "https://school.example/shared/Template%20Media/Module/Tiles/Module%20Information.png"
+        )
+    );
+    assert!(crate::reader::module_banner("<p>Introduction</p>", &base).is_none());
+}
+
+#[test]
+fn module_tiles_render_art_progress_and_open_the_module() {
+    for (width, sidebar) in [(390., false), (1280., true), (1280., false)] {
+        let mut rt = crate::assignment_submission_tests::runtime();
+        rt.set_viewport((width, 900.), 1.);
+        rt.update(|s, tx| {
+            s.open_course(s.courses[0].clone());
+            s.state.sidebar_open = sidebar;
+            s.set_course_tab(crate::CourseTab::Content);
+            s.toc = Some(Arc::new(
+                serde_json::from_value(serde_json::json!({
+                    "Modules": [{"ModuleId": 11, "Title": "Welcome",
+                        "Description": {"Html": "<img src='/shared/Welcome.png'>"},
+                        "Topics": [{"TopicId": 122, "Title": "Intro", "Unread": false},
+                                   {"TopicId": 123, "Title": "Next", "Unread": true}]}]
+                }))
+                .unwrap(),
+            ));
+            s.rebuild_rows();
+            s.select_module(None);
+            s.load_module_banners();
+            let url = s.module_banners[&11].clone();
+            let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("packaging/msix/logo-150.png");
+            s.image_cache = Some(rune::ImageCache::new(Arc::new(|| {})));
+            s.page_images.insert(url, path.clone());
+            s.load_module_banners();
+            s.cached_image(&path).unwrap().wait().unwrap();
+            tx.instant();
+        });
+        rt.frame(0.);
+        rt.frame(0.5);
+        for key in ["module/art/11", "mod/progress/11"] {
+            let b = rt
+                .presented(key)
+                .unwrap_or_else(|| panic!("missing {key} at {width} sidebar={sidebar}"))
+                .0;
+            assert!(
+                b[2] > 0. && b[3] > 0. && b[0] + b[2] <= width + 1.,
+                "{key} {b:?}"
+            );
+        }
+        rt.click(if sidebar { "mod/11" } else { "entry/mod/11" });
+        rt.frame(1.);
+        assert_eq!(rt.state.module, Some(11));
+    }
+}
+
+#[test]
+fn resource_list_offers_a_live_tool_in_the_inspector() {
+    let mut rt = crate::assignment_submission_tests::runtime();
+    rt.set_viewport((1440., 900.), 1.);
+    rt.update(|s, tx| {
+        s.open_course(s.courses[0].clone());
+        s.set_course_tab(crate::CourseTab::Content);
+        let topic = &mut Arc::make_mut(s.toc.as_mut().unwrap()).modules[0].topics[0];
+        topic.title = "Resources List".into();
+        topic.type_identifier = "Link".into();
+        topic.url = "/d2l/common/dialogs/quickLink/quickLink.d2l?ou=101&type=lti&rcode=example".into();
+        assert_eq!(topic.learning_tool_url().unwrap(), format!("{}{}", crate::instance::origin(), topic.url));
+        let mut other = topic.clone();
+        other.url = format!("https://unrelated.example{}", topic.url);
+        assert!(other.learning_tool_url().is_none());
+        other.url = topic.url.replace("type=lti", "type=other");
+        assert!(other.learning_tool_url().is_none());
+        other.url.clone_from(&topic.url);
+        other.is_locked = true;
+        assert!(other.learning_tool_url().is_none());
+        s.rebuild_rows();
+        s.select_module(Some(1));
+        tx.instant();
+    });
+    rt.frame(0.);
+    assert!(rt.presented("inspector/tool/1001/play").is_some());
+    assert!(rt.presented("inspector/tool/1001/browser").is_some());
 }

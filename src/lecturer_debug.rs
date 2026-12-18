@@ -814,10 +814,14 @@ mod tests {
     }
 
     #[test]
-    fn bell_opens_and_dismisses_over_the_current_course() {
+    fn bell_opens_and_dismisses_on_mobile_home_and_desktop_course() {
         for width in [360., 1024.] {
             let mut state = app();
             state.course_tab = crate::CourseTab::Tools;
+            if width == 360. {
+                state.view = crate::View::Courses;
+                state.course = None;
+            }
             let mut rt =
                 rune::Runtime::new(state, crate::view, (width, 760.), rune::Env::new(true, 1.));
             rt.frame(0.);

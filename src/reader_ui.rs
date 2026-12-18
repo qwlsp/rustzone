@@ -468,7 +468,6 @@ impl RustZone {
                             .radius(r_md())
                             .continuous_corners()
                             .fill(tint(p.foreground, 0x08))
-                            .border_sides([0.0, 0.0, 0.0, 3.0], rgb(p.accent))
                             .child(
                                 render_rich_text(
                                     None,
@@ -1064,7 +1063,7 @@ fn render_rich_text(
     t
 }
 
-fn reader_embed_card(key: String, url: &str, title: &str) -> El {
+pub(crate) fn reader_embed_card(key: String, url: &str, title: &str) -> El {
     let p = palette();
     let lower = url.to_ascii_lowercase();
     let title_lower = title.to_ascii_lowercase();

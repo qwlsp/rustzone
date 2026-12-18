@@ -342,15 +342,26 @@ fn is_p_closing(name: &str) -> bool {
 fn find_tag_end(s: &str) -> Option<usize> {
     let bytes = s.as_bytes();
     let mut quote = 0u8;
+    let mut awaiting_value = false;
     for (i, &b) in bytes.iter().enumerate() {
         if quote != 0 {
             if b == quote {
                 quote = 0;
             }
-        } else if b == b'"' || b == b'\'' {
-            quote = b;
-        } else if b == b'>' {
+            continue;
+        }
+        // Only an attribute value can open a quoted span. Brightspace sometimes
+        // leaves stray quotes in attribute names after a broken style attribute.
+        if b == b'>' {
             return Some(i);
+        }
+        if awaiting_value && !b.is_ascii_whitespace() {
+            if matches!(b, b'"' | b'\'') {
+                quote = b;
+            }
+            awaiting_value = false;
+        } else if b == b'=' {
+            awaiting_value = true;
         }
     }
     None
