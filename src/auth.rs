@@ -902,6 +902,7 @@ fn should_retry_browser_startup(exit_code: Option<i32>, windows: bool) -> bool {
 
 #[cfg(not(target_os = "android"))]
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 fn launch_and_monitor_browser(
     browser: &Path,
     profile: &Path,
@@ -909,6 +910,7 @@ fn launch_and_monitor_browser(
     login_url: &str,
     silent: bool,
     creds: Option<&SavedCredentials>,
+    creds_rx: Option<&std::sync::mpsc::Receiver<Option<SavedCredentials>>>,
     fail_on_invalid_creds: bool,
     cancel: Option<&AtomicBool>,
     remove_profile_on_drop: bool,
@@ -986,6 +988,7 @@ fn launch_and_monitor_browser(
         login_url,
         silent,
         creds,
+        creds_rx,
         fail_on_invalid_creds,
         cancel,
     );
@@ -993,6 +996,12 @@ fn launch_and_monitor_browser(
     if matches!(result, Ok(MonitorResult::RetryableStartupExit(_))) {
         // Legacy orphan or an existing profile lock: fall back to profile-specific cleanup.
         guard.job.take();
+    }
+    // Once we have a verified, atomically saved cookie, detach Chromium shutdown/cleanup
+    // onto a background thread so the UI transitions out of "Signing in automatically..."
+    // immediately instead of waiting 1.5–3.5s for Chromium to exit.
+    if matches!(result, Ok(MonitorResult::Outcome(LoginOutcome::SignedIn))) {
+        std::thread::spawn(move || drop(guard));
     }
     result
 }
@@ -1168,10 +1177,21 @@ pub fn browser_login_with_options(
             "No Chromium-based browser found (chromium, google-chrome, brave). Use Paste Cookie instead.",
         )?;
         let profile = auth_profile_dir();
+        let mut async_creds_rx = None;
         let creds = if options.credentials_override.is_some() {
             options.credentials_override.clone()
         } else if options.use_saved_credentials {
-            load_credentials()
+            if profile.is_dir() {
+                // Overlap keyring lookup (secret-tool / Keychain) with Chromium startup.
+                let (tx, rx) = std::sync::mpsc::sync_channel(1);
+                std::thread::spawn(move || {
+                    let _ = tx.send(load_credentials());
+                });
+                async_creds_rx = Some(rx);
+                None
+            } else {
+                load_credentials()
+            }
         } else {
             None
         };
@@ -1193,6 +1213,7 @@ pub fn browser_login_with_options(
             &login_url,
             options.silent,
             creds.as_ref(),
+            async_creds_rx.as_ref(),
             fail_on_invalid_creds,
             cancel,
             false,
@@ -1213,13 +1234,17 @@ pub fn browser_login_with_options(
                         .unwrap_or(0);
                     let fallback_profile = cache::state_dir()
                         .join(format!("auth-profile-tmp-{}-{nonce}", std::process::id()));
+                    let fallback_creds = creds.or_else(|| {
+                        async_creds_rx.take().and_then(|rx| rx.recv().ok().flatten())
+                    });
                     match launch_and_monitor_browser(
                         &browser,
                         &fallback_profile,
                         cookie_file,
                         &login_url,
                         false,
-                        creds.as_ref(),
+                        fallback_creds.as_ref(),
+                        None,
                         fail_on_invalid_creds,
                         cancel,
                         true,
@@ -1337,6 +1362,21 @@ fn pick_auth_page(targets: Vec<CdpTarget>) -> Option<CdpTarget> {
     }
 }
 
+fn is_auth_bounce_url(page_url: &str) -> bool {
+    if page_url.is_empty() || page_url == "about:blank" {
+        return true;
+    }
+    let Ok(parsed) = Url::parse(page_url) else {
+        return false;
+    };
+    let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
+    let path = parsed.path().to_ascii_lowercase();
+    host == "login.microsoftonline.com"
+        || host == "idpedir.dmu.ac.uk"
+        || path.contains("/d2l/login")
+        || path.contains("/d2l/lp/auth/saml/")
+}
+
 #[allow(clippy::too_many_arguments)]
 fn monitor_cdp_for_cookies(
     child: &mut Child,
@@ -1345,6 +1385,7 @@ fn monitor_cdp_for_cookies(
     login_url: &str,
     silent: bool,
     creds: Option<&SavedCredentials>,
+    creds_rx: Option<&std::sync::mpsc::Receiver<Option<SavedCredentials>>>,
     fail_on_invalid_creds: bool,
     cancel: Option<&AtomicBool>,
 ) -> Result<MonitorResult> {
@@ -1387,7 +1428,7 @@ fn monitor_cdp_for_cookies(
         {
             break ver.ws_url;
         }
-        std::thread::sleep(Duration::from_millis(150));
+        std::thread::sleep(Duration::from_millis(50));
     };
 
     let mut ws = CdpSocket::connect(&ws_url)?;
@@ -1403,6 +1444,8 @@ fn monitor_cdp_for_cookies(
     let mut last_tested_at: Option<Instant> = None;
     let mut autofill = AutofillState::default();
     let mut cached_page_ws: Option<(String, CdpSocket)> = None;
+    let mut resolved_creds: Option<SavedCredentials> = None;
+    let mut creds_done = creds.is_some() || creds_rx.is_none();
 
     // On silent re-auth, we launched on about:blank. Connect to the page target, delete only
     // stale Brightspace session cookies via Network.deleteCookies (keeping Microsoft Entra ID
@@ -1424,7 +1467,7 @@ fn monitor_cdp_for_cookies(
                 navigated = true;
                 break;
             }
-            std::thread::sleep(Duration::from_millis(100));
+            std::thread::sleep(Duration::from_millis(40));
         }
         if !navigated {
             return Ok(MonitorResult::Outcome(LoginOutcome::NeedsInteractive(
@@ -1455,42 +1498,74 @@ fn monitor_cdp_for_cookies(
             bail!("Sign-in timed out after 5 minutes.");
         }
 
-        if let Ok(cookies) = ws.get_cookies(&mut req_id) {
-            if let Some(header) = build_learningzone_cookie_header(&cookies) {
-                let should_test = header != last_tested_cookie
-                    || last_tested_at.is_none_or(|at| at.elapsed() >= Duration::from_secs(30));
-                if should_test {
-                    last_tested_cookie = header.clone();
-                    last_tested_at = Some(Instant::now());
-                    if verify_cookie_live_with(&verify_agent, &header) {
-                        if cancel.is_some_and(|v| v.load(Ordering::Relaxed)) {
-                            return Ok(MonitorResult::Outcome(LoginOutcome::Cancelled));
+        if !creds_done
+            && let Some(rx) = creds_rx
+        {
+            match rx.try_recv() {
+                Ok(loaded) => {
+                    resolved_creds = loaded;
+                    creds_done = true;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    creds_done = true;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        let active_creds = creds.or(resolved_creds.as_ref());
+
+        // Inspect active page first so we know whether Chromium is still bouncing through
+        // /d2l/login, Microsoft Entra ID, or idpedir.dmu.ac.uk (avoiding wasteful pre-auth
+        // cookie verification HTTP round-trips that stall autofill/KMSI clicks).
+        let active_page = agent
+            .get(&list_url)
+            .call()
+            .ok()
+            .filter(|r| r.status().as_u16() == 200)
+            .and_then(|mut r| r.body_mut().read_json::<Vec<CdpTarget>>().ok())
+            .and_then(pick_auth_page);
+
+        let on_auth_bounce = active_page
+            .as_ref()
+            .is_some_and(|p| is_auth_bounce_url(&p.url));
+
+        if !on_auth_bounce || poll_start.elapsed() >= Duration::from_secs(12) {
+            if let Ok(cookies) = ws.get_cookies(&mut req_id) {
+                if let Some(header) = build_learningzone_cookie_header(&cookies) {
+                    let should_test = header != last_tested_cookie
+                        || last_tested_at.is_none_or(|at| at.elapsed() >= Duration::from_secs(10));
+                    if should_test {
+                        last_tested_cookie = header.clone();
+                        last_tested_at = Some(Instant::now());
+                        if verify_cookie_live_with(&verify_agent, &header) {
+                            if cancel.is_some_and(|v| v.load(Ordering::Relaxed)) {
+                                return Ok(MonitorResult::Outcome(LoginOutcome::Cancelled));
+                            }
+                            cache::save_cookie_atomic(cookie_file, &header)?;
+                            let _ = ws.close_browser(&mut req_id);
+                            return Ok(MonitorResult::Outcome(LoginOutcome::SignedIn));
                         }
-                        cache::save_cookie_atomic(cookie_file, &header)?;
-                        let _ = ws.close_browser(&mut req_id);
-                        return Ok(MonitorResult::Outcome(LoginOutcome::SignedIn));
                     }
                 }
+            } else if let Ok(reconnected) = CdpSocket::connect(&ws_url) {
+                ws = reconnected;
             }
-        } else if let Ok(reconnected) = CdpSocket::connect(&ws_url) {
-            ws = reconnected;
         }
 
         // Inspect active page for DMU IdP autofill, Microsoft KMSI, or fast-fail on MFA.
-        if let Ok(mut resp) = agent.get(&list_url).call()
-            && resp.status().as_u16() == 200
-            && let Ok(targets) = resp.body_mut().read_json::<Vec<CdpTarget>>()
-            && let Some(page) = pick_auth_page(targets)
+        if let Some(page) = active_page
             && let Some(page_ws_url) = page.ws_url
         {
+            // Only treat credentials as missing on idpedir once the background keyring lookup finishes.
+            let step_silent = silent && creds_done;
             match handle_page_step(
                 &page.url,
                 &page_ws_url,
                 &mut cached_page_ws,
                 &mut page_req_id,
-                silent,
+                step_silent,
                 fail_on_invalid_creds,
-                creds,
+                active_creds,
                 &mut autofill,
             ) {
                 PageAction::Continue => {}
@@ -1511,10 +1586,10 @@ fn monitor_cdp_for_cookies(
             }
         }
 
-        let sleep_ms = if start.elapsed() < Duration::from_secs(6) {
-            300
+        let sleep_ms = if start.elapsed() < Duration::from_secs(10) {
+            120
         } else {
-            750
+            300
         };
         std::thread::sleep(Duration::from_millis(sleep_ms));
     }
@@ -1608,10 +1683,11 @@ fn handle_page_step(
             };
             let js = format!(
                 r#"(() => {{
-                    if (document.readyState !== 'complete') return 'loading';
+                    if (document.readyState === 'loading') return 'loading';
                     const u = document.querySelector('#Ecom_User_ID, input[name="Ecom_User_ID"]');
                     const p = document.querySelector('#Ecom_Password, input[name="Ecom_Password"]');
                     if (!u || !p) return 'no-form';
+                    if (typeof window.submitForm !== 'function' && document.readyState !== 'complete') return 'loading';
                     const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
                     const setVal = (el, v) => {{
                         el.focus();
@@ -1888,8 +1964,8 @@ fn verify_cookie_live(cookie_header: &str) -> bool {
 }
 
 /// Verifies a candidate Cookie header against Brightspace's authenticated LP API.
-/// First discovers the tenant's live `lp` version using the candidate cookie, then
-/// confirms `whoami` or `myenrollments` returns HTTP 200.
+/// Caches tenant API versions across checks and uses a 5s per-request timeout so
+/// verification completes in 1 RTT and never stalls the auth polling loop.
 fn verify_cookie_live_with(agent: &ureq::Agent, cookie_header: &str) -> bool {
     #[derive(Deserialize)]
     #[serde(rename_all = "PascalCase")]
@@ -1897,47 +1973,78 @@ fn verify_cookie_live_with(agent: &ureq::Agent, cookie_header: &str) -> bool {
         product_code: String,
         latest_version: String,
     }
-    let versions = agent
-        .get(&format!("{BASE}/d2l/api/versions/"))
-        .header("Cookie", cookie_header)
-        .header(
-            "User-Agent",
-            concat!("RustZone/", env!("CARGO_PKG_VERSION"), " (student desktop client)"),
-        )
-        .header("Referer", &format!("{BASE}/d2l/home"))
-        .call()
+    static CACHED_VERSIONS: std::sync::OnceLock<std::sync::Mutex<Option<(String, String)>>> =
+        std::sync::OnceLock::new();
+    let cached = CACHED_VERSIONS
+        .get_or_init(|| std::sync::Mutex::new(None))
+        .lock()
         .ok()
-        .and_then(|mut r| {
-            if r.status().as_u16() == 200 {
-                r.body_mut().read_json::<Vec<Version>>().ok()
-            } else {
-                crate::api::drain(r);
-                None
-            }
-        })
-        .unwrap_or_default();
-    let version = |code: &str| {
-        versions
-            .iter()
-            .find(|v| v.product_code == code)
-            .map(|v| v.latest_version.as_str())
+        .and_then(|g| g.clone());
+    let (lp_version, le_version) = if let Some((lp, le)) = cached {
+        (Some(lp), Some(le))
+    } else {
+        let versions = agent
+            .get(&format!("{BASE}/d2l/api/versions/"))
+            .header("Cookie", cookie_header)
+            .header(
+                "User-Agent",
+                concat!("RustZone/", env!("CARGO_PKG_VERSION"), " (student desktop client)"),
+            )
+            .header("Referer", &format!("{BASE}/d2l/home"))
+            .config()
+            .timeout_global(Some(Duration::from_secs(5)))
+            .build()
+            .call()
+            .ok()
+            .and_then(|mut r| {
+                if r.status().as_u16() == 200 {
+                    r.body_mut().read_json::<Vec<Version>>().ok()
+                } else {
+                    crate::api::drain(r);
+                    None
+                }
+            })
+            .unwrap_or_default();
+        let find = |code: &str| {
+            versions
+                .iter()
+                .find(|v| v.product_code == code)
+                .map(|v| v.latest_version.clone())
+        };
+        let lp = find("lp");
+        let le = find("le");
+        if let (Some(lp_s), Some(le_s)) = (&lp, &le)
+            && let Ok(mut g) = CACHED_VERSIONS
+                .get_or_init(|| std::sync::Mutex::new(None))
+                .lock()
+        {
+            *g = Some((lp_s.clone(), le_s.clone()));
+        }
+        (lp, le)
     };
-    let lp_version = version("lp").unwrap_or("1.46");
-    for path in [
-        format!("{BASE}/d2l/api/lp/{lp_version}/users/whoami"),
-        format!("{BASE}/d2l/api/lp/{lp_version}/enrollments/myenrollments/?orgUnitTypeId=3"),
-    ] {
+    let lp_ver = lp_version.as_deref().unwrap_or("1.46");
+    for (idx, path) in [
+        format!("{BASE}/d2l/api/lp/{lp_ver}/users/whoami"),
+        format!("{BASE}/d2l/api/lp/{lp_ver}/enrollments/myenrollments/?orgUnitTypeId=3"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
         if let Ok(mut resp) = agent
             .get(&path)
             .header("Cookie", cookie_header)
             .header(
-            "User-Agent",
-            concat!("RustZone/", env!("CARGO_PKG_VERSION"), " (student desktop client)"),
-        )
+                "User-Agent",
+                concat!("RustZone/", env!("CARGO_PKG_VERSION"), " (student desktop client)"),
+            )
             .header("Referer", &format!("{BASE}/d2l/home"))
+            .config()
+            .timeout_global(Some(Duration::from_secs(5)))
+            .build()
             .call()
         {
-            if resp.status().as_u16() == 200
+            let status = resp.status().as_u16();
+            if status == 200
                 && resp
                     .headers()
                     .get("content-type")
@@ -1947,7 +2054,7 @@ fn verify_cookie_live_with(agent: &ureq::Agent, cookie_header: &str) -> bool {
                 if let Ok(body) = resp.body_mut().read_json::<serde_json::Value>()
                     && body.is_object()
                 {
-                    if let (Some(lp), Some(le)) = (version("lp"), version("le")) {
+                    if let (Some(lp), Some(le)) = (lp_version.as_deref(), le_version.as_deref()) {
                         let uid = body["Identifier"]
                             .as_u64()
                             .or_else(|| body["Identifier"].as_str()?.parse().ok());
@@ -1962,6 +2069,11 @@ fn verify_cookie_live_with(agent: &ureq::Agent, cookie_header: &str) -> bool {
                 }
             } else {
                 crate::api::drain(resp);
+                // If whoami explicitly rejected the cookie (302/401/403), don't waste
+                // a second RTT checking myenrollments with the same unauthenticated cookie.
+                if idx == 0 && matches!(status, 302 | 303 | 401 | 403) {
+                    return false;
+                }
             }
         }
     }
