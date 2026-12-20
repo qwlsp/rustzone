@@ -9,10 +9,10 @@ use ureq::{Body, http::Response};
 
 const BLOCK: u64 = 48 * 1024;
 pub(super) const PROBE: &str = "bytes=0-49151";
-const MAX_STREAMS: usize = 16;
-const FOREGROUND_WORKERS: usize = 24;
-const HEDGE_WORKERS: usize = 6;
-const PREFETCH_WORKERS: usize = 4;
+const MAX_STREAMS: usize = if cfg!(target_os = "android") { 6 } else { 16 };
+const FOREGROUND_WORKERS: usize = if cfg!(target_os = "android") { 8 } else { 24 };
+const HEDGE_WORKERS: usize = if cfg!(target_os = "android") { 2 } else { 6 };
+const PREFETCH_WORKERS: usize = if cfg!(target_os = "android") { 2 } else { 4 };
 const MAX_PIECE: u64 = 1024 * 1024;
 
 pub(super) struct Probe {
@@ -20,6 +20,7 @@ pub(super) struct Probe {
     tag: String,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn read_piece(
     response: &mut Response<Body>,
     start: u64,
@@ -27,6 +28,7 @@ fn read_piece(
     size: u64,
     tag: &str,
     stop: &AtomicBool,
+    piece_done: &AtomicBool,
     high_water: &AtomicUsize,
 ) -> Result<Vec<u8>> {
     let _span = crate::prof_span!("net::range_piece");
@@ -44,7 +46,10 @@ fn read_piece(
     let mut reader = response.body_mut().as_reader().take(end - start + 1);
     let mut buf = [0; 16384];
     loop {
-        ensure!(!stop.load(Ordering::Acquire), "Transfer cancelled");
+        ensure!(
+            !stop.load(Ordering::Acquire) && !piece_done.load(Ordering::Acquire),
+            "Transfer cancelled"
+        );
         let n = reader.read(&mut buf)?;
         if n == 0 {
             break;
@@ -166,6 +171,7 @@ impl Probe {
         let stop = Cancel(Arc::new(AtomicBool::new(false)));
         if size <= BLOCK {
             let mut response = response;
+            let never = AtomicBool::new(false);
             let data = read_piece(
                 &mut response,
                 0,
@@ -173,6 +179,7 @@ impl Probe {
                 size,
                 &self.tag,
                 &stop.0,
+                &never,
                 &AtomicUsize::new(0),
             )?;
             file.write_all(&data)?;
@@ -191,6 +198,7 @@ impl Probe {
         let count = offsets.len() - 1;
         let fetch = Arc::new(fetch);
         let bytes: Arc<[AtomicUsize]> = (0..count).map(|_| AtomicUsize::new(0)).collect();
+        let piece_done: Arc<[AtomicBool]> = (0..count).map(|_| AtomicBool::new(false)).collect();
         let mut received = vec![false; count];
         let mut hedged = vec![false; count];
         let mut dispatched_at: Vec<Option<Instant>> = vec![None; count];
@@ -203,12 +211,13 @@ impl Probe {
         };
         let dispatch = |i: usize, first: Option<Response<Body>>, lane: Lane| {
             let bytes = bytes.clone();
+            let piece_done = piece_done.clone();
             let start = offsets[i];
             let end = offsets[i + 1];
             let (fetch, tag, tx, stop) =
                 (fetch.clone(), self.tag.clone(), tx.clone(), stop.0.clone());
             range_pool(lane).submit(move || {
-                if stop.load(Ordering::Acquire) {
+                if stop.load(Ordering::Acquire) || piece_done[i].load(Ordering::Acquire) {
                     return;
                 }
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -217,16 +226,35 @@ impl Probe {
                         Some(part) => part,
                         None => fetch(&range, &tag)?,
                     };
-                    if stop.load(Ordering::Acquire) {
+                    if stop.load(Ordering::Acquire) || piece_done[i].load(Ordering::Acquire) {
                         bail!("Transfer cancelled");
                     }
-                    match read_piece(&mut part, start, end, size, &tag, &stop, &bytes[i]) {
+                    match read_piece(
+                        &mut part,
+                        start,
+                        end,
+                        size,
+                        &tag,
+                        &stop,
+                        &piece_done[i],
+                        &bytes[i],
+                    ) {
                         Err(e)
                             if e.downcast_ref::<std::io::Error>().is_some()
-                                && !stop.load(Ordering::Acquire) =>
+                                && !stop.load(Ordering::Acquire)
+                                && !piece_done[i].load(Ordering::Acquire) =>
                         {
                             let mut retry = fetch(&range, &tag)?;
-                            read_piece(&mut retry, start, end, size, &tag, &stop, &bytes[i])
+                            read_piece(
+                                &mut retry,
+                                start,
+                                end,
+                                size,
+                                &tag,
+                                &stop,
+                                &piece_done[i],
+                                &bytes[i],
+                            )
                         }
                         result => result,
                     }
@@ -277,6 +305,7 @@ impl Probe {
                     file.seek(SeekFrom::Start(offsets[i]))?;
                     file.write_all(&data)?;
                     received[i] = true;
+                    piece_done[i].store(true, Ordering::Release);
                     left -= 1;
                     last_progress = Instant::now();
                     if !hedged[i]
@@ -298,7 +327,7 @@ impl Probe {
             }
             // Completed pieces can be seconds apart on large files. Sample
             // active sockets too, reserving 100% for verified writes.
-            if left == 0 || last_report.elapsed() >= Duration::from_millis(80) {
+            if left == 0 || last_report.elapsed() >= Duration::from_millis(16) {
                 let current = if left == 0 {
                     done
                 } else {
@@ -318,15 +347,31 @@ impl Probe {
             // final wave stalls), hedge stragglers on the dedicated hedge lane.
             if cancel.is_none() && left > 0 && races < max_hedges {
                 let completed = count - left;
+                let hedge_floor = if cfg!(target_os = "android") {
+                    Duration::from_millis(500)
+                } else {
+                    Duration::from_millis(180)
+                };
+                let tail_stall = if cfg!(target_os = "android") {
+                    Duration::from_millis(250)
+                } else {
+                    Duration::from_millis(80)
+                };
                 let cutoff = if completed >= (count / 3).max(2) {
-                    median_duration(&durations)
-                        .map(|med| (med * 3 / 2).max(Duration::from_millis(180)))
+                    median_duration(&durations).map(|med| {
+                        let mult = if cfg!(target_os = "android") {
+                            med * 2
+                        } else {
+                            med * 3 / 2
+                        };
+                        mult.max(hedge_floor)
+                    })
                 } else {
                     None
                 };
                 let stalled = next == count
                     && left <= (streams / 3).max(2)
-                    && last_progress.elapsed() >= Duration::from_millis(80);
+                    && last_progress.elapsed() >= tail_stall;
                 if cutoff.is_some() || stalled {
                     let mut candidates: Vec<(usize, usize)> = (0..next)
                         .filter(|&i| {
@@ -384,6 +429,7 @@ mod tests {
                     p.size,
                     p.size,
                     &p.tag,
+                    &AtomicBool::new(false),
                     &AtomicBool::new(false),
                     &AtomicUsize::new(0)
                 )

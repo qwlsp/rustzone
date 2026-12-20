@@ -90,6 +90,13 @@ impl RustZone {
                         },
                     ),
                 );
+            let cur_page = self.current_preview_page().unwrap_or(0);
+            let is_bookmarked =
+                course_id != 0 && self.annotations.is_bookmarked(course_id, tid, cur_page);
+            let ann_count = self
+                .annotations
+                .get(course_id, tid)
+                .map_or(0, |a| a.bookmarks.len() + a.highlights.len());
             zoom_tools = zoom_tools
                 .child(zoom_capsule)
                 .child(
@@ -100,8 +107,75 @@ impl RustZone {
                     .on_press(|s: &mut RustZone| {
                         s.toggle_preview_text();
                     }),
-                )
-                .child(el().w(1.0).h(18.0).mx(2.0).fill(divider_subtle()));
+                );
+            if course_id != 0 {
+                zoom_tools = zoom_tools.child(
+                    icon_control(
+                        "preview/bookmark",
+                        if is_bookmarked {
+                            "Remove page bookmark (Ctrl+B)"
+                        } else {
+                            "Bookmark page (Ctrl+B)"
+                        },
+                        icon(
+                            "book",
+                            16.0,
+                            rgb(if is_bookmarked {
+                                p.accent
+                            } else {
+                                p.foreground
+                            }),
+                        ),
+                    )
+                    .fill(if is_bookmarked {
+                        tint(p.accent, 0x1c)
+                    } else {
+                        rune::Color::TRANSPARENT
+                    })
+                    .on_press(|s: &mut RustZone| s.toggle_current_preview_bookmark()),
+                );
+                if prev.selection.is_some() {
+                    zoom_tools = zoom_tools.child(
+                        icon_control(
+                            "preview/highlight",
+                            "Save selected text as highlight",
+                            icon("edit", 16.0, rgb(p.accent)),
+                        )
+                        .fill(tint(p.accent, 0x1c))
+                        .on_press(|s: &mut RustZone| s.highlight_current_preview_selection()),
+                    );
+                }
+                let marks_active = self.annotations_drawer_open;
+                let marks_tip = if ann_count > 0 {
+                    format!("Bookmarks and highlights ({ann_count})")
+                } else {
+                    "Bookmarks and highlights".into()
+                };
+                zoom_tools = zoom_tools.child(
+                    icon_control(
+                        "preview/marks-drawer",
+                        &marks_tip,
+                        icon(
+                            "layers",
+                            16.0,
+                            rgb(if marks_active || ann_count > 0 {
+                                p.accent
+                            } else {
+                                p.foreground
+                            }),
+                        ),
+                    )
+                    .fill(if marks_active {
+                        tint(p.accent, 0x1c)
+                    } else {
+                        rune::Color::TRANSPARENT
+                    })
+                    .on_press(|s: &mut RustZone| {
+                        s.annotations_drawer_open = !s.annotations_drawer_open;
+                    }),
+                );
+            }
+            zoom_tools = zoom_tools.child(el().w(1.0).h(18.0).mx(2.0).fill(divider_subtle()));
         }
 
         let can_pin = prev.archive_parent.is_none()
@@ -930,13 +1004,176 @@ impl RustZone {
             }
         };
 
+        let mut main_area = row().w_full().grow(1.0).min_h(0.0).child(body);
+
+        if !is_mobile && self.annotations_drawer_open && course_id != 0 {
+            let ann = self.annotations.get(course_id, tid);
+            let mut drawer_body = col()
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .padding(14.0)
+                .gap(12.0)
+                .scroll(scroll_spec());
+
+            drawer_body = drawer_body.child(
+                text("Bookmarks")
+                    .font(font_ui(12.0, 700.0))
+                    .color(rgb(p.muted)),
+            );
+            let bookmarks = ann.map(|a| a.bookmarks.as_slice()).unwrap_or(&[]);
+            if bookmarks.is_empty() {
+                drawer_body = drawer_body.child(caption("No bookmarked pages yet."));
+            } else {
+                for b in bookmarks {
+                    let target_ix = b.page_ix;
+                    let label = b.label.clone();
+                    let label_rm = b.label.clone();
+                    drawer_body = drawer_body.child(
+                        row()
+                            .key(format!("ann/bm/{tid}/{target_ix}"))
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .px(10.0)
+                            .py(7.0)
+                            .radius(r_sm())
+                            .fill(tint(p.foreground, 0x06))
+                            .hover_fill(tint(p.accent, 0x16))
+                            .cursor(Cursor::Pointer)
+                            .on_press_tx(move |s: &mut RustZone, tx: &mut Tx| {
+                                s.jump_preview_to_page(target_ix, Some(tx));
+                            })
+                            .child(
+                                text(label)
+                                    .font(font_ui(12.5, 600.0))
+                                    .color(rgb(p.foreground)),
+                            )
+                            .child(
+                                icon_button(
+                                    format!("ann/bm-rm/{tid}/{target_ix}"),
+                                    "close",
+                                    "Remove bookmark",
+                                )
+                                .on_press(move |s: &mut RustZone| {
+                                    s.annotations.toggle_bookmark(
+                                        course_id,
+                                        tid,
+                                        target_ix,
+                                        label_rm.clone(),
+                                    );
+                                }),
+                            ),
+                    );
+                }
+            }
+
+            drawer_body = drawer_body.child(
+                text("Highlights")
+                    .font(font_ui(12.0, 700.0))
+                    .color(rgb(p.muted)),
+            );
+            let highlights = ann.map(|a| a.highlights.as_slice()).unwrap_or(&[]);
+            if highlights.is_empty() {
+                drawer_body = drawer_body.child(
+                    caption("Select text in a document and press Highlight to save it here.")
+                        .wrap(),
+                );
+            } else {
+                for h in highlights {
+                    let target_ix = h.page_ix;
+                    let hid = h.id;
+                    drawer_body = drawer_body.child(
+                        col()
+                            .key(format!("ann/hl/{tid}/{hid}"))
+                            .w_full()
+                            .padding(10.0)
+                            .gap(6.0)
+                            .radius(r_sm())
+                            .fill(tint(p.accent, 0x12))
+                            .border(1.0, tint(p.accent, 0x30))
+                            .cursor(Cursor::Pointer)
+                            .on_press_tx(move |s: &mut RustZone, tx: &mut Tx| {
+                                s.jump_preview_to_page(target_ix, Some(tx));
+                            })
+                            .child(
+                                text(h.text.as_str())
+                                    .font(font_ui(12.5, 400.0))
+                                    .color(rgb(p.foreground))
+                                    .wrap(),
+                            )
+                            .child(
+                                row()
+                                    .w_full()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(caption(format!("Page {}", target_ix + 1)))
+                                    .child(
+                                        icon_button(
+                                            format!("ann/hl-rm/{tid}/{hid}"),
+                                            "close",
+                                            "Remove highlight",
+                                        )
+                                        .on_press(move |s: &mut RustZone| {
+                                            s.annotations.remove_highlight(course_id, tid, hid);
+                                        }),
+                                    ),
+                            ),
+                    );
+                }
+            }
+
+            let drawer = col()
+                .key("preview/annotations-drawer")
+                .w(280.0)
+                .h_full()
+                .shrink_by(0.0)
+                .fill(rgb(p.panel))
+                .border_sides([0.0, 0.0, 0.0, 1.0], divider_color())
+                .child(
+                    row()
+                        .w_full()
+                        .px(14.0)
+                        .py(11.0)
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            text("Bookmarks & Highlights")
+                                .font(font_ui(13.0, 700.0))
+                                .color(rgb(p.foreground)),
+                        )
+                        .child(
+                            icon_button("ann/close", "close", "Close panel")
+                                .on_press(|s: &mut RustZone| s.annotations_drawer_open = false),
+                        ),
+                )
+                .child(el().w_full().h(1.0).fill(divider_subtle()))
+                .child(drawer_body)
+                .child(el().w_full().h(1.0).fill(divider_subtle()))
+                .child(
+                    row()
+                        .w_full()
+                        .padding(12.0)
+                        .child(
+                            button("ann/export-revision", "Export Course Revision Sheet")
+                                .w_full()
+                                .on_press(|s: &mut RustZone| s.export_course_revision_sheet()),
+                        ),
+                );
+            main_area = main_area.child(drawer);
+        }
+
+        if !is_mobile && self.note_editor.as_ref().is_some_and(|n| n.docked) {
+            main_area = main_area.child(self.note_editor_panel(true));
+        }
+
         col()
             .w_full()
             .h_full()
             .grow(1.0)
             .min_h(0.0)
             .child(toolbar)
-            .child(body)
+            .child(main_area)
     }
 
     fn archive_view(&self, listing: &crate::preview::archive::Listing, mobile: bool) -> El {
@@ -1213,89 +1450,113 @@ impl RustZone {
                 }
                 grid = grid.child(hdr);
 
-                // Data rows with dynamic wrapped heights, merged spans, and styles.
-                for (r_ix, srow) in sheet.rows.iter().enumerate() {
-                    let row_bg = if r_ix % 2 == 1 {
-                        rgb(p.panel)
-                    } else {
-                        rgb(p.background)
-                    };
-                    let mut trow = row()
-                        .key(format!("sheet/{active_sheet}/r/{r_ix}"))
-                        .fill(row_bg)
-                        .border_sides([0.0, 0.0, 1.0, 0.0], grid_line)
-                        .child(
-                            el().w(gutter_w)
+                // Data rows virtualized so large workbooks only mount visible rows.
+                let row_indices: Vec<usize> = (0..sheet.rows.len()).collect();
+                let data_rows = self.windowed_rows(
+                    col(),
+                    format!("sheet/{active_sheet}/rows"),
+                    row_indices,
+                    34.0,
+                    move |_, _, &r_ix| format!("sheet/{active_sheet}/r/{r_ix}"),
+                    move |s, _, &r_ix| {
+                        let Some(office::NativeOfficeDoc::Workbook(sheets)) =
+                            s.doc_preview.as_ref().and_then(|d| d.office.as_ref())
+                        else {
+                            return el();
+                        };
+                        let Some(sheet) = sheets.get(active_sheet) else {
+                            return el();
+                        };
+                        let Some(srow) = sheet.rows.get(r_ix) else {
+                            return el();
+                        };
+                        let p = palette();
+                        let grid_line = tint(p.foreground, 0x12);
+                        let col_count = sheet.col_count;
+                        let widths = &sheet.col_widths;
+                        let row_bg = if r_ix % 2 == 1 {
+                            rgb(p.panel)
+                        } else {
+                            rgb(p.background)
+                        };
+                        let mut trow = row()
+                            .key(format!("sheet/{active_sheet}/r/{r_ix}"))
+                            .fill(row_bg)
+                            .border_sides([0.0, 0.0, 1.0, 0.0], grid_line)
+                            .child(
+                                el().w(gutter_w)
+                                    .shrink_by(0.0)
+                                    .px(8.0)
+                                    .py(7.0)
+                                    .fill(rgb(p.panel))
+                                    .justify_end()
+                                    .border_sides([0.0, 1.0, 0.0, 0.0], grid_line)
+                                    .child(
+                                        text(srow.row_num.to_string())
+                                            .font(font_mono(11.0, 500.0))
+                                            .color(rgb(p.muted)),
+                                    ),
+                            );
+
+                        let mut c = 0;
+                        while c < col_count {
+                            let cell = srow.cells.get(c);
+                            let span = cell.map_or(1, |x| x.col_span as usize);
+                            if span == 0 {
+                                c += 1;
+                                continue;
+                            }
+                            let end_c = (c + span).min(col_count);
+                            let cell_w: f32 = widths[c..end_c].iter().sum();
+                            let is_banner = cell.is_some_and(|x| x.header_fill)
+                                || (r_ix == 0 && span > 1);
+                            let is_bold = cell.is_some_and(|x| x.bold)
+                                || (r_ix == 0 && cell.is_some_and(|x| !x.text.is_empty()));
+                            let is_numeric = cell.is_some_and(|x| x.numeric);
+
+                            let mut box_el = el()
+                                .w(cell_w)
                                 .shrink_by(0.0)
-                                .px(8.0)
+                                .px(10.0)
                                 .py(7.0)
-                                .fill(rgb(p.panel))
-                                .justify_end()
-                                .border_sides([0.0, 1.0, 0.0, 0.0], grid_line)
-                                .child(
-                                    text(srow.row_num.to_string())
-                                        .font(font_mono(11.0, 500.0))
-                                        .color(rgb(p.muted)),
-                                ),
-                        );
+                                .border_sides(
+                                    [0.0, if end_c < col_count { 1.0 } else { 0.0 }, 0.0, 0.0],
+                                    grid_line,
+                                );
+                            if is_banner {
+                                box_el = box_el.fill(tint(p.accent, 0x1c));
+                            } else if r_ix == 0 {
+                                box_el = box_el.fill(rgb(p.raised));
+                            }
+                            if is_numeric {
+                                box_el = box_el.justify_end();
+                            }
 
-                    let mut c = 0;
-                    while c < col_count {
-                        let cell = srow.cells.get(c);
-                        let span = cell.map_or(1, |x| x.col_span as usize);
-                        if span == 0 {
-                            c += 1;
-                            continue;
+                            if let Some(cell) = cell
+                                && !cell.text.is_empty()
+                            {
+                                let weight = if is_bold { 600.0 } else { 400.0 };
+                                let font = if is_numeric {
+                                    font_mono(12.5, weight)
+                                } else {
+                                    font_ui(13.0, weight)
+                                };
+                                box_el = box_el.child(
+                                    text(cell.text.as_str())
+                                        .font(font)
+                                        .color(rgb(p.foreground))
+                                        .w_full()
+                                        .wrap()
+                                        .selectable(true),
+                                );
+                            }
+                            trow = trow.child(box_el);
+                            c = end_c;
                         }
-                        let end_c = (c + span).min(col_count);
-                        let cell_w: f32 = widths[c..end_c].iter().sum();
-                        let is_banner = cell.is_some_and(|x| x.header_fill)
-                            || (r_ix == 0 && span > 1);
-                        let is_bold =
-                            cell.is_some_and(|x| x.bold) || (r_ix == 0 && cell.is_some_and(|x| !x.text.is_empty()));
-                        let is_numeric = cell.is_some_and(|x| x.numeric);
-
-                        let mut box_el = el()
-                            .w(cell_w)
-                            .shrink_by(0.0)
-                            .px(10.0)
-                            .py(7.0)
-                            .border_sides(
-                                [0.0, if end_c < col_count { 1.0 } else { 0.0 }, 0.0, 0.0],
-                                grid_line,
-                            );
-                        if is_banner {
-                            box_el = box_el.fill(tint(p.accent, 0x1c));
-                        } else if r_ix == 0 {
-                            box_el = box_el.fill(rgb(p.raised));
-                        }
-                        if is_numeric {
-                            box_el = box_el.justify_end();
-                        }
-
-                        if let Some(cell) = cell
-                            && !cell.text.is_empty()
-                        {
-                            let weight = if is_bold { 600.0 } else { 400.0 };
-                            let font = if is_numeric {
-                                font_mono(12.5, weight)
-                            } else {
-                                font_ui(13.0, weight)
-                            };
-                            box_el = box_el.child(
-                                text(cell.text.as_str())
-                                    .font(font)
-                                    .color(rgb(p.foreground))
-                                    .w_full()
-                                    .wrap()
-                                    .selectable(true),
-                            );
-                        }
-                        trow = trow.child(box_el);
-                        c = end_c;
-                    }
-                    grid = grid.child(trow);
-                }
+                        trow
+                    },
+                );
+                grid = grid.child(data_rows);
             }
         }
 
@@ -1322,7 +1583,7 @@ pub(super) fn source_view(
     let lang = crate::syntax::lang_for_path(title).or_else(|| {
         crate::syntax::lang_for_path(&format!("file.{}", kind.to_ascii_lowercase()))
     });
-    let spans = crate::syntax::highlight(lang, &source.text);
+    let spans = source.highlighted_spans(lang, std::rc::Rc::as_ptr(&p) as usize);
     let wrap = source.wrap.unwrap_or(is_mobile);
     let mut code = text(source.text.as_str())
         .key("preview/source-code")

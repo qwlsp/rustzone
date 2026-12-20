@@ -569,6 +569,39 @@ pub fn find_chromium() -> Option<PathBuf> {
     }
 }
 
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+fn cmdline_contains_flag(args: &str, needle: &str, case_insensitive: bool) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    let haystack_owned;
+    let needle_owned;
+    let (haystack, pat) = if case_insensitive {
+        haystack_owned = args.to_ascii_lowercase();
+        needle_owned = needle.to_ascii_lowercase();
+        (haystack_owned.as_str(), needle_owned.as_str())
+    } else {
+        (args, needle)
+    };
+    let bytes = haystack.as_bytes();
+    let mut offset = 0;
+    while let Some(pos) = haystack[offset..].find(pat) {
+        let start = offset + pos;
+        let end = start + pat.len();
+        let left_ok = start == 0
+            || bytes[start - 1].is_ascii_whitespace()
+            || bytes[start - 1] == b'"';
+        let right_ok = end == bytes.len()
+            || bytes[end].is_ascii_whitespace()
+            || bytes[end] == b'"';
+        if left_ok && right_ok {
+            return true;
+        }
+        offset = start + 1;
+    }
+    false
+}
+
 fn find_matching_browser_pids(needle: &str, my_pid: u32) -> Vec<u32> {
     #[cfg(target_os = "macos")]
     {
@@ -584,11 +617,7 @@ fn find_matching_browser_pids(needle: &str, my_pid: u32) -> Vec<u32> {
                 let trimmed = line.trim_start();
                 let (pid_str, args) = trimmed.split_once(char::is_whitespace)?;
                 let id = pid_str.parse::<u32>().ok()?;
-                (id != my_pid
-                    && args
-                        .split_whitespace()
-                        .any(|arg| arg.trim_matches('"') == needle))
-                .then_some(id)
+                (id != my_pid && cmdline_contains_flag(args, needle, false)).then_some(id)
             })
             .collect()
     }
@@ -597,8 +626,10 @@ fn find_matching_browser_pids(needle: &str, my_pid: u32) -> Vec<u32> {
     {
         use std::os::windows::process::CommandExt;
         let Ok(output) = std::process::Command::new(
-            std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_default())
-                .join(r"System32\WindowsPowerShell\v1.0\powershell.exe"),
+            std::path::PathBuf::from(
+                std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into()),
+            )
+            .join(r"System32\WindowsPowerShell\v1.0\powershell.exe"),
         )
         .creation_flags(0x08000000)
         .args([
@@ -616,11 +647,7 @@ fn find_matching_browser_pids(needle: &str, my_pid: u32) -> Vec<u32> {
             .filter_map(|line| {
                 let (pid_str, args) = line.trim_start().split_once(char::is_whitespace)?;
                 let id = pid_str.parse::<u32>().ok()?;
-                (id != my_pid
-                    && args
-                        .split_whitespace()
-                        .any(|arg| arg.trim_matches('"').eq_ignore_ascii_case(needle)))
-                .then_some(id)
+                (id != my_pid && cmdline_contains_flag(args, needle, true)).then_some(id)
             })
             .collect()
     }
@@ -655,11 +682,16 @@ fn find_matching_browser_pids(needle: &str, my_pid: u32) -> Vec<u32> {
     }
 }
 
+#[cfg(unix)]
+unsafe extern "C" {
+    fn kill(pid: i32, sig: i32) -> i32;
+}
+
 #[cfg(not(target_os = "windows"))]
 fn pid_is_alive(pid: u32) -> bool {
     #[cfg(target_os = "macos")]
     {
-        pid > 0 && pid <= i32::MAX as u32 && unsafe { libc::kill(pid as i32, 0) == 0 }
+        pid > 0 && pid <= i32::MAX as u32 && unsafe { kill(pid as i32, 0) == 0 }
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -716,19 +748,13 @@ pub fn cleanup_stale_auth_browsers(profile: &Path) {
 
     #[cfg(not(target_os = "windows"))]
     if !pids.is_empty() {
+        const SIGKILL: i32 = 9;
+        const SIGTERM: i32 = 15;
         let send_signal = |pid: u32, kill_flag: bool| {
-            #[cfg(target_os = "macos")]
-            unsafe {
-                libc::kill(pid as i32, if kill_flag { libc::SIGKILL } else { libc::SIGTERM });
-            }
-            #[cfg(not(target_os = "macos"))]
-            {
-                let _ = Command::new("kill")
-                    .args([if kill_flag { "-KILL" } else { "-TERM" }, &pid.to_string()])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status();
+            if pid > 0 && pid <= i32::MAX as u32 {
+                unsafe {
+                    kill(pid as i32, if kill_flag { SIGKILL } else { SIGTERM });
+                }
             }
         };
         for &pid in &pids {
@@ -1854,7 +1880,7 @@ fn build_learningzone_cookie_header(cookies: &[CdpCookie]) -> Option<String> {
 
 #[cfg(target_os = "android")]
 fn verify_cookie_live(cookie_header: &str) -> bool {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
+    let agent: ureq::Agent = crate::api::network::agent_config_builder()
         .timeout_global(Some(Duration::from_secs(5)))
         .max_redirects(0)
         .http_status_as_error(false)
@@ -1876,7 +1902,10 @@ fn verify_cookie_live_with(agent: &ureq::Agent, cookie_header: &str) -> bool {
     let versions = agent
         .get(&format!("{BASE}/d2l/api/versions/"))
         .header("Cookie", cookie_header)
-        .header("User-Agent", "RustZone/0.2 (student desktop client)")
+        .header(
+            "User-Agent",
+            concat!("RustZone/", env!("CARGO_PKG_VERSION"), " (student desktop client)"),
+        )
         .header("Referer", &format!("{BASE}/d2l/home"))
         .call()
         .ok()
@@ -1903,7 +1932,10 @@ fn verify_cookie_live_with(agent: &ureq::Agent, cookie_header: &str) -> bool {
         if let Ok(mut resp) = agent
             .get(&path)
             .header("Cookie", cookie_header)
-            .header("User-Agent", "RustZone/0.2 (student desktop client)")
+            .header(
+            "User-Agent",
+            concat!("RustZone/", env!("CARGO_PKG_VERSION"), " (student desktop client)"),
+        )
             .header("Referer", &format!("{BASE}/d2l/home"))
             .call()
         {
@@ -1946,6 +1978,9 @@ impl CdpSocket {
     fn connect(ws_url: &str) -> Result<Self> {
         let url = Url::parse(ws_url)?;
         let host = url.host_str().context("Missing WS host")?;
+        if !matches!(host, "127.0.0.1" | "localhost" | "[::1]" | "::1") {
+            anyhow::bail!("Refusing non-loopback CDP WebSocket host: {host}");
+        }
         let port = url.port_or_known_default().context("Missing WS port")?;
         let mut path = url.path().to_owned();
         if let Some(q) = url.query() {
@@ -2242,5 +2277,27 @@ mod tests {
         assert!(silent.silent);
         assert!(silent.use_saved_credentials);
         assert!(!silent.persist_override);
+    }
+
+    #[test]
+    fn cmdline_contains_flag_matches_paths_with_spaces() {
+        let mac_args = r#"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome --user-data-dir=/Users/alice/Library/Application Support/rustzone/auth-profile --remote-debugging-port=9222"#;
+        assert!(cmdline_contains_flag(
+            mac_args,
+            "--user-data-dir=/Users/alice/Library/Application Support/rustzone/auth-profile",
+            false
+        ));
+        assert!(!cmdline_contains_flag(
+            mac_args,
+            "--user-data-dir=/Users/alice/Library/Application Support/rustzone/auth",
+            false
+        ));
+
+        let win_args = r#""C:\Program Files\Google\Chrome\Application\chrome.exe" "--user-data-dir=C:\Users\John Smith\AppData\Local\rustzone\auth-profile" --no-first-run"#;
+        assert!(cmdline_contains_flag(
+            win_args,
+            r"--user-data-dir=c:\users\john smith\appdata\local\rustzone\auth-profile",
+            true
+        ));
     }
 }

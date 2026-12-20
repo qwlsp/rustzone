@@ -1,0 +1,370 @@
+//! Local cross-document full-text search index over cached course files and study notes.
+use crate::cache;
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::HashMap,
+    fs,
+    path::{Path, PathBuf},
+    time::UNIX_EPOCH,
+};
+
+const MAX_TEXT_FILE_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_PAGE_CHARS: usize = 32_000;
+const MAX_PAGES_PER_DOC: usize = 120;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct IndexedDoc {
+    pub course_id: u64,
+    pub topic_id: u64,
+    pub title: String,
+    pub kind: String,
+    pub is_note: bool,
+    pub modified_secs: u64,
+    pub byte_len: u64,
+    pub pages: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct FullTextHit {
+    pub course_id: u64,
+    pub topic_id: u64,
+    pub title: String,
+    pub kind: String,
+    pub is_note: bool,
+    pub page_ix: usize,
+    pub total_pages: usize,
+    pub snippet: String,
+    pub score: i32,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct FullTextIndex {
+    /// Keyed by `(course_id, topic_id, is_note)`
+    docs: HashMap<(u64, u64, bool), IndexedDoc>,
+}
+
+impl FullTextIndex {
+    pub fn path() -> PathBuf {
+        cache::cache_dir().join("fulltext_index.json")
+    }
+
+    pub fn load() -> Self {
+        cache::read_json(&Self::path()).unwrap_or_default()
+    }
+
+    pub fn save(&self) {
+        let _ = cache::write_json_atomic(&Self::path(), self);
+    }
+
+    pub fn len(&self) -> usize {
+        self.docs.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.docs.is_empty()
+    }
+
+    pub fn upsert_note(&mut self, course_id: u64, topic_id: u64, title: &str, content: &str) {
+        let trimmed = content.trim();
+        let key = (course_id, topic_id, true);
+        if trimmed.is_empty() {
+            self.docs.remove(&key);
+            return;
+        }
+        let page = truncate_chars(trimmed, MAX_PAGE_CHARS);
+        self.docs.insert(
+            key,
+            IndexedDoc {
+                course_id,
+                topic_id,
+                title: title.to_owned(),
+                kind: "Note".to_owned(),
+                is_note: true,
+                modified_secs: 0,
+                byte_len: trimmed.len() as u64,
+                pages: vec![page],
+            },
+        );
+    }
+
+    pub fn index_file(
+        &mut self,
+        course_id: u64,
+        topic_id: u64,
+        title: &str,
+        kind: &str,
+        path: &Path,
+    ) -> bool {
+        let Ok(meta) = fs::metadata(path) else {
+            return false;
+        };
+        let byte_len = meta.len();
+        let modified_secs = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let key = (course_id, topic_id, false);
+        if let Some(existing) = self.docs.get(&key)
+            && existing.byte_len == byte_len
+            && existing.modified_secs == modified_secs
+            && existing.title == title
+        {
+            return false;
+        }
+        let Some(pages) = extract_file_pages(path, kind) else {
+            return false;
+        };
+        if pages.iter().all(|p| p.trim().is_empty()) {
+            return false;
+        }
+        self.docs.insert(
+            key,
+            IndexedDoc {
+                course_id,
+                topic_id,
+                title: title.to_owned(),
+                kind: kind.to_owned(),
+                is_note: false,
+                modified_secs,
+                byte_len,
+                pages,
+            },
+        );
+        true
+    }
+
+    pub fn search(
+        &self,
+        query: &str,
+        course_filter: Option<u64>,
+        limit: usize,
+    ) -> Vec<FullTextHit> {
+        let q = query.trim().to_lowercase();
+        if q.len() < 2 {
+            return Vec::new();
+        }
+        let tokens: Vec<&str> = q.split_whitespace().filter(|t| !t.is_empty()).collect();
+        if tokens.is_empty() {
+            return Vec::new();
+        }
+
+        let mut hits = Vec::new();
+        for doc in self.docs.values() {
+            if let Some(cid) = course_filter
+                && doc.course_id != cid
+            {
+                continue;
+            }
+            let mut best: Option<(usize, i32, String)> = None;
+            for (page_ix, page_text) in doc.pages.iter().enumerate() {
+                if page_text.is_empty() {
+                    continue;
+                }
+                let lower = page_text.to_lowercase();
+                if !tokens.iter().all(|tok| lower.contains(tok)) {
+                    continue;
+                }
+                let exact_pos = lower.find(&q);
+                let first_pos = exact_pos.or_else(|| lower.find(tokens[0])).unwrap_or(0);
+                let mut score = if exact_pos.is_some() { 120 } else { 70 };
+                let count = lower.matches(tokens[0]).count().min(10) as i32;
+                score += count * 4;
+                if doc.is_note {
+                    score += 10;
+                }
+                if best.as_ref().is_none_or(|(_, s, _)| score > *s) {
+                    let snippet = build_snippet(page_text, first_pos, q.len().max(tokens[0].len()));
+                    best = Some((page_ix, score, snippet));
+                }
+            }
+            if let Some((page_ix, score, snippet)) = best {
+                hits.push(FullTextHit {
+                    course_id: doc.course_id,
+                    topic_id: doc.topic_id,
+                    title: doc.title.clone(),
+                    kind: doc.kind.clone(),
+                    is_note: doc.is_note,
+                    page_ix,
+                    total_pages: doc.pages.len(),
+                    snippet,
+                    score,
+                });
+            }
+        }
+
+        hits.sort_by(|a, b| {
+            b.score
+                .cmp(&a.score)
+                .then_with(|| a.title.cmp(&b.title))
+                .then_with(|| a.page_ix.cmp(&b.page_ix))
+        });
+        hits.truncate(limit);
+        hits
+    }
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    let normalized = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if normalized.chars().count() <= max_chars {
+        normalized
+    } else {
+        normalized.chars().take(max_chars).collect()
+    }
+}
+
+fn build_snippet(text: &str, byte_pos: usize, match_len: usize) -> String {
+    let mut start = byte_pos.saturating_sub(44);
+    while start > 0 && !text.is_char_boundary(start) {
+        start -= 1;
+    }
+    if start > 0
+        && let Some(ws) = text[start..byte_pos.min(text.len())].find(char::is_whitespace)
+    {
+        start += ws + 1;
+    }
+    let mut end = (byte_pos + match_len + 76).min(text.len());
+    while end < text.len() && !text.is_char_boundary(end) {
+        end += 1;
+    }
+    let slice = text[start..end].trim();
+    let prefix = if start > 0 { "…" } else { "" };
+    let suffix = if end < text.len() { "…" } else { "" };
+    format!("{prefix}{slice}{suffix}")
+}
+
+fn extract_file_pages(path: &Path, kind: &str) -> Option<Vec<String>> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    let kind_up = kind.to_ascii_uppercase();
+
+    if ext == "pdf" || kind_up == "PDF" {
+        return extract_pdf_pages(path);
+    }
+    if ext == "pptx" || kind_up == "PPTX" {
+        return extract_page_doc(crate::preview::PageSource::Pptx(path.to_path_buf()));
+    }
+    if ext == "docx" || kind_up == "DOCX" {
+        return extract_page_doc(crate::preview::PageSource::Docx(path.to_path_buf()));
+    }
+    if matches!(ext.as_str(), "html" | "htm" | "xhtml") || kind_up == "HTML" {
+        let meta = fs::metadata(path).ok()?;
+        if meta.len() > MAX_TEXT_FILE_BYTES {
+            return None;
+        }
+        let raw = fs::read_to_string(path).ok()?;
+        let plain = crate::api::strip_html_plain(&raw);
+        return Some(vec![truncate_chars(&plain, MAX_PAGE_CHARS)]);
+    }
+    if matches!(
+        ext.as_str(),
+        "txt"
+            | "md"
+            | "markdown"
+            | "rs"
+            | "py"
+            | "js"
+            | "ts"
+            | "tsx"
+            | "jsx"
+            | "java"
+            | "c"
+            | "cpp"
+            | "h"
+            | "hpp"
+            | "cs"
+            | "go"
+            | "rb"
+            | "php"
+            | "sql"
+            | "json"
+            | "toml"
+            | "yaml"
+            | "yml"
+            | "xml"
+            | "csv"
+            | "css"
+            | "sh"
+            | "bash"
+    ) {
+        let meta = fs::metadata(path).ok()?;
+        if meta.len() > MAX_TEXT_FILE_BYTES {
+            return None;
+        }
+        let raw = fs::read_to_string(path).ok()?;
+        return Some(vec![truncate_chars(&raw, MAX_PAGE_CHARS)]);
+    }
+    None
+}
+
+fn extract_page_doc(source: crate::preview::PageSource) -> Option<Vec<String>> {
+    let doc = source.open().ok()?;
+    let layouts = doc.layouts(|| true).ok()?;
+    let pages: Vec<String> = layouts
+        .into_iter()
+        .take(MAX_PAGES_PER_DOC)
+        .map(|l| {
+            let joined = l
+                .words
+                .iter()
+                .map(|w| w.text.as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+            truncate_chars(&joined, MAX_PAGE_CHARS)
+        })
+        .collect();
+    Some(pages)
+}
+
+#[cfg(not(target_os = "android"))]
+fn extract_pdf_pages(path: &Path) -> Option<Vec<String>> {
+    extract_page_doc(crate::preview::PageSource::Pdf(path.to_path_buf()))
+}
+
+#[cfg(target_os = "android")]
+fn extract_pdf_pages(_path: &Path) -> Option<Vec<String>> {
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn full_text_search_indexes_notes_and_text_files_with_snippets() {
+        let mut idx = FullTextIndex::default();
+        idx.upsert_note(
+            10,
+            101,
+            "Lecture 3 Notes",
+            "Database normalization removes update anomalies in third normal form.",
+        );
+        let dir = std::env::temp_dir().join(format!("rz-ft-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let file = dir.join("week4.html");
+        fs::write(
+            &file,
+            "<h1>Backpropagation</h1><p>Gradient descent updates neural network weights.</p>",
+        )
+        .unwrap();
+        assert!(idx.index_file(10, 102, "Week 4 Slides", "HTML", &file));
+        // Second call with unchanged mtime/size is a no-op
+        assert!(!idx.index_file(10, 102, "Week 4 Slides", "HTML", &file));
+
+        let hits = idx.search("gradient descent", Some(10), 10);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].topic_id, 102);
+        assert!(hits[0].snippet.contains("Gradient descent"));
+
+        let note_hits = idx.search("third normal", None, 10);
+        assert_eq!(note_hits.len(), 1);
+        assert!(note_hits[0].is_note);
+        assert_eq!(note_hits[0].topic_id, 101);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

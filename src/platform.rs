@@ -101,36 +101,32 @@ pub fn open_target(target: impl AsRef<OsStr>) -> std::io::Result<()> {
     }
     #[cfg(target_os = "windows")]
     {
-        use windows_sys::Win32::UI::Shell::ShellExecuteW;
-        let op = to_wide_null("open");
         let file = to_wide_null(shell_target(target.as_ref())?);
-        use windows_sys::Win32::System::Com::{
-            COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize,
-        };
-        let initialized =
-            unsafe { CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32) } >= 0;
-        // SW_SHOWNORMAL = 1
-        let res = unsafe {
-            ShellExecuteW(
-                std::ptr::null_mut(),
-                op.as_ptr(),
-                file.as_ptr(),
-                std::ptr::null(),
-                std::ptr::null(),
-                1,
-            )
-        };
-        if initialized {
-            unsafe {
-                CoUninitialize();
+        std::thread::spawn(move || {
+            use windows_sys::Win32::System::Com::{
+                COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize,
+            };
+            use windows_sys::Win32::UI::Shell::ShellExecuteW;
+            let op = to_wide_null("open");
+            let initialized =
+                unsafe { CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32) } >= 0;
+            // SW_SHOWNORMAL = 1
+            let _ = unsafe {
+                ShellExecuteW(
+                    std::ptr::null_mut(),
+                    op.as_ptr(),
+                    file.as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    1,
+                )
+            };
+            if initialized {
+                unsafe {
+                    CoUninitialize();
+                }
             }
-        }
-        if (res as isize) <= 32 {
-            return Err(std::io::Error::other(format!(
-                "ShellExecuteW failed with code {}",
-                res as isize
-            )));
-        }
+        });
         Ok(())
     }
     #[cfg(all(not(target_os = "android"), not(target_os = "windows")))]
@@ -535,6 +531,19 @@ pub fn send_desktop_notification(title: &str, body: &str) {
             UNAuthorizationOptions, UNMutableNotificationContent, UNNotificationRequest,
             UNUserNotificationCenter,
         };
+        use std::sync::{
+            Mutex, OnceLock,
+            atomic::{AtomicU64, Ordering},
+        };
+        enum AuthState {
+            Unrequested,
+            Pending(Vec<(String, String)>),
+            Granted,
+            Denied,
+        }
+        static AUTH: OnceLock<Mutex<AuthState>> = OnceLock::new();
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
         objc2::rc::autoreleasepool(|_| {
             // UserNotifications requires a bundle identifier. Unbundled CLI
             // builds have no notification identity.
@@ -546,10 +555,8 @@ pub fn send_desktop_notification(title: &str, body: &str) {
                     let content = UNMutableNotificationContent::new();
                     content.setTitle(&NSString::from_str(title));
                     content.setBody(&NSString::from_str(body));
-                    let id = NSString::from_str(&format!(
-                        "rustzone-{:?}",
-                        std::time::SystemTime::now()
-                    ));
+                    let seq = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+                    let id = NSString::from_str(&format!("rustzone-{seq}"));
                     let request = UNNotificationRequest::requestWithIdentifier_content_trigger(
                         &id, &content, None,
                     );
@@ -557,18 +564,51 @@ pub fn send_desktop_notification(title: &str, body: &str) {
                         .addNotificationRequest_withCompletionHandler(&request, None);
                 });
             };
-            static INIT: std::sync::Once = std::sync::Once::new();
-            let mut requested = false;
-            INIT.call_once(|| {
-                requested = true;
-                let title = title.to_owned();
-                let body = body.to_owned();
+            let auth = AUTH.get_or_init(|| Mutex::new(AuthState::Unrequested));
+            let should_request = {
+                let mut state = auth.lock().unwrap_or_else(|e| e.into_inner());
+                match &mut *state {
+                    AuthState::Granted => {
+                        drop(state);
+                        post(title, body);
+                        return;
+                    }
+                    AuthState::Denied => return,
+                    AuthState::Pending(queue) => {
+                        if queue.len() < 16 {
+                            queue.push((title.to_owned(), body.to_owned()));
+                        }
+                        return;
+                    }
+                    AuthState::Unrequested => {
+                        *state = AuthState::Pending(vec![(title.to_owned(), body.to_owned())]);
+                        true
+                    }
+                }
+            };
+            if should_request {
                 let on_access = block2::RcBlock::new(
                     move |allowed: objc2::runtime::Bool, _: *mut objc2_foundation::NSError| {
-                        if !allowed.as_bool() {
-                            return;
+                        let queued = {
+                            let mut state = auth.lock().unwrap_or_else(|e| e.into_inner());
+                            let items = match std::mem::replace(
+                                &mut *state,
+                                if allowed.as_bool() {
+                                    AuthState::Granted
+                                } else {
+                                    AuthState::Denied
+                                },
+                            ) {
+                                AuthState::Pending(items) => items,
+                                _ => Vec::new(),
+                            };
+                            items
+                        };
+                        if allowed.as_bool() {
+                            for (t, b) in queued {
+                                post(&t, &b);
+                            }
                         }
-                        post(&title, &body);
                     },
                 );
                 let center = UNUserNotificationCenter::currentNotificationCenter();
@@ -577,9 +617,6 @@ pub fn send_desktop_notification(title: &str, body: &str) {
                     UNAuthorizationOptions::Alert,
                     &on_access,
                 );
-            });
-            if !requested {
-                post(title, body);
             }
         });
     }

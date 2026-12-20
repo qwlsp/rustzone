@@ -117,6 +117,10 @@ impl Client {
         let response = req
             .config()
             .timeout_global(None)
+            .timeout_resolve(Some(Duration::from_secs(10)))
+            .timeout_connect(Some(Duration::from_secs(10)))
+            .timeout_per_write(Some(Duration::from_secs(15)))
+            .timeout_recv_response(Some(Duration::from_secs(20)))
             .timeout_per_read(Some(Duration::from_secs(30)))
             .build()
             .call()

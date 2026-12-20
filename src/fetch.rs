@@ -23,9 +23,9 @@ pub(super) fn resources_for_tab(tab: CourseTab) -> &'static [Resource] {
     }
 }
 
-const WORKERS: usize = 10;
-const BACKGROUND_WORKERS: usize = 8;
-const DEADLINE_WORKERS: usize = 4;
+const WORKERS: usize = if cfg!(target_os = "android") { 6 } else { 10 };
+const BACKGROUND_WORKERS: usize = if cfg!(target_os = "android") { 4 } else { 8 };
+const DEADLINE_WORKERS: usize = if cfg!(target_os = "android") { 2 } else { 4 };
 
 type Job = (u64, Resource);
 
@@ -448,11 +448,13 @@ impl RustZone {
         self.notification_limit = 30;
         self.notification_grades = false;
         if self.client.is_some() && !self.offline {
-            for c in &self.courses {
-                if c.year().is_some() || self.course.as_ref().is_some_and(|v| v.id == c.id) {
-                    self.fetches.enqueue((c.id, Activity), true);
-                    self.fetches.enqueue((c.id, Grades), true);
-                }
+            for c in &self.visible_courses_cache {
+                self.fetches.enqueue((c.id, Activity), true);
+                self.fetches.enqueue((c.id, Grades), true);
+            }
+            if let Some(active) = &self.course {
+                self.fetches.enqueue((active.id, Activity), true);
+                self.fetches.enqueue((active.id, Grades), true);
             }
             self.run_fetches();
         }
@@ -490,7 +492,7 @@ impl RustZone {
                 None
             };
             let overlap_statuses = kind == Deadlines
-                && self.deadlines_cache.get(&id).is_none_or(|items| {
+                && self.deadlines_cache.get(&id).is_some_and(|items| {
                     items
                         .iter()
                         .any(|d| d.kind == api::DeadlineKind::Assignment)

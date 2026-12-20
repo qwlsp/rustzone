@@ -1,17 +1,19 @@
 //! Course Content browser: module sidebar, topic list, and live inline preview pane.
 use crate::{
-    AppMsg, ContentPane, ContentPreview, HoverPeekTarget, LoadProgress, RustZone,
-    api::{Toc, Topic},
+    AppMsg, AssignmentSubmitState, ContentPane, ContentPreview, HoverPeekTarget, LoadProgress,
+    RustZone,
+    api::{self, Toc, Topic},
     cache, motion, office, preview,
+    quiz::{QuizAvailability, QuizSummary},
     theme::palette,
     ui::{
-        breakable_name, button_accent, caption, contrast_text, divider_color, divider_subtle,
-        font_ui, glass_tokens, h_divider, icon, icon_button, icon_control, progress_card, r_md,
-        r_sm, rgb, scroll_spec, tint,
+        breakable_name, button_accent, button_icon_accent, caption, contrast_text, divider_color,
+        divider_subtle, font_ui, glass_tokens, h_divider, icon, icon_button, icon_control, pill,
+        progress_card, r_lg, r_md, r_sm, rgb, scroll_spec, tint,
     },
-    views::display_file_title,
+    views::{assignment::assignment_date, display_file_title},
 };
-use rune::{Color, Cursor, El, SurfaceFit, col, el, row, text};
+use rune::{Color, Cursor, El, SurfaceFit, Tx, col, el, row, text, text_input};
 use std::sync::{Arc, atomic::Ordering};
 
 #[derive(Clone)]
@@ -525,6 +527,12 @@ impl RustZone {
         let Some(Entry::Topic(topic)) = entries.get(self.content_selected).cloned() else {
             return;
         };
+        if self.inspector_comment_topic != Some(topic.topic_id) {
+            if self.assignment.is_none() {
+                self.assignment_comment_edit.clear();
+            }
+            self.inspector_comment_topic = topic.dropbox_folder_id().map(|_| topic.topic_id);
+        }
         let course_id = self.course.as_ref().map_or(0, |c| c.id);
         self.prefetch_topic_preview(course_id, topic);
     }
@@ -563,41 +571,57 @@ impl RustZone {
         if self.content_previews.contains_key(&tid) || self.content_preview_pending.contains(&tid) {
             return;
         }
+        let assessment = (!topic.is_locked && course_id != 0)
+            .then(|| topic.assessment_key())
+            .flatten();
         let kind = topic.kind();
-        if preview::media::supported(&kind)
-            || (!matches!(kind.as_str(), "HTML" | "HTM")
-                && !preview::is_previewable(&kind)
-                && !office::is_native_office(&kind))
-        {
-            return;
-        }
+        let existing = if assessment.is_some() {
+            if self.client.is_none() {
+                return;
+            }
+            None
+        } else {
+            if preview::media::supported(&kind)
+                || (!matches!(kind.as_str(), "HTML" | "HTM")
+                    && !preview::is_previewable(&kind)
+                    && !office::is_native_office(&kind))
+            {
+                return;
+            }
+            let rev = cache::topic_revision(&topic);
+            let existing = self.downloads.get_existing(tid, &rev);
+            if existing.is_none() && (!topic.file() || self.client.is_none()) {
+                return;
+            }
+            existing
+        };
         let rev = cache::topic_revision(&topic);
-        let existing = self.downloads.get_existing(tid, &rev);
-        if existing.is_none() && (!topic.file() || self.client.is_none()) {
-            return;
-        }
         // Cancel any in-flight inline preview and drop heavy rasterized page buffers,
-        // while keeping lightweight parsed HTML/archive/source previews cached so
+        // while keeping lightweight parsed HTML/archive/source/assessment previews cached so
         // switching back between topics is instant and doesn't flicker.
         self.content_preview_gen.fetch_add(1, Ordering::Relaxed);
         self.content_preview_pending.clear();
         self.content_preview_progress.clear();
         self.inspector_read = None;
-        self.content_previews
-            .retain(|_, p| !matches!(p, ContentPreview::Pages { .. }));
-        if self.content_previews.len() >= 16
-            && let Some(evict) = self.content_previews.keys().next().copied()
-        {
+        self.content_previews.retain(|_, p| {
+            !matches!(p, ContentPreview::Pages { .. } | ContentPreview::Workbook(_))
+        });
+        let preview_cap = if cfg!(target_os = "android") { 8 } else { 16 };
+        while self.content_previews.len() >= preview_cap {
+            let Some(evict) = self.content_previews.keys().next().copied() else {
+                break;
+            };
             self.content_previews.remove(&evict);
         }
         self.content_preview_pending.insert(tid);
         self.content_preview_progress.insert(
             tid,
             LoadProgress {
-                label: if existing.is_some() {
-                    format!("Preparing {} preview…", kind)
-                } else {
-                    format!("Downloading {}…", kind)
+                label: match assessment {
+                    Some((api::DeadlineKind::Assignment, _)) => "Loading assignment…".into(),
+                    Some((api::DeadlineKind::Quiz, _)) => "Loading quiz…".into(),
+                    _ if existing.is_some() => format!("Preparing {} preview…", kind),
+                    _ => format!("Downloading {}…", kind),
                 },
                 detail: None,
                 fraction: Some(0.05),
@@ -607,16 +631,25 @@ impl RustZone {
         let cache_limit = self.state.preview_cache_limit_mb;
         let gen_counter = Arc::clone(&self.content_preview_gen);
         let my_gen = gen_counter.load(Ordering::Relaxed);
-        self.spawn_dedicated(move |tx, waker| {
-            let send = |msg: AppMsg| {
+        let tx = self.tx_msg.clone();
+        let waker = self.waker.clone();
+        static INSPECTOR_POOL: std::sync::OnceLock<crate::fetch::Pool> =
+            std::sync::OnceLock::new();
+        INSPECTOR_POOL
+            .get_or_init(|| crate::fetch::Pool::new(2))
+            .submit(move || {
                 if gen_counter.load(Ordering::Relaxed) != my_gen {
                     return;
                 }
-                let _ = tx.send_blocking(msg);
-                if let Some(w) = &waker {
-                    w();
-                }
-            };
+                let send = |msg: AppMsg| {
+                    if gen_counter.load(Ordering::Relaxed) != my_gen {
+                        return;
+                    }
+                    let _ = tx.send_blocking(msg);
+                    if let Some(w) = &waker {
+                        w();
+                    }
+                };
             let send_prog = |label: String, detail: Option<String>, fraction: Option<f32>| {
                 send(AppMsg::ContentPreviewProgress {
                     topic_id: tid,
@@ -627,6 +660,72 @@ impl RustZone {
                     },
                 });
             };
+
+            if let Some((assessment_kind, assessment_id)) = assessment {
+                let Some(c) = client else {
+                    send(AppMsg::ContentPreviewReady {
+                        topic_id: tid,
+                        preview: ContentPreview::Error("Offline — sign in to preview.".into()),
+                    });
+                    return;
+                };
+                let result = match assessment_kind {
+                    api::DeadlineKind::Assignment => {
+                        match c.assignment_detail_with_progress(
+                            course_id,
+                            assessment_id,
+                            |label, completed, total| {
+                                send_prog(
+                                    label.to_owned(),
+                                    Some(format!(
+                                        "{completed} of {total} loading steps complete"
+                                    )),
+                                    Some(completed as f32 / total.max(1) as f32),
+                                );
+                            },
+                        ) {
+                            Ok(detail) => {
+                                let instructions = (!detail.instructions_html.is_empty()).then(|| {
+                                    Arc::new(crate::reader::Document::parse(
+                                        &detail.instructions_html,
+                                        url::Url::parse(crate::instance::origin()).unwrap(),
+                                    ))
+                                });
+                                ContentPreview::Assignment {
+                                    detail: Box::new(detail),
+                                    instructions,
+                                    submit: AssignmentSubmitState::default(),
+                                }
+                            }
+                            Err(e) => ContentPreview::Error(e.to_string()),
+                        }
+                    }
+                    api::DeadlineKind::Quiz => {
+                        match c.quiz_summary(
+                            course_id,
+                            assessment_id,
+                            |label, completed, total| {
+                                send_prog(
+                                    label.to_owned(),
+                                    Some(format!(
+                                        "{completed} of {total} loading steps complete"
+                                    )),
+                                    Some(completed as f32 / total.max(1) as f32),
+                                );
+                            },
+                        ) {
+                            Ok(summary) => ContentPreview::Quiz(Box::new(summary)),
+                            Err(e) => ContentPreview::Error(format!("{e:#}")),
+                        }
+                    }
+                    api::DeadlineKind::Event => return,
+                };
+                send(AppMsg::ContentPreviewReady {
+                    topic_id: tid,
+                    preview: result,
+                });
+                return;
+            }
 
             let local_path = match existing {
                 Some(p) => {
@@ -1537,6 +1636,867 @@ impl RustZone {
         )
     }
 
+    fn inline_assignment(
+        &self,
+        tid: u64,
+        detail: &api::AssignmentDetail,
+        instructions: Option<&Arc<crate::reader::Document>>,
+        submit: &AssignmentSubmitState,
+    ) -> El {
+        let p = palette();
+        let has_feedback =
+            detail.feedback_text.is_some() || !detail.feedback_attachments.is_empty();
+
+        let badge = |glyph: &str, value: &str, color: u32| {
+            row()
+                .items_center()
+                .gap(5.0)
+                .px(8.0)
+                .py(4.0)
+                .radius(r_sm())
+                .fill(tint(color, 0x20))
+                .child(icon(glyph, 12.5, rgb(color)))
+                .child(
+                    text(value.to_owned())
+                        .font(font_ui(11.5, 600.0))
+                        .color(rgb(color)),
+                )
+        };
+
+        let mut badges = row()
+            .w_full()
+            .items_center()
+            .gap(6.0)
+            .flex_wrap()
+            .child(if detail.submitted {
+                badge("check", "Submitted", p.green)
+            } else {
+                badge("upload", "Not submitted", p.foreground)
+            });
+        if let Some(date) = &detail.due_date {
+            badges = badges.child(badge(
+                "calendar",
+                &format!("Due {}", assignment_date(date)),
+                p.yellow,
+            ));
+        }
+        if let Some(score) = &detail.score {
+            badges = badges.child(badge("award", &format!("Grade {score}"), p.accent));
+        }
+        if let Some(date) = &detail.feedback_date
+            && !has_feedback
+        {
+            badges = badges.child(badge(
+                "discussion",
+                &format!("Feedback {}", assignment_date(date)),
+                p.blue,
+            ));
+        }
+
+        let mut body = col()
+            .key(format!("inspector/assignment/{tid}"))
+            .w_full()
+            .gap(12.0)
+            .child(badges);
+
+        if has_feedback {
+            let mut fb_hdr = row()
+                .w_full()
+                .items_center()
+                .gap(6.0)
+                .flex_wrap()
+                .child(icon("discussion", 14.0, rgb(p.green)))
+                .child(
+                    text("Feedback")
+                        .font(font_ui(13.0, 650.0))
+                        .color(rgb(p.foreground)),
+                );
+            if let Some(date) = &detail.feedback_date {
+                fb_hdr = fb_hdr.child(caption(assignment_date(date)));
+            }
+            let mut fb = col()
+                .w_full()
+                .padding(12.0)
+                .gap(8.0)
+                .radius(r_md())
+                .continuous_corners()
+                .fill(tint(p.green, 0x0c))
+                .border(1.0, tint(p.green, 0x32))
+                .child(fb_hdr);
+            if let Some(txt) = &detail.feedback_text {
+                fb = fb.child(
+                    text(txt.as_str())
+                        .w_full()
+                        .font(font_ui(12.5, 400.0).lh(18.5))
+                        .color(rgb(p.foreground))
+                        .wrap()
+                        .selectable(true),
+                );
+            }
+            if !detail.feedback_attachments.is_empty() {
+                let mut atts = col().w_full().gap(5.0);
+                for (ix, att) in detail.feedback_attachments.iter().enumerate() {
+                    let name = att.name.clone();
+                    let url = att.url.clone();
+                    atts = atts.child(motion::interactive(
+                        row()
+                            .key(format!("inspector/assign-fb/{tid}/{ix}"))
+                            .w_full()
+                            .px(10.0)
+                            .py(7.0)
+                            .items_center()
+                            .gap(8.0)
+                            .radius(r_sm())
+                            .continuous_corners()
+                            .fill(rgb(p.panel))
+                            .border(1.0, tint(p.green, 0x32))
+                            .hover_fill(rgb(p.raised))
+                            .cursor(Cursor::Pointer)
+                            .on_press(move |s: &mut RustZone| {
+                                s.open_assignment_file(name.clone(), url.clone(), false);
+                            })
+                            .child(icon("file_text", 13.5, rgb(p.green)))
+                            .child(
+                                text(breakable_name(&att.name))
+                                    .grow(1.0)
+                                    .min_w(0.0)
+                                    .font(font_ui(12.5, 500.0))
+                                    .color(rgb(p.foreground))
+                                    .wrap(),
+                            ),
+                    ));
+                }
+                fb = fb.child(atts);
+            }
+            body = body.child(fb);
+        }
+
+        if !detail.rubrics.is_empty() {
+            let mut rubrics = col().w_full().gap(6.0);
+            for report in &detail.rubrics {
+                let mut hdr = row()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap(8.0)
+                    .child(
+                        text(report.name.as_str())
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .font(font_ui(12.5, 600.0))
+                            .color(rgb(p.foreground))
+                            .wrap(),
+                    );
+                if !report.overall.trim().is_empty() {
+                    hdr = hdr.child(pill(report.overall.trim(), p.accent));
+                }
+                let mut card = col()
+                    .w_full()
+                    .padding(12.0)
+                    .gap(4.0)
+                    .radius(r_md())
+                    .continuous_corners()
+                    .fill(rgb(p.panel))
+                    .border(1.0, divider_subtle())
+                    .child(hdr);
+                if !report.rows.is_empty() {
+                    let n = report.rows.len();
+                    card = card.child(caption(format!(
+                        "{n} {} — click Open to view full rubric",
+                        if n == 1 { "criterion" } else { "criteria" }
+                    )));
+                }
+                rubrics = rubrics.child(card);
+            }
+            body = body.child(rubrics);
+        }
+
+        if let Some(doc) = instructions {
+            body = body.child(
+                col()
+                    .w_full()
+                    .padding(12.0)
+                    .gap(10.0)
+                    .radius(r_md())
+                    .continuous_corners()
+                    .fill(rgb(p.panel))
+                    .border(1.0, divider_subtle())
+                    .child(caption("Instructions"))
+                    .child(h_divider())
+                    .child(self.render_doc_blocks(doc, 13.0)),
+            );
+        } else if !detail.instructions_text.trim().is_empty() {
+            body = body.child(
+                col()
+                    .w_full()
+                    .padding(12.0)
+                    .gap(8.0)
+                    .radius(r_md())
+                    .continuous_corners()
+                    .fill(rgb(p.panel))
+                    .border(1.0, divider_subtle())
+                    .child(caption("Instructions"))
+                    .child(
+                        text(detail.instructions_text.trim())
+                            .w_full()
+                            .font(font_ui(12.5, 400.0).lh(19.0))
+                            .color(rgb(p.foreground))
+                            .wrap()
+                            .selectable(true),
+                    ),
+            );
+        }
+
+        let info_fields: Vec<(&str, &str)> = [
+            ("Submission type", detail.submission_type.trim()),
+            ("Allowed files", detail.allowed_files.trim()),
+            ("Submissions", detail.submissions_rule.trim()),
+        ]
+        .into_iter()
+        .filter(|(_, v)| !v.is_empty())
+        .collect();
+        if !info_fields.is_empty() {
+            let mut card = col()
+                .w_full()
+                .radius(r_md())
+                .continuous_corners()
+                .fill(rgb(p.panel))
+                .border(1.0, divider_subtle())
+                .clip_rounded(r_md());
+            for (ix, (label, value)) in info_fields.into_iter().enumerate() {
+                let mut r = row()
+                    .w_full()
+                    .flex_wrap()
+                    .px(12.0)
+                    .py(9.0)
+                    .items_center()
+                    .justify_between()
+                    .gap(8.0)
+                    .child(text(label).font(font_ui(12.0, 400.0)).color(rgb(p.muted)))
+                    .child(
+                        text(value)
+                            .font(font_ui(12.0, 600.0))
+                            .color(rgb(p.foreground))
+                            .wrap(),
+                    );
+                if ix > 0 {
+                    r = r.border_sides([1.0, 0.0, 0.0, 0.0], divider_subtle());
+                }
+                card = card.child(r);
+            }
+            body = body.child(card);
+        }
+
+        // Submission card (drop zone, file picker, attached files, comment, submit)
+        let drop_zone = motion::interactive(
+            col()
+                .key(format!("inspector/assign-choose/{tid}"))
+                .w_full()
+                .py(16.0)
+                .px(12.0)
+                .center()
+                .gap(5.0)
+                .radius(r_md())
+                .continuous_corners()
+                .fill(if submit.drop_hover {
+                    tint(p.accent, 0x20)
+                } else {
+                    tint(p.foreground, 0x06)
+                })
+                .border(
+                    1.0,
+                    if submit.drop_hover {
+                        rgb(p.accent)
+                    } else {
+                        divider_color()
+                    },
+                )
+                .hover_fill(tint(p.accent, 0x10))
+                .hover_border(tint(p.accent, 0x44))
+                .cursor(Cursor::Pointer)
+                .on_press_tx(move |s: &mut RustZone, tx: &mut Tx| {
+                    s.pick_inspector_assignment_files(tid, tx);
+                })
+                .child(icon("upload", 18.0, rgb(p.accent)))
+                .child(
+                    text(if submit.drop_hover {
+                        "Drop files to attach"
+                    } else if submit.selected_files.is_empty() {
+                        "Choose files"
+                    } else {
+                        "Add more files"
+                    })
+                    .font(font_ui(13.0, 600.0))
+                    .color(rgb(p.foreground)),
+                )
+                .child(
+                    caption(if cfg!(target_os = "macos") {
+                        "Drag files here or press Command+V to paste"
+                    } else {
+                        "Drag files here or press Ctrl+V to paste"
+                    })
+                    .wrap(),
+                ),
+        );
+
+        let mut sub_card = col()
+            .key(format!("inspector/assign-form/{tid}"))
+            .w_full()
+            .padding(12.0)
+            .gap(10.0)
+            .radius(r_lg())
+            .continuous_corners()
+            .fill(rgb(p.panel))
+            .border(1.0, divider_subtle())
+            .child(
+                text(if detail.submitted {
+                    "New submission"
+                } else {
+                    "Your submission"
+                })
+                .font(font_ui(13.5, 650.0))
+                .color(rgb(p.foreground)),
+            )
+            .child(drop_zone);
+
+        if !submit.selected_files.is_empty() {
+            let mut files_col = col().w_full().gap(5.0);
+            for (ix, path) in submit.selected_files.iter().enumerate() {
+                let fname = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("file")
+                    .to_owned();
+                files_col = files_col.child(
+                    row()
+                        .key(format!("inspector/assign-file/{tid}/{ix}"))
+                        .on_secondary_press_local(crate::context_menu::local_file_handler(
+                            path.clone(),
+                        ))
+                        .has_popup(rune::HasPopup::Menu)
+                        .w_full()
+                        .px(10.0)
+                        .py(7.0)
+                        .items_center()
+                        .justify_between()
+                        .gap(8.0)
+                        .radius(r_sm())
+                        .fill(rgb(p.raised))
+                        .child(
+                            text(breakable_name(&fname))
+                                .font(font_ui(12.5, 500.0))
+                                .color(rgb(p.foreground))
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .wrap(),
+                        )
+                        .child(
+                            icon_button(format!("inspector/assign-rm/{tid}/{ix}"), "trash", "Remove")
+                                .on_press(move |s: &mut RustZone| {
+                                    if let Some(ContentPreview::Assignment { submit, .. }) =
+                                        s.content_previews.get_mut(&tid)
+                                        && ix < submit.selected_files.len()
+                                    {
+                                        submit.selected_files.remove(ix);
+                                    }
+                                }),
+                        ),
+                );
+            }
+            sub_card = sub_card.child(files_col);
+        }
+
+        sub_card = sub_card
+            .child(
+                el().w_full()
+                    .min_h(56.0)
+                    .padding(10.0)
+                    .radius(r_md())
+                    .continuous_corners()
+                    .fill(rgb(p.background))
+                    .border(1.0, divider_subtle())
+                    .child(
+                        text_input(&self.assignment_comment_edit, font_ui(12.5, 400.0))
+                            .key(format!("inspector/assign-comment/{tid}"))
+                            .label("Submission comment")
+                            .w_full()
+                            .color(rgb(p.foreground))
+                            .placeholder("Optional comment…", rgb(p.muted))
+                            .on_edit(move |s: &mut RustZone| {
+                                if s.inspector_comment_topic != Some(tid) {
+                                    s.assignment_comment_edit.clear();
+                                    s.inspector_comment_topic = Some(tid);
+                                }
+                                &mut s.assignment_comment_edit
+                            }),
+                    ),
+            )
+            .child(
+                button_accent(
+                    format!("inspector/assign-submit/{tid}"),
+                    if submit.submitting {
+                        "Submitting…"
+                    } else {
+                        "Submit"
+                    },
+                )
+                .w_full()
+                .justify_center()
+                .py(9.0)
+                .on_press(move |s: &mut RustZone| s.submit_inspector_assignment_work(tid)),
+            );
+        if let Some(ok) = &submit.success {
+            sub_card = sub_card.child(pill(ok.clone(), p.green));
+        } else if let Some(err) = &submit.error {
+            sub_card = sub_card.child(pill(err.clone(), p.red));
+        }
+
+        let comment_empty = self.inspector_comment_topic != Some(tid)
+            || self.assignment_comment_edit.text.is_empty();
+        let collapsed = detail.submitted
+            && !submit.show_submission_form
+            && submit.selected_files.is_empty()
+            && !submit.submitting
+            && submit.success.is_none()
+            && submit.error.is_none()
+            && comment_empty;
+        if !collapsed || submit.drop_hover {
+            body = body.child(sub_card);
+        }
+
+        if detail.submitted || !detail.submissions.is_empty() {
+            let course_id = detail.course_id;
+            let folder_id = detail.id;
+            let mut sub_hdr = row()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .flex_wrap()
+                .gap(8.0)
+                .child(
+                    text(if detail.submissions.is_empty() {
+                        "SUBMISSIONS".to_owned()
+                    } else {
+                        format!("SUBMISSIONS ({})", detail.submissions.len())
+                    })
+                    .font(font_ui(11.0, 700.0))
+                    .color(rgb(p.muted)),
+                );
+            if collapsed {
+                sub_hdr = sub_hdr.child(
+                    button_icon_accent(
+                        format!("inspector/assign-show-form/{tid}"),
+                        "upload",
+                        "New submission",
+                    )
+                    .h(30.0)
+                    .px(10.0)
+                    .justify_center()
+                    .on_press(move |s: &mut RustZone| {
+                        if let Some(ContentPreview::Assignment { submit, .. }) =
+                            s.content_previews.get_mut(&tid)
+                        {
+                            submit.show_submission_form = true;
+                        }
+                    }),
+                );
+            }
+            let mut history: Vec<_> = detail.submissions.iter().enumerate().collect();
+            let dated = history.iter().all(|(_, sub)| {
+                sub.submission_date
+                    .as_deref()
+                    .and_then(api::parse_iso_unix)
+                    .is_some()
+            });
+            history.sort_by_cached_key(|(_, sub)| {
+                let timestamp = if dated {
+                    sub.submission_date
+                        .as_deref()
+                        .and_then(api::parse_iso_unix)
+                } else {
+                    None
+                };
+                std::cmp::Reverse((timestamp, sub.id))
+            });
+
+            let mut subs = col()
+                .w_full()
+                .radius(r_md())
+                .continuous_corners()
+                .fill(rgb(p.panel))
+                .border(1.0, divider_subtle())
+                .clip_rounded(r_md());
+            for (pos, (s_ix, sub)) in history.into_iter().enumerate() {
+                let sub_id = sub.id;
+                let mut item = col().w_full().px(12.0).py(9.0).gap(6.0);
+                if pos > 0 {
+                    item = item.border_sides([1.0, 0.0, 0.0, 0.0], divider_subtle());
+                }
+                if let Some(date) = &sub.submission_date {
+                    let mut hdr = row()
+                        .w_full()
+                        .items_center()
+                        .gap(6.0)
+                        .flex_wrap()
+                        .child(caption(assignment_date(date)));
+                    if pos == 0 {
+                        hdr = hdr.child(pill("Latest", p.accent));
+                    }
+                    item = item.child(hdr);
+                }
+                if !sub.comment_text.trim().is_empty() {
+                    item = item.child(
+                        text(sub.comment_text.trim())
+                            .w_full()
+                            .font(font_ui(12.0, 400.0))
+                            .color(rgb(p.muted))
+                            .wrap()
+                            .selectable(true),
+                    );
+                }
+                for (f_ix, file) in sub.files.iter().enumerate() {
+                    let fid = file.file_id;
+                    let name_open = file.file_name.clone();
+                    let name_dl = file.file_name.clone();
+                    let url_open = file.download_url.clone();
+                    let url_dl = file.download_url.clone();
+                    let mut file_row = row()
+                        .key(format!("inspector/assign-sub/{tid}/{s_ix}/{f_ix}"))
+                        .on_secondary_press_local(crate::context_menu::submission_handler(
+                            file.file_name.clone(),
+                            file.download_url.clone(),
+                            [course_id, folder_id, sub_id, fid],
+                        ))
+                        .has_popup(rune::HasPopup::Menu)
+                        .w_full()
+                        .px(8.0)
+                        .py(6.0)
+                        .items_center()
+                        .justify_between()
+                        .gap(8.0)
+                        .radius(r_sm())
+                        .fill(rgb(p.raised))
+                        .hover_fill(tint(p.accent, 0x16))
+                        .cursor(Cursor::Pointer)
+                        .on_press(move |s: &mut RustZone| {
+                            if let Some(url) = &url_open {
+                                s.open_assignment_file(name_open.clone(), url.clone(), false);
+                            } else {
+                                s.open_submission_file(
+                                    course_id,
+                                    folder_id,
+                                    sub_id,
+                                    fid,
+                                    name_open.clone(),
+                                    false,
+                                );
+                            }
+                        })
+                        .child(
+                            row()
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .items_center()
+                                .gap(6.0)
+                                .child(icon("file_text", 13.0, rgb(p.accent)))
+                                .child(
+                                    text(breakable_name(&file.file_name))
+                                        .grow(1.0)
+                                        .min_w(0.0)
+                                        .font(font_ui(12.5, 500.0))
+                                        .color(rgb(p.foreground))
+                                        .wrap(),
+                                ),
+                        );
+                    let mut right = row().items_center().gap(4.0);
+                    if file.size > 0 {
+                        right = right.child(caption(cache::format_bytes(file.size)));
+                    }
+                    right = right.child(
+                        icon_button(
+                            format!("inspector/assign-sub-dl/{tid}/{s_ix}/{f_ix}"),
+                            "download",
+                            "Download to Downloads",
+                        )
+                        .on_press(move |s: &mut RustZone| {
+                            if let Some(url) = &url_dl {
+                                s.open_assignment_file(name_dl.clone(), url.clone(), true);
+                            } else {
+                                s.open_submission_file(
+                                    course_id,
+                                    folder_id,
+                                    sub_id,
+                                    fid,
+                                    name_dl.clone(),
+                                    true,
+                                );
+                            }
+                        }),
+                    );
+                    file_row = file_row.child(right);
+                    item = item.child(motion::interactive(file_row));
+                    if let Some(info) = &file.turnitin {
+                        let mut reports = row().w_full().items_center().flex_wrap().gap(6.0).child(
+                            text("Turnitin")
+                                .font(font_ui(11.5, 600.0))
+                                .color(rgb(p.muted)),
+                        );
+                        if let Some(score) = info.similarity {
+                            reports = reports.child(pill(format!("{score}% similarity"), p.blue));
+                        } else if info.pending {
+                            reports = reports.child(pill("Pending", p.muted));
+                        }
+                        item = item.child(reports);
+                    }
+                }
+                subs = subs.child(item);
+            }
+            let mut section = col().w_full().gap(6.0).child(sub_hdr);
+            if !detail.submissions.is_empty() {
+                section = section.child(subs);
+            }
+            body = body.child(section);
+        }
+
+        body
+    }
+
+    fn inline_quiz(&self, tid: u64, s: &QuizSummary) -> El {
+        let p = palette();
+        let time_str = s
+            .time_limit_minutes
+            .map(|m| format!("{m} min"))
+            .unwrap_or_else(|| "Unlimited".into());
+        let attempts_str = if s.unlimited_attempts {
+            format!("{} / ∞", s.completed_attempts)
+        } else {
+            format!(
+                "{} / {}",
+                s.completed_attempts,
+                s.attempts_allowed.unwrap_or(1)
+            )
+        };
+        let due_str = s.due_date.as_deref().map(assignment_date);
+
+        let status_pill = if s.in_progress_attempt_id.is_some() {
+            pill("In progress", p.yellow)
+        } else {
+            match s.availability {
+                QuizAvailability::Open => pill("Ready", p.green),
+                QuizAvailability::NotYetOpen => pill("Opens later", p.yellow),
+                QuizAvailability::Closed => pill("Closed", p.red),
+                QuizAvailability::Inactive => pill("Unavailable", p.muted),
+                QuizAvailability::NoAttemptsLeft => pill("Completed", p.muted),
+            }
+        };
+
+        let mut badges = row()
+            .w_full()
+            .items_center()
+            .gap(6.0)
+            .flex_wrap()
+            .child(status_pill);
+        if s.retake_incorrect_only {
+            badges = badges.child(pill("Retake incorrect only", p.yellow));
+        }
+        if s.requires_password {
+            badges = badges.child(pill("Password required", p.red));
+        }
+        if let Some(grade) = &s.overall_grade {
+            badges = badges.child(
+                row()
+                    .items_center()
+                    .gap(5.0)
+                    .px(8.0)
+                    .py(4.0)
+                    .radius(r_sm())
+                    .fill(tint(p.accent, 0x20))
+                    .child(icon("award", 12.5, rgb(p.accent)))
+                    .child(
+                        text(format!("Grade {grade}"))
+                            .font(font_ui(11.5, 600.0))
+                            .color(rgb(p.accent)),
+                    ),
+            );
+        }
+
+        let info_row = |label: &str, value: String, top_border: bool| {
+            let mut r = row()
+                .w_full()
+                .flex_wrap()
+                .px(12.0)
+                .py(9.0)
+                .items_center()
+                .justify_between()
+                .gap(8.0)
+                .child(text(label).font(font_ui(12.0, 400.0)).color(rgb(p.muted)))
+                .child(
+                    text(value)
+                        .font(font_ui(12.0, 600.0))
+                        .color(rgb(p.foreground))
+                        .wrap(),
+                );
+            if top_border {
+                r = r.border_sides([1.0, 0.0, 0.0, 0.0], divider_subtle());
+            }
+            r
+        };
+
+        let mut meta_card = col()
+            .w_full()
+            .radius(r_md())
+            .continuous_corners()
+            .fill(rgb(p.panel))
+            .border(1.0, divider_subtle())
+            .clip_rounded(r_md())
+            .child(info_row("Time limit", time_str, false))
+            .child(info_row("Attempts", attempts_str, true));
+        if let Some(due) = due_str {
+            meta_card = meta_card.child(info_row("Due", due, true));
+        }
+        if let Some(n) = s.retake_questions_count {
+            meta_card = meta_card.child(info_row("Questions to answer", n.to_string(), true));
+        }
+        if matches!(
+            s.availability,
+            QuizAvailability::NotYetOpen | QuizAvailability::Closed
+        ) {
+            let avail = match (s.start_date.as_deref(), s.end_date.as_deref()) {
+                (Some(start), _) if s.availability == QuizAvailability::NotYetOpen => {
+                    format!("Opens {}", assignment_date(start))
+                }
+                (_, Some(end)) => format!("Closed {}", assignment_date(end)),
+                _ => String::new(),
+            };
+            if !avail.is_empty() {
+                meta_card = meta_card.child(info_row("Availability", avail, true));
+            }
+        }
+
+        let mut body = col()
+            .key(format!("inspector/quiz/{tid}"))
+            .w_full()
+            .gap(12.0)
+            .child(badges)
+            .child(meta_card);
+
+        let desc = s.description.trim();
+        let instr = s.instructions.trim();
+        if !desc.is_empty() && desc != instr {
+            body = body.child(
+                col()
+                    .w_full()
+                    .padding(12.0)
+                    .gap(6.0)
+                    .radius(r_md())
+                    .continuous_corners()
+                    .fill(rgb(p.panel))
+                    .border(1.0, divider_subtle())
+                    .child(caption("Description"))
+                    .child(
+                        text(desc)
+                            .w_full()
+                            .font(font_ui(12.5, 400.0).lh(19.0))
+                            .color(rgb(p.foreground))
+                            .wrap()
+                            .selectable(true),
+                    ),
+            );
+        }
+        if !instr.is_empty() {
+            body = body.child(
+                col()
+                    .w_full()
+                    .padding(12.0)
+                    .gap(6.0)
+                    .radius(r_md())
+                    .continuous_corners()
+                    .fill(rgb(p.panel))
+                    .border(1.0, divider_subtle())
+                    .child(caption("Instructions"))
+                    .child(
+                        text(instr)
+                            .w_full()
+                            .font(font_ui(12.5, 400.0).lh(19.0))
+                            .color(rgb(p.foreground))
+                            .wrap()
+                            .selectable(true),
+                    ),
+            );
+        }
+
+        if !s.attempts.is_empty() {
+            let mut att_hdr = row()
+                .w_full()
+                .px(2.0)
+                .items_center()
+                .justify_between()
+                .child(
+                    text("ATTEMPTS")
+                        .font(font_ui(11.0, 700.0))
+                        .color(rgb(p.muted)),
+                );
+            if let Some(overall) = &s.overall_grade {
+                att_hdr = att_hdr.child(
+                    text(overall.as_str())
+                        .font(font_ui(11.5, 700.0))
+                        .color(rgb(p.accent)),
+                );
+            }
+            let mut att_card = col()
+                .w_full()
+                .radius(r_md())
+                .continuous_corners()
+                .fill(rgb(p.panel))
+                .border(1.0, divider_subtle())
+                .clip_rounded(r_md());
+            let (course_id, quiz_id) = (s.course_id, s.quiz_id);
+            for (ix, att) in s.attempts.iter().enumerate() {
+                let ai = att.attempt_id;
+                let in_prog = att.in_progress;
+                let mut att_row = row()
+                    .key(format!("inspector/quiz-attempt/{tid}/{ai}"))
+                    .w_full()
+                    .px(12.0)
+                    .py(9.0)
+                    .items_center()
+                    .justify_between()
+                    .gap(8.0)
+                    .hover_fill(rgb(p.raised))
+                    .cursor(Cursor::Pointer)
+                    .on_press(move |s: &mut RustZone| {
+                        if in_prog {
+                            s.open_quiz(course_id, quiz_id);
+                        } else {
+                            s.open_quiz_view(course_id, quiz_id, Some(ai));
+                        }
+                    })
+                    .child(
+                        text(att.label.as_str())
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .font(font_ui(12.5, 500.0))
+                            .color(rgb(p.foreground))
+                            .wrap(),
+                    )
+                    .child(if in_prog {
+                        pill("In progress", p.yellow)
+                    } else if !att.score.is_empty() {
+                        pill(att.score.as_str(), p.green)
+                    } else {
+                        caption("View")
+                    });
+                if ix > 0 {
+                    att_row = att_row.border_sides([1.0, 0.0, 0.0, 0.0], divider_subtle());
+                }
+                att_card = att_card.child(att_row);
+            }
+            body = body.child(col().w_full().gap(6.0).child(att_hdr).child(att_card));
+        }
+
+        body
+    }
+
     fn inline_archive(&self, tid: u64, listing: &preview::archive::Listing) -> El {
         use preview::archive::Entry;
         let count = listing.files;
@@ -1631,18 +2591,6 @@ impl RustZone {
             .on_press(|s: &mut RustZone| {
                 s.content_pane = ContentPane::Inspector;
             });
-        if let Entry::Topic(t) = entry
-            && self.content_preview_pending.contains(&t.topic_id)
-        {
-            let frac = self
-                .content_preview_progress
-                .get(&t.topic_id)
-                .and_then(|pr| pr.fraction);
-            pane = pane.child(crate::ui::stale_loading_bar(
-                format!("inspector/load/{}", t.topic_id),
-                frac,
-            ));
-        }
 
         match entry {
             Entry::Module(m) => {
@@ -2055,6 +3003,21 @@ impl RustZone {
                                 inner = inner.child(caption("Showing the first 512 KiB."));
                             }
                         }
+                        ContentPreview::Assignment {
+                            detail,
+                            instructions,
+                            submit,
+                        } => {
+                            inner = inner.child(self.inline_assignment(
+                                tid,
+                                detail,
+                                instructions.as_ref(),
+                                submit,
+                            ));
+                        }
+                        ContentPreview::Quiz(summary) => {
+                            inner = inner.child(self.inline_quiz(tid, summary));
+                        }
                         ContentPreview::Error(e) => {
                             inner = inner.child(caption(format!("Preview error: {e}")));
                         }
@@ -2066,13 +3029,40 @@ impl RustZone {
                         .unwrap_or("Preparing preview…");
                     let detail = prog.and_then(|pr| pr.detail.as_deref());
                     let frac = prog.and_then(|pr| pr.fraction);
-                    inner = inner.child(progress_card(
-                        format!("inspector-prog/{tid}"),
-                        label,
-                        detail,
-                        frac,
-                        true,
-                    ));
+                    let loading_body = match topic.assessment_key() {
+                        Some((api::DeadlineKind::Quiz, _)) => crate::ui::assessment_loading_state(
+                            "inspector/loading-quiz",
+                            label,
+                            prog,
+                        ),
+                        Some((api::DeadlineKind::Assignment, _)) => {
+                            crate::ui::assessment_loading_state(
+                                "inspector/loading-assignment",
+                                label,
+                                prog,
+                            )
+                        }
+                        _ => progress_card(
+                            format!("inspector-prog/{tid}"),
+                            label,
+                            detail,
+                            frac,
+                            false,
+                        )
+                        .pb(bottom + 48.0),
+                    };
+                    return pane
+                        .child(inner.pb(0.).shrink_by(0.))
+                        .child(loading_body)
+                        .child(actions);
+                } else if topic.is_locked {
+                    inner = inner.child(caption("This item is locked."));
+                } else if topic.assessment_key().is_some() {
+                    inner = inner.child(caption(if self.client.is_none() {
+                        "Offline — sign in to preview."
+                    } else {
+                        "Click Open to view full content."
+                    }));
                 } else if let Some(url) = topic.learning_tool_url() {
                     inner = inner.child(crate::reader_ui::reader_embed_card(
                         format!("inspector/tool/{tid}"),
@@ -2096,6 +3086,28 @@ impl RustZone {
                     .min_h(0.0)
                     .scroll(scroll_spec());
                 pane = pane.child(scroll_col.child(inner)).child(actions);
+                if matches!(
+                    self.content_previews.get(&tid),
+                    Some(ContentPreview::Assignment { submit, .. }) if !submit.submitting
+                ) && !self.palette_open
+                    && !self.settings_modal
+                    && !self.cookie_modal
+                    && !self.help_open
+                    && self.note_editor.is_none()
+                    && self.context_menu.is_none()
+                {
+                    pane = pane
+                        .on_drop_file_handles(move |s: &mut RustZone, handles, _| {
+                            s.add_inspector_assignment_files(tid, handles.to_vec());
+                        })
+                        .on_drop_hover_within(move |s: &mut RustZone, active, _| {
+                            if let Some(ContentPreview::Assignment { submit, .. }) =
+                                s.content_previews.get_mut(&tid)
+                            {
+                                submit.drop_hover = active;
+                            }
+                        });
+                }
             }
         }
         pane
@@ -2425,4 +3437,146 @@ fn resource_list_offers_a_live_tool_in_the_inspector() {
     rt.frame(0.);
     assert!(rt.presented("inspector/tool/1001/play").is_some());
     assert!(rt.presented("inspector/tool/1001/browser").is_some());
+}
+
+#[test]
+fn quizzes_and_assignments_render_previews_and_promote_on_open() {
+    use crate::quiz::QuizAttemptRecord;
+
+    let mut rt = crate::assignment_submission_tests::runtime();
+    rt.set_viewport((1440., 900.), 1.);
+    let course_id = rt.state.courses[0].id;
+
+    // 1. Assignment preview + promotion on Open
+    rt.update(|s, tx| {
+        s.open_course(s.courses[0].clone());
+        s.set_course_tab(crate::CourseTab::Content);
+        let topic = &mut Arc::make_mut(s.toc.as_mut().unwrap()).modules[0].topics[0];
+        topic.title = "Mock Test Coursework".into();
+        topic.type_identifier = "Dropbox".into();
+        topic.activity_type = Some(3);
+        topic.tool_item_id = Some(55);
+        topic.url = format!("/d2l/lms/dropbox/user/folder_submit_files.d2l?ou={course_id}&db=55");
+        s.rebuild_rows();
+        s.select_module(Some(1));
+        s.content_previews.insert(
+            1001,
+            ContentPreview::Assignment {
+                detail: Box::new(api::AssignmentDetail {
+                    id: 55,
+                    course_id,
+                    name: "Mock Test Coursework".into(),
+                    due_date: Some("2026-12-20T17:00:00Z".into()),
+                    instructions_text: "Submit your completed archive.".into(),
+                    submission_type: "File submission".into(),
+                    submitted: true,
+                    score: Some("88 / 100".into()),
+                    feedback_text: Some("Great structure and tests.".into()),
+                    submissions: vec![api::SubmissionRecord {
+                        id: 1,
+                        submission_date: Some("2026-12-19T14:30:00Z".into()),
+                        comment_text: String::new(),
+                        files: vec![api::SubmissionFile {
+                            file_id: 7,
+                            file_name: "solution.zip".into(),
+                            size: 2048,
+                            download_url: Some("/files/solution.zip".into()),
+                            turnitin: None,
+                        }],
+                    }],
+                    ..Default::default()
+                }),
+                instructions: None,
+                submit: AssignmentSubmitState::default(),
+            },
+        );
+        tx.instant();
+    });
+    rt.frame(0.1);
+    let (assign_box, _) = rt.presented("inspector/assignment/1001").unwrap();
+    assert!(assign_box[2] > 100. && assign_box[3] > 80. && assign_box[0] + assign_box[2] <= 1441.);
+    assert!(rt.presented("inspector/assign-sub/1001/0/0").is_some());
+    // Submitted assignment starts with the submission form collapsed behind "New submission"
+    assert!(rt.presented("inspector/assign-show-form/1001").is_some());
+    assert!(rt.presented("inspector/assign-choose/1001").is_none());
+
+    // Expand form, attach a file and comment, verify it renders and promotes on Open
+    rt.click("inspector/assign-show-form/1001");
+    rt.update(|s, tx| {
+        s.tx_msg
+            .try_send(AppMsg::InspectorAssignmentFiles(
+                1001,
+                vec![std::path::PathBuf::from("/tmp/final-submission.zip")],
+                0,
+            ))
+            .unwrap();
+        s.inspector_comment_topic = Some(1001);
+        s.assignment_comment_edit.text = "Updated submission".into();
+        s.poll(0.0, tx);
+    });
+    rt.frame(0.1);
+    assert!(rt.presented("inspector/assign-choose/1001").is_some());
+    assert!(rt.presented("inspector/assign-file/1001/0").is_some());
+    assert!(rt.presented("inspector/assign-comment/1001").is_some());
+    assert!(rt.presented("inspector/assign-submit/1001").is_some());
+
+    rt.click("inspector/open");
+    rt.frame(0.1);
+    let a = rt.state.assignment.as_ref().expect("assignment opened");
+    assert!(!a.loading && a.detail.as_ref().is_some_and(|d| d.id == 55 && d.submitted));
+    assert_eq!(a.selected_files.len(), 1);
+    assert_eq!(rt.state.assignment_comment_edit.text, "Updated submission");
+    rt.update(|s, _| s.close_assignment());
+
+    // 2. Quiz preview + promotion on Open
+    rt.update(|s, tx| {
+        let topic = &mut Arc::make_mut(s.toc.as_mut().unwrap()).modules[0].topics[0];
+        topic.title = "Mock Test 1".into();
+        topic.type_identifier = "Quiz".into();
+        topic.activity_type = None;
+        topic.tool_item_id = Some(77);
+        topic.url = format!("/d2l/lms/quizzing/user/quiz_summary.d2l?ou={course_id}&qi=77");
+        s.rebuild_rows();
+        s.content_previews.insert(
+            1001,
+            ContentPreview::Quiz(Box::new(QuizSummary {
+                start_form: None,
+                course_id,
+                quiz_id: 77,
+                name: "Mock Test 1".into(),
+                description: "Covers weeks 1 to 4.".into(),
+                instructions: "Answer all questions within the time limit.".into(),
+                start_date: None,
+                end_date: None,
+                due_date: Some("2026-12-22T12:00:00Z".into()),
+                time_limit_minutes: Some(45),
+                attempts_allowed: Some(2),
+                unlimited_attempts: false,
+                in_progress_attempt_id: None,
+                completed_attempts: 1,
+                attempts: vec![QuizAttemptRecord {
+                    attempt_id: 901,
+                    label: "Attempt 1".into(),
+                    score: "9 / 10 (90%)".into(),
+                    in_progress: false,
+                }],
+                overall_grade: Some("9 / 10".into()),
+                requires_password: false,
+                availability: QuizAvailability::Open,
+                can_take: true,
+                retake_incorrect_only: false,
+                retake_questions_count: None,
+            })),
+        );
+        tx.instant();
+    });
+    rt.frame(0.1);
+    let (quiz_box, _) = rt.presented("inspector/quiz/1001").unwrap();
+    assert!(quiz_box[2] > 100. && quiz_box[3] > 80. && quiz_box[0] + quiz_box[2] <= 1441.);
+    assert!(rt.presented("inspector/quiz-attempt/1001/901").is_some());
+
+    rt.click("inspector/open");
+    rt.frame(0.1);
+    let q = rt.state.quiz.as_ref().expect("quiz opened");
+    assert!(!q.loading && q.summary.as_ref().is_some_and(|s| s.quiz_id == 77));
 }

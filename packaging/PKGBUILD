@@ -25,8 +25,12 @@ depends=(
 )
 makedepends=('cargo' 'clang' 'git' 'pkgconf')
 optdepends=(
-    'python-gobject: default application icons (with gtk3)'
-    'gtk3: default application icons (with python-gobject)'
+    'python-gobject: default application icons and hosted tool windows (with gtk3)'
+    'gtk3: default application icons and hosted tool windows (with python-gobject)'
+    'webkit2gtk-4.1: embedded authenticated LearningZone tool windows'
+    'libsoup3: cookie injection for embedded LearningZone tool windows'
+    'wl-clipboard: copy/paste files on Wayland'
+    'xclip: copy/paste files on X11'
     'chromium: 1-click DMU SSO sign-in popup'
     'libsecret: store DMU credentials in the system keyring'
     'libnotify: desktop notifications for new grades, slides, and announcements'

@@ -32,7 +32,7 @@ pub(super) fn save_whole(
             "File exceeds expected size"
         );
         file.write_all(&buf[..n])?;
-        if last.elapsed() >= Duration::from_millis(45) {
+        if last.elapsed() >= Duration::from_millis(16) {
             progress(done, total);
             last = Instant::now();
         }

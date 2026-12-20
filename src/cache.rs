@@ -33,6 +33,35 @@ pub fn unique_temp_path(target: &Path) -> PathBuf {
     target.with_file_name(name)
 }
 
+/// Removes orphaned `*.part-*` temporary files older than one hour from cache
+/// directories (e.g. left behind after a crash or Android OOM kill).
+pub fn sweep_stale_temp_files() {
+    let cutoff = SystemTime::now()
+        .checked_sub(std::time::Duration::from_secs(3600))
+        .unwrap_or(SystemTime::UNIX_EPOCH);
+    let root = cache_dir();
+    for sub in ["resources", "updates"] {
+        let Ok(entries) = fs::read_dir(root.join(sub)) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(s) = name.to_str() else { continue };
+            if !s.contains(".part-") {
+                continue;
+            }
+            if entry
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .is_some_and(|m| m < cutoff)
+            {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
+}
+
 /// Atomically moves `from` onto `to`, retrying briefly on Windows if Defender, Search Indexer,
 /// or a concurrent reader transiently holds a handle on the target.
 pub fn rename_replacing(from: &Path, to: &Path) -> std::io::Result<()> {
@@ -1130,6 +1159,25 @@ fn default_files_col_date() -> f32 {
     134.0
 }
 
+fn default_media_rate() -> f32 {
+    1.0
+}
+
+/// Computes a lightweight `(byte_len, sha256_hex_prefix)` fingerprint for a cached file
+/// so RustZone can detect when a lecturer silently replaces a slide deck or PDF.
+pub fn file_fingerprint(path: &Path) -> Option<(u64, String)> {
+    use sha2::{Digest, Sha256};
+    let bytes = fs::read(path).ok()?;
+    let len = bytes.len() as u64;
+    let digest = Sha256::digest(&bytes);
+    let mut hex = String::with_capacity(16);
+    for b in &digest[..8] {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{b:02x}");
+    }
+    Some((len, hex))
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppState {
@@ -1200,6 +1248,14 @@ pub struct AppState {
     pub files_col_type: f32,
     #[serde(default = "default_files_col_date")]
     pub files_col_date: f32,
+    #[serde(default)]
+    pub media_positions: HashMap<u64, f64>,
+    #[serde(default = "default_media_rate")]
+    pub media_playback_rate: f32,
+    #[serde(default)]
+    pub file_fingerprints: HashMap<u64, (u64, String)>,
+    #[serde(default)]
+    pub updated_files: HashSet<u64>,
 }
 
 impl Default for AppState {
@@ -1252,6 +1308,10 @@ impl Default for AppState {
             files_col_folder: 0.0,
             files_col_type: default_files_col_type(),
             files_col_date: default_files_col_date(),
+            media_positions: HashMap::new(),
+            media_playback_rate: default_media_rate(),
+            file_fingerprints: HashMap::new(),
+            updated_files: HashSet::new(),
         }
     }
 }

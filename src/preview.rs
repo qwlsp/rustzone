@@ -326,18 +326,21 @@ pub fn preview_target_dir(topic_id: u64, revision: &str) -> PathBuf {
 }
 
 mod slides;
+mod word;
 
 /// Paths used to open a document before rendering its pages.
 #[derive(Clone)]
 pub enum PageSource {
     Pdf(PathBuf),
     Pptx(PathBuf),
+    Docx(PathBuf),
 }
 
 #[derive(Clone)]
 pub enum PageDocument {
     Pdf(PathBuf),
     Slides(Arc<slides::Slides>),
+    Word(Arc<word::WordDoc>),
 }
 
 pub(crate) fn warm_slide_fonts() {
@@ -349,15 +352,22 @@ pub(crate) fn warm_slide_fonts() {
 
 impl PageSource {
     pub fn open(&self) -> Result<PageDocument> {
-        if !matches!(self, Self::Pdf(_)) {
-            warm_slide_fonts();
+        match self {
+            Self::Pdf(path) => Ok(PageDocument::Pdf(path.clone())),
+            Self::Pptx(path) => {
+                warm_slide_fonts();
+                let deck = deckcraft_pptx::import(&fs::read(path)?)
+                    .map_err(|e| anyhow::anyhow!("Could not read PPTX presentation: {e}"))?;
+                Ok(PageDocument::Slides(Arc::new(slides::Slides::new(deck)?)))
+            }
+            Self::Docx(path) => {
+                let bytes = fs::read(path)?;
+                let doc = wordcraft_docx::read(&bytes)
+                    .map_err(|e| anyhow::anyhow!("Could not read DOCX document: {e}"))?;
+                drop(bytes);
+                Ok(PageDocument::Word(Arc::new(word::WordDoc::new(doc)?)))
+            }
         }
-        let deck = match self {
-            Self::Pdf(path) => return Ok(PageDocument::Pdf(path.clone())),
-            Self::Pptx(path) => deckcraft_pptx::import(&fs::read(path)?)
-                .map_err(|e| anyhow::anyhow!("Could not read PPTX presentation: {e}"))?,
-        };
-        Ok(PageDocument::Slides(Arc::new(slides::Slides::new(deck)?)))
     }
 }
 
@@ -370,6 +380,7 @@ impl PageDocument {
                 Ok(open_pdf(path.as_path())?.page_count()?.max(0) as usize)
             }
             Self::Slides(slides) => Ok(slides.len()),
+            Self::Word(doc) => Ok(doc.len()),
         }
     }
 
@@ -382,6 +393,7 @@ impl PageDocument {
         match self {
             Self::Pdf(path) => inspect_pdf_aspects(path),
             Self::Slides(s) => Ok((s.len(), vec![s.aspect; s.len()])),
+            Self::Word(doc) => Ok((doc.len(), doc.aspects())),
         }
     }
 
@@ -397,6 +409,20 @@ impl PageDocument {
                     } else {
                         PdfPageLayout {
                             aspect: s.aspect,
+                            words: vec![],
+                            links: vec![],
+                        }
+                    })
+                })
+                .collect(),
+            Self::Word(doc) => (0..doc.len())
+                .map(|i| {
+                    anyhow::ensure!(active(), "Preview closed");
+                    Ok(if i < 100 {
+                        doc.layout(i)
+                    } else {
+                        PdfPageLayout {
+                            aspect: doc.aspect(i),
                             words: vec![],
                             links: vec![],
                         }
@@ -459,30 +485,57 @@ impl PageDocument {
                 }
                 Ok(())
             }
-        }
-    }
-}
-
-fn convert_document_to_pdf_bytes(
-    bytes: Vec<u8>,
-    kind: &str,
-    active: &impl Fn() -> bool,
-) -> Result<Vec<u8>> {
-    let options = wordcraft_pdf::PdfOptions {
-        tagged: false,
-        ..Default::default()
-    };
-    match kind {
-        "DOCX" => {
-            let doc = wordcraft_docx::read(&bytes)
-                .map_err(|e| anyhow::anyhow!("Could not read DOCX document: {e}"))?;
-            drop(bytes);
-            anyhow::ensure!(active(), "Preview closed");
-            wordcraft_pdf::export(&doc, &options)
-                .map_err(|e| anyhow::anyhow!("Could not export DOCX to PDF: {e}"))
-        }
-        _ => {
-            bail!("Inline preview is not supported for {kind} files. Use Open externally instead.")
+            Self::Word(doc) => {
+                let max_parallel = if cfg!(target_os = "android") { 1 } else { 2 };
+                if max_parallel > 1 && indices.len() > 1 && indices.len() <= INITIAL_RENDER_PAGES && active() {
+                    let valid: Vec<usize> = indices
+                        .iter()
+                        .copied()
+                        .filter(|&i| i < doc.len())
+                        .collect();
+                    for chunk in valid.chunks(max_parallel) {
+                        if !active() {
+                            break;
+                        }
+                        let results: Result<Vec<(usize, Pixels, f32)>> =
+                            std::thread::scope(|scope| {
+                                let tasks: Vec<_> = chunk
+                                    .iter()
+                                    .copied()
+                                    .map(|i| {
+                                        (
+                                            i,
+                                            doc.aspect(i),
+                                            scope.spawn(move || doc.render(i, width)),
+                                        )
+                                    })
+                                    .collect();
+                                let mut out = Vec::with_capacity(tasks.len());
+                                for (i, aspect, task) in tasks {
+                                    let px = task
+                                        .join()
+                                        .map_err(|_| anyhow::anyhow!("Word renderer failed"))??;
+                                    out.push((i, px, aspect));
+                                }
+                                Ok(out)
+                            });
+                        for (i, px, aspect) in results? {
+                            if !active() || !on_page(i, px, aspect) {
+                                return Ok(());
+                            }
+                        }
+                    }
+                    return Ok(());
+                }
+                for &i in indices {
+                    if !active()
+                        || (i < doc.len() && !on_page(i, doc.render(i, width)?, doc.aspect(i)))
+                    {
+                        break;
+                    }
+                }
+                Ok(())
+            }
         }
     }
 }
@@ -505,6 +558,7 @@ pub fn prepare_pages(
     match kind {
         "PDF" => return Ok(PageSource::Pdf(source.into())),
         "PPTX" => return Ok(PageSource::Pptx(source.into())),
+        "DOCX" => return Ok(PageSource::Docx(source.into())),
         _ => {}
     }
     let previews_root = cache::cache_dir().join("previews");
@@ -540,9 +594,7 @@ pub fn prepare_pages(
     let pdf_bytes = if listing::supports(kind) {
         listing::render(source, kind)?
     } else {
-        let bytes =
-            fs::read(source).with_context(|| format!("Could not read {}", source.display()))?;
-        convert_document_to_pdf_bytes(bytes, kind, &active)?
+        bail!("Inline preview is not supported for {kind} files. Use Open externally instead.")
     };
 
     anyhow::ensure!(active(), "Preview closed");
@@ -663,19 +715,22 @@ fn inspect_pdf_layouts(
                 Vec::new()
             };
 
-            let links = page
-                .links()
-                .into_iter()
-                .flatten()
-                .map(|l| PdfLink {
-                    x0: ((l.bounds.x0 - bounds.x0) / w).clamp(0.0, 1.0),
-                    y0: ((l.bounds.y0 - bounds.y0) / h).clamp(0.0, 1.0),
-                    x1: ((l.bounds.x1 - bounds.x0) / w).clamp(0.0, 1.0),
-                    y1: ((l.bounds.y1 - bounds.y0) / h).clamp(0.0, 1.0),
-                    uri: l.uri,
-                    dest_page: l.dest.map(|d| d.loc.page_number as usize),
-                })
-                .collect();
+            let links = if ix < MAX_EAGER_TEXT_PAGES {
+                page.links()
+                    .into_iter()
+                    .flatten()
+                    .map(|l| PdfLink {
+                        x0: ((l.bounds.x0 - bounds.x0) / w).clamp(0.0, 1.0),
+                        y0: ((l.bounds.y0 - bounds.y0) / h).clamp(0.0, 1.0),
+                        x1: ((l.bounds.x1 - bounds.x0) / w).clamp(0.0, 1.0),
+                        y1: ((l.bounds.y1 - bounds.y0) / h).clamp(0.0, 1.0),
+                        uri: l.uri,
+                        dest_page: l.dest.map(|d| d.loc.page_number as usize),
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
 
             layouts.push(PdfPageLayout {
                 aspect,

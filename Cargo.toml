@@ -51,8 +51,10 @@ serde = { version = "1", features = ["derive","rc"] }
 serde_json = "1"
 ureq = { version = "3", default-features = false, features = ["gzip", "json"] }
 url = "2"
+wordcraft-doc = { git = "https://github.com/storytold/wordcraft", rev = "5d509d1b720fdb8043f3fda2073e83ef1e3d204c" }
 wordcraft-docx = { git = "https://github.com/storytold/wordcraft", rev = "5d509d1b720fdb8043f3fda2073e83ef1e3d204c" }
-wordcraft-pdf = { git = "https://github.com/storytold/wordcraft", rev = "5d509d1b720fdb8043f3fda2073e83ef1e3d204c" }
+wordcraft-layout = { git = "https://github.com/storytold/wordcraft", rev = "5d509d1b720fdb8043f3fda2073e83ef1e3d204c" }
+wordcraft-render = { git = "https://github.com/storytold/wordcraft", rev = "5d509d1b720fdb8043f3fda2073e83ef1e3d204c" }
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
 mupdf = { git = "https://github.com/messense/mupdf-rs", rev = "8827c940e321b42a489313f974938bc74394b7dd", default-features = false, features = ["base14-fonts"] }
@@ -65,7 +67,7 @@ ureq = { version = "3", default-features = false, features = ["rustls"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { version = "0.62", features = ["Data_Xml_Dom", "UI_Notifications", "Win32_System_WinRT"] }
-windows-sys = { version = "0.59", features = [
+windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Security_Credentials",
     "Win32_System_JobObjects",
@@ -82,7 +84,7 @@ windows-sys = { version = "0.59", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
-[build-dependencies]
+[target.'cfg(target_os = "windows")'.build-dependencies]
 winresource = "0.1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
@@ -90,7 +92,6 @@ rune = { git = "https://github.com/anomalyco/rune", rev = "29ae84f4eb1dff7ffb27e
 objc2 = "0.6"
 block2 = "0.6"
 objc2-user-notifications = { version = "0.3", default-features = false, features = ["std", "UNNotification","UNNotificationContent", "UNNotificationRequest", "UNNotificationTrigger", "UNUserNotificationCenter", "block2"] }
-libc = "0.2"
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSPasteboard","NSPasteboardItem"] }
 security-framework = "3"
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSBundle", "NSUserDefaults", "NSString","NSURL","NSArray","NSEnumerator"] }
@@ -104,51 +105,11 @@ opt-level = 3
 
 [profile.release]
 panic = "abort"
-opt-level = "z"
+opt-level = 3
 debug = 0
 lto = "fat"
 strip = "symbols"
 codegen-units = 1
-
-# Compile hot UI, layout, text shaping, GPU staging, image decoding, and JSON crates at
-# opt-level = 3 for SIMD vectorization and inlining while keeping the rest of the binary
-# and Android APK compact at opt-level = "z".
-[profile.release.package.rune]
-opt-level = 3
-[profile.release.package.rune-taffy]
-opt-level = 3
-[profile.release.package.rune-text]
-opt-level = 3
-[profile.release.package.rune-gpu]
-opt-level = 3
-[profile.release.package.rune-staging]
-opt-level = 3
-[profile.release.package.rune-motion]
-opt-level = 3
-[profile.release.package.rune-image]
-opt-level = 3
-[profile.release.package.taffy]
-opt-level = 3
-[profile.release.package.parley]
-opt-level = 3
-[profile.release.package.harfrust]
-opt-level = 3
-[profile.release.package.skrifa]
-opt-level = 3
-[profile.release.package.wgpu-core]
-opt-level = 3
-[profile.release.package.wgpu-hal]
-opt-level = 3
-[profile.release.package.image]
-opt-level = 3
-[profile.release.package.zune-jpeg]
-opt-level = 3
-[profile.release.package.png]
-opt-level = 3
-[profile.release.package.serde_json]
-opt-level = 3
-[profile.release.package.flate2]
-opt-level = 3
 
 # Optimized build with full debug symbols for Tracy profiling & sampling callstacks.
 [profile.profiling]
@@ -170,13 +131,11 @@ accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "29ae84f4
 accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "29ae84f4eb1dff7ffb27ec4bc4f7e371614b82d2" }
 accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "29ae84f4eb1dff7ffb27ec4bc4f7e371614b82d2" }
 accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "29ae84f4eb1dff7ffb27ec4bc4f7e371614b82d2" }
-# Required by wordcraft-pdf (craft-pdf uses storytold's patched krilla,
-# and deckcraft-fonts uses storytold's epaint_default_fonts 0.37 for its last-resort fallback).
-krilla = { git = "https://github.com/storytold/craft-libs", rev = "9949e08d6f29b6c4462f14af1d5007acac163dbf" }
+# deckcraft-fonts uses storytold's epaint_default_fonts 0.37 for its last-resort fallback.
 epaint_default_fonts = { git = "https://github.com/storytold/egui.git", rev = "14c39fed181756be6f357c284354e0ab55b64443" }
 
 
 [target.'cfg(target_os = "linux")'.dependencies]
-rune = { git = "https://github.com/anomalyco/rune", rev = "29ae84f4eb1dff7ffb27ec4bc4f7e371614b82d2", default-features = false, features = ["dbus", "x11"] }
+rune = { git = "https://github.com/anomalyco/rune", rev = "29ae84f4eb1dff7ffb27ec4bc4f7e371614b82d2", default-features = false, features = ["x11"] }
 gstreamer = "0.24"
 gstreamer-app = "0.24"

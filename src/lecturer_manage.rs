@@ -550,6 +550,7 @@ pub(crate) fn collect_pages(
     prefix: &str,
     mut get: impl FnMut(&str) -> Result<Value>,
 ) -> Result<Vec<Value>> {
+    const MAX_PAGED_ITEMS: usize = 20_000;
     let mut path = first.to_owned();
     let mut seen = HashSet::new();
     let mut out = Vec::new();
@@ -562,6 +563,10 @@ pub(crate) fn collect_pages(
         let objects = page["Objects"]
             .as_array()
             .context("LearningZone returned an invalid paged response")?;
+        ensure!(
+            out.len().saturating_add(objects.len()) <= MAX_PAGED_ITEMS,
+            "LearningZone returned too many paged items."
+        );
         out.extend(objects.iter().cloned());
         let Some(next) = page["Next"].as_str().filter(|s| !s.is_empty()) else {
             return Ok(out);

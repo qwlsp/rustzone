@@ -90,6 +90,21 @@ pub struct QuizResultMatch {
 }
 
 #[derive(Clone, Debug)]
+pub struct QuizResultBlank {
+    pub user_answer: String,
+    pub expected: Option<String>,
+    pub correct: Option<bool>,
+}
+
+#[derive(Clone, Debug)]
+pub struct QuizResultOrderItem {
+    pub label: String,
+    pub user_rank: String,
+    pub expected_rank: Option<String>,
+    pub correct: Option<bool>,
+}
+
+#[derive(Clone, Debug)]
 pub struct QuizResultQuestion {
     pub number: usize,
     pub score: String,
@@ -97,6 +112,8 @@ pub struct QuizResultQuestion {
     pub prompt_doc: Option<std::sync::Arc<crate::reader::Document>>,
     pub options: Vec<QuizResultOption>,
     pub matches: Vec<QuizResultMatch>,
+    pub blanks: Vec<QuizResultBlank>,
+    pub order_items: Vec<QuizResultOrderItem>,
     pub answers: Vec<String>,
     pub feedback: Option<String>,
     pub correct: Option<bool>,
@@ -1692,6 +1709,101 @@ fn response_mark(row: &str) -> Option<bool> {
     }
 }
 
+fn extract_expected_span(html: &str) -> Option<String> {
+    let mut rest = html;
+    while let Some(pos) = rest.find("<span") {
+        rest = &rest[pos + 5..];
+        let Some((attrs, body)) = rest.split_once('>') else {
+            break;
+        };
+        if extract_attr(attrs, "class")
+            .is_some_and(|c| c.split_whitespace().any(|cls| cls == "ds_c"))
+            && let Some((value, _)) = body.split_once("</span>")
+        {
+            let plain = strip_html_plain(&html_unescape(value)).trim().to_owned();
+            let trimmed = plain
+                .strip_prefix('(')
+                .and_then(|s| s.strip_suffix(')'))
+                .unwrap_or(&plain)
+                .trim()
+                .to_owned();
+            if !trimmed.is_empty() {
+                return Some(trimmed);
+            }
+        }
+    }
+    None
+}
+
+fn parse_blank_slots(html: &str) -> Vec<QuizResultBlank> {
+    let mut out = Vec::new();
+    // Each slot is `(start_byte, end_byte, user_answer)`.
+    // Answered blanks use `<span class="ds_d">answer</span>`;
+    // unanswered blanks use `<label>________</label>` with no `ds_d`.
+    let mut slots: Vec<(usize, usize, String)> = Vec::new();
+    let mut search_from = 0;
+    while search_from < html.len() {
+        let next_span = html[search_from..].find("<span").map(|p| search_from + p);
+        let next_label = html[search_from..].find("<label").map(|p| search_from + p);
+        let pick_span = match (next_span, next_label) {
+            (Some(sp), Some(lb)) => sp < lb,
+            (Some(_), None) => true,
+            (None, Some(_)) => false,
+            (None, None) => break,
+        };
+        if pick_span {
+            let sp = next_span.unwrap();
+            let after = &html[sp + 5..];
+            if let Some((attrs, body)) = after.split_once('>')
+                && extract_attr(attrs, "class")
+                    .is_some_and(|c| c.split_whitespace().any(|cls| cls == "ds_d"))
+                && let Some((value, _)) = body.split_once("</span>")
+            {
+                let val = strip_html_plain(&html_unescape(value)).trim().to_owned();
+                let end = sp + 5 + attrs.len() + 1 + value.len() + 7;
+                slots.push((sp, end, val));
+                search_from = end;
+                continue;
+            }
+            search_from = sp + 5;
+        } else {
+            let lb = next_label.unwrap();
+            let after = &html[lb + 6..];
+            if let Some((_, body)) = after.split_once('>')
+                && let Some((inner, _)) = body.split_once("</label>")
+            {
+                let end = lb + 6 + (after.len() - body.len()) + inner.len() + 8;
+                if !inner.contains("ds_d") && !inner.contains("ds_c") {
+                    let plain = strip_html_plain(&html_unescape(inner)).trim().to_owned();
+                    if plain.len() >= 4 && plain.bytes().all(|b| b == b'_') {
+                        slots.push((lb, end, String::new()));
+                        search_from = end;
+                        continue;
+                    }
+                }
+            }
+            search_from = lb + 6;
+        }
+    }
+    for (i, &(_, end, ref val)) in slots.iter().enumerate() {
+        let next_start = slots.get(i + 1).map_or(html.len(), |p| p.0);
+        let tail = &html[end..next_start];
+        let slot_tail = tail
+            .find("<d2l-html-block")
+            .map_or(tail, |p| &tail[..p]);
+        let correct = response_mark(slot_tail);
+        let expected = extract_expected_span(slot_tail).or_else(|| {
+            (correct == Some(true) && !val.is_empty()).then(|| val.clone())
+        });
+        out.push(QuizResultBlank {
+            user_answer: val.clone(),
+            expected,
+            correct,
+        });
+    }
+    out
+}
+
 fn written_answers(html: &str) -> impl Iterator<Item = String> {
     html.split("<span").skip(1).filter_map(|part| {
         let (attrs, body) = part.split_once('>')?;
@@ -2979,10 +3091,12 @@ pub fn parse_attempt_result_html(
             }
         }
 
-        // 2. Parse Matching questions (left rows with ds_d + html-block, right numbered choices <strong>1</strong>.)
+        // 2. Parse Matching, Ordering, and Fill-in-the-Blank questions
         let mut matches = Vec::new();
+        let mut blanks = Vec::new();
+        let mut order_items = Vec::new();
         let mut answers = Vec::new();
-        if options.is_empty() && body_chunk.contains("ds_d") {
+        if options.is_empty() && (body_chunk.contains("ds_d") || body_chunk.contains("ds_c")) {
             let choices = numbered_choices(body_chunk);
             if !choices.is_empty() {
                 for row in answer_rows(body_chunk) {
@@ -3004,21 +3118,65 @@ pub fn parse_attempt_result_html(
                     });
                 }
             }
-            if matches.is_empty() {
-                answers.extend(written_answers(body_chunk).filter(|s| !s.is_empty()));
-                // Fill-in-the-blank results often split the prompt across multiple <d2l-html-block>
-                // segments interleaved with <span class="ds_d"> answers. Stitch them into the full prompt.
-                let blocks = extract_all_html_blocks_raw(body_chunk);
-                if blocks.len() > 1 && !answers.is_empty() {
-                    let mut combined = String::new();
-                    for (bi, blk) in blocks.iter().enumerate() {
-                        if bi > 0 {
-                            combined.push_str(&format!(" <strong>[Blank {bi}]</strong> "));
-                        }
-                        combined.push_str(blk);
+            // Ordering questions use `<table class="d_t">` rows with `ds_d` (user rank) or `_____`
+            // (unanswered), optional `ds_c` (expected rank), and `<d2l-html-block>` (statement text).
+            if matches.is_empty() && body_chunk.contains("class=\"d_t\"") {
+                let table_chunk = body_chunk
+                    .split_once("class=\"d_t\"")
+                    .map(|(_, rest)| rest)
+                    .unwrap_or(body_chunk);
+                for row in answer_rows(table_chunk) {
+                    let user_rank_opt = written_answers(row).next();
+                    let expected_opt = extract_expected_span(row);
+                    if user_rank_opt.is_none() && expected_opt.is_none() {
+                        continue;
                     }
-                    prompt = strip_html_plain(&combined).trim().to_owned();
-                    prompt_doc = parse_rich_prompt(&combined);
+                    let Some(label) = extract_first_html_block(row) else {
+                        continue;
+                    };
+                    let user_rank = user_rank_opt.unwrap_or_default();
+                    let correct = response_mark(row);
+                    let expected_rank = expected_opt.or_else(|| {
+                        (correct == Some(true) && !user_rank.is_empty())
+                            .then(|| user_rank.clone())
+                    });
+                    order_items.push(QuizResultOrderItem {
+                        label,
+                        user_rank,
+                        expected_rank,
+                        correct,
+                    });
+                }
+            }
+            if matches.is_empty() && order_items.is_empty() {
+                let parsed_blanks = parse_blank_slots(body_chunk);
+                let has_fib_metadata = parsed_blanks
+                    .iter()
+                    .any(|b| b.expected.is_some() || b.correct.is_some())
+                    || parsed_blanks.len() > 1;
+                if has_fib_metadata {
+                    answers.extend(
+                        parsed_blanks
+                            .iter()
+                            .filter(|b| !b.user_answer.is_empty())
+                            .map(|b| b.user_answer.clone()),
+                    );
+                    blanks = parsed_blanks;
+                    // Stitch multi-block fill-in-the-blank prompts even if blanks were unanswered.
+                    let blocks = extract_all_html_blocks_raw(body_chunk);
+                    if blocks.len() > 1 {
+                        let mut combined = String::new();
+                        for (bi, blk) in blocks.iter().enumerate() {
+                            if bi > 0 {
+                                combined.push_str(&format!(" <strong>[Blank {bi}]</strong> "));
+                            }
+                            combined.push_str(blk);
+                        }
+                        prompt = strip_html_plain(&combined).trim().to_owned();
+                        prompt_doc = parse_rich_prompt(&combined);
+                    }
+                } else {
+                    answers.extend(written_answers(body_chunk).filter(|s| !s.is_empty()));
                 }
             }
         }
@@ -3038,6 +3196,19 @@ pub fn parse_attempt_result_html(
             Some(false)
         } else if body_chunk.contains("Correct Response") || body_chunk.contains("tier1:check") {
             Some(true)
+        } else if options.iter().any(|o| o.is_expected) {
+            // Unanswered MCQ where Brightspace shows the expected answer (`infRight`) without
+            // an `infIncorrect` icon on any selected option.
+            let all_expected_picked = options
+                .iter()
+                .all(|o| if o.is_expected { o.selected } else { !o.selected });
+            Some(all_expected_picked)
+        } else if !blanks.is_empty() && blanks.iter().any(|b| b.expected.is_some()) {
+            let all_ok = blanks.iter().all(|b| b.correct == Some(true));
+            Some(all_ok)
+        } else if !order_items.is_empty() && order_items.iter().any(|o| o.expected_rank.is_some()) {
+            let all_ok = order_items.iter().all(|o| o.correct == Some(true));
+            Some(all_ok)
         } else {
             None
         };
@@ -3046,6 +3217,8 @@ pub fn parse_attempt_result_html(
             || !score.is_empty()
             || !options.is_empty()
             || !matches.is_empty()
+            || !blanks.is_empty()
+            || !order_items.is_empty()
             || !answers.is_empty()
         {
             questions.push(QuizResultQuestion {
@@ -3055,6 +3228,8 @@ pub fn parse_attempt_result_html(
                 prompt_doc,
                 options,
                 matches,
+                blanks,
+                order_items,
                 answers,
                 feedback,
                 correct,

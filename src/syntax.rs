@@ -5,7 +5,7 @@ use crate::ui::rgb;
 use rune::{Color, Cursor, Drag, El, Phase, Span, Tx, el, row};
 
 pub fn slider<S: 'static>(
-    key: &'static str,
+    key: impl Into<String>,
     value: f32,
     min: f32,
     max: f32,

@@ -769,9 +769,8 @@ pub fn available_fonts() -> Vec<String> {
     }
 }
 
-pub fn available_themes() -> Vec<ThemeEntry> {
-    #[cfg_attr(target_os = "android", allow(unused_mut))]
-    let mut entries: Vec<ThemeEntry> = BUILTIN_THEME_NAMES
+pub fn builtin_theme_entries() -> Vec<ThemeEntry> {
+    BUILTIN_THEME_NAMES
         .iter()
         .filter_map(|&name| {
             let t = builtin_theme(name)?;
@@ -785,7 +784,12 @@ pub fn available_themes() -> Vec<ThemeEntry> {
                 builtin: true,
             })
         })
-        .collect();
+        .collect()
+}
+
+pub fn available_themes() -> Vec<ThemeEntry> {
+    #[cfg_attr(target_os = "android", allow(unused_mut))]
+    let mut entries = builtin_theme_entries();
 
     #[cfg(target_os = "macos")]
     {
@@ -1355,7 +1359,19 @@ mod tests {
 
 #[cfg(windows)]
 pub(crate) fn has_cascadia() -> bool {
-    static HAS: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| available_fonts().iter().any(|s| s == "Cascadia Mono"));
+    static HAS: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        let mut dirs = Vec::new();
+        if let Some(root) = std::env::var_os("WINDIR").or_else(|| std::env::var_os("SystemRoot")) {
+            dirs.push(PathBuf::from(root).join("Fonts"));
+        }
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            dirs.push(PathBuf::from(local).join(r"Microsoft\Windows\Fonts"));
+        }
+        dirs.into_iter().any(|dir| {
+            ["CascadiaMono.ttf", "CascadiaMonoPL.ttf", "CascadiaCode.ttf"]
+                .iter()
+                .any(|f| dir.join(f).is_file())
+        })
+    });
     *HAS
 }

@@ -25,6 +25,19 @@ impl RustZone {
                 }
             }
             PaletteAction::Topic(cid, tid) => self.jump_to_topic(cid, tid),
+            PaletteAction::TopicAtPage(cid, tid, page_ix) => {
+                self.jump_to_topic_at_page(cid, tid, page_ix)
+            }
+            PaletteAction::OpenNote(cid, tid) => {
+                let title = self
+                    .course_topic(cid, tid)
+                    .map(|t| t.title.clone())
+                    .unwrap_or_else(|| format!("Topic {tid}"));
+                self.open_note_editor(cid, tid, title);
+            }
+            PaletteAction::RebuildFullTextIndex => self.rebuild_full_text_index(true),
+            PaletteAction::ExportRevisionSheet => self.export_course_revision_sheet(),
+            PaletteAction::StartNoteFlashcards => self.start_course_note_flashcards(),
             PaletteAction::Assignment(cid, fid) => self.open_assignment(cid, fid, None),
             PaletteAction::Quiz(cid, qid) => self.open_quiz(cid, qid),
             PaletteAction::Refresh => self.refresh(),
@@ -278,12 +291,154 @@ impl RustZone {
             }
         }
 
+        if self.flashcard_drill.is_some() {
+            match event.key {
+                Key::Escape => {
+                    self.flashcard_drill = None;
+                    return true;
+                }
+                Key::Enter => {
+                    if let Some(d) = &mut self.flashcard_drill {
+                        if d.is_finished() {
+                            self.flashcard_drill = None;
+                        } else {
+                            d.flip();
+                        }
+                    }
+                    return true;
+                }
+                Key::Text(ref t) if t == " " => {
+                    let typing_blank = self
+                        .flashcard_drill
+                        .as_ref()
+                        .is_some_and(|d| !d.flipped && !d.blank_edits.is_empty());
+                    if typing_blank {
+                        return false;
+                    }
+                    if let Some(d) = &mut self.flashcard_drill {
+                        if d.is_finished() {
+                            self.flashcard_drill = None;
+                        } else {
+                            d.flip();
+                        }
+                    }
+                    return true;
+                }
+                Key::Right => {
+                    if let Some(d) = &mut self.flashcard_drill
+                        && d.flipped
+                    {
+                        d.mark_got_it();
+                    }
+                    return true;
+                }
+                Key::Left => {
+                    if let Some(d) = &mut self.flashcard_drill
+                        && d.flipped
+                    {
+                        d.mark_review_again();
+                    }
+                    return true;
+                }
+                Key::Text(ref t) if t.eq_ignore_ascii_case("g") => {
+                    if let Some(d) = &mut self.flashcard_drill
+                        && d.flipped
+                    {
+                        d.mark_got_it();
+                    }
+                    return true;
+                }
+                Key::Text(ref t) if t.eq_ignore_ascii_case("r") => {
+                    if let Some(d) = &mut self.flashcard_drill
+                        && d.flipped
+                    {
+                        d.mark_review_again();
+                    }
+                    return true;
+                }
+                _ => return false,
+            }
+        }
+
         if self.notification_limit > 0 {
             if event.key == Key::Escape {
                 self.notification_limit = 0;
             }
             return true;
         }
+        // Ctrl+B: toggle bookmark on current document preview page
+        if (event.mods.ctrl || event.mods.cmd)
+            && !event.mods.alt
+            && self.doc_preview.is_some()
+            && matches!(&event.key, Key::Text(t) if t.eq_ignore_ascii_case("b"))
+        {
+            self.toggle_current_preview_bookmark();
+            return true;
+        }
+
+        // Media playback speed shortcuts: `,` slower, `.` faster
+        if !event.mods.ctrl
+            && !event.mods.cmd
+            && !event.mods.alt
+            && self.note_editor.is_none()
+            && self.doc_preview.as_ref().is_some_and(|p| p.player.is_some())
+        {
+            match &event.key {
+                Key::Text(t) if t == "," => {
+                    self.media_step_rate(-1);
+                    return true;
+                }
+                Key::Text(t) if t == "." => {
+                    self.media_step_rate(1);
+                    return true;
+                }
+                _ => {}
+            }
+        }
+
+        // Keyboard-first lecturer marking: [ / ] switch student, 1-9 score active rubric criterion
+        if !event.mods.ctrl
+            && !event.mods.cmd
+            && !event.mods.alt
+            && self.view == View::Course
+            && self.course_tab == CourseTab::Teaching(lecturer_manage::ManageTab::Marking)
+            && self.lecturer.manage.selected_entry.is_some()
+            && !self.snippet_form_open
+            && !self.palette_open
+            && !self.settings_modal
+            && self.note_editor.is_none()
+        {
+            if let Key::Text(ref t) = event.key {
+                if t == "["
+                    && let Some(idx) = self.lecturer.manage.selected_entry
+                    && idx > 0
+                {
+                    self.lecturer.manage.select_entry(idx - 1);
+                    self.lecturer_active_criterion = 0;
+                    return true;
+                }
+                if t == "]"
+                    && let Some(idx) = self.lecturer.manage.selected_entry
+                    && idx + 1 < self.lecturer.manage.entries.len()
+                {
+                    self.lecturer.manage.select_entry(idx + 1);
+                    self.lecturer_active_criterion = 0;
+                    return true;
+                }
+                if t.len() == 1
+                    && let Some(ch) = t.chars().next()
+                    && ('1'..='9').contains(&ch)
+                    && !self.lecturer.manage.criteria.is_empty()
+                {
+                    let len = self.lecturer.manage.criteria.len();
+                    let ix = self.lecturer_active_criterion.min(len - 1);
+                    self.lecturer.manage.criteria[ix].score = rune::TextEdit::new(t);
+                    self.lecturer_active_criterion = (ix + 1) % len;
+                    return true;
+                }
+            }
+        }
+
         if self.settings_modal && self.font_dropdown_open {
             return self.font_picker_key(event, tx);
         }
@@ -317,13 +472,24 @@ impl RustZone {
         }
         // Global Cmd/Ctrl shortcuts
         if event.is_command('v')
-            && self.assignment.is_some()
             && self.doc_preview.is_none()
             && self.reader.is_none()
             && !self.palette_open
+            && !tx.text_focused()
         {
-            if !tx.text_focused() {
+            if self.assignment.is_some() {
                 self.paste_assignment_files();
+                return true;
+            }
+            if self.view == View::Course
+                && self.course_tab == CourseTab::Content
+                && let Some(tid) = self.selected_content_topic().map(|t| t.topic_id)
+                && matches!(
+                    self.content_previews.get(&tid),
+                    Some(ContentPreview::Assignment { submit, .. }) if !submit.submitting
+                )
+            {
+                self.paste_inspector_assignment_files(tid);
                 return true;
             }
         }

@@ -473,12 +473,18 @@ impl RustZone {
                 .is_some_and(|r| !r.questions.is_empty())
         {
             use crate::quiz_export::Export;
-            let mut items = col().w_full().gap(2.).child(
-                row()
-                    .px(10.)
-                    .py(7.)
-                    .child(caption("Download as Markdown (.md)")),
-            );
+            let mut items = col()
+                .w_full()
+                .min_h(0.)
+                .shrink()
+                .scroll(scroll_spec())
+                .gap(2.)
+                .child(
+                    row()
+                        .px(10.)
+                        .py(6.)
+                        .child(caption("Download as Markdown (.md)")),
+                );
             for (kind, glyph, detail) in [
                 (Export::Answers, "clipboard-check", "Your responses only"),
                 (
@@ -499,7 +505,7 @@ impl RustZone {
                         .items_center()
                         .gap(12.)
                         .px(10.)
-                        .py(10.)
+                        .py(8.)
                         .radius(r_sm())
                         .hover_fill(tint(p.accent, 0x18))
                         .press_fill(tint(p.accent, 0x28))
@@ -508,7 +514,7 @@ impl RustZone {
                             col()
                                 .grow(1.)
                                 .min_w(0.)
-                                .gap(3.)
+                                .gap(2.)
                                 .child(
                                     text(kind.label())
                                         .font(font_ui(13., 600.))
@@ -526,6 +532,70 @@ impl RustZone {
                                 q.export_open = false;
                             }
                             s.export_quiz(kind);
+                        }),
+                );
+            }
+            items = items
+                .child(el().w_full().h(1.).my(4.).fill(divider_subtle()))
+                .child(row().px(10.).py(5.).child(caption("Study flashcards")));
+            for (id, glyph, title, detail, is_drill) in [
+                (
+                    "quiz/export-anki",
+                    "layers",
+                    "Anki flashcards (missed)",
+                    "Export missed questions as Anki TSV",
+                    false,
+                ),
+                (
+                    "quiz/drill-missed",
+                    "play",
+                    "Quick Drill (missed)",
+                    "Review missed questions here",
+                    true,
+                ),
+            ] {
+                items = items.child(
+                    row()
+                        .key(id)
+                        .role("menuitem")
+                        .label(title)
+                        .focusable(true)
+                        .cursor(Cursor::Pointer)
+                        .w_full()
+                        .items_center()
+                        .gap(12.)
+                        .px(10.)
+                        .py(8.)
+                        .radius(r_sm())
+                        .hover_fill(tint(p.accent, 0x18))
+                        .press_fill(tint(p.accent, 0x28))
+                        .child(icon(glyph, 17., rgb(p.accent)))
+                        .child(
+                            col()
+                                .grow(1.)
+                                .min_w(0.)
+                                .gap(2.)
+                                .child(
+                                    text(title)
+                                        .font(font_ui(13., 600.))
+                                        .color(rgb(p.foreground)),
+                                )
+                                .child(
+                                    text(detail)
+                                        .font(font_ui(12., 400.))
+                                        .color(tint(p.foreground, 0xb0))
+                                        .wrap(),
+                                ),
+                        )
+                        .on_press(move |s: &mut RustZone| {
+                            if let Some(q) = &mut s.quiz {
+                                q.export_open = false;
+                            }
+                            if is_drill {
+                                s.start_quiz_flashcard_drill(true);
+                            } else {
+                                s.export_quiz_flashcards(true);
+                            }
                         }),
                 );
             }
@@ -2680,29 +2750,128 @@ impl RustZone {
                         }
                     }
 
-                    for (i, ans) in q.answers.iter().enumerate() {
-                        let label = if q.answers.len() == 1 {
-                            "Your answer".to_owned()
-                        } else {
-                            format!("Answer {}", i + 1)
-                        };
-                        q_block = q_block.child(
-                            col()
+                    if !q.order_items.is_empty() {
+                        let mut ord_col = col().w_full().gap(6.0);
+                        for (oi, item) in q.order_items.iter().enumerate() {
+                            let (glyph, color) = match item.correct {
+                                Some(true) => ("check", p.green),
+                                Some(false) => ("close", p.red),
+                                None => ("minus", p.muted),
+                            };
+                            let user_badge = if item.user_rank.is_empty() {
+                                "—".to_owned()
+                            } else {
+                                item.user_rank.clone()
+                            };
+                            let mut row_el = row()
+                                .key(format!("quiz/order/{ix}/{oi}"))
                                 .w_full()
-                                .padding(12.)
-                                .gap(5.)
+                                .px(12.0)
+                                .py(9.0)
+                                .items_center()
+                                .gap(10.0)
                                 .radius(r_sm())
-                                .fill(rgb(p.raised))
-                                .child(caption(label))
+                                .fill(tint(color, 0x0c))
+                                .border(1.0, tint(color, 0x38))
+                                .child(pill(user_badge, color))
                                 .child(
-                                    text(ans.as_str())
-                                        .font(font_ui(13., 500.))
+                                    text(item.label.as_str())
+                                        .font(font_ui(13.0, 500.0).lh(19.0))
                                         .color(rgb(p.foreground))
-                                        .w_full()
+                                        .grow(1.0)
+                                        .min_w(0.0)
                                         .wrap()
                                         .selectable(true),
-                                ),
-                        );
+                                );
+                            if let Some(exp) = &item.expected_rank
+                                && item.correct != Some(true)
+                            {
+                                row_el = row_el.child(pill(format!("Correct: {exp}"), p.blue));
+                            }
+                            row_el = row_el.child(icon(glyph, 14.0, rgb(color)).shrink_by(0.));
+                            ord_col = ord_col.child(row_el);
+                        }
+                        q_block = q_block.child(ord_col);
+                    }
+
+                    if !q.blanks.is_empty() {
+                        let mut blk_col = col().w_full().gap(6.0);
+                        for (bi, blank) in q.blanks.iter().enumerate() {
+                            let (glyph, color) = match blank.correct {
+                                Some(true) => ("check", p.green),
+                                Some(false) => ("close", p.red),
+                                None => ("minus", p.muted),
+                            };
+                            let title = if q.blanks.len() == 1 {
+                                "Blank".to_owned()
+                            } else {
+                                format!("Blank {}", bi + 1)
+                            };
+                            let user_text = if blank.user_answer.is_empty() {
+                                "Unanswered".to_owned()
+                            } else {
+                                blank.user_answer.clone()
+                            };
+                            let mut row_el = row()
+                                .key(format!("quiz/blank/{ix}/{bi}"))
+                                .w_full()
+                                .px(12.0)
+                                .py(9.0)
+                                .items_center()
+                                .gap(10.0)
+                                .radius(r_sm())
+                                .fill(tint(color, 0x0c))
+                                .border(1.0, tint(color, 0x38))
+                                .child(caption(title))
+                                .child(
+                                    text(user_text)
+                                        .font(font_ui(13.0, 550.0))
+                                        .color(rgb(if blank.user_answer.is_empty() {
+                                            p.muted
+                                        } else {
+                                            p.foreground
+                                        }))
+                                        .grow(1.0)
+                                        .min_w(0.0)
+                                        .wrap()
+                                        .selectable(true),
+                                );
+                            if let Some(exp) = &blank.expected
+                                && blank.correct != Some(true)
+                            {
+                                row_el = row_el.child(pill(format!("Answer: {exp}"), p.blue));
+                            }
+                            row_el = row_el.child(icon(glyph, 14.0, rgb(color)).shrink_by(0.));
+                            blk_col = blk_col.child(row_el);
+                        }
+                        q_block = q_block.child(blk_col);
+                    }
+
+                    if q.blanks.is_empty() {
+                        for (i, ans) in q.answers.iter().enumerate() {
+                            let label = if q.answers.len() == 1 {
+                                "Your answer".to_owned()
+                            } else {
+                                format!("Answer {}", i + 1)
+                            };
+                            q_block = q_block.child(
+                                col()
+                                    .w_full()
+                                    .padding(12.)
+                                    .gap(5.)
+                                    .radius(r_sm())
+                                    .fill(rgb(p.raised))
+                                    .child(caption(label))
+                                    .child(
+                                        text(ans.as_str())
+                                            .font(font_ui(13., 500.))
+                                            .color(rgb(p.foreground))
+                                            .w_full()
+                                            .wrap()
+                                            .selectable(true),
+                                    ),
+                            );
+                        }
                     }
 
                     // Question feedback callout

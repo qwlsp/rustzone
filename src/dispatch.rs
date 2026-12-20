@@ -15,11 +15,12 @@ impl RustZone {
             && !self.alt_hints_visible
         {
             let dwell = Duration::from_millis(180);
-            if since.elapsed() >= dwell {
+            let elapsed = since.elapsed();
+            if elapsed >= dwell {
                 self.alt_hints_visible = true;
                 changed = true;
             } else {
-                tx.wake_after(dwell - since.elapsed());
+                tx.wake_after(dwell.saturating_sub(elapsed));
             }
         }
 
@@ -42,7 +43,7 @@ impl RustZone {
                             changed = true;
                         }
                     } else {
-                        tx.wake_after(dwell - elapsed);
+                        tx.wake_after(dwell.saturating_sub(elapsed));
                     }
                 }
             }
@@ -51,7 +52,8 @@ impl RustZone {
         // Speculative topic note warm after 120ms hover dwell (never evicts the active preview).
         if let Some((cid, tid, since)) = self.prefetch_candidate {
             let dwell = Duration::from_millis(120);
-            if since.elapsed() >= dwell {
+            let elapsed = since.elapsed();
+            if elapsed >= dwell {
                 self.prefetch_candidate = None;
                 self.warm_topic_note(cid, tid);
                 if self.selected_content_topic().is_some_and(|t| t.topic_id == tid)
@@ -62,7 +64,7 @@ impl RustZone {
                 }
                 changed = true;
             } else {
-                tx.wake_after(dwell - since.elapsed());
+                tx.wake_after(dwell.saturating_sub(elapsed));
             }
         }
 
@@ -153,9 +155,16 @@ impl RustZone {
             let playing = player.is_playing();
             if playing {
                 tx.wake_after(Duration::from_millis(150));
-                if player.is_audio() || !cfg!(target_os = "linux") {
+                if (player.is_audio() || !cfg!(target_os = "linux"))
+                    && prev
+                        .last_media_tick
+                        .is_none_or(|t| t.elapsed() >= Duration::from_millis(150))
+                {
+                    prev.last_media_tick = Some(Instant::now());
                     changed = true;
                 }
+            } else {
+                prev.last_media_tick = None;
             }
             changed |= prev.media_playing != playing;
             prev.media_playing = playing;
@@ -191,6 +200,22 @@ impl RustZone {
         self.poll_hover_interest(tx);
 
         changed |= self.app_icons.poll();
+        if self.view == View::Course
+            && self.course_tab == CourseTab::Activity
+            && let Some(cid) = self.course.as_ref().map(|c| c.id)
+            && let Some(posts) = self.activity_cache.get(&cid)
+        {
+            let missing: Vec<PathBuf> = posts
+                .iter()
+                .filter_map(|p| p.author_image.as_ref())
+                .filter(|path| !self.decoded_images.contains_key(*path) && path.is_file())
+                .cloned()
+                .collect();
+            for path in missing {
+                self.ensure_avatar_loaded(path);
+                changed = true;
+            }
+        }
         // Re-render as soon as async ImageCache decodes finish (thumbnails, avatars, inline images)
         if !self.pending_image_decodes.is_empty() {
             let before = self.pending_image_decodes.len();
@@ -209,6 +234,15 @@ impl RustZone {
             if self.pending_image_decodes.len() != before {
                 changed = true;
             }
+        }
+
+        if self.palette_open
+            && self.palette_query().trim().starts_with('?')
+            && self.full_text.is_empty()
+            && !self.full_text_indexing
+            && !self.content_cache.is_empty()
+        {
+            self.rebuild_full_text_index(false);
         }
 
         // Auto-dismiss toast after 4.0 seconds
@@ -279,6 +313,32 @@ impl RustZone {
                         }
                     }
                 }
+                AppMsg::InspectorAssignmentFiles(topic_id, paths, failed) => {
+                    if let Some(ContentPreview::Assignment { submit, .. }) =
+                        self.content_previews.get_mut(&topic_id)
+                        && !submit.submitting
+                    {
+                        let before = submit.selected_files.len();
+                        for path in paths {
+                            if !submit.selected_files.contains(&path) {
+                                submit.selected_files.push(path);
+                            }
+                        }
+                        let added = submit.selected_files.len() - before;
+                        if added > 0 {
+                            submit.show_submission_form = true;
+                            self.push_toast(format!(
+                                "Attached {added} file{}",
+                                if added == 1 { "" } else { "s" }
+                            ));
+                        } else if failed == 0 {
+                            self.push_toast("Files already attached");
+                        }
+                        if failed > 0 {
+                            self.push_toast(format!("Could not open {failed} selected file(s)"));
+                        }
+                    }
+                }
                 AppMsg::TrimMemory => {
                     self.clear_inline_previews();
                     self.page_cache.clear();
@@ -289,6 +349,9 @@ impl RustZone {
                     self.course_quizzes.clear();
                     *self.feed_index.borrow_mut() = None;
                     *self.dashboard_cache.borrow_mut() = None;
+                    self.module_banners.clear();
+                    self.content_index.borrow_mut().take();
+                    *self.palette_cache.borrow_mut() = Default::default();
                     self.app_icons.clear();
                     let keep_course = self.course.as_ref().map(|c| c.id);
                     let visible_ids: HashSet<u64> =
@@ -347,6 +410,9 @@ impl RustZone {
                     }
                     self.downloads = manifest;
                     self.rebuild_rows();
+                    if self.full_text.is_empty() && !self.content_cache.is_empty() {
+                        self.rebuild_full_text_index(false);
+                    }
                 }
                 AppMsg::StartupHydrated(h) => {
                     let _s = crate::prof_span!("AppMsg::StartupHydrated");
@@ -408,6 +474,12 @@ impl RustZone {
                                 self.ensure_avatar_loaded(p);
                             }
                         }
+                    }
+                    if self.full_text.is_empty()
+                        && !self.downloads.loading
+                        && !self.content_cache.is_empty()
+                    {
+                        self.rebuild_full_text_index(false);
                     }
                     #[cfg(target_os = "android")]
                     android_bridge::purge_heap();
@@ -808,6 +880,7 @@ impl RustZone {
                     if nav == self.navigation
                         && let Some(prev) = &mut self.doc_preview
                     {
+                        let mut pending_toast: Option<String> = None;
                         if !local_path.as_os_str().is_empty() {
                             if prev.archive_parent.is_none() {
                                 let rev = cache::topic_revision(&prev.topic);
@@ -841,8 +914,46 @@ impl RustZone {
                                         )
                                     });
                                 match result {
-                                    Ok(player) => prev.player = Some(player),
+                                    Ok(mut player) => {
+                                        let saved_rate = self.state.media_playback_rate;
+                                        if (saved_rate - 1.0).abs() > 0.01 {
+                                            player.set_rate(saved_rate);
+                                        }
+                                        let resume_pos = prev
+                                            .pending_media_seek
+                                            .take()
+                                            .or_else(|| self.state.media_positions.get(&prev.topic.topic_id).copied());
+                                        if let Some(pos) = resume_pos
+                                            && pos >= 5.0
+                                        {
+                                            player.seek(pos);
+                                            let mins = (pos as u64) / 60;
+                                            let secs = (pos as u64) % 60;
+                                            pending_toast =
+                                                Some(format!("Resumed playback at {mins}:{secs:02}"));
+                                        }
+                                        prev.player = Some(player);
+                                    }
                                     Err(e) => error = Some(e.to_string()),
+                                }
+                            }
+                            // Silent file-change detection when opening a cached file
+                            let tid = prev.topic.topic_id;
+                            if let Some(fp) = cache::file_fingerprint(&local_path) {
+                                let changed = self
+                                    .state
+                                    .file_fingerprints
+                                    .get(&tid)
+                                    .is_some_and(|old| old != &fp);
+                                if changed {
+                                    self.state.updated_files.insert(tid);
+                                    pending_toast = Some(
+                                        "This file was updated since it was last cached".into(),
+                                    );
+                                }
+                                if self.state.file_fingerprints.get(&tid) != Some(&fp) {
+                                    self.state.file_fingerprints.insert(tid, fp);
+                                    self.state.save();
                                 }
                             }
                             prev.local_path = Some(local_path);
@@ -858,6 +969,7 @@ impl RustZone {
                         if total_pages > 0 {
                             prev.page_label.set(format!("1 / {total_pages}"));
                         }
+                        let pending_jump = prev.pending_page_jump.take();
                         prev.loading = false;
                         prev.progress = None;
                         if prev.document.is_none() || total_pages == 0 || error.is_some() {
@@ -868,6 +980,15 @@ impl RustZone {
                         let id = prev.topic.topic_id;
                         if prev.error.is_none() {
                             self.record_file_read(id);
+                            self.state.updated_files.remove(&id);
+                        }
+                        if let Some(page_ix) = pending_jump
+                            && total_pages > 0
+                        {
+                            self.jump_preview_to_page(page_ix, Some(tx));
+                        }
+                        if let Some(msg) = pending_toast {
+                            self.push_toast(msg);
                         }
                         self.rebuild_rows();
                     }
@@ -1010,26 +1131,82 @@ impl RustZone {
                     }
                     self.content_preview_progress.remove(&topic_id);
                     let ready = !matches!(preview, ContentPreview::Error(_));
-                    if let ContentPreview::Html(doc) = &preview
-                        && self.reader.is_none()
-                    {
-                        let mut missing = Vec::new();
-                        let mut cached_paths = Vec::new();
-                        for block in &doc.blocks {
-                            if let reader::Block::Image { url, .. } = block {
-                                if let Some(path) = self.page_images.get(url) {
-                                    cached_paths.push(path.clone());
-                                } else {
-                                    missing.push(url.clone());
+                    match &preview {
+                        ContentPreview::Html(doc) if self.reader.is_none() => {
+                            let mut missing = Vec::new();
+                            let mut cached_paths = Vec::new();
+                            for block in &doc.blocks {
+                                if let reader::Block::Image { url, .. } = block {
+                                    if let Some(path) = self.page_images.get(url) {
+                                        cached_paths.push(path.clone());
+                                    } else {
+                                        missing.push(url.clone());
+                                    }
+                                }
+                            }
+                            for path in cached_paths {
+                                self.ensure_image_loaded(path);
+                            }
+                            if !missing.is_empty() {
+                                self.fetch_reader_images(missing);
+                            }
+                        }
+                        ContentPreview::Assignment {
+                            detail,
+                            instructions,
+                            ..
+                        } => {
+                            self.update_assessment_status(
+                                api::DeadlineKind::Assignment,
+                                detail.course_id,
+                                detail.id,
+                                detail.submitted,
+                                detail.score.clone(),
+                            );
+                            if let Some(doc) = instructions {
+                                let mut missing = Vec::new();
+                                let mut cached_paths = Vec::new();
+                                for block in &doc.blocks {
+                                    if let reader::Block::Image { url, .. } = block {
+                                        if let Some(path) = self.page_images.get(url) {
+                                            cached_paths.push(path.clone());
+                                        } else {
+                                            missing.push(url.clone());
+                                        }
+                                    }
+                                }
+                                for path in cached_paths {
+                                    self.ensure_image_loaded(path);
+                                }
+                                if !missing.is_empty() {
+                                    self.fetch_reader_images(missing);
                                 }
                             }
                         }
-                        for path in cached_paths {
-                            self.ensure_image_loaded(path);
+                        ContentPreview::Quiz(summary) => {
+                            let (course, quiz) = (summary.course_id, summary.quiz_id);
+                            if !summary.attempts.is_empty()
+                                && let Some(item) =
+                                    self.course_quizzes.get_mut(&course).and_then(|list| {
+                                        list.iter_mut().find(|q| q.quiz_id == quiz)
+                                    })
+                            {
+                                item.history = Some(crate::quiz::QuizHistory::from_records(
+                                    &summary.attempts,
+                                    summary.overall_grade.clone(),
+                                ));
+                            }
+                            if summary.completed_attempts > 0 {
+                                self.update_assessment_status(
+                                    api::DeadlineKind::Quiz,
+                                    course,
+                                    quiz,
+                                    true,
+                                    None,
+                                );
+                            }
                         }
-                        if !missing.is_empty() {
-                            self.fetch_reader_images(missing);
-                        }
+                        _ => {}
                     }
                     self.content_previews.insert(topic_id, preview);
                     if ready && self.course_tab == CourseTab::Content {
@@ -1123,6 +1300,29 @@ impl RustZone {
                     }
                     match result {
                         Ok(()) => {
+                            let mut cleared_inspector_comment = false;
+                            for (&tid, prev) in &mut self.content_previews {
+                                if let ContentPreview::Assignment { detail, submit, .. } = prev
+                                    && detail.course_id == course_id
+                                    && detail.id == folder_id
+                                {
+                                    submit.submitting = false;
+                                    detail.submitted = true;
+                                    submit.selected_files.clear();
+                                    submit.show_submission_form = false;
+                                    submit.error = None;
+                                    submit.success = Some(
+                                        "Assignment submitted! Refreshing submission history…"
+                                            .into(),
+                                    );
+                                    if self.inspector_comment_topic == Some(tid) {
+                                        cleared_inspector_comment = true;
+                                    }
+                                }
+                            }
+                            if cleared_inspector_comment {
+                                self.assignment_comment_edit.clear();
+                            }
                             self.update_assessment_status(
                                 api::DeadlineKind::Assignment,
                                 course_id,
@@ -1150,9 +1350,20 @@ impl RustZone {
                             self.push_toast("Assignment submitted!");
                         }
                         Err(e) => {
+                            let mut shown = false;
+                            for prev in self.content_previews.values_mut() {
+                                if let ContentPreview::Assignment { detail, submit, .. } = prev
+                                    && detail.course_id == course_id
+                                    && detail.id == folder_id
+                                {
+                                    submit.submitting = false;
+                                    submit.error = Some(e.clone());
+                                    shown = true;
+                                }
+                            }
                             if active && let Some(a) = &mut self.assignment {
                                 a.error = Some(e);
-                            } else {
+                            } else if !shown {
                                 self.push_toast(format!("Assignment submission failed: {e}"));
                             }
                         }
@@ -1175,6 +1386,20 @@ impl RustZone {
                                 true,
                                 detail.score.clone(),
                             );
+                            for prev in self.content_previews.values_mut() {
+                                if let ContentPreview::Assignment {
+                                    detail: preview_detail,
+                                    submit,
+                                    ..
+                                } = prev
+                                    && preview_detail.course_id == course_id
+                                    && preview_detail.id == folder_id
+                                {
+                                    **preview_detail = detail.clone();
+                                    submit.success =
+                                        Some("Assignment submitted successfully!".into());
+                                }
+                            }
                             if let Some(a) = &mut self.assignment
                                 && a.course_id == course_id
                                 && a.folder_id == folder_id
@@ -1240,6 +1465,14 @@ impl RustZone {
                         qs.loading = false;
                         match result {
                             Ok(data) => {
+                                let (course, quiz) = (qs.course_id, qs.quiz_id);
+                                self.content_previews.retain(|_, p| {
+                                    !matches!(
+                                        p,
+                                        ContentPreview::Quiz(summary)
+                                            if summary.course_id == course && summary.quiz_id == quiz
+                                    )
+                                });
                                 let imgs: Vec<String> = data
                                     .questions
                                     .iter()
@@ -1374,6 +1607,13 @@ impl RustZone {
                                 qs.page_data = None;
                                 qs.timer = None;
                                 let (course, quiz) = (qs.course_id, qs.quiz_id);
+                                self.content_previews.retain(|_, p| {
+                                    !matches!(
+                                        p,
+                                        ContentPreview::Quiz(summary)
+                                            if summary.course_id == course && summary.quiz_id == quiz
+                                    )
+                                });
                                 if let Some(item) = self
                                     .course_quizzes
                                     .get_mut(&course)

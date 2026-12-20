@@ -146,16 +146,19 @@ fn select_asset_for_arch<'a>(assets: &'a [GhAsset], os: &str, arch: &str) -> Opt
     }
 }
 
-fn http_agent(timeout_secs: u64) -> ureq::Agent {
-    crate::api::network::agent_config_builder()
-        .timeout_global((timeout_secs != 0).then(|| Duration::from_secs(timeout_secs)))
-        .timeout_resolve(Some(Duration::from_secs(30)))
-        .timeout_connect(Some(Duration::from_secs(30)))
-        .timeout_recv_response(Some(Duration::from_secs(45)))
-        .timeout_per_read(Some(Duration::from_secs(45)))
-        .user_agent(format!("rustzone/{CURRENT_VERSION}"))
-        .build()
-        .into()
+fn updater_agent() -> &'static ureq::Agent {
+    static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+    AGENT.get_or_init(|| {
+        crate::api::network::agent_config_builder()
+            .https_only(true)
+            .timeout_resolve(Some(Duration::from_secs(15)))
+            .timeout_connect(Some(Duration::from_secs(15)))
+            .timeout_recv_response(Some(Duration::from_secs(30)))
+            .timeout_per_read(Some(Duration::from_secs(45)))
+            .user_agent(format!("rustzone/{CURRENT_VERSION}"))
+            .build()
+            .into()
+    })
 }
 
 pub fn updates_managed_by_package() -> bool {
@@ -181,15 +184,19 @@ pub fn updates_managed_by_package() -> bool {
 /// Queries GitHub Releases for a newer version of RustZone and selects the matching platform asset.
 pub fn check_for_update() -> Result<UpdateCheckResult> {
     ensure!(!updates_managed_by_package(), "{PACKAGE_UPDATE_MESSAGE}");
-    let agent = http_agent(10);
-    let mut resp = agent
+    let mut resp = updater_agent()
         .get(RELEASES_API_URL)
         .header("Accept", "application/vnd.github+json")
+        .config()
+        .timeout_global(Some(Duration::from_secs(10)))
+        .build()
         .call()
         .context("Could not reach GitHub Releases")?;
 
     let release: GhRelease = resp
         .body_mut()
+        .with_config()
+        .limit(256 * 1024)
         .read_json()
         .context("Invalid release metadata from GitHub")?;
 
@@ -258,9 +265,11 @@ fn download_asset(
         info.asset_size > 0 && info.asset_size <= MAX_UPDATE_BYTES,
         "Invalid release asset size"
     );
-    let agent = http_agent(0);
-    let mut resp = agent
+    let mut resp = updater_agent()
         .get(&info.asset_url)
+        .config()
+        .timeout_global(None)
+        .build()
         .call()
         .with_context(|| format!("Failed to download {}", info.asset_name))?;
 
@@ -314,24 +323,22 @@ fn download_asset(
             written == info.asset_size && total_bytes == Some(written),
             "Incomplete update package"
         );
-        if let Some(digest) = &info.digest {
-            ensure!(
-                format!(
-                    "sha256:{}",
-                    hash.finalize()
-                        .iter()
-                        .map(|b| format!("{b:02x}"))
-                        .collect::<String>()
-                )
-                .eq_ignore_ascii_case(digest),
-                "Update checksum mismatch"
-            );
-        } else {
-            ensure!(
-                !info.asset_name.to_ascii_lowercase().ends_with(".exe"),
-                "Missing installer SHA-256 digest"
-            );
-        }
+        let digest = info
+            .digest
+            .as_deref()
+            .filter(|d| !d.is_empty())
+            .context("Missing release SHA-256 digest")?;
+        ensure!(
+            format!(
+                "sha256:{}",
+                hash.finalize()
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<String>()
+            )
+            .eq_ignore_ascii_case(digest),
+            "Update checksum mismatch"
+        );
         on_progress(UpdateProgress {
             stage: format!("Downloaded v{}", info.version),
             downloaded: written,

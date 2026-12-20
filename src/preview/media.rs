@@ -189,6 +189,31 @@ pub fn view(player: &Player, scrub: Option<f32>, viewport_w: f32) -> El {
                 .find(|&r| r > p.rate() + 0.01)
                 .unwrap_or(0.5);
             p.set_rate(next);
+            s.state.media_playback_rate = next;
+            s.state.save();
+        }
+    });
+    let note_stamp = icon_control(
+        "media/note-stamp",
+        "Insert timestamp into study note",
+        icon("file_text", 16., rgb(p.foreground)),
+    )
+    .radius(17.)
+    .on_press(|s: &mut RustZone| {
+        if let Some((cid, tid, title)) = s.doc_preview.as_ref().and_then(|pr| {
+            pr.course_id
+                .map(|cid| (cid, pr.topic.topic_id, pr.topic.title.clone()))
+        }) {
+            if s.note_editor
+                .as_ref()
+                .is_none_or(|e| e.course_id != cid || e.topic_id != tid)
+            {
+                s.open_note_editor(cid, tid, title);
+            }
+            if let Some(ed) = &mut s.note_editor {
+                ed.docked = true;
+            }
+            s.insert_preview_link_into_note();
         }
     });
     let (glyph, hint) = if player.muted() {
@@ -233,6 +258,7 @@ pub fn view(player: &Player, scrub: Option<f32>, viewport_w: f32) -> El {
             .child(transport)
             .child(timeline.grow(1.).min_w(0.))
             .child(speed)
+            .child(note_stamp)
             .child(sound)
     };
     view.child(
@@ -245,13 +271,41 @@ pub fn view(player: &Player, scrub: Option<f32>, viewport_w: f32) -> El {
     )
 }
 impl RustZone {
-    fn media_player(&mut self) -> Option<&mut Player> {
+    pub(crate) fn media_player(&mut self) -> Option<&mut Player> {
         self.doc_preview.as_mut()?.player.as_mut()
     }
     pub(crate) fn media_toggle(&mut self) {
+        let was_playing = self.media_player().is_some_and(|p| p.is_playing());
         if let Some(p) = self.media_player() {
-            if p.is_playing() { p.pause() } else { p.play() }
+            if was_playing { p.pause() } else { p.play() }
         }
+        if was_playing {
+            self.save_current_media_position();
+        }
+    }
+    pub(crate) fn media_step_rate(&mut self, delta: isize) {
+        const RATES: &[f32] = &[0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0];
+        let Some(current) = self.media_player().map(|p| p.rate()) else {
+            return;
+        };
+        let ix = RATES
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| {
+                (**a - current)
+                    .abs()
+                    .total_cmp(&(**b - current).abs())
+            })
+            .map(|(i, _)| i)
+            .unwrap_or(2);
+        let next_ix = (ix as isize + delta).clamp(0, RATES.len() as isize - 1) as usize;
+        let next = RATES[next_ix];
+        if let Some(p) = self.media_player() {
+            p.set_rate(next);
+        }
+        self.state.media_playback_rate = next;
+        self.state.save();
+        self.push_toast(format!("Playback speed {next}×"));
     }
     pub(crate) fn media_seek(&mut self, delta: f64) {
         if let Some(player) = self.media_player() {

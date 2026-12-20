@@ -79,8 +79,40 @@ impl Export {
                 )
                 .unwrap();
             }
-            for (i, answer) in q.answers.iter().enumerate() {
-                writeln!(out, "**Answer {}**\n\n{answer}\n", i + 1).unwrap();
+            for (i, blank) in q.blanks.iter().enumerate() {
+                answered |= !blank.user_answer.is_empty();
+                let user = if blank.user_answer.is_empty() {
+                    "Unanswered"
+                } else {
+                    &blank.user_answer
+                };
+                if self == Self::Answers {
+                    writeln!(out, "- Blank {}: {user}", i + 1).unwrap();
+                } else if let Some(exp) = &blank.expected {
+                    writeln!(out, "- Blank {}: {user} **(correct: {exp})**", i + 1).unwrap();
+                } else {
+                    writeln!(out, "- Blank {}: {user}", i + 1).unwrap();
+                }
+            }
+            for item in &q.order_items {
+                answered |= !item.user_rank.is_empty();
+                if self == Self::Answers {
+                    writeln!(out, "- [{}] {}", item.user_rank, item.label).unwrap();
+                } else if let Some(exp) = &item.expected_rank {
+                    writeln!(
+                        out,
+                        "- [{}] {} **(correct: {exp})**",
+                        item.user_rank, item.label
+                    )
+                    .unwrap();
+                } else {
+                    writeln!(out, "- [{}] {}", item.user_rank, item.label).unwrap();
+                }
+            }
+            if q.blanks.is_empty() {
+                for (i, answer) in q.answers.iter().enumerate() {
+                    writeln!(out, "**Answer {}**\n\n{answer}\n", i + 1).unwrap();
+                }
             }
             if !answered && q.matches.is_empty() && q.answers.is_empty() {
                 out.push_str("No response shown.\n");
@@ -143,6 +175,75 @@ impl crate::RustZone {
                 wake();
             }
         });
+    }
+
+    pub fn export_quiz_flashcards(&mut self, missed_only: bool) {
+        let Some(quiz) = &self.quiz else { return };
+        let Some(result) = quiz.attempt_result.clone() else {
+            return;
+        };
+        let title = quiz
+            .summary
+            .as_ref()
+            .map(|s| s.name.clone())
+            .unwrap_or_else(|| "Quiz".into());
+        self.spawn_bg(move |tx, waker| {
+            let cards = crate::flashcards::from_quiz_result(&title, &result, missed_only);
+            let message = if cards.is_empty() {
+                if missed_only {
+                    "No missed questions to export as flashcards".to_owned()
+                } else {
+                    "No questions available to export as flashcards".to_owned()
+                }
+            } else {
+                match crate::flashcards::export_anki_tsv(&title, &cards) {
+                    Ok(path) => {
+                        let _ = crate::platform::show_in_folder(&path);
+                        format!("Exported {} Anki flashcards to {}", cards.len(), path.display())
+                    }
+                    Err(e) => format!("Flashcard export failed: {e}"),
+                }
+            };
+            let _ = tx.send_blocking(crate::AppMsg::Ui(Box::new(move |s| s.push_toast(message))));
+            if let Some(wake) = waker {
+                wake();
+            }
+        });
+    }
+
+    pub fn start_quiz_flashcard_drill(&mut self, missed_only: bool) {
+        let Some(quiz) = &self.quiz else { return };
+        let Some(result) = quiz.attempt_result.as_ref() else {
+            return;
+        };
+        let title = quiz
+            .summary
+            .as_ref()
+            .map(|s| s.name.clone())
+            .unwrap_or_else(|| "Quiz".into());
+        let mut questions: Vec<_> = result
+            .questions
+            .iter()
+            .filter(|q| !missed_only || q.correct == Some(false))
+            .cloned()
+            .collect();
+        // Put questions with interactive choices or released answers first.
+        questions.sort_by_key(|q| {
+            let has_answer = !q.options.is_empty()
+                || !q.matches.is_empty()
+                || !q.blanks.is_empty()
+                || !q.order_items.is_empty()
+                || !q.answers.is_empty();
+            !has_answer
+        });
+        match crate::flashcards::FlashcardDrill::from_quiz_questions(title, questions) {
+            Some(drill) => self.flashcard_drill = Some(drill),
+            None => self.push_toast(if missed_only {
+                "No missed questions to drill for this attempt"
+            } else {
+                "No questions available to drill"
+            }),
+        }
     }
 }
 

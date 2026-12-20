@@ -884,29 +884,164 @@ impl RustZone {
                             .color(rgb(p.muted)),
                     ),
             );
-        let feedback = col()
+        let mut snippet_chips = row().w_full().gap(6.0).flex_wrap().items_center();
+        for (idx, snip) in self.lecturer_snippets.items.iter().enumerate() {
+            let body_insert = snip.body.clone();
+            let label = snip.label.clone();
+            snippet_chips = snippet_chips.child(
+                row()
+                    .key(format!("lecturer/snippet/{idx}"))
+                    .items_center()
+                    .gap(4.0)
+                    .pl(9.0)
+                    .pr(5.0)
+                    .py(4.0)
+                    .radius(crate::ui::r_pill())
+                    .fill(rgb(p.raised))
+                    .border(1.0, divider_subtle())
+                    .child(
+                        el()
+                            .cursor(rune::Cursor::Pointer)
+                            .on_press(move |s: &mut RustZone| {
+                                if !s.lecturer.manage.feedback.text.trim().is_empty() {
+                                    s.lecturer.manage.feedback.insert("\n");
+                                }
+                                s.lecturer.manage.feedback.insert(&body_insert);
+                            })
+                            .child(
+                                text(label)
+                                    .font(font_ui(11.5, 550.0))
+                                    .color(rgb(p.foreground)),
+                            ),
+                    )
+                    .child(
+                        icon_button(
+                            format!("lecturer/snippet-rm/{idx}"),
+                            "close",
+                            "Remove snippet",
+                        )
+                        .size(18.0, 18.0)
+                        .on_press(move |s: &mut RustZone| {
+                            s.lecturer_snippets.remove(idx);
+                        }),
+                    ),
+            );
+        }
+        snippet_chips = snippet_chips.child(
+            el()
+                .key("lecturer/snippet-add-toggle")
+                .px(9.0)
+                .py(4.0)
+                .radius(crate::ui::r_pill())
+                .fill(tint(p.foreground, 0x0a))
+                .border(1.0, divider_subtle())
+                .cursor(rune::Cursor::Pointer)
+                .on_press(|s: &mut RustZone| s.snippet_form_open = !s.snippet_form_open)
+                .child(
+                    text(if self.snippet_form_open {
+                        "Cancel"
+                    } else {
+                        "+ Snippet"
+                    })
+                    .font(font_ui(11.5, 600.0))
+                    .color(rgb(p.foreground)),
+                ),
+        );
+
+        let mut feedback = col()
             .w_full()
             .gap(8.0)
             .child(field_label("Feedback"))
-            .child(
-                el().w_full()
-                    .px(12.0)
-                    .py(10.0)
-                    .radius(r_md())
-                    .continuous_corners()
+            .child(snippet_chips);
+
+        if self.snippet_form_open {
+            feedback = feedback.child(
+                col()
+                    .key("lecturer/snippet-form")
+                    .w_full()
+                    .padding(10.0)
+                    .gap(8.0)
+                    .radius(r_sm())
                     .fill(rgb(p.raised))
-                    .border(1.0, divider_color())
+                    .border(1.0, tint(p.accent, 0x45))
                     .child(
-                        text_input(&m.feedback, font_ui(13.5, 400.0).lh(21.0))
-                            .key("lecturer/marking/feedback")
-                            .label("Feedback")
+                        el().w_full()
+                            .px(8.0)
+                            .py(6.0)
+                            .radius(r_sm())
+                            .fill(rgb(p.panel))
+                            .border(1.0, divider_color())
+                            .child(
+                                text_input(&self.snippet_label_edit, font_ui(12.5, 500.0))
+                                    .key("lecturer/snippet-label")
+                                    .label("Snippet title")
+                                    .single_line()
+                                    .w_full()
+                                    .color(rgb(p.foreground))
+                                    .placeholder("Short label (e.g. Good citations)", rgb(p.muted))
+                                    .on_edit(|s: &mut RustZone| &mut s.snippet_label_edit),
+                            ),
+                    )
+                    .child(
+                        el().w_full()
+                            .px(8.0)
+                            .py(6.0)
+                            .radius(r_sm())
+                            .fill(rgb(p.panel))
+                            .border(1.0, divider_color())
+                            .child(
+                                text_input(&self.snippet_body_edit, font_ui(12.5, 400.0))
+                                    .key("lecturer/snippet-body")
+                                    .label("Snippet text")
+                                    .w_full()
+                                    .color(rgb(p.foreground))
+                                    .placeholder("Feedback text to insert...", rgb(p.muted))
+                                    .on_edit(|s: &mut RustZone| &mut s.snippet_body_edit),
+                            ),
+                    )
+                    .child(
+                        row()
                             .w_full()
-                            .min_h(120.0)
-                            .color(rgb(p.foreground))
-                            .placeholder("Write feedback for the student…", rgb(p.muted))
-                            .on_edit(|s: &mut RustZone| &mut s.lecturer.manage.feedback),
+                            .justify_end()
+                            .child(
+                                crate::ui::button_accent("lecturer/snippet-save", "Save snippet").on_press(
+                                    |s: &mut RustZone| {
+                                        let label = s.snippet_label_edit.text.clone();
+                                        let body = s.snippet_body_edit.text.clone();
+                                        if s.lecturer_snippets.add(label, body) {
+                                            s.snippet_label_edit.clear();
+                                            s.snippet_body_edit.clear();
+                                            s.snippet_form_open = false;
+                                            s.push_toast("Saved feedback snippet");
+                                        } else {
+                                            s.push_toast("Enter both a snippet label and text");
+                                        }
+                                    },
+                                ),
+                            ),
                     ),
             );
+        }
+
+        feedback = feedback.child(
+            el().w_full()
+                .px(12.0)
+                .py(10.0)
+                .radius(r_md())
+                .continuous_corners()
+                .fill(rgb(p.raised))
+                .border(1.0, divider_color())
+                .child(
+                    text_input(&m.feedback, font_ui(13.5, 400.0).lh(21.0))
+                        .key("lecturer/marking/feedback")
+                        .label("Feedback")
+                        .w_full()
+                        .min_h(120.0)
+                        .color(rgb(p.foreground))
+                        .placeholder("Write feedback for the student…", rgb(p.muted))
+                        .on_edit(|s: &mut RustZone| &mut s.lecturer.manage.feedback),
+                ),
+        );
         let grading = col()
             .key("lecturer/marking/grading")
             .w_full()
@@ -978,10 +1113,17 @@ impl RustZone {
 
         let mut criteria = col().w_full().gap(10.0);
         if !m.criteria.is_empty() {
+            let active_crit = self
+                .lecturer_active_criterion
+                .min(m.criteria.len().saturating_sub(1));
             criteria = criteria
                 .child(field_label("Rubric overrides"))
-                .child(caption("Review the overall score before saving").wrap());
+                .child(
+                    caption("Keys 1-9 score active criterion | [ and ] switch student")
+                        .wrap(),
+                );
             for (i, c) in m.criteria.iter().enumerate() {
+                let is_active = i == active_crit;
                 criteria = criteria.child(
                     col()
                         .w_full()
@@ -989,11 +1131,19 @@ impl RustZone {
                         .gap(8.0)
                         .radius(r_sm())
                         .fill(rgb(p.raised))
-                        .border(1.0, divider_subtle())
+                        .border(
+                            if is_active { 1.5 } else { 1.0 },
+                            if is_active {
+                                tint(p.accent, 0x80)
+                            } else {
+                                divider_subtle()
+                            },
+                        )
+                        .on_press(move |s: &mut RustZone| s.lecturer_active_criterion = i)
                         .child(
                             text(&c.label)
                                 .font(font_ui(12.5, 600.0))
-                                .color(rgb(p.foreground)),
+                                .color(rgb(if is_active { p.accent } else { p.foreground })),
                         )
                         .child(
                             el().w_full()

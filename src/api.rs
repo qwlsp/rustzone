@@ -59,16 +59,133 @@ struct Verified {
 }
 static VERIFIED: Mutex<Option<Verified>> = Mutex::new(None);
 
-static DOWNLOAD_LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+#[derive(Default)]
+struct DownloadProgressState {
+    active: bool,
+    downloaded: u64,
+    total: Option<u64>,
+    seq: u64,
+}
 
-fn lock_download_target(target: &Path) -> Arc<Mutex<()>> {
+struct DownloadGate {
+    lock: Mutex<()>,
+    progress: Mutex<DownloadProgressState>,
+    cv: std::sync::Condvar,
+}
+
+impl DownloadGate {
+    fn new() -> Self {
+        Self {
+            lock: Mutex::new(()),
+            progress: Mutex::new(DownloadProgressState::default()),
+            cv: std::sync::Condvar::new(),
+        }
+    }
+
+    fn lock(&self) -> std::sync::LockResult<std::sync::MutexGuard<'_, ()>> {
+        self.lock.lock()
+    }
+
+    fn try_lock(&self) -> std::sync::TryLockResult<std::sync::MutexGuard<'_, ()>> {
+        self.lock.try_lock()
+    }
+
+    fn acquire_with_progress(
+        &self,
+        on_progress: &mut impl FnMut(u64, Option<u64>),
+    ) -> DownloadPermit<'_> {
+        let mut last_seq = 0u64;
+        loop {
+            match self.lock.try_lock() {
+                Ok(guard) => {
+                    let mut st = self.progress.lock().unwrap_or_else(|e| e.into_inner());
+                    st.active = true;
+                    st.downloaded = 0;
+                    st.total = None;
+                    st.seq = st.seq.wrapping_add(1);
+                    self.cv.notify_all();
+                    drop(st);
+                    return DownloadPermit {
+                        gate: self,
+                        _guard: guard,
+                    };
+                }
+                Err(std::sync::TryLockError::Poisoned(e)) => {
+                    let guard = e.into_inner();
+                    let mut st = self.progress.lock().unwrap_or_else(|e| e.into_inner());
+                    st.active = true;
+                    st.downloaded = 0;
+                    st.total = None;
+                    st.seq = st.seq.wrapping_add(1);
+                    self.cv.notify_all();
+                    drop(st);
+                    return DownloadPermit {
+                        gate: self,
+                        _guard: guard,
+                    };
+                }
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    let mut st = self.progress.lock().unwrap_or_else(|e| e.into_inner());
+                    while st.active {
+                        if st.seq != last_seq {
+                            let (dl, total) = (st.downloaded, st.total);
+                            last_seq = st.seq;
+                            drop(st);
+                            on_progress(dl, total);
+                            st = self.progress.lock().unwrap_or_else(|e| e.into_inner());
+                            continue;
+                        }
+                        let (next, _) = self
+                            .cv
+                            .wait_timeout(st, Duration::from_millis(100))
+                            .unwrap_or_else(|e| e.into_inner());
+                        st = next;
+                    }
+                    if !st.active {
+                        // Brief wait if the holder used `.lock()` without `acquire_with_progress`.
+                        drop(st);
+                        std::thread::yield_now();
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct DownloadPermit<'a> {
+    gate: &'a DownloadGate,
+    _guard: std::sync::MutexGuard<'a, ()>,
+}
+
+impl DownloadPermit<'_> {
+    fn report(&self, downloaded: u64, total: Option<u64>) {
+        let mut st = self.gate.progress.lock().unwrap_or_else(|e| e.into_inner());
+        st.downloaded = downloaded;
+        st.total = total;
+        st.seq = st.seq.wrapping_add(1);
+        self.gate.cv.notify_all();
+    }
+}
+
+impl Drop for DownloadPermit<'_> {
+    fn drop(&mut self) {
+        let mut st = self.gate.progress.lock().unwrap_or_else(|e| e.into_inner());
+        st.active = false;
+        st.seq = st.seq.wrapping_add(1);
+        self.gate.cv.notify_all();
+    }
+}
+
+static DOWNLOAD_LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<DownloadGate>>>> = OnceLock::new();
+
+fn lock_download_target(target: &Path) -> Arc<DownloadGate> {
     let map = DOWNLOAD_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
     let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
     guard.retain(|_, lock| Arc::strong_count(lock) > 1);
     Arc::clone(
         guard
             .entry(target.to_path_buf())
-            .or_insert_with(|| Arc::new(Mutex::new(()))),
+            .or_insert_with(|| Arc::new(DownloadGate::new())),
     )
 }
 
@@ -1568,13 +1685,21 @@ impl Client {
             let mut last_err = None;
             let mut response = None;
             // Interactive requests share one deadline across redirects and retry manually.
-            let retries = if deadline.is_some() { 0 } else { 2u32 };
+            // Range piece fetches manage their own retries in `ranges.rs`.
+            let retries = if deadline.is_some() || range.is_some() {
+                0
+            } else {
+                2u32
+            };
             for attempt in 0..=retries {
                 let mut request = self
                     .agent
                     .get(url.as_str())
                     .header("Cookie", &self.cookie)
-                    .header("User-Agent", "RustZone/0.2 (student desktop client)")
+                    .header(
+                        "User-Agent",
+                        concat!("RustZone/", env!("CARGO_PKG_VERSION"), " (student desktop client)"),
+                    )
                     .header("Referer", &format!("{BASE}/d2l/home"));
                 if let Some(end) = deadline {
                     let remaining = end
@@ -1595,10 +1720,10 @@ impl Client {
                         .header("Accept-Encoding", "identity")
                         .config()
                         .timeout_global(None)
-                        .timeout_resolve(Some(Duration::from_secs(45)))
-                        .timeout_per_write(Some(Duration::from_secs(45)))
+                        .timeout_resolve(Some(Duration::from_secs(15)))
+                        .timeout_per_write(Some(Duration::from_secs(30)))
                         .timeout_recv_response(Some(recv))
-                        .timeout_connect(Some(Duration::from_secs(45)))
+                        .timeout_connect(Some(Duration::from_secs(15)))
                         .timeout_per_read(Some(read))
                         .build();
                 }
@@ -1803,6 +1928,8 @@ impl Client {
         let mut courses = Vec::new();
         let mut lecturer_courses = std::collections::HashSet::new();
         let mut bookmark: Option<String> = None;
+        let mut seen_bookmarks = HashSet::new();
+        const MAX_COURSE_PAGES: usize = 100;
         loop {
             let mut url = Url::parse(&format!(
                 "{BASE}/d2l/api/lp/{}/enrollments/myenrollments/",
@@ -1829,8 +1956,8 @@ impl Client {
                 .bookmark
                 .context("Missing course-list pagination marker")?;
             ensure!(
-                bookmark.as_ref() != Some(&next),
-                "Repeated course-list pagination marker"
+                seen_bookmarks.len() < MAX_COURSE_PAGES && seen_bookmarks.insert(next.clone()),
+                "Repeated or excessive course-list pagination markers"
             );
             bookmark = Some(next);
         }
@@ -1978,30 +2105,53 @@ impl Client {
             expires_at: Option<serde_json::Value>,
             expires_in: Option<serde_json::Value>,
         }
-        let mut retried = false;
+        let mut retried_403 = false;
+        let mut transient_attempt = 0u32;
         loop {
             let csrf = self.csrf_token()?;
-            let mut resp = self
+            let resp = self
                 .agent
                 .post(&format!("{BASE}/d2l/lp/auth/oauth2/token"))
                 .header("Cookie", &self.cookie)
-                .header("User-Agent", "RustZone/0.2 (student desktop client)")
+                .header(
+                    "User-Agent",
+                    concat!("RustZone/", env!("CARGO_PKG_VERSION"), " (student desktop client)"),
+                )
                 .header("Referer", &format!("{BASE}/d2l/home"))
                 .header("Origin", crate::instance::origin())
                 .header("X-Csrf-Token", csrf.as_str())
                 .header("Content-Type", "application/x-www-form-urlencoded")
-                .send("scope=*:*:*")
-                .context("Failed to request Brightspace OAuth token")?;
-            self.check_session_status(resp.status().as_u16(), &csrf);
-            if resp.status().as_u16() == 403 && !retried {
-                retried = true;
+                .send("scope=*:*:*");
+            let mut resp = match resp {
+                Ok(r) => r,
+                Err(err) if transient(&err) && transient_attempt < 2 => {
+                    std::thread::sleep(backoff(transient_attempt));
+                    transient_attempt += 1;
+                    continue;
+                }
+                Err(err) => {
+                    return Err(err).context("Failed to request Brightspace OAuth token");
+                }
+            };
+            let status = resp.status().as_u16();
+            self.check_session_status(status, &csrf);
+            if status == 403 && !retried_403 {
+                retried_403 = true;
                 drain(resp);
                 continue;
             }
+            if matches!(status, 429 | 502 | 503 | 504) && transient_attempt < 2 {
+                let delay = retry_delay(&resp, transient_attempt);
+                if delay <= Duration::from_secs(15) {
+                    drain(resp);
+                    std::thread::sleep(delay);
+                    transient_attempt += 1;
+                    continue;
+                }
+            }
             ensure!(
-                resp.status().as_u16() == 200,
-                "Brightspace OAuth token request returned HTTP {}",
-                resp.status().as_u16()
+                status == 200,
+                "Brightspace OAuth token request returned HTTP {status}"
             );
             let token: OAuthToken = resp.body_mut().read_json()?;
             let seconds = |v: serde_json::Value| {
@@ -2090,7 +2240,7 @@ impl Client {
                 .get(url)
                 .header("Authorization", auth)
                 .header("Accept", accept)
-                .header("User-Agent", "RustZone/0.2 (student desktop client)")
+                .header("User-Agent", concat!("RustZone/", env!("CARGO_PKG_VERSION"), " (student desktop client)"))
                 .call();
             let delay = match response {
                 Ok(resp) => {
@@ -2262,7 +2412,12 @@ impl Client {
     fn resolve_actor(&self, actor_url: &str, auth: &str) -> Option<(String, Option<PathBuf>)> {
         let parsed = Url::parse(actor_url).ok()?;
         let host = parsed.host_str()?;
-        if parsed.scheme() != "https" || !host.ends_with(".brightspace.com") {
+        if parsed.scheme() != "https"
+            || !host.ends_with(".brightspace.com")
+            || parsed.port().is_some()
+            || !parsed.username().is_empty()
+            || parsed.password().is_some()
+        {
             return None;
         }
         let hash = crate::cache::assignment_file_id(actor_url);
@@ -2306,7 +2461,10 @@ impl Client {
             url.scheme() == "https"
                 && url
                     .host_str()
-                    .is_some_and(|host| host.ends_with(".brightspace.com")),
+                    .is_some_and(|host| host.ends_with(".brightspace.com"))
+                && url.port().is_none()
+                && url.username().is_empty()
+                && url.password().is_none(),
             "Unsupported profile image host"
         );
         let hash = crate::cache::assignment_file_id(source);
@@ -2707,7 +2865,7 @@ impl Client {
             .agent
             .post(&url)
             .header("Cookie", &self.cookie)
-            .header("User-Agent", "RustZone/0.2 (student desktop client)")
+            .header("User-Agent", concat!("RustZone/", env!("CARGO_PKG_VERSION"), " (student desktop client)"))
             .header("Referer", &format!("{BASE}/d2l/home/{course_id}"))
             .header("Origin", crate::instance::origin())
             .header("X-Csrf-Token", csrf.as_str())
@@ -3009,10 +3167,14 @@ impl Client {
             };
         }
         let path_lock = lock_download_target(&target);
-        let _dl_guard = path_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let permit = path_lock.acquire_with_progress(&mut on_progress);
+        let mut report = |dl: u64, total: Option<u64>| {
+            permit.report(dl, total);
+            on_progress(dl, total);
+        };
         if has_revision && target.is_file() {
             if let Ok(meta) = fs::metadata(&target) {
-                on_progress(meta.len(), Some(meta.len()));
+                report(meta.len(), Some(meta.len()));
             }
             return {
                 crate::cache::touch_download(&self.cache, &target);
@@ -3039,7 +3201,7 @@ impl Client {
                     &target,
                     0o600,
                     matches!(topic.kind().as_str(), "HTML" | "HTM"),
-                    on_progress,
+                    report,
                     None,
                     tag.as_deref(),
                 )?;
@@ -3054,10 +3216,10 @@ impl Client {
                         .insert(target.clone(), (std::time::Instant::now(), mtime, tag));
                 }
             } else if let Ok(m) = fs::metadata(&target) {
-                on_progress(m.len(), Some(m.len()));
+                report(m.len(), Some(m.len()));
             }
         } else {
-            self.download_to_with_progress(topic, &target, 0o600, on_progress)?;
+            self.download_to_with_progress(topic, &target, 0o600, report)?;
             crate::cache::touch_download(&self.cache, &target);
         }
         Ok(target)
@@ -3162,13 +3324,17 @@ impl Client {
                 }
             } else {
                 let path_lock = lock_download_target(&target);
-                let _dl_guard = path_lock.lock().unwrap_or_else(|e| e.into_inner());
+                let permit = path_lock.acquire_with_progress(&mut on_progress);
+                let mut report = |dl: u64, total: Option<u64>| {
+                    permit.report(dl, total);
+                    on_progress(dl, total);
+                };
                 if target.is_file() {
                     if let Ok(meta) = fs::metadata(&target) {
-                        on_progress(meta.len(), Some(meta.len()));
+                        report(meta.len(), Some(meta.len()));
                     }
                 } else {
-                    self.download_url_to_with_progress(url, &target, 0o600, false, on_progress)?;
+                    self.download_url_to_with_progress(url, &target, 0o600, false, report)?;
                 }
             }
             crate::cache::touch_download(&self.cache, &target);
@@ -3195,7 +3361,7 @@ impl Client {
     }
     pub(crate) fn prefetch_topics(&self, topics: Vec<Arc<Topic>>) {
         self.cancel_prefetch();
-        if topics.is_empty() {
+        if cfg!(target_os = "android") || topics.is_empty() {
             return;
         }
         let token = Arc::new(std::sync::atomic::AtomicBool::new(false));

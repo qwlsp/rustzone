@@ -2,6 +2,7 @@
 
 #[cfg(target_os = "android")]
 pub mod android_bridge;
+mod annotations;
 mod api;
 mod app_icons;
 mod assets;
@@ -17,6 +18,9 @@ mod course_tools;
 mod dispatch;
 mod feedback_files;
 mod fetch;
+mod flashcards;
+mod full_text;
+mod grade_calc;
 mod gradebook;
 mod hosted;
 mod html;
@@ -29,6 +33,7 @@ mod lecturer_api;
 mod lecturer_debug;
 mod lecturer_files;
 mod lecturer_manage;
+mod lecturer_snippets;
 mod motion;
 mod note_editor;
 mod notifications;
@@ -158,6 +163,11 @@ pub enum PaletteAction {
     View(View),
     Course(u64),
     Topic(u64, u64),
+    TopicAtPage(u64, u64, usize),
+    OpenNote(u64, u64),
+    RebuildFullTextIndex,
+    ExportRevisionSheet,
+    StartNoteFlashcards,
     Assignment(u64, u64),
     Quiz(u64, u64),
     Refresh,
@@ -377,6 +387,16 @@ fn assessment_progress_reporter(
     }
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct AssignmentSubmitState {
+    pub selected_files: Vec<PathBuf>,
+    pub submitting: bool,
+    pub error: Option<String>,
+    pub success: Option<String>,
+    pub drop_hover: bool,
+    pub show_submission_form: bool,
+}
+
 pub enum ContentPreview {
     Html(Arc<reader::Document>),
     Archive(preview::archive::Listing),
@@ -391,6 +411,12 @@ pub enum ContentPreview {
         loading_more: bool,
     },
     Workbook(office::NativeOfficeDoc),
+    Assignment {
+        detail: Box<api::AssignmentDetail>,
+        instructions: Option<Arc<reader::Document>>,
+        submit: AssignmentSubmitState,
+    },
+    Quiz(Box<quiz::QuizSummary>),
     Error(String),
 }
 
@@ -553,6 +579,7 @@ pub struct DocPreview {
     pub desired_range: (usize, usize),
     pub last_scroll_window: Arc<Mutex<(usize, usize)>>,
     pub media_playing: bool,
+    pub last_media_tick: Option<Instant>,
     pub page_label: LiveText,
     pub scroll_pos: Arc<Mutex<([f32; 2], [f32; 2])>>,
     pub page_layouts: Vec<preview::PdfPageLayout>,
@@ -573,6 +600,8 @@ pub struct DocPreview {
     pub render_gen: u64,
     pub active_render_gen: Arc<AtomicU64>,
     pub match_index: usize,
+    pub pending_page_jump: Option<usize>,
+    pub pending_media_seek: Option<f64>,
     pub loading: bool,
     pub loading_more: bool,
     pub progress: Option<LoadProgress>,
@@ -658,6 +687,7 @@ pub enum AppMsg {
     StartupCredentials(bool),
     TrimMemory,
     AssignmentFiles(u64, Vec<PathBuf>, usize),
+    InspectorAssignmentFiles(u64, Vec<PathBuf>, usize),
     StartupThemes(Vec<theme::ThemeEntry>),
     SystemFontsReady,
     SystemThemeChanged,
@@ -1039,6 +1069,7 @@ pub struct RustZone {
     pub note_editor: Option<NoteEditor>,
     pub note_edit: TextEdit,
     pub assignment_comment_edit: TextEdit,
+    pub inspector_comment_topic: Option<u64>,
     pub cred_username_edit: TextEdit,
     pub cred_password_edit: TextEdit,
     pub font_override_edit: TextEdit,
@@ -1087,6 +1118,30 @@ pub struct RustZone {
     pub data_rev: u64,
     feed_index: std::cell::RefCell<Option<Arc<views::feeds::FeedIndex>>>,
     pub dashboard_cache: std::cell::RefCell<Option<Arc<DashboardDerived>>>,
+
+    // Cross-document full-text search index
+    pub full_text: full_text::FullTextIndex,
+    pub full_text_indexing: bool,
+
+    // "What-If" grade calculator state
+    pub what_if_open: bool,
+    pub what_if_target: f64,
+    pub what_if_overrides: HashMap<(u64, String), f64>,
+    pub what_if_edits: HashMap<(u64, String), TextEdit>,
+
+    // Local PDF/slide bookmarks & highlights
+    pub annotations: annotations::AnnotationStore,
+    pub annotations_drawer_open: bool,
+
+    // Lecturer reusable feedback snippets & active keyboard rubric criterion
+    pub lecturer_snippets: lecturer_snippets::SnippetStore,
+    pub snippet_form_open: bool,
+    pub snippet_label_edit: TextEdit,
+    pub snippet_body_edit: TextEdit,
+    pub lecturer_active_criterion: usize,
+
+    // Built-in flashcard drill modal
+    pub flashcard_drill: Option<flashcards::FlashcardDrill>,
 }
 
 struct PageGeometry {
@@ -1277,6 +1332,7 @@ impl RustZone {
             note_editor: None,
             note_edit: TextEdit::default(),
             assignment_comment_edit: TextEdit::default(),
+            inspector_comment_topic: None,
             cred_username_edit: TextEdit::default(),
             cred_password_edit: TextEdit::default(),
             font_override_edit: TextEdit::default(),
@@ -1325,6 +1381,20 @@ impl RustZone {
             data_rev: 1,
             feed_index: Default::default(),
             dashboard_cache: std::cell::RefCell::new(None),
+            full_text: full_text::FullTextIndex::load(),
+            full_text_indexing: false,
+            what_if_open: false,
+            what_if_target: 70.0,
+            what_if_overrides: HashMap::new(),
+            what_if_edits: HashMap::new(),
+            annotations: annotations::AnnotationStore::load(),
+            annotations_drawer_open: false,
+            lecturer_snippets: lecturer_snippets::SnippetStore::load(),
+            snippet_form_open: false,
+            snippet_label_edit: TextEdit::default(),
+            snippet_body_edit: TextEdit::default(),
+            lecturer_active_criterion: 0,
+            flashcard_drill: None,
         };
 
         // Load only the lightweight course list immediately for instant frame 1;
@@ -1471,8 +1541,12 @@ impl RustZone {
     }
 
     fn ensure_image_loaded_sized(&mut self, path: PathBuf, max_logical: f32) {
-        if self.cached_image(&path).is_some() {
-            return;
+        if let Some(img) = self.cached_image(&path) {
+            if !img.is_ready() || img.size().is_some() || !path.is_file() {
+                return;
+            }
+            // Previous decode failed before the file was ready on disk — retry.
+            self.decoded_images.remove(&path);
         }
         if let Some(cache) = &self.image_cache {
             let scale = self
@@ -1683,10 +1757,8 @@ impl RustZone {
                     }
                 });
             }
-            #[cfg(not(target_os = "android"))]
             self.spawn_bulk(|_, _| {
-                let _s = crate::prof_span!("preview::warm_slide_fonts");
-                preview::warm_slide_fonts();
+                cache::sweep_stale_temp_files();
             });
             self.refresh();
             if self.state.auto_update_check {
@@ -2538,6 +2610,18 @@ impl RustZone {
                 return;
             }
         }
+        if tab == CourseTab::Activity
+            && let Some(cid) = self.course.as_ref().map(|c| c.id)
+            && let Some(posts) = self.activity_cache.get(&cid)
+        {
+            let avatar_paths: Vec<PathBuf> = posts
+                .iter()
+                .filter_map(|p| p.author_image.clone())
+                .collect();
+            for p in avatar_paths {
+                self.ensure_avatar_loaded(p);
+            }
+        }
         if tab == CourseTab::Content {
             match self.lecturer.content_mode {
                 lecturer::ContentMode::Create => {
@@ -2713,11 +2797,13 @@ impl RustZone {
         self.cookie_modal = false;
     }
 
-    pub fn save_and_close_note_editor(&mut self) {
-        if let Some(mut editor) = self.note_editor.take() {
+    pub fn save_note_editor(&mut self) {
+        if let Some(editor) = &mut self.note_editor {
             let key = (editor.course_id, editor.topic_id);
+            let title = editor.title.clone();
             let content = self.note_edit.text.clone();
             self.note_previews.insert(key, Some(content.clone()));
+            self.full_text.upsert_note(key.0, key.1, &title, &content);
             editor.mark_saved(&self.note_edit);
             let tx = self.tx_msg.clone();
             let w = self.waker.clone();
@@ -2729,6 +2815,95 @@ impl RustZone {
                     w();
                 }
             });
+        }
+    }
+
+    pub fn save_and_close_note_editor(&mut self) {
+        self.save_note_editor();
+        self.note_editor = None;
+    }
+
+    /// Inserts a clickable `[Slide N]`, `[Page N]`, or `[MM:SS]` reference from the active
+    /// preview into the open study note.
+    pub fn insert_preview_link_into_note(&mut self) {
+        let Some(prev) = &self.doc_preview else {
+            self.push_toast("Open a document or lecture video to insert a link");
+            return;
+        };
+        let snippet = if let Some(player) = &prev.player {
+            let secs = player.time().max(0.0) as u64;
+            if secs >= 3600 {
+                format!("[{}:{:02}:{:02}] ", secs / 3600, (secs % 3600) / 60, secs % 60)
+            } else {
+                format!("[{}:{:02}] ", secs / 60, secs % 60)
+            }
+        } else if let Some(page_ix) = self.current_preview_page() {
+            let unit = if prev.kind.eq_ignore_ascii_case("PPTX") {
+                "Slide"
+            } else {
+                "Page"
+            };
+            format!("[{unit} {}] ", page_ix + 1)
+        } else {
+            self.push_toast("No active page or media timestamp to link");
+            return;
+        };
+        self.note_edit.insert(&snippet);
+    }
+
+    /// Toggles a local bookmark on the currently visible page/slide of the active preview.
+    pub fn toggle_current_preview_bookmark(&mut self) {
+        let Some(prev) = &self.doc_preview else {
+            return;
+        };
+        let Some(course_id) = prev.course_id else {
+            return;
+        };
+        let topic_id = prev.topic.topic_id;
+        let Some(page_ix) = self.current_preview_page() else {
+            return;
+        };
+        let unit = if prev.kind.eq_ignore_ascii_case("PPTX") {
+            "Slide"
+        } else {
+            "Page"
+        };
+        let label = format!("{unit} {}", page_ix + 1);
+        let added = self
+            .annotations
+            .toggle_bookmark(course_id, topic_id, page_ix, label.clone());
+        self.push_toast(if added {
+            format!("Bookmarked {label}")
+        } else {
+            format!("Removed bookmark on {label}")
+        });
+    }
+
+    /// Saves the currently selected PDF/Office text as a local highlight.
+    pub fn highlight_current_preview_selection(&mut self) {
+        let Some(selected) = self.preview_selected_text() else {
+            self.push_toast("Select text in the document first to highlight it");
+            return;
+        };
+        let Some(prev) = &self.doc_preview else {
+            return;
+        };
+        let Some(course_id) = prev.course_id else {
+            return;
+        };
+        let topic_id = prev.topic.topic_id;
+        let page_ix = prev
+            .selection
+            .as_ref()
+            .map(|sel| sel.anchor.0.min(sel.focus.0))
+            .or_else(|| self.current_preview_page())
+            .unwrap_or(0);
+        let id = self
+            .annotations
+            .add_highlight(course_id, topic_id, page_ix, selected, "accent");
+        if id != 0 {
+            self.annotations_drawer_open = true;
+            self.push_toast(format!("Saved highlight on page {}", page_ix + 1));
         }
     }
 
@@ -3266,7 +3441,7 @@ impl RustZone {
         let (promoted, promoted_slides) = match self.content_previews.remove(&topic.topic_id) {
             Some(ContentPreview::Workbook(wb)) => (Some(wb), None),
             Some(ContentPreview::Pages {
-                source: doc @ preview::PageDocument::Slides(_),
+                source: doc @ (preview::PageDocument::Slides(_) | preview::PageDocument::Word(_)),
                 revision,
                 ..
             }) if !revision.is_empty() && revision == cache::topic_revision(&topic) => {
@@ -3274,6 +3449,7 @@ impl RustZone {
             }
             _ => (None, None),
         };
+        let inherited_progress = self.content_preview_progress.get(&topic.topic_id).cloned();
         self.clear_inline_previews();
         if let Some((id, preview)) = inspector {
             self.content_previews.insert(id, preview);
@@ -3320,6 +3496,7 @@ impl RustZone {
             desired_range: (0, preview::INITIAL_RENDER_PAGES),
             last_scroll_window: Arc::new(Mutex::new((0, preview::INITIAL_RENDER_PAGES))),
             media_playing: false,
+            last_media_tick: None,
             page_label: LiveText::new(""),
             scroll_pos: Arc::new(Mutex::new(([0.0, 0.0], [1000.0, 700.0]))),
             page_layouts: Vec::new(),
@@ -3340,12 +3517,16 @@ impl RustZone {
             render_gen: 1,
             active_render_gen: Arc::clone(&active_render_gen),
             match_index: 0,
+            pending_page_jump: None,
+            pending_media_seek: None,
             loading: true,
             loading_more: true,
-            progress: Some(LoadProgress {
-                label: format!("Opening {}…", kind),
-                detail: None,
-                fraction: Some(0.05),
+            progress: inherited_progress.or_else(|| {
+                Some(LoadProgress {
+                    label: format!("Opening {}…", kind),
+                    detail: None,
+                    fraction: Some(0.05),
+                })
             }),
             error: None,
         });
@@ -3697,7 +3878,10 @@ impl RustZone {
             let active = || active_render_gen.load(Ordering::Relaxed) != 0;
             if active()
                 && (!cfg!(target_os = "android")
-                    || matches!(document, preview::PageDocument::Slides(_)))
+                    || matches!(
+                        document,
+                        preview::PageDocument::Slides(_) | preview::PageDocument::Word(_)
+                    ))
                 && let Ok(full_layouts) = document.layouts(active)
             {
                 send(AppMsg::DocPreviewLayoutsReady {
@@ -4040,7 +4224,249 @@ impl RustZone {
         }
     }
 
+    /// Returns the 0-based page/slide index currently visible in the active document preview.
+    pub fn current_preview_page(&self) -> Option<usize> {
+        let prev = self.doc_preview.as_ref()?;
+        if prev.total_pages == 0 {
+            return None;
+        }
+        Some(
+            prev.last_page
+                .load(Ordering::Relaxed)
+                .min(prev.total_pages.saturating_sub(1)),
+        )
+    }
+
+    /// Scrolls the active document preview to 0-based `target_ix` (or queues the jump if still loading).
+    pub fn jump_preview_to_page(&mut self, target_ix: usize, tx: Option<&mut Tx>) {
+        let Some(prev) = &mut self.doc_preview else {
+            return;
+        };
+        if prev.total_pages == 0 {
+            prev.pending_page_jump = Some(target_ix);
+            return;
+        }
+        let target_ix = target_ix.min(prev.total_pages - 1);
+        prev.pending_page_jump = None;
+        let Ok(mut guard) = prev.scroll_pos.lock() else {
+            return;
+        };
+        let (offset, viewport) = *guard;
+        let base_w = viewport[0].max(240.0);
+        let page_w = preview::preview_page_width(base_w, prev.zoom, prev.display_scale);
+        let bottoms = prev.page_bottoms(page_w, prev.display_scale);
+        let target_y = if target_ix == 0 {
+            0.0
+        } else {
+            bottoms[target_ix - 1]
+        };
+        guard.0[1] = target_y;
+        prev.last_page.store(target_ix, Ordering::Relaxed);
+        prev.page_label
+            .set(format!("{} / {}", target_ix + 1, prev.total_pages));
+        if let Some(tx) = tx {
+            tx.scroll_to("scroll/preview", offset[0], target_y);
+        }
+    }
+
+    /// Jumps to a topic and opens it at a specific 0-based page or slide index.
+    pub fn jump_to_topic_at_page(&mut self, course_id: u64, topic_id: u64, page_ix: usize) {
+        self.jump_to_topic(course_id, topic_id);
+        if let Some(prev) = &mut self.doc_preview {
+            prev.pending_page_jump = Some(page_ix);
+        }
+    }
+
+    /// Persists the current media player's playback position so lectures resume where you left off.
+    pub fn save_current_media_position(&mut self) {
+        let Some(prev) = &self.doc_preview else {
+            return;
+        };
+        let Some(player) = &prev.player else {
+            return;
+        };
+        let tid = prev.topic.topic_id;
+        let pos = player.time();
+        let dur = player.duration().unwrap_or(0.0);
+        if dur > 0.0 && pos >= (dur - 10.0).max(0.0) {
+            if self.state.media_positions.remove(&tid).is_some() {
+                self.state.save();
+            }
+        } else if pos >= 5.0 {
+            let changed = self
+                .state
+                .media_positions
+                .get(&tid)
+                .is_none_or(|old| (old - pos).abs() >= 3.0);
+            if changed {
+                self.state.media_positions.insert(tid, pos);
+                self.state.save();
+            }
+        }
+    }
+
+    /// Rebuilds/updates the local cross-document full-text index in the background.
+    pub fn rebuild_full_text_index(&mut self, notify: bool) {
+        if self.full_text_indexing {
+            return;
+        }
+        self.full_text_indexing = true;
+        let mut index = self.full_text.clone();
+        let manifest = self.downloads.clone();
+        let mut work: Vec<(u64, u64, String, String, PathBuf)> = Vec::new();
+        let mut topic_titles: HashMap<(u64, u64), String> = HashMap::new();
+        for (&cid, toc) in &self.content_cache {
+            fn collect_files(
+                cid: u64,
+                mods: &[Module],
+                manifest: &cache::DownloadManifest,
+                work: &mut Vec<(u64, u64, String, String, PathBuf)>,
+                titles: &mut HashMap<(u64, u64), String>,
+            ) {
+                for m in mods {
+                    for t in &m.topics {
+                        titles.insert((cid, t.topic_id), t.title.clone());
+                        if let Some(path) = cache::cached_resource_path_with_manifest(t, manifest) {
+                            work.push((cid, t.topic_id, t.title.clone(), t.kind(), path));
+                        }
+                    }
+                    collect_files(cid, &m.modules, manifest, work, titles);
+                }
+            }
+            collect_files(cid, &toc.modules, &manifest, &mut work, &mut topic_titles);
+        }
+
+        self.spawn_bg(move |tx, waker| {
+            let mut updated = 0usize;
+            for (cid, tid, title, kind, path) in &work {
+                if index.index_file(*cid, *tid, title, kind, path) {
+                    updated += 1;
+                }
+            }
+            for (cid, tid, body) in cache::list_notes() {
+                let title = topic_titles
+                    .get(&(cid, tid))
+                    .cloned()
+                    .unwrap_or_else(|| format!("Topic {tid}"));
+                index.upsert_note(cid, tid, &title, &body);
+            }
+            index.save();
+            let total = index.len();
+            let _ = tx.send_blocking(AppMsg::Ui(Box::new(move |s| {
+                s.full_text = index;
+                s.full_text_indexing = false;
+                s.bump_data_rev();
+                if notify {
+                    s.push_toast(format!(
+                        "Search index ready ({total} documents, {updated} newly indexed)"
+                    ));
+                }
+            })));
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    /// Exports all bookmarks, highlights, and study notes for the active course to Markdown.
+    pub fn export_course_revision_sheet(&mut self) {
+        let Some(course) = self.course.clone() else {
+            self.push_toast("Open a course first to export its revision sheet");
+            return;
+        };
+        let cid = course.id;
+        let title = course.title().to_owned();
+        let mut topic_titles = HashMap::new();
+        if let Some(toc) = self.content_cache.get(&cid) {
+            fn gather(mods: &[Module], map: &mut HashMap<u64, String>) {
+                for m in mods {
+                    for t in &m.topics {
+                        map.insert(t.topic_id, t.title.clone());
+                    }
+                    gather(&m.modules, map);
+                }
+            }
+            gather(&toc.modules, &mut topic_titles);
+        }
+        let store = self.annotations.clone();
+        self.spawn_bg(move |tx, waker| {
+            let msg = match store.export_revision_sheet(cid, &title, &topic_titles) {
+                Ok(Some(path)) => {
+                    let _ = crate::platform::show_in_folder(&path);
+                    format!("Saved revision sheet to {}", path.display())
+                }
+                Ok(None) => "No bookmarks, highlights, or notes found for this course".to_owned(),
+                Err(e) => format!("Revision export failed: {e}"),
+            };
+            let _ = tx.send_blocking(AppMsg::Ui(Box::new(move |s| s.push_toast(msg))));
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    /// Starts a Quick Drill session from flashcards extracted from the current course's study notes.
+    pub fn start_course_note_flashcards(&mut self) {
+        let Some(course) = self.course.clone() else {
+            self.push_toast("Open a course first to drill note flashcards");
+            return;
+        };
+        let cid = course.id;
+        let mut cards = Vec::new();
+        for (ncid, tid, body) in cache::list_notes() {
+            if ncid == cid {
+                let ttitle = self
+                    .course_topic(cid, tid)
+                    .map(|t| t.title.clone())
+                    .unwrap_or_else(|| format!("Topic {tid}"));
+                cards.extend(flashcards::from_markdown_note(&ttitle, &body));
+            }
+        }
+        match flashcards::FlashcardDrill::new(format!("{} Notes", course.title()), cards) {
+            Some(drill) => self.flashcard_drill = Some(drill),
+            None => self.push_toast("No Q:/A: or ## Heading flashcards found in this course's notes"),
+        }
+    }
+
+    /// Exports flashcards from the current course's notes to an Anki-ready TSV file.
+    pub fn export_course_note_flashcards(&mut self) {
+        let Some(course) = self.course.clone() else {
+            self.push_toast("Open a course first to export flashcards");
+            return;
+        };
+        let cid = course.id;
+        let title = course.title().to_owned();
+        let mut cards = Vec::new();
+        for (ncid, tid, body) in cache::list_notes() {
+            if ncid == cid {
+                let ttitle = self
+                    .course_topic(cid, tid)
+                    .map(|t| t.title.clone())
+                    .unwrap_or_else(|| format!("Topic {tid}"));
+                cards.extend(flashcards::from_markdown_note(&ttitle, &body));
+            }
+        }
+        if cards.is_empty() {
+            self.push_toast("No Q:/A: or ## Heading flashcards found in this course's notes");
+            return;
+        }
+        self.spawn_bg(move |tx, waker| {
+            let msg = match flashcards::export_anki_tsv(&title, &cards) {
+                Ok(path) => {
+                    let _ = crate::platform::show_in_folder(&path);
+                    format!("Exported {} flashcards to {}", cards.len(), path.display())
+                }
+                Err(e) => format!("Flashcard export failed: {e}"),
+            };
+            let _ = tx.send_blocking(AppMsg::Ui(Box::new(move |s| s.push_toast(msg))));
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
     pub fn close_doc_preview(&mut self) {
+        self.save_current_media_position();
         if let Some(prev) = &self.doc_preview {
             prev.active_render_gen.store(0, Ordering::Relaxed);
         }
@@ -4257,24 +4683,51 @@ impl RustZone {
         self.navigation += 1;
         let nav = self.navigation;
         self.assessment_load_progress = None;
-        self.assignment_comment_edit.clear();
+        let cached = topic
+            .as_ref()
+            .and_then(|t| self.content_previews.get(&t.topic_id))
+            .and_then(|prev| match prev {
+                ContentPreview::Assignment {
+                    detail,
+                    instructions,
+                    submit,
+                } if detail.course_id == course_id && detail.id == folder_id => Some((
+                    detail.as_ref().clone(),
+                    instructions.clone(),
+                    submit.clone(),
+                )),
+                _ => None,
+            });
+        let keep_comment = cached.is_some()
+            && topic
+                .as_ref()
+                .is_some_and(|t| self.inspector_comment_topic == Some(t.topic_id));
+        if !keep_comment {
+            self.assignment_comment_edit.clear();
+        }
+        let submit_state = cached
+            .as_ref()
+            .map(|(_, _, s)| s.clone())
+            .unwrap_or_default();
         self.assignment = Some(AssignmentView {
             course_id,
             folder_id,
             topic,
-            detail: None,
-            instructions_doc: None,
-            loading: true,
-            submitting: false,
-            error: None,
-            success: None,
-            selected_files: Vec::new(),
+            detail: cached.as_ref().map(|(d, _, _)| d.clone()),
+            instructions_doc: cached.as_ref().and_then(|(_, i, _)| i.clone()),
+            loading: cached.is_none(),
+            submitting: submit_state.submitting,
+            error: submit_state.error,
+            success: submit_state.success,
+            selected_files: submit_state.selected_files,
             expanded_rubrics: Default::default(),
-            pending_nav: Some(nav),
+            pending_nav: cached.is_none().then_some(nav),
             drop_hover: false,
-            show_submission_form: false,
+            show_submission_form: submit_state.show_submission_form,
         });
-        self.resume_pending_assignment();
+        if cached.is_none() {
+            self.resume_pending_assignment();
+        }
     }
 
     fn resume_pending_assignment(&mut self) {
@@ -4492,6 +4945,34 @@ impl RustZone {
             }
         });
     }
+
+    pub fn paste_inspector_assignment_files(&mut self, topic_id: u64) {
+        self.clipboard_paths(move |s, pasted| {
+            let mut added = 0;
+            if let Some(ContentPreview::Assignment { submit, .. }) =
+                s.content_previews.get_mut(&topic_id)
+                && !submit.submitting
+            {
+                for p in pasted {
+                    if !submit.selected_files.contains(&p) {
+                        submit.selected_files.push(p);
+                        added += 1;
+                    }
+                }
+                if added > 0 {
+                    submit.show_submission_form = true;
+                }
+            }
+            if added > 0 {
+                s.push_toast(format!(
+                    "Attached {added} file{} from clipboard",
+                    if added == 1 { "" } else { "s" }
+                ));
+            } else {
+                s.push_toast("No new file on clipboard to attach");
+            }
+        });
+    }
     fn attach_pasted_files(&mut self, pasted: Vec<PathBuf>) -> usize {
         let mut added = 0;
         if let Some(av) = &mut self.assignment {
@@ -4552,13 +5033,24 @@ impl RustZone {
         self.quiz_failed.clear();
         self.quiz_text_edit.clear();
         self.quiz_picker = None;
+        let cached_summary = review.is_none().then(|| {
+            self.content_previews.values().find_map(|prev| match prev {
+                ContentPreview::Quiz(summary)
+                    if summary.course_id == course_id && summary.quiz_id == quiz_id =>
+                {
+                    Some(summary.as_ref().clone())
+                }
+                _ => None,
+            })
+        }).flatten();
+        let has_cached = cached_summary.is_some();
         self.quiz = Some(views::quiz::QuizSession {
             course_id,
             quiz_id,
-            summary: None,
+            summary: cached_summary,
             page_data: None,
             attempt_result: None,
-            loading: true,
+            loading: !has_cached,
             saving: false,
             submitting: false,
             submitted: false,
@@ -4571,6 +5063,9 @@ impl RustZone {
             last_timer_display_secs: None,
             error: None,
         });
+        if has_cached {
+            return;
+        }
         let Some(client) = self.client.clone() else {
             if let Some(q) = &mut self.quiz {
                 q.loading = false;
@@ -4882,6 +5377,124 @@ impl RustZone {
                 .map(|()| data.attempt_id)
                 .map_err(|e| e.to_string());
             let _ = tx.send_blocking(AppMsg::QuizSubmitted { nav, result: res });
+            if let Some(w) = &waker {
+                w();
+            }
+        });
+    }
+
+    pub fn pick_inspector_assignment_files(&mut self, topic_id: u64, tx: &mut Tx) {
+        tx.pick_files(
+            rune::FileDialogOptions::default(),
+            move |s: &mut RustZone, res, _| {
+                if let Ok(Some(handles)) = res {
+                    s.add_inspector_assignment_files(topic_id, handles);
+                }
+            },
+        );
+    }
+
+    pub(crate) fn add_inspector_assignment_files(
+        &mut self,
+        topic_id: u64,
+        handles: Vec<rune::FileHandle>,
+    ) {
+        let Some(ContentPreview::Assignment { submit, .. }) =
+            self.content_previews.get_mut(&topic_id)
+        else {
+            return;
+        };
+        submit.drop_hover = false;
+        if submit.submitting {
+            return;
+        }
+        self.spawn_bulk(move |tx, waker| {
+            let paths: Vec<_> = handles
+                .iter()
+                .filter_map(|handle| lecturer_files::materialize_file(handle).ok())
+                .filter(|path| path.is_file())
+                .collect();
+            let failed = handles.len() - paths.len();
+            let _ = tx.send_blocking(AppMsg::InspectorAssignmentFiles(topic_id, paths, failed));
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    pub fn submit_inspector_assignment_work(&mut self, topic_id: u64) {
+        let Some(ContentPreview::Assignment { detail, submit, .. }) =
+            self.content_previews.get_mut(&topic_id)
+        else {
+            return;
+        };
+        if submit.submitting || submit.selected_files.is_empty() {
+            return;
+        }
+        let Some(client) = self.client.clone() else {
+            submit.error = Some("Not connected".into());
+            return;
+        };
+        submit.submitting = true;
+        submit.error = None;
+        submit.success = None;
+        let nav = self.navigation;
+        let course_id = detail.course_id;
+        let folder_id = detail.id;
+        let files = submit.selected_files.clone();
+        let comment = if self.inspector_comment_topic == Some(topic_id) {
+            self.assignment_comment_edit.text.clone()
+        } else {
+            String::new()
+        };
+        let label = if files.len() == 1 {
+            files[0]
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned()
+        } else {
+            format!("{} files", files.len())
+        };
+        let transfer_id = self.transfers.begin_upload(label);
+        self.spawn_dedicated(move |tx, waker| {
+            let res = client
+                .submit_assignment(
+                    course_id,
+                    folder_id,
+                    &comment,
+                    &files,
+                    transfer::reporter(transfer_id, tx.clone(), waker.clone()),
+                )
+                .map_err(|e| e.to_string());
+            let succeeded = res.is_ok();
+            let message = match &res {
+                Ok(()) => "Assignment submitted!".into(),
+                Err(e) => format!("Assignment submission failed: {e}"),
+            };
+            let _ = tx.send_blocking(AppMsg::TransferFinished {
+                id: transfer_id,
+                message,
+            });
+            let _ = tx.send_blocking(AppMsg::AssignmentSubmitted {
+                nav,
+                course_id,
+                folder_id,
+                result: res,
+            });
+            if let Some(w) = &waker {
+                w();
+            }
+            if succeeded {
+                let result = client
+                    .assignment_detail(course_id, folder_id)
+                    .map_err(|e| e.to_string());
+                let _ = tx.send_blocking(AppMsg::AssignmentSubmissionRefreshed {
+                    course_id,
+                    folder_id,
+                    result,
+                });
+            }
             if let Some(w) = &waker {
                 w();
             }
@@ -6956,6 +7569,9 @@ impl RustZone {
         }
         if self.note_editor.is_some() {
             shell = shell.child(safe_pad(self.note_modal()));
+        }
+        if self.flashcard_drill.is_some() {
+            shell = shell.child(safe_pad(self.flashcard_drill_modal()));
         }
         if self.help_open {
             shell = shell.child(safe_pad(self.help_modal()));

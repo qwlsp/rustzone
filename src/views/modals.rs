@@ -324,7 +324,7 @@ impl RustZone {
 
     fn build_theme_palette_items(&self, q: &str) -> Vec<PaletteItem> {
         let entries = if self.available_themes.is_empty() {
-            theme::available_themes()
+            theme::builtin_theme_entries()
         } else {
             self.available_themes.clone()
         };
@@ -379,9 +379,9 @@ impl RustZone {
                 i + 1,
                 entry.name.clone(),
                 if entry.builtin {
-                    "Built-in theme · Live preview".into()
+                    "Built-in theme".into()
                 } else {
-                    "Custom theme · Live preview".into()
+                    "Custom theme".into()
                 },
                 is_active,
                 PaletteAction::ApplyTheme(Some(entry.name.clone())),
@@ -425,7 +425,7 @@ impl RustZone {
                             let subtitle = if due.is_empty() {
                                 cname.clone()
                             } else {
-                                format!("{cname} — Due {due}")
+                                format!("{cname}   Due {due}")
                             };
                             let matched = if raw_q.is_empty() {
                                 Some((4, Vec::new()))
@@ -468,6 +468,8 @@ impl RustZone {
             ('@', rest.trim())
         } else if let Some(rest) = raw_q.strip_prefix('#') {
             ('#', rest.trim())
+        } else if let Some(rest) = raw_q.strip_prefix('?') {
+            ('?', rest.trim())
         } else if let Some(rest) = raw_q.strip_prefix('!') {
             ('!', rest.trim())
         } else if let Some(rest) = raw_q.strip_prefix(':') {
@@ -591,6 +593,27 @@ impl RustZone {
                     None,
                     PaletteAction::Onboarding,
                 ),
+                (
+                    "Index Cached Files for Full-Text Search",
+                    "Scan synced PDFs, slides, DOCX, HTML, and notes locally",
+                    "Search",
+                    None,
+                    PaletteAction::RebuildFullTextIndex,
+                ),
+                (
+                    "Export Course Revision Sheet",
+                    "Compile bookmarks, highlights, and notes into Markdown",
+                    "Study",
+                    None,
+                    PaletteAction::ExportRevisionSheet,
+                ),
+                (
+                    "Drill Flashcards from Course Notes",
+                    "Practice Q:/A: and heading cards from this course's notes",
+                    "Study",
+                    None,
+                    PaletteAction::StartNoteFlashcards,
+                ),
             ];
             for (title, sub, badge, shortcut, action) in builtins {
                 if q.is_empty() {
@@ -695,7 +718,7 @@ impl RustZone {
                     let subtitle = if due.is_empty() {
                         cname.clone()
                     } else {
-                        format!("{cname} — Due {due}")
+                        format!("{cname}   Due {due}")
                     };
                     if q.is_empty() {
                         scored.push((
@@ -743,6 +766,52 @@ impl RustZone {
             }
         }
 
+        if mode == '?' || (mode == '\0' && q.len() >= 3) {
+            let limit = if mode == '?' { 24 } else { 8 };
+            for hit in self.full_text.search(q, None, limit) {
+                let cname = self
+                    .courses
+                    .iter()
+                    .find(|c| c.id == hit.course_id)
+                    .map(|c| c.title().to_owned())
+                    .unwrap_or_default();
+                let loc = if hit.is_note {
+                    "Note".to_owned()
+                } else if hit.total_pages > 1 {
+                    let unit = if hit.kind.eq_ignore_ascii_case("PPTX") {
+                        "Slide"
+                    } else {
+                        "Page"
+                    };
+                    format!("{unit} {}", hit.page_ix + 1)
+                } else {
+                    hit.kind.clone()
+                };
+                let subtitle = if cname.is_empty() {
+                    hit.snippet.clone()
+                } else {
+                    format!("{cname}   {}", hit.snippet)
+                };
+                let action = if hit.is_note {
+                    PaletteAction::OpenNote(hit.course_id, hit.topic_id)
+                } else {
+                    PaletteAction::TopicAtPage(hit.course_id, hit.topic_id, hit.page_ix)
+                };
+                scored.push((
+                    hit.score.saturating_sub(if mode == '?' { 0 } else { 25 }),
+                    4,
+                    PaletteItem {
+                        title: hit.title,
+                        subtitle,
+                        badge: loc,
+                        action,
+                        title_matches: Vec::new(),
+                        shortcut: None,
+                    },
+                ));
+            }
+        }
+
         if !q.is_empty() || mode != '\0' {
             scored.sort_by(|a, b| {
                 b.0.cmp(&a.0)
@@ -769,6 +838,8 @@ impl RustZone {
             '@'
         } else if raw_q.starts_with('#') {
             '#'
+        } else if raw_q.starts_with('?') {
+            '?'
         } else if raw_q.starts_with('!') {
             '!'
         } else if raw_q.starts_with(':') {
@@ -802,9 +873,12 @@ impl RustZone {
                             .palette_edit
                             .text
                             .trim_start()
-                            .trim_start_matches(['>', '@', '#', '!', ':'])
+                            .trim_start_matches(['>', '@', '#', '?', '!', ':'])
                             .trim_start()
                             .to_owned();
+                        if mode == '?' && s.full_text.is_empty() && !s.full_text_indexing {
+                            s.rebuild_full_text_index(false);
+                        }
                         s.palette_edit.text = if prefix.is_empty() {
                             rest
                         } else if rest.is_empty() {
@@ -833,8 +907,8 @@ impl RustZone {
 
         let scope_bar = if let Some(scope) = self.palette_stack.last() {
             let scope_label = match scope {
-                PaletteScope::Course { title, .. } => format!("Course · {title}"),
-                PaletteScope::Themes => "Themes · Live preview (↑↓)".to_owned(),
+                PaletteScope::Course { title, .. } => title.clone(),
+                PaletteScope::Themes => "Themes".to_owned(),
             };
             row()
                 .w_full()
@@ -890,6 +964,7 @@ impl RustZone {
                 .child(scope_chip("pal/scope/all", "All", '\0', ""))
                 .child(scope_chip("pal/scope/courses", "Courses", '@', "@ "))
                 .child(scope_chip("pal/scope/files", "Files", '#', "# "))
+                .child(scope_chip("pal/scope/text", "Inside", '?', "? "))
                 .child(scope_chip("pal/scope/due", "Due", '!', "! "))
                 .child(scope_chip("pal/scope/cmds", "Commands", '>', "> "))
                 .child(scope_chip("pal/scope/themes", "Themes", ':', ": "))
@@ -897,12 +972,32 @@ impl RustZone {
 
         let mut list = col().w_full().padding(6.0).gap(2.0);
         if results.is_empty() {
+            let empty_msg = if active_mode == '?' {
+                let inner = raw_q.trim_start_matches('?').trim();
+                if self.full_text_indexing {
+                    "Indexing cached files and notes…".to_owned()
+                } else if self.full_text.is_empty() {
+                    "No cached files indexed yet (open or sync a course to index)".to_owned()
+                } else if inner.len() < 2 {
+                    format!(
+                        "Type 2+ characters to search inside {} indexed files and notes",
+                        self.full_text.len()
+                    )
+                } else {
+                    format!(
+                        "No matches for \"{inner}\" across {} indexed files and notes",
+                        self.full_text.len()
+                    )
+                }
+            } else {
+                "No matching items".to_owned()
+            };
             list = list.child(
                 col()
                     .w_full()
                     .py(32.0)
                     .center()
-                    .child(caption("No matching items")),
+                    .child(caption(empty_msg)),
             );
         } else {
             for (ix, item) in results.iter().enumerate() {
@@ -913,7 +1008,10 @@ impl RustZone {
                 } else {
                     match &item.action {
                         PaletteAction::Course(_) => "book",
-                        PaletteAction::Topic(_, _) => "file_text",
+                        PaletteAction::Topic(_, _)
+                        | PaletteAction::TopicAtPage(_, _, _)
+                        | PaletteAction::OpenNote(_, _) => "file_text",
+                        PaletteAction::RebuildFullTextIndex => "search",
                         PaletteAction::Assignment(_, _) => "file_text",
                         PaletteAction::Quiz(_, _) => "clipboard-check",
                         PaletteAction::View(View::Deadlines) => "calendar",
@@ -2575,7 +2673,7 @@ impl RustZone {
         modal_backdrop("modal/cookie", |s| s.cookie_modal = false, card)
     }
 
-    pub fn note_modal(&self) -> El {
+    pub fn note_editor_panel(&self, docked: bool) -> El {
         let p = palette();
         let Some(editor) = &self.note_editor else {
             return el();
@@ -2583,29 +2681,142 @@ impl RustZone {
         let words = NoteEditor::word_count(&self.note_edit);
         let lines = NoteEditor::line_count(&self.note_edit);
         let dirty = editor.is_dirty(&self.note_edit);
+        let links = NoteEditor::extract_links(&self.note_edit.text);
+        let has_preview = self.doc_preview.is_some();
+        let note_title = editor.title.clone();
+
+        let mut header_actions = row().items_center().gap(4.0).shrink_by(0.0);
+        if has_preview {
+            header_actions = header_actions
+                .child(
+                    icon_button(
+                        "note/insert-link",
+                        "link",
+                        "Insert current page, slide, or video timestamp",
+                    )
+                    .on_press(|s: &mut RustZone| s.insert_preview_link_into_note()),
+                )
+                .child(
+                    icon_button(
+                        "note/dock",
+                        "columns",
+                        if docked {
+                            "Switch to modal view"
+                        } else {
+                            "Dock side-by-side"
+                        },
+                    )
+                    .on_press(|s: &mut RustZone| {
+                        if let Some(ed) = &mut s.note_editor {
+                            ed.docked = !ed.docked;
+                        }
+                    }),
+                );
+        }
+        header_actions = header_actions
+            .child(button_accent("note/save", "Save").on_press(|s: &mut RustZone| {
+                if s.note_editor.as_ref().is_some_and(|e| e.docked) {
+                    s.save_note_editor();
+                    s.push_toast("Note saved");
+                } else {
+                    s.save_and_close_note_editor();
+                }
+            }))
+            .child(
+                icon_button("note/close", "close", "Save & Close (Esc)")
+                    .on_press(|s: &mut RustZone| s.save_and_close_note_editor()),
+            );
+
+        let mut links_strip = row()
+            .w_full()
+            .px(16.0)
+            .py(8.0)
+            .gap(6.0)
+            .flex_wrap()
+            .fill(tint(p.foreground, 0x05));
+        for (ix, link) in links.iter().enumerate() {
+            match link {
+                crate::note_editor::NoteLink::Page { index, label } => {
+                    let target_ix = *index;
+                    links_strip = links_strip.child(
+                        el()
+                            .key(format!("note/link/p/{ix}"))
+                            .px(8.0)
+                            .py(3.0)
+                            .radius(r_pill())
+                            .fill(tint(p.accent, 0x1e))
+                            .border(1.0, tint(p.accent, 0x45))
+                            .cursor(Cursor::Pointer)
+                            .on_press_tx(move |s: &mut RustZone, tx: &mut rune::Tx| {
+                                s.jump_preview_to_page(target_ix, Some(tx));
+                            })
+                            .child(
+                                text(label.as_str())
+                                    .font(font_mono(11.0, 600.0))
+                                    .color(rgb(p.accent)),
+                            ),
+                    );
+                }
+                crate::note_editor::NoteLink::Timestamp { seconds, label } => {
+                    let target_sec = *seconds;
+                    links_strip = links_strip.child(
+                        el()
+                            .key(format!("note/link/t/{ix}"))
+                            .px(8.0)
+                            .py(3.0)
+                            .radius(r_pill())
+                            .fill(tint(p.green, 0x1e))
+                            .border(1.0, tint(p.green, 0x45))
+                            .cursor(Cursor::Pointer)
+                            .on_press(move |s: &mut RustZone| {
+                                if let Some(player) = s.media_player() {
+                                    player.seek(target_sec);
+                                }
+                            })
+                            .child(
+                                text(label.as_str())
+                                    .font(font_mono(11.0, 600.0))
+                                    .color(rgb(p.green)),
+                            ),
+                    );
+                }
+            }
+        }
 
         let (rim_top, rim_bot) = crate::ui::rim_colors();
-        let card = col()
-            .key("modal/note-card")
-            .w_full()
-            .max_w(680.0)
-            .h(520.0)
-            .radius(r_lg())
-            .continuous_corners()
-            .clip_rounded(r_lg())
-            .fill(rgb(p.panel))
-            .border_gradient(1.0, rim_top, rim_bot)
-            .box_shadow(modal_shadow())
-            .transition(motion::modal_transition())
-            .transition_motion(motion::pop(), motion::snappy())
+        let mut card = if docked {
+            col()
+                .key("panel/note-docked")
+                .w(360.0)
+                .h_full()
+                .shrink_by(0.0)
+                .fill(rgb(p.panel))
+                .border_sides([0.0, 0.0, 0.0, 1.0], divider_color())
+        } else {
+            col()
+                .key("modal/note-card")
+                .w_full()
+                .max_w(720.0)
+                .h(540.0)
+                .radius(r_lg())
+                .continuous_corners()
+                .clip_rounded(r_lg())
+                .fill(rgb(p.panel))
+                .border_gradient(1.0, rim_top, rim_bot)
+                .box_shadow(modal_shadow())
+                .transition(motion::modal_transition())
+                .transition_motion(motion::pop(), motion::snappy())
+        };
+
+        card = card
             .child(
                 row()
                     .w_full()
-                    .px(20.0)
-                    .py(14.0)
+                    .px(16.0)
+                    .py(12.0)
                     .items_center()
                     .justify_between()
-                    .gap(10.0)
+                    .gap(8.0)
                     .child(
                         row()
                             .items_center()
@@ -2615,7 +2826,7 @@ impl RustZone {
                             .child(icon("file_text", 16.0, rgb(p.accent)))
                             .child(
                                 text(editor.title.as_str())
-                                    .font(font_ui(15.0, 700.0))
+                                    .font(font_ui(14.0, 700.0))
                                     .color(rgb(p.foreground))
                                     .truncate(),
                             )
@@ -2625,80 +2836,969 @@ impl RustZone {
                                 pill("Saved", p.green)
                             }),
                     )
-                    .child(
-                        row()
-                            .gap(6.0)
-                            .child(button_accent("note/save", "Save").on_press(
-                                |s: &mut RustZone| {
-                                    s.save_and_close_note_editor();
-                                },
-                            ))
-                            .child(
-                                icon_button("note/close", "close", "Save & Close (Esc)")
-                                    .on_press(|s: &mut RustZone| s.save_and_close_note_editor()),
-                            ),
-                    ),
+                    .child(header_actions),
             )
-            .child(h_divider())
+            .child(h_divider());
+
+        if !links.is_empty() {
+            card = card.child(links_strip).child(h_divider());
+        }
+
+        card.child(
+            col()
+                .key("scroll/note-editor")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .padding(16.0)
+                .fill(rgb(p.background))
+                .scroll(scroll_spec())
+                .child(
+                    text_input(&self.note_edit, font_mono(13.5, 400.0).lh(21.0))
+                        .key("note/input")
+                        .label("Topic notes")
+                        .w_full()
+                        .grow(1.0)
+                        .color(rgb(p.foreground))
+                        .placeholder(
+                            "Write study notes... Use [Page N], [Slide N], [MM:SS] or Q:/A: cards",
+                            rgb(p.muted),
+                        )
+                        .on_edit(|s: &mut RustZone| &mut s.note_edit),
+                ),
+        )
+        .child(h_divider())
+        .child(
+            row()
+                .w_full()
+                .px(16.0)
+                .py(10.0)
+                .items_center()
+                .justify_between()
+                .gap(8.0)
+                .child(
+                    row()
+                        .items_center()
+                        .gap(12.0)
+                        .child(
+                            row()
+                                .items_center()
+                                .gap(5.0)
+                                .child(icon("type", 12.0, rgb(p.muted)))
+                                .child(caption(format!("{words}w"))),
+                        )
+                        .child(
+                            row()
+                                .items_center()
+                                .gap(5.0)
+                                .child(icon("list", 12.0, rgb(p.muted)))
+                                .child(caption(format!("{lines}L"))),
+                        ),
+                )
+                .child(
+                    row()
+                        .items_center()
+                        .gap(6.0)
+                        .child(button("note/drill", "Drill").on_press(move |s: &mut RustZone| {
+                            let cards =
+                                crate::flashcards::from_markdown_note(&note_title, &s.note_edit.text);
+                            match crate::flashcards::FlashcardDrill::new(note_title.clone(), cards) {
+                                Some(drill) => s.flashcard_drill = Some(drill),
+                                None => s.push_toast(
+                                    "Add Q: / A: lines or ## Headings in this note to drill flashcards",
+                                ),
+                            }
+                        }))
+                        .child(kbd(format!("{}S", platform::MOD_PREFIX)))
+                        .child(button("note/clear", "Clear").on_press(|s: &mut RustZone| {
+                            s.note_edit.clear();
+                        })),
+                ),
+        )
+    }
+
+    pub fn note_modal(&self) -> El {
+        let Some(editor) = &self.note_editor else {
+            return el();
+        };
+        if editor.docked && self.doc_preview.is_some() {
+            return el();
+        }
+        modal_backdrop(
+            "modal/note",
+            |s| s.save_and_close_note_editor(),
+            self.note_editor_panel(false),
+        )
+    }
+
+    pub fn flashcard_drill_modal(&self) -> El {
+        let p = palette();
+        let Some(drill) = &self.flashcard_drill else {
+            return el();
+        };
+        let (rim_top, rim_bot) = crate::ui::rim_colors();
+        let seq = drill.card_seq;
+        let mastered = drill.mastered;
+        let total = drill.total.max(1);
+        let progress_frac = (mastered as f32 / total as f32).clamp(0.0, 1.0);
+        let card_counter = if drill.is_finished() {
+            format!("{total} / {total}")
+        } else {
+            format!("{} / {total}", (mastered + 1).min(total))
+        };
+
+        let progress_bar = row()
+            .w_full()
+            .h(4.0)
+            .fill(tint(p.foreground, 0x0e))
             .child(
+                el().w(0.0)
+                    .h_full()
+                    .grow(progress_frac)
+                    .fill(rgb(p.green)),
+            )
+            .child(el().w(0.0).h_full().grow((1.0 - progress_frac).max(0.0)));
+
+        let (body, footer) = match drill.current() {
+            Some(crate::flashcards::DrillCard::Quiz(q)) => {
+                let revealed = drill.flipped;
+                let mut content = col().w_full().gap(14.0).child(
+                    row()
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            text(format!("Question {}", q.number))
+                                .font(font_ui(13.0, 700.0))
+                                .color(rgb(p.accent)),
+                        )
+                        .child(if !q.score.is_empty() && revealed {
+                            pill(q.score.as_str(), p.muted)
+                        } else {
+                            el()
+                        }),
+                );
+
+                if let Some(doc) = &q.prompt_doc {
+                    content = content.child(self.render_scoped_doc_blocks(
+                        doc,
+                        14.0,
+                        &format!("drill/q/{seq}"),
+                    ));
+                } else if !q.prompt.is_empty() {
+                    content = content.child(
+                        text(q.prompt.as_str())
+                            .w_full()
+                            .font(font_ui(14.0, 400.0).lh(21.0))
+                            .color(rgb(p.foreground))
+                            .wrap()
+                            .selectable(true),
+                    );
+                }
+
+                // Interactive multiple-choice / multi-select options matching Quiz UI
+                if !q.options.is_empty() {
+                    let mut opts_col = col().w_full().gap(7.0);
+                    for (o_ix, opt) in q.options.iter().enumerate() {
+                        let picked = drill.picked_options.contains(&o_ix);
+                        let is_correct = opt.is_expected
+                            || (opt.selected && opt.correct_mark == Some(true));
+                        let (row_fill, row_border, box_color) = if revealed {
+                            if is_correct {
+                                (tint(p.green, 0x18), tint(p.green, 0x66), rgb(p.green))
+                            } else if picked {
+                                (tint(p.red, 0x18), tint(p.red, 0x66), rgb(p.red))
+                            } else {
+                                (rgb(p.background), divider_subtle(), tint(p.foreground, 0x40))
+                            }
+                        } else if picked {
+                            (tint(p.accent, 0x18), tint(p.accent, 0x66), rgb(p.accent))
+                        } else {
+                            (rgb(p.background), divider_subtle(), tint(p.foreground, 0x40))
+                        };
+
+                        let filled = picked || (revealed && is_correct);
+                        let indicator = el()
+                            .size(18.0, 18.0)
+                            .radius(if opt.is_multi { 4.0 } else { 9.0 })
+                            .border(1.5, box_color)
+                            .fill(if filled {
+                                box_color
+                            } else {
+                                Color::TRANSPARENT
+                            })
+                            .center()
+                            .shrink_by(0.0)
+                            .child(if filled {
+                                icon(
+                                    if revealed && picked && !is_correct {
+                                        "close"
+                                    } else {
+                                        "check"
+                                    },
+                                    11.0,
+                                    contrast_text(if revealed {
+                                        if is_correct { p.green } else { p.red }
+                                    } else {
+                                        p.accent
+                                    }),
+                                )
+                            } else {
+                                el()
+                            });
+
+                        let is_multi = opt.is_multi;
+                        let mut opt_row = row()
+                            .key(format!("drill/opt/{seq}/{o_ix}"))
+                            .w_full()
+                            .px(12.0)
+                            .py(10.0)
+                            .items_start()
+                            .gap(10.0)
+                            .radius(r_sm())
+                            .continuous_corners()
+                            .fill(row_fill)
+                            .border(1.0, row_border)
+                            .cursor(if revealed {
+                                Cursor::Default
+                            } else {
+                                Cursor::Pointer
+                            })
+                            .on_press(move |s: &mut RustZone| {
+                                if let Some(d) = &mut s.flashcard_drill {
+                                    d.toggle_option(o_ix, is_multi);
+                                }
+                            })
+                            .child(indicator)
+                            .child(if let Some(doc) = &opt.label_doc {
+                                col().grow(1.0).min_w(0.0).child(
+                                    self.render_scoped_doc_blocks(
+                                        doc,
+                                        13.5,
+                                        &format!("drill/optdoc/{seq}/{o_ix}"),
+                                    ),
+                                )
+                            } else {
+                                text(opt.label.as_str())
+                                    .font(font_ui(
+                                        13.5,
+                                        if picked || (revealed && is_correct) {
+                                            600.0
+                                        } else {
+                                            400.0
+                                        },
+                                    ))
+                                    .color(rgb(p.foreground))
+                                    .grow(1.0)
+                                    .min_w(0.0)
+                                    .wrap()
+                            });
+
+                        if revealed && is_correct {
+                            opt_row = opt_row.child(pill("Correct answer", p.green));
+                        }
+                        opts_col = opts_col.child(opt_row);
+                    }
+                    content = content.child(opts_col);
+                }
+
+                // Matching pairs
+                if !q.matches.is_empty() {
+                    let mut mcol = col().w_full().gap(6.0);
+                    for (m_ix, m) in q.matches.iter().enumerate() {
+                        let right = if revealed {
+                            format!("{} {}", m.choice_num, m.choice_label)
+                        } else {
+                            "?".into()
+                        };
+                        mcol = mcol.child(
+                            row()
+                                .key(format!("drill/match/{seq}/{m_ix}"))
+                                .w_full()
+                                .px(12.0)
+                                .py(8.0)
+                                .items_center()
+                                .justify_between()
+                                .gap(12.0)
+                                .radius(r_sm())
+                                .fill(rgb(p.background))
+                                .border(1.0, divider_subtle())
+                                .child(
+                                    text(m.prompt.as_str())
+                                        .font(font_ui(13.0, 500.0))
+                                        .color(rgb(p.foreground))
+                                        .grow(1.0)
+                                        .min_w(0.0)
+                                        .wrap(),
+                                )
+                                .child(
+                                    text(right)
+                                        .font(font_ui(13.0, 600.0))
+                                        .color(rgb(if revealed { p.green } else { p.muted })),
+                                ),
+                        );
+                    }
+                    content = content.child(mcol);
+                }
+
+                // Interactive ordering items matching quiz-taking UX (drag-and-drop + rank picker)
+                if !q.order_items.is_empty() {
+                    #[derive(Clone, Copy)]
+                    struct DrillOrderDrag {
+                        pos: usize,
+                    }
+                    let count = q.order_items.len();
+                    let perm: Vec<usize> = if drill.order_perm.len() == count {
+                        drill.order_perm.clone()
+                    } else {
+                        (0..count).collect()
+                    };
+                    let mut ord_col = col().w_full().gap(6.0);
+                    for (pos, &orig_ix) in perm.iter().enumerate() {
+                        let item = &q.order_items[orig_ix];
+                        let number = pos + 1;
+                        let expected_num = item
+                            .expected_rank
+                            .as_deref()
+                            .and_then(|s| s.parse::<usize>().ok());
+                        let is_right = revealed && expected_num == Some(number);
+                        let target = drill.order_target.filter(|&(t_pos, _)| t_pos == pos);
+                        let open = !revealed && drill.order_picker == Some(pos);
+
+                        if !revealed {
+                            let color = if open { p.accent } else { p.muted };
+                            let picker = row()
+                                .key(format!("drill/rank/{seq}/{pos}"))
+                                .role("button")
+                                .label(format!("Position {number}"))
+                                .cursor(Cursor::Pointer)
+                                .w(52.0)
+                                .h(34.0)
+                                .shrink_by(0.0)
+                                .px(10.0)
+                                .items_center()
+                                .justify_between()
+                                .radius(r_sm())
+                                .fill(if open {
+                                    tint(p.accent, 0x16)
+                                } else {
+                                    rgb(p.background)
+                                })
+                                .border(1.0, tint(color, 0x88))
+                                .hover_fill(rgb(p.raised))
+                                .child(
+                                    text(number.to_string())
+                                        .font(font_ui(13.0, 600.0))
+                                        .color(rgb(color)),
+                                )
+                                .child(icon("chevron", 13.0, rgb(color)).icon_rotation(
+                                    if open { -1.0 } else { 1.0 } * std::f32::consts::FRAC_PI_2,
+                                ))
+                                .on_press(move |s: &mut RustZone| {
+                                    if let Some(d) = &mut s.flashcard_drill {
+                                        d.order_picker = (!open).then_some(pos);
+                                    }
+                                });
+
+                            let mut grip = col().gap(3.0).shrink_by(0.0);
+                            for _ in 0..3 {
+                                grip = grip.child(
+                                    row()
+                                        .gap(3.0)
+                                        .child(el().size(3.0, 3.0).radius(1.5).fill(rgb(p.muted)))
+                                        .child(el().size(3.0, 3.0).radius(1.5).fill(rgb(p.muted))),
+                                );
+                            }
+
+                            let drag = row()
+                                .key(format!("drill/drag/{seq}/{orig_ix}"))
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .items_center()
+                                .gap(12.0)
+                                .py(8.0)
+                                .cursor(Cursor::Grab)
+                                .drag_payload(DrillOrderDrag { pos })
+                                .drag_preview_label(
+                                    item.label.chars().take(60).collect::<String>(),
+                                )
+                                .on_payload_drag_start(|s: &mut RustZone, _, _| {
+                                    if let Some(d) = &mut s.flashcard_drill {
+                                        d.order_picker = None;
+                                    }
+                                })
+                                .on_payload_drag_end(|s: &mut RustZone, _, _| {
+                                    if let Some(d) = &mut s.flashcard_drill {
+                                        d.order_target = None;
+                                    }
+                                })
+                                .child(grip)
+                                .child(
+                                    text(item.label.as_str())
+                                        .font(font_ui(14.0, 500.0))
+                                        .color(rgb(p.foreground))
+                                        .grow(1.0)
+                                        .min_w(0.0)
+                                        .wrap(),
+                                );
+
+                            let below = target.is_some_and(|(_, b)| b);
+                            let row_el = row()
+                                .key(format!("drill/ord/{seq}/{pos}/{orig_ix}"))
+                                .w_full()
+                                .px(10.0)
+                                .py(5.0)
+                                .gap(12.0)
+                                .items_center()
+                                .radius(r_sm())
+                                .fill(if target.is_some() || open {
+                                    tint(p.accent, 0x16)
+                                } else {
+                                    rgb(p.background)
+                                })
+                                .hover_fill(rgb(p.raised))
+                                .border_sides(
+                                    if target.is_none() {
+                                        [1.0; 4]
+                                    } else if below {
+                                        [0.0, 0.0, 3.0, 0.0]
+                                    } else {
+                                        [3.0, 0.0, 0.0, 0.0]
+                                    },
+                                    if target.is_some() {
+                                        rgb(p.accent)
+                                    } else {
+                                        divider_subtle()
+                                    },
+                                )
+                                .motion(motion::SNAPPY)
+                                .on_payload_hover(move |s: &mut RustZone, hover, _| {
+                                    let Some(d) = &mut s.flashcard_drill else {
+                                        return;
+                                    };
+                                    if hover.left() {
+                                        if d.order_target.is_some_and(|(t, _)| t == pos) {
+                                            d.order_target = None;
+                                        }
+                                    } else if let Some(src) = hover.downcast_ref::<DrillOrderDrag>()
+                                        && src.pos != pos
+                                    {
+                                        d.order_target = Some((pos, src.pos < pos));
+                                    }
+                                })
+                                .on_payload_drop_as::<RustZone, DrillOrderDrag>(
+                                    move |s, src, _, _| {
+                                        if let Some(d) = &mut s.flashcard_drill {
+                                            d.reorder_item(src.pos, pos);
+                                        }
+                                    },
+                                )
+                                .child(picker)
+                                .child(drag);
+                            ord_col = ord_col.child(row_el);
+                        } else {
+                            let (row_fill, row_border, badge_color) = if is_right {
+                                (tint(p.green, 0x14), tint(p.green, 0x55), p.green)
+                            } else {
+                                (tint(p.red, 0x14), tint(p.red, 0x55), p.red)
+                            };
+                            let mut r = row()
+                                .key(format!("drill/ord-rev/{seq}/{pos}/{orig_ix}"))
+                                .w_full()
+                                .px(12.0)
+                                .py(9.0)
+                                .items_center()
+                                .gap(10.0)
+                                .radius(r_sm())
+                                .fill(row_fill)
+                                .border(1.0, row_border)
+                                .child(pill(number.to_string(), badge_color))
+                                .child(
+                                    text(item.label.as_str())
+                                        .font(font_ui(14.0, 500.0).lh(19.0))
+                                        .color(rgb(p.foreground))
+                                        .grow(1.0)
+                                        .min_w(0.0)
+                                        .wrap(),
+                                );
+                            if !is_right
+                                && let Some(exp) = &item.expected_rank
+                            {
+                                r = r.child(pill(format!("Position {exp}"), p.blue));
+                            } else if is_right {
+                                r = r.child(icon("check", 14.0, rgb(p.green)).shrink_by(0.));
+                            }
+                            ord_col = ord_col.child(r);
+                        }
+                    }
+                    content = content.child(ord_col);
+                }
+
+                // Interactive Fill-in-the-Blanks inputs before reveal
+                if !q.blanks.is_empty() && !revealed {
+                    let mut inputs_col = col().w_full().gap(8.0);
+                    for (bi, edit) in drill.blank_edits.iter().enumerate() {
+                        let label = if q.blanks.len() == 1 {
+                            "Answer".to_owned()
+                        } else {
+                            format!("Blank {}", bi + 1)
+                        };
+                        inputs_col = inputs_col.child(
+                            row()
+                                .key(format!("drill/blk-in/{seq}/{bi}"))
+                                .w_full()
+                                .items_center()
+                                .gap(10.0)
+                                .child(
+                                    text(label)
+                                        .w(68.0)
+                                        .font(font_ui(12.5, 600.0))
+                                        .color(rgb(p.muted)),
+                                )
+                                .child(
+                                    el().grow(1.0)
+                                        .min_w(0.0)
+                                        .px(10.0)
+                                        .py(7.0)
+                                        .radius(r_sm())
+                                        .fill(rgb(p.background))
+                                        .border(1.0, divider_color())
+                                        .child(
+                                            text_input(edit, font_ui(13.5, 400.0))
+                                                .key(format!("drill/blk-edit/{seq}/{bi}"))
+                                                .label("Blank answer")
+                                                .single_line()
+                                                .w_full()
+                                                .color(rgb(p.foreground))
+                                                .placeholder("Type your answer…", rgb(p.muted))
+                                                .on_edit(move |s: &mut RustZone| {
+                                                    &mut s
+                                                        .flashcard_drill
+                                                        .as_mut()
+                                                        .unwrap()
+                                                        .blank_edits[bi]
+                                                }),
+                                        ),
+                                ),
+                        );
+                    }
+                    content = content.child(inputs_col);
+                }
+
+                // Revealed answers & feedback
+                if revealed {
+                    let has_answer_key = q.options.iter().any(|o| {
+                        o.is_expected || (o.selected && o.correct_mark == Some(true))
+                    }) || !q.matches.is_empty()
+                        || !q.order_items.is_empty()
+                        || q.blanks.iter().any(|b| b.expected.is_some())
+                        || !q.answers.is_empty();
+                    if !has_answer_key {
+                        content = content.child(
+                            row()
+                                .w_full()
+                                .padding(12.0)
+                                .items_center()
+                                .gap(8.0)
+                                .radius(r_sm())
+                                .fill(rgb(p.background))
+                                .border(1.0, divider_subtle())
+                                .child(icon("help", 14.0, rgb(p.muted)))
+                                .child(
+                                    caption(
+                                        "Brightspace did not release the answer key for this question.",
+                                    )
+                                    .wrap(),
+                                ),
+                        );
+                    }
+                    if !q.blanks.is_empty() {
+                        let mut blk_box = col().w_full().gap(6.0);
+                        for (bi, blank) in q.blanks.iter().enumerate() {
+                            if let Some(exp) = &blank.expected {
+                                let label = if q.blanks.len() == 1 {
+                                    "Correct answer".to_owned()
+                                } else {
+                                    format!("Blank {}", bi + 1)
+                                };
+                                blk_box = blk_box.child(
+                                    row()
+                                        .key(format!("drill/blk/{seq}/{bi}"))
+                                        .w_full()
+                                        .px(12.0)
+                                        .py(9.0)
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(10.0)
+                                        .radius(r_sm())
+                                        .fill(tint(p.green, 0x12))
+                                        .border(1.0, tint(p.green, 0x38))
+                                        .child(
+                                            text(label)
+                                                .font(font_ui(12.0, 700.0))
+                                                .color(rgb(p.green)),
+                                        )
+                                        .child(
+                                            text(exp.as_str())
+                                                .font(font_ui(13.5, 600.0))
+                                                .color(rgb(p.foreground))
+                                                .wrap(),
+                                        ),
+                                );
+                            }
+                        }
+                        content = content.child(blk_box);
+                    }
+                    if q.blanks.is_empty() && !q.answers.is_empty() {
+                        let mut ans_box = col()
+                            .w_full()
+                            .padding(12.0)
+                            .gap(6.0)
+                            .radius(r_sm())
+                            .fill(tint(p.green, 0x12))
+                            .border(1.0, tint(p.green, 0x38))
+                            .child(
+                                text("Recorded response")
+                                    .font(font_ui(11.5, 700.0))
+                                    .color(rgb(p.green)),
+                            );
+                        for ans in &q.answers {
+                            ans_box = ans_box.child(
+                                text(ans.as_str())
+                                    .font(font_ui(13.5, 400.0).lh(20.0))
+                                    .color(rgb(p.foreground))
+                                    .wrap(),
+                            );
+                        }
+                        content = content.child(ans_box);
+                    }
+                    if let Some(fb) = q.feedback.as_deref().filter(|s| !s.trim().is_empty()) {
+                        content = content.child(
+                            col()
+                                .w_full()
+                                .padding(12.0)
+                                .gap(4.0)
+                                .radius(r_sm())
+                                .fill(tint(p.accent, 0x10))
+                                .border(1.0, tint(p.accent, 0x32))
+                                .child(
+                                    text("Feedback")
+                                        .font(font_ui(11.5, 700.0))
+                                        .color(rgb(p.accent)),
+                                )
+                                .child(
+                                    text(fb)
+                                        .font(font_ui(13.0, 400.0).lh(20.0))
+                                        .color(rgb(p.foreground))
+                                        .wrap(),
+                                ),
+                        );
+                    }
+                }
+
+                let interactive =
+                    !q.options.is_empty() || !q.order_items.is_empty() || !q.blanks.is_empty();
+                let action_bar = if revealed {
+                    row()
+                        .key(format!("drill/actions/rev/{seq}"))
+                        .w_full()
+                        .items_center()
+                        .justify_end()
+                        .gap(8.0)
+                        .child(
+                            button(format!("drill/again/{seq}"), "Review again").on_press(
+                                |s: &mut RustZone| {
+                                    if let Some(d) = &mut s.flashcard_drill {
+                                        d.mark_review_again();
+                                    }
+                                },
+                            ),
+                        )
+                        .child(
+                            button_accent(format!("drill/got/{seq}"), "Got it").on_press(
+                                |s: &mut RustZone| {
+                                    if let Some(d) = &mut s.flashcard_drill {
+                                        d.mark_got_it();
+                                    }
+                                },
+                            ),
+                        )
+                } else {
+                    row()
+                        .key(format!("drill/actions/ask/{seq}"))
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .gap(8.0)
+                        .child(
+                            button(format!("drill/skip/{seq}"), "Skip").on_press(
+                                |s: &mut RustZone| {
+                                    if let Some(d) = &mut s.flashcard_drill {
+                                        d.mark_review_again();
+                                    }
+                                },
+                            ),
+                        )
+                        .child(
+                            button_accent(
+                                format!("drill/check/{seq}"),
+                                if interactive {
+                                    "Check answer"
+                                } else {
+                                    "Show answer"
+                                },
+                            )
+                            .on_press(|s: &mut RustZone| {
+                                if let Some(d) = &mut s.flashcard_drill {
+                                    d.flip();
+                                }
+                            }),
+                        )
+                };
+
+                (
+                    col()
+                        .key(format!("scroll/drill-body/{seq}"))
+                        .w_full()
+                        .grow(1.0)
+                        .min_h(0.0)
+                        .padding(20.0)
+                        .scroll(scroll_spec())
+                        .child(content),
+                    Some(action_bar),
+                )
+            }
+            Some(crate::flashcards::DrillCard::Note(card)) => {
+                let revealed = drill.flipped;
+                let mut content = col()
+                    .w_full()
+                    .gap(14.0)
+                    .child(
+                        col()
+                            .w_full()
+                            .padding(16.0)
+                            .gap(6.0)
+                            .radius(r_md())
+                            .fill(rgb(p.background))
+                            .border(1.0, divider_subtle())
+                            .child(
+                                text("Question")
+                                    .font(font_ui(11.5, 700.0))
+                                    .color(rgb(p.accent)),
+                            )
+                            .child(
+                                text(card.front.as_str())
+                                    .font(font_ui(15.0, 550.0).lh(22.0))
+                                    .color(rgb(p.foreground))
+                                    .wrap(),
+                            ),
+                    );
+                if revealed {
+                    content = content.child(
+                        col()
+                            .w_full()
+                            .padding(16.0)
+                            .gap(6.0)
+                            .radius(r_md())
+                            .fill(tint(p.green, 0x10))
+                            .border(1.0, tint(p.green, 0x38))
+                            .child(
+                                text("Answer")
+                                    .font(font_ui(11.5, 700.0))
+                                    .color(rgb(p.green)),
+                            )
+                            .child(
+                                text(card.back.as_str())
+                                    .font(font_ui(14.0, 400.0).lh(22.0))
+                                    .color(rgb(p.foreground))
+                                    .wrap(),
+                            ),
+                    );
+                }
+                let action_bar = if revealed {
+                    row()
+                        .key(format!("drill/note-rev/{seq}"))
+                        .w_full()
+                        .justify_end()
+                        .gap(8.0)
+                        .child(
+                            button(format!("drill/again/{seq}"), "Review again")
+                                .on_press(|s: &mut RustZone| {
+                                    if let Some(d) = &mut s.flashcard_drill {
+                                        d.mark_review_again();
+                                    }
+                                }),
+                        )
+                        .child(
+                            button_accent(format!("drill/got/{seq}"), "Got it")
+                                .on_press(|s: &mut RustZone| {
+                                    if let Some(d) = &mut s.flashcard_drill {
+                                        d.mark_got_it();
+                                    }
+                                }),
+                        )
+                } else {
+                    row()
+                        .key(format!("drill/note-ask/{seq}"))
+                        .w_full()
+                        .justify_end()
+                        .child(
+                            button_accent(format!("drill/check/{seq}"), "Show answer")
+                                .on_press(|s: &mut RustZone| {
+                                    if let Some(d) = &mut s.flashcard_drill {
+                                        d.flip();
+                                    }
+                                }),
+                        )
+                };
+                (
+                    col()
+                        .key(format!("scroll/drill-note/{seq}"))
+                        .w_full()
+                        .grow(1.0)
+                        .min_h(0.0)
+                        .padding(20.0)
+                        .scroll(scroll_spec())
+                        .child(content),
+                    Some(action_bar),
+                )
+            }
+            None => (
                 col()
-                    .key("scroll/note-editor")
                     .w_full()
                     .grow(1.0)
-                    .min_h(0.0)
-                    .padding(18.0)
-                    .fill(rgb(p.background))
-                    .scroll(scroll_spec())
+                    .padding(36.0)
+                    .gap(14.0)
+                    .center()
+                    .child(icon("check", 32.0, rgb(p.green)))
                     .child(
-                        text_input(&self.note_edit, font_mono(13.5, 400.0).lh(21.0))
-                            .key("note/input")
-                            .label("Topic notes")
-                            .w_full()
-                            .grow(1.0)
-                            .color(rgb(p.foreground))
-                            .placeholder("Write study notes for this topic…", rgb(p.muted))
-                            .on_edit(|s: &mut RustZone| &mut s.note_edit),
+                        text("Deck complete!")
+                            .font(font_ui(18.0, 700.0))
+                            .color(rgb(p.foreground)),
+                    )
+                    .child(caption(format!("You reviewed all {} cards.", drill.total)))
+                    .child(
+                        button_accent("drill/done", "Close")
+                            .on_press(|s: &mut RustZone| s.flashcard_drill = None),
                     ),
-            )
-            .child(h_divider())
+                None,
+            ),
+        };
+
+        let mut card = col()
+            .key("modal/drill-card")
+            .w_full()
+            .max_w(820.0)
+            .h(640.0)
+            .radius(r_lg())
+            .continuous_corners()
+            .clip_rounded(r_lg())
+            .fill(rgb(p.panel))
+            .border_gradient(1.0, rim_top, rim_bot)
+            .box_shadow(modal_shadow())
             .child(
                 row()
                     .w_full()
-                    .px(18.0)
-                    .py(10.0)
+                    .px(20.0)
+                    .py(14.0)
                     .items_center()
                     .justify_between()
+                    .gap(12.0)
                     .child(
-                        row()
-                            .items_center()
-                            .gap(12.0)
-                            .child(
-                                row()
-                                    .items_center()
-                                    .gap(5.0)
-                                    .child(icon("type", 12.0, rgb(p.muted)))
-                                    .child(caption(format!("{words}w"))),
-                            )
-                            .child(
-                                row()
-                                    .items_center()
-                                    .gap(5.0)
-                                    .child(icon("list", 12.0, rgb(p.muted)))
-                                    .child(caption(format!("{lines}L"))),
-                            ),
+                        text(drill.title.as_str())
+                            .font(font_ui(15.0, 700.0))
+                            .color(rgb(p.foreground))
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .truncate(),
                     )
                     .child(
                         row()
                             .items_center()
                             .gap(8.0)
-                            .child(kbd(format!("{}S to save", platform::MOD_PREFIX)))
-                            .child(button("note/clear", "Clear").on_press(|s: &mut RustZone| {
-                                s.note_edit.clear();
-                            })),
+                            .shrink_by(0.0)
+                            .child(pill(card_counter, p.muted))
+                            .child(
+                                icon_button("drill/close", "close", "Close (Esc)")
+                                    .on_press(|s: &mut RustZone| s.flashcard_drill = None),
+                            ),
                     ),
-            );
+            )
+            .child(progress_bar)
+            .child(body);
 
-        modal_backdrop("modal/note", |s| s.save_and_close_note_editor(), card)
+        if let Some(footer_bar) = footer {
+            card = card
+                .child(h_divider())
+                .child(el().w_full().px(20.0).py(12.0).child(footer_bar));
+        }
+
+        let mut overlay = modal_backdrop("modal/drill", |s| s.flashcard_drill = None, card);
+        if !drill.flipped
+            && let Some(pos) = drill.order_picker
+            && let Some(crate::flashcards::DrillCard::Quiz(q)) = drill.current()
+            && pos < q.order_items.len()
+        {
+            let count = q.order_items.len();
+            let mut choices = col()
+                .key("drill/positions")
+                .w_full()
+                .min_h(0.0)
+                .max_h(252.0)
+                .scroll(scroll_spec());
+            for dest in 0..count {
+                let n = dest + 1;
+                let selected = dest == pos;
+                let mut option = row()
+                    .key(format!("drill/move/{seq}/{pos}/{n}"))
+                    .role("menuitem")
+                    .label(format!("Move to position {n}"))
+                    .focusable(true)
+                    .cursor(Cursor::Pointer)
+                    .w_full()
+                    .h(34.0)
+                    .shrink_by(0.0)
+                    .px(10.0)
+                    .items_center()
+                    .justify_between()
+                    .radius(r_sm())
+                    .fill(if selected {
+                        tint(p.accent, 0x22)
+                    } else {
+                        Color::TRANSPARENT
+                    })
+                    .hover_fill(tint(p.accent, 0x32))
+                    .child(
+                        text(n.to_string())
+                            .font(font_ui(13.0, 600.0))
+                            .color(rgb(if selected { p.accent } else { p.foreground })),
+                    )
+                    .on_press(move |s: &mut RustZone| {
+                        if let Some(d) = &mut s.flashcard_drill {
+                            d.reorder_item(pos, dest);
+                        }
+                    });
+                if selected {
+                    option = option.child(icon("check", 14.0, rgb(p.accent)));
+                }
+                choices = choices.child(option);
+            }
+            overlay = overlay.child(super::lecturer::anchored_popover(
+                &format!("drill/rank/{seq}/{pos}"),
+                "drill/rank-menu",
+                "Move to position",
+                rune::Side::Bottom,
+                rune::Align::Start,
+                86.0,
+                choices,
+                |s| {
+                    if let Some(d) = &mut s.flashcard_drill {
+                        d.order_picker = None;
+                    }
+                },
+            ));
+        }
+        overlay
     }
 
     pub fn image_lightbox(&self) -> Option<El> {

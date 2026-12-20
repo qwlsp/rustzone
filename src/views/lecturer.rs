@@ -590,10 +590,11 @@ pub(super) fn anchored_popover(
             .label(label)
             .w(width)
             .min_h(0.0)
-            .max_h(360.0)
+            .max_h(440.0)
             .padding(6.0)
             .radius(r_lg())
-            .continuous_corners(),
+            .continuous_corners()
+            .clip_rounded(r_lg()),
         22.0,
     )
     .fill(rgb(p.panel))

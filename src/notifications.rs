@@ -227,6 +227,41 @@ impl RustZone {
                     news: None,
                 });
             }
+            if !self.state.updated_files.is_empty()
+                && let Some(toc) = self.content_cache.get(&cid)
+            {
+                fn collect_updated(
+                    mods: &[crate::api::Module],
+                    updated: &std::collections::HashSet<u64>,
+                    found: &mut Vec<(u64, String)>,
+                ) {
+                    for m in mods {
+                        for t in &m.topics {
+                            if updated.contains(&t.topic_id) {
+                                found.push((t.topic_id, t.title.clone()));
+                            }
+                        }
+                        collect_updated(&m.modules, updated, found);
+                    }
+                }
+                let mut changed = Vec::new();
+                collect_updated(&toc.modules, &self.state.updated_files, &mut changed);
+                for (tid, title) in changed {
+                    out.push(Notice {
+                        reminder: None,
+                        key: format!("file-updated/{cid}/{tid}"),
+                        course: course.to_owned(),
+                        cid,
+                        title,
+                        score: Some("Updated".into()),
+                        kind: "File changed",
+                        glyph: "file_text",
+                        target: Some((CourseTab::Files, format!("updated/{tid}"))),
+                        time: now,
+                        news: None,
+                    });
+                }
+            }
         }
         out.sort_by_key(|n| std::cmp::Reverse(n.time));
         NoticeCache {

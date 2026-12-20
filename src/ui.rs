@@ -805,44 +805,124 @@ pub fn alt_keycap(label: &str) -> El {
         )
 }
 
-pub fn progress_bar(key: impl Into<String>, fraction: Option<f32>, height: f32) -> El {
-    let p = palette();
+fn progress_accent(label: &str, p: &crate::theme::Theme) -> u32 {
+    let upper = label.to_ascii_uppercase();
+    if upper.contains("PDF") {
+        p.red
+    } else if upper.contains("PPT") || upper.contains("KEY") || upper.contains("SLIDE") {
+        p.yellow
+    } else if upper.contains("XLS")
+        || upper.contains("CSV")
+        || upper.contains("ODS")
+        || upper.contains("SPREADSHEET")
+    {
+        p.green
+    } else if upper.contains("ZIP")
+        || upper.contains("TAR")
+        || upper.contains("7Z")
+        || upper.contains("RAR")
+    {
+        p.purple
+    } else if upper.contains("DOC") || upper.contains("RTF") || upper.contains("TXT") {
+        p.blue
+    } else {
+        p.accent
+    }
+}
+
+fn brighten_color(hex: u32, amount: f32) -> Color {
+    let r = ((hex >> 16) & 0xff) as f32;
+    let g = ((hex >> 8) & 0xff) as f32;
+    let b = (hex & 0xff) as f32;
+    let mix = |c: f32| ((c + (255.0 - c) * amount).clamp(0.0, 255.0).round() as u32) & 0xff;
+    rgb((mix(r) << 16) | (mix(g) << 8) | mix(b))
+}
+
+fn progress_bar_colored(
+    key: impl Into<String>,
+    fraction: Option<f32>,
+    height: f32,
+    accent: u32,
+) -> El {
     let k = key.into();
     let radius = height * 0.5;
+    let bar_motion = if motion::reduced_motion() {
+        rune::Spring::NONE
+    } else {
+        rune::Spring::new(0.32, 0.0)
+    };
     let track = el()
         .key(format!("{k}/track"))
         .w_full()
         .h(height)
         .radius(radius)
         .clip_rounded(radius)
-        .fill(tint(p.foreground, 0x16))
-        .border(1.0, tint(p.foreground, 0x10));
+        .fill(tint(accent, 0x18))
+        .border(1.0, tint(accent, 0x24));
 
     if let Some(frac) = fraction {
         let clamped = frac.clamp(0.0, 1.0);
         let fill_frac = if clamped <= 0.0 {
             0.0
         } else {
-            clamped.max(0.005)
+            clamped.max(0.025)
         };
-        track.child(
-            el().key(format!("{k}/fill"))
-                .h_full()
-                .w_frac(fill_frac)
-                .radius(radius)
-                .fill(rgb(p.accent))
-                .motion(motion::SMOOTH),
-        )
+        let mut fill = el()
+            .key(format!("{k}/fill"))
+            .h_full()
+            .w_frac(fill_frac)
+            .radius(radius)
+            .clip_rounded(radius)
+            .fill(rgb(accent))
+            .linear_gradient(
+                std::f32::consts::FRAC_PI_2,
+                [
+                    (0.0, tint(accent, 0xcc)),
+                    (0.75, rgb(accent)),
+                    (1.0, brighten_color(accent, 0.25)),
+                ],
+            )
+            .motion(bar_motion);
+        if !motion::reduced_motion() && clamped > 0.0 && clamped < 1.0 {
+            fill = fill.child(
+                el().key(format!("{k}/shimmer"))
+                    .h_full()
+                    .w(76.0)
+                    .linear_gradient(
+                        std::f32::consts::FRAC_PI_2,
+                        [
+                            (0.0, Color::TRANSPARENT),
+                            (0.5, tint(0xffffff, 0x48)),
+                            (1.0, Color::TRANSPARENT),
+                        ],
+                    )
+                    .looping(rune::LoopSpec::slide(1.35, [-80.0, 0.0], [340.0, 0.0])),
+            );
+        }
+        track.child(fill)
     } else {
         track.child(
             el().key(format!("{k}/indeterminate"))
                 .h_full()
-                .w(120.0)
+                .w(116.0)
                 .radius(radius)
-                .fill(tint(p.accent, 0xcc))
-                .looping(rune::LoopSpec::slide(1.3, [-120.0, 0.0], [340.0, 0.0])),
+                .fill(tint(accent, 0xd8))
+                .linear_gradient(
+                    std::f32::consts::FRAC_PI_2,
+                    [
+                        (0.0, Color::TRANSPARENT),
+                        (0.35, rgb(accent)),
+                        (0.65, brighten_color(accent, 0.25)),
+                        (1.0, Color::TRANSPARENT),
+                    ],
+                )
+                .looping(rune::LoopSpec::slide(1.2, [-116.0, 0.0], [340.0, 0.0])),
         )
     }
+}
+
+pub fn progress_bar(key: impl Into<String>, fraction: Option<f32>, height: f32) -> El {
+    progress_bar_colored(key, fraction, height, palette().accent)
 }
 
 pub fn progress_card(
@@ -855,6 +935,7 @@ pub fn progress_card(
     let p = palette();
     let k = key.into();
     let label = label.into();
+    let accent = progress_accent(&label, &p);
     let pct_text = fraction.map(|f| {
         if f > 0. && f < 0.01 {
             "<1%".to_owned()
@@ -865,7 +946,7 @@ pub fn progress_card(
         }
     });
 
-    let spinner_box = if compact { 26.0 } else { 30.0 };
+    let spinner_size = if compact { 24.0 } else { 28.0 };
     let mut header = row()
         .w_full()
         .items_center()
@@ -874,19 +955,18 @@ pub fn progress_card(
         .child(
             row()
                 .items_center()
-                .gap(10.0)
+                .gap(9.0)
                 .grow(1.0)
                 .min_w(0.0)
                 .child(
-                    el().size(spinner_box, spinner_box)
-                        .radius(if compact { r_sm() } else { 9.0 })
-                        .continuous_corners()
-                        .fill(tint(p.accent, 0x18))
-                        .border(1.0, tint(p.accent, 0x2c))
+                    el().size(spinner_size, spinner_size)
+                        .radius(r_pill())
+                        .fill(tint(accent, 0x1a))
+                        .border(1.0, tint(accent, 0x36))
                         .center()
                         .shrink_by(0.0)
                         .child(
-                            icon("loader", if compact { 13.0 } else { 15.0 }, rgb(p.accent))
+                            icon("loader", if compact { 12.5 } else { 14.5 }, rgb(accent))
                                 .key(format!("{k}/spin"))
                                 .looping(rune::LoopSpec::rotation(0.9)),
                         ),
@@ -907,13 +987,13 @@ pub fn progress_card(
                 .py(3.0)
                 .radius(r_pill())
                 .continuous_corners()
-                .fill(tint(p.accent, 0x1e))
-                .border(1.0, tint(p.accent, 0x32))
+                .fill(tint(accent, 0x1e))
+                .border(1.0, tint(accent, 0x3a))
                 .shrink_by(0.0)
                 .child(
                     text(pct)
-                        .font(font_mono(if compact { 10.5 } else { 11.5 }, 600.0))
-                        .color(rgb(p.accent)),
+                        .font(font_mono(if compact { 11.0 } else { 11.5 }, 600.0))
+                        .color(rgb(accent)),
                 ),
         );
     }
@@ -921,21 +1001,22 @@ pub fn progress_card(
     let mut card = rune::col()
         .key(format!("{k}/card"))
         .w_full()
-        .padding(if compact { 14.0 } else { 20.0 })
-        .gap(if compact { 10.0 } else { 14.0 })
-        .radius(if compact { r_md() } else { r_lg() })
+        .padding(if compact { 14.0 } else { 18.0 })
+        .gap(if compact { 10.0 } else { 13.0 })
+        .radius(r_lg())
         .continuous_corners()
         .fill(if compact {
-            tint(p.foreground, 0x06)
+            tint(p.foreground, 0x05)
         } else {
             rgb(p.panel)
         })
-        .border(1.0, divider_subtle())
+        .border(1.0, tint(accent, 0x2e))
         .child(header)
-        .child(progress_bar(
+        .child(progress_bar_colored(
             format!("{k}/bar"),
             fraction,
-            if compact { 6.0 } else { 8.0 },
+            if compact { 5.5 } else { 7.0 },
+            accent,
         ));
 
     if let Some(d) = detail
@@ -947,13 +1028,8 @@ pub fn progress_card(
             .map(str::trim)
             .filter(|seg| !seg.is_empty())
             .collect();
-        let chip_bg = if compact {
-            tint(p.foreground, 0x08)
-        } else {
-            rgb(p.raised)
-        };
-        let chip_font_size = if compact { 10.5 } else { 11.0 };
-        let mut chips = row()
+        let font_size = if compact { 10.5 } else { 11.0 };
+        let mut meta = row()
             .key(format!("{k}/detail"))
             .w_full()
             .items_center()
@@ -962,38 +1038,34 @@ pub fn progress_card(
         for part in parts {
             let is_speed = part.ends_with("/s");
             let is_eta = part.ends_with("left");
-            let (bg, border, fg) = if is_speed {
-                (
-                    tint(p.accent, 0x14),
-                    tint(p.accent, 0x28),
-                    rgb(p.accent),
-                )
+            let (bg, rim, fg) = if is_speed {
+                (tint(accent, 0x1a), tint(accent, 0x38), rgb(accent))
             } else if is_eta {
-                (chip_bg, divider_subtle(), rgb(p.muted))
+                (tint(p.blue, 0x16), tint(p.blue, 0x32), rgb(p.blue))
             } else {
-                (chip_bg, divider_subtle(), rgb(p.foreground))
+                (
+                    tint(p.foreground, 0x0a),
+                    divider_subtle(),
+                    tint(p.foreground, 0xd8),
+                )
             };
             let mut chip = row()
-                .px(if compact { 7.0 } else { 9.0 })
-                .py(if compact { 3.0 } else { 4.0 })
+                .px(if compact { 7.0 } else { 8.5 })
+                .py(if compact { 3.0 } else { 3.5 })
                 .items_center()
-                .gap(5.0)
+                .gap(4.5)
                 .radius(r_sm())
                 .continuous_corners()
                 .fill(bg)
-                .border(1.0, border)
+                .border(1.0, rim)
                 .shrink_by(0.0);
             if is_eta {
-                chip = chip.child(icon("clock", 11.0, fg));
+                chip = chip.child(icon("clock", 10.5, fg));
             }
-            chip = chip.child(
-                text(part)
-                    .font(font_mono(chip_font_size, 500.0))
-                    .color(fg),
-            );
-            chips = chips.child(chip);
+            chip = chip.child(text(part).font(font_mono(font_size, 500.0)).color(fg));
+            meta = meta.child(chip);
         }
-        card = card.child(chips);
+        card = card.child(meta);
     }
 
     if compact {
@@ -1004,7 +1076,7 @@ pub fn progress_card(
             .grow(1.0)
             .center()
             .px(24.0)
-            .child(card.max_w(380.0).shadow(8.0, 24.0, tint(0x000000, 0x24)))
+            .child(card.max_w(350.0))
     }
 }
 

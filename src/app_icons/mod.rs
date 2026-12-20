@@ -138,7 +138,7 @@ fn base64_encode(bytes: &[u8]) -> String {
 fn resolve(batch: Vec<String>) -> Vec<(String, Vec<u8>)> {
     use std::process::Command;
     #[cfg(target_os = "linux")]
-    let mut cmd = Command::new("/usr/bin/python3");
+    let mut cmd = Command::new("python3");
     #[cfg(target_os = "linux")]
     cmd.args(["-I", "-c", include_str!("linux.py")]);
     #[cfg(target_os = "macos")]
@@ -149,8 +149,10 @@ fn resolve(batch: Vec<String>) -> Vec<(String, Vec<u8>)> {
     let mut cmd = {
         use std::os::windows::process::CommandExt;
         let mut cmd = Command::new(
-            std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_default())
-                .join(r"System32\WindowsPowerShell\v1.0\powershell.exe"),
+            std::path::PathBuf::from(
+                std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into()),
+            )
+            .join(r"System32\WindowsPowerShell\v1.0\powershell.exe"),
         );
         // Preserve the embedded C# here-string across Windows argument quoting.
         let script: Vec<u8> = include_str!("windows.ps1")

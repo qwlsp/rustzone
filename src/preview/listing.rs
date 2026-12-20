@@ -41,10 +41,31 @@ pub(crate) fn is_source(kind: &str) -> bool {
     )
 }
 
+type HighlightCache = Option<(Option<&'static str>, usize, Vec<rune::Span>)>;
+
 pub struct Source {
     pub text: String,
     pub truncated: bool,
     pub wrap: Option<bool>,
+    highlight_cache: std::sync::Mutex<HighlightCache>,
+}
+
+impl Source {
+    pub fn highlighted_spans(&self, lang: Option<&'static str>, palette_key: usize) -> Vec<rune::Span> {
+        let mut cache = self
+            .highlight_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((cached_lang, cached_pal, spans)) = cache.as_ref()
+            && *cached_lang == lang
+            && *cached_pal == palette_key
+        {
+            return spans.clone();
+        }
+        let spans = crate::syntax::highlight(lang, &self.text);
+        *cache = Some((lang, palette_key, spans.clone()));
+        spans
+    }
 }
 
 pub(crate) fn read_source(input: impl Read) -> Result<Source> {
@@ -63,6 +84,7 @@ pub(crate) fn read_source(input: impl Read) -> Result<Source> {
         text: String::from_utf8(bytes)?,
         truncated,
         wrap: None,
+        highlight_cache: std::sync::Mutex::new(None),
     })
 }
 

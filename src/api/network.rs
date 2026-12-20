@@ -67,11 +67,31 @@ impl Resolver for Dns {
                 };
             }
         }
+        struct InFlightGuard<'a> {
+            dns: &'a Dns,
+            key: String,
+            armed: bool,
+        }
+        impl Drop for InFlightGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    let mut st = self.dns.0.lock().unwrap();
+                    st.in_flight.remove(&self.key);
+                    self.dns.1.notify_all();
+                }
+            }
+        }
+        let mut guard = InFlightGuard {
+            dns: self,
+            key: key.clone(),
+            armed: true,
+        };
         let cold_start = Instant::now();
         let result = DefaultResolver::default().resolve(uri, config, timeout);
         bench::record_dns_cold(cold_start.elapsed());
         let mut st = self.0.lock().unwrap();
         st.in_flight.remove(&key);
+        guard.armed = false;
         if let Ok(ref addrs) = result {
             if st.entries.len() >= 32 {
                 st.entries.retain(|_, (t, _)| t.elapsed() < ttl);
@@ -112,6 +132,8 @@ pub(crate) fn agent_config_builder() -> ureq::config::ConfigBuilder<ureq::typest
 pub(super) fn agent() -> ureq::Agent {
     let config = agent_config_builder()
         .timeout_global(Some(Duration::from_secs(45)))
+        .timeout_resolve(Some(Duration::from_secs(10)))
+        .timeout_connect(Some(Duration::from_secs(10)))
         .max_idle_connections(48)
         .max_idle_connections_per_host(24)
         .max_idle_age(Duration::from_secs(55))
@@ -123,9 +145,10 @@ pub(super) fn agent() -> ureq::Agent {
 
 impl Client {
     pub(crate) fn warm_connections(&self) {
+        const WARM_COUNT: usize = if cfg!(target_os = "android") { 4 } else { 6 };
         static POOL: OnceLock<crate::fetch::Pool> = OnceLock::new();
-        let pool = POOL.get_or_init(|| crate::fetch::Pool::io(12));
-        for i in 0..12 {
+        let pool = POOL.get_or_init(|| crate::fetch::Pool::io(WARM_COUNT));
+        for i in 0..WARM_COUNT {
             let client = self.clone();
             pool.submit(move || {
                 let _span = crate::prof_span!("net::warm_connection");
