@@ -26,6 +26,7 @@ pub(crate) struct HttpEvent {
     pub retries: u32,
     pub redirects: u32,
     pub conditional: bool,
+    pub h2: bool,
     pub bytes_in: u64,
     pub start_us: u64,
     pub end_us: u64,
@@ -146,6 +147,31 @@ pub(crate) fn record_http(
     conditional: bool,
     bytes_in: u64,
 ) {
+    record_http_with_proto(
+        endpoint,
+        method,
+        status,
+        started,
+        retries,
+        redirects,
+        conditional,
+        false,
+        bytes_in,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_http_with_proto(
+    endpoint: &'static str,
+    method: &'static str,
+    status: u16,
+    started: Instant,
+    retries: u32,
+    redirects: u32,
+    conditional: bool,
+    h2: bool,
+    bytes_in: u64,
+) {
     if !enabled() {
         return;
     }
@@ -164,6 +190,7 @@ pub(crate) fn record_http(
             retries,
             redirects,
             conditional,
+            h2,
             bytes_in,
             start_us,
             end_us,
@@ -182,6 +209,7 @@ pub(crate) fn print_summary() {
         return;
     }
     let total_reqs = rec.events.len();
+    let h2_reqs = rec.events.iter().filter(|e| e.h2).count();
     let status_304 = rec.events.iter().filter(|e| e.status == 304).count();
     let status_err = rec
         .events
@@ -206,7 +234,7 @@ pub(crate) fn print_summary() {
 
     eprintln!("\n=== RustZone Network Benchmark Summary ===");
     eprintln!(
-        "Requests: {total_reqs} (304 hits: {status_304}, errors: {status_err}, retries: {total_retries}) | Bytes: {:.1} KiB",
+        "Requests: {total_reqs} (h2: {h2_reqs}, 304 hits: {status_304}, errors: {status_err}, retries: {total_retries}) | Bytes: {:.1} KiB",
         total_bytes as f64 / 1024.0
     );
     eprintln!(
@@ -815,6 +843,117 @@ mod suite {
             reqs as f64 / conns.max(1) as f64
         );
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    #[ignore]
+    fn live_learningzone_bench() {
+        let cookie = crate::cache::default_cookie_path();
+        if !cookie.is_file() {
+            eprintln!("Skipping live benchmark: no cookie file found");
+            return;
+        }
+        reset_for_test();
+        let tmp = std::env::temp_dir().join(format!("rustzone-live-bench-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("meta")).unwrap();
+        std::fs::create_dir_all(tmp.join("resources")).unwrap();
+
+        let t_all = Instant::now();
+        let mut client = Client::connect(&cookie).expect("connect");
+        client.cache = tmp.clone();
+        let t_connect = t_all.elapsed().as_secs_f64() * 1000.0;
+
+        let t_start = Instant::now();
+        client.warm_connections();
+        let (uid, courses) = std::thread::scope(|s| {
+            let u = s.spawn(|| client.whoami_user_id());
+            let c = client.courses().expect("courses");
+            (u.join().unwrap_or(None), c)
+        });
+        let t_courses = t_start.elapsed().as_secs_f64() * 1000.0;
+        eprintln!(
+            "\n=== Live LearningZone Benchmark (HTTP/2 APIs + Smart DNS) ===\nconnect: {t_connect:.1} ms | whoami+courses ({} courses, uid_ok={}): {t_courses:.1} ms",
+            courses.len(),
+            uid.is_some()
+        );
+
+        let sample: Vec<_> = courses.into_iter().take(4).collect();
+        let ids: Vec<u64> = sample.iter().map(|c| c.id).collect();
+        let batch = Arc::new(crate::api::CalendarBatch::new(ids));
+
+        // 1. Cold parallel refresh across 4 courses (toc, news, grades, deadlines, activity)
+        let t_refresh = Instant::now();
+        std::thread::scope(|s| {
+            for c in &sample {
+                let c_id = c.id;
+                let cl = client.clone();
+                let b = batch.clone();
+                s.spawn(move || {
+                    let _ = cl.toc(c_id);
+                });
+                let cl = client.clone();
+                s.spawn(move || {
+                    let _ = cl.news(c_id);
+                });
+                let cl = client.clone();
+                s.spawn(move || {
+                    let _ = cl.grades(c_id);
+                });
+                let cl = client.clone();
+                s.spawn(move || {
+                    let _ = cl.progressive_deadlines(
+                        c_id,
+                        Some(&b),
+                        false,
+                        &std::collections::HashSet::new(),
+                        |_| {},
+                    );
+                });
+                let cl = client.clone();
+                s.spawn(move || {
+                    let _ = cl.activity_feed(c_id);
+                });
+            }
+        });
+        let refresh_ms = t_refresh.elapsed().as_secs_f64() * 1000.0;
+        eprintln!(
+            "4-course full parallel refresh (toc+news+grades+deadlines+activity): {refresh_ms:.1} ms"
+        );
+
+        // 2. Direct apples-to-apples 12-request burst: HTTP/1.1 (fresh ureq) vs HTTP/2 (shared reqwest)
+        let url = format!("{}/d2l/api/versions/", crate::instance::origin());
+        let t_h1 = Instant::now();
+        let fresh_agent = network::agent();
+        std::thread::scope(|s| {
+            for _ in 0..12 {
+                let a = fresh_agent.clone();
+                let u = url.clone();
+                s.spawn(move || {
+                    let _ = a.get(&u).call().map(|mut r| r.body_mut().read_to_string());
+                });
+            }
+        });
+        let h1_ms = t_h1.elapsed().as_secs_f64() * 1000.0;
+
+        let t_h2 = Instant::now();
+        let h2 = network::shared_h2_client();
+        std::thread::scope(|s| {
+            for _ in 0..12 {
+                let u = url.clone();
+                s.spawn(move || {
+                    let _ = h2.get(&u).send().and_then(|r| r.text());
+                });
+            }
+        });
+        let h2_ms = t_h2.elapsed().as_secs_f64() * 1000.0;
+        eprintln!(
+            "12-request parallel burst (/d2l/api/versions/): HTTP/1.1 (ureq) = {h1_ms:.1} ms vs HTTP/2 (warm multiplexed) = {h2_ms:.1} ms ({:.2}x faster)",
+            h1_ms / h2_ms.max(1.0)
+        );
+
+        print_summary();
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

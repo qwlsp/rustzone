@@ -274,6 +274,7 @@ fn run_checks(args: &[String], cookie: &std::path::Path) -> Result<()> {
             "courses": report
         }))?
     );
+    crate::api::bench::print_summary();
     Ok(())
 }
 

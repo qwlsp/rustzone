@@ -108,7 +108,9 @@ impl Client {
         if !video_cdn(&url) {
             return self.request_until(source, true, range, validator, None, cancelled);
         }
-        let mut retries = 0;
+        let started = std::time::Instant::now();
+        let mut retries = 0u32;
+        let mut redirects = 0u32;
         for _ in 0..6 {
             ensure!(!cancelled(), "Video cancelled");
             wait_for_origin(&url, cancelled)?;
@@ -126,7 +128,7 @@ impl Client {
                 .config()
                 .timeout_global(None)
                 .timeout_resolve(Some(Duration::from_secs(10)))
-                .timeout_connect(Some(Duration::from_secs(10)))
+                .timeout_connect(Some(Duration::from_secs(6)))
                 .timeout_per_write(Some(Duration::from_secs(15)))
                 .timeout_recv_response(Some(Duration::from_secs(20)))
                 .timeout_per_read(Some(Duration::from_secs(30)))
@@ -135,21 +137,28 @@ impl Client {
             let response = match result {
                 Ok(resp) => resp,
                 Err(e) if transient(&e) && retries < 2 => {
+                    if matches!(e, ureq::Error::ConnectionFailed | ureq::Error::Timeout(_)) {
+                        network::record_host_failure(&url);
+                    }
                     wait_retry(backoff(retries), cancelled)?;
                     retries += 1;
                     continue;
                 }
-                Err(e) => bail!(
-                    "Video transfer failed: {}",
-                    match e {
-                        ureq::Error::Timeout(_) => "timeout",
-                        ureq::Error::ConnectionFailed => "connection failed",
-                        _ => "network error",
-                    }
-                ),
+                Err(e) => {
+                    bench::record_http("video", "GET", 0, started, retries, redirects, false, 0);
+                    bail!(
+                        "Video transfer failed: {}",
+                        match e {
+                            ureq::Error::Timeout(_) => "timeout",
+                            ureq::Error::ConnectionFailed => "connection failed",
+                            _ => "network error",
+                        }
+                    );
+                }
             };
             let status = response.status().as_u16();
             if matches!(status, 301 | 302 | 303 | 307 | 308) {
+                redirects += 1;
                 let next = url.join(
                     response
                         .headers()
@@ -174,6 +183,7 @@ impl Client {
                     continue;
                 }
             }
+            bench::record_http("video", "GET", status, started, retries, redirects, false, 0);
             return Ok((response, url));
         }
         bail!("Too many video redirects")

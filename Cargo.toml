@@ -54,6 +54,7 @@ libc = "0.2"
 zeroize = "1"
 chrono = { version="0.4",default-features=false,features=["std"] }
 ureq = { version = "3", default-features = false, features = ["brotli", "gzip", "json"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "http2", "gzip", "brotli"] }
 url = "2"
 wordcraft-doc = { git = "https://github.com/storytold/wordcraft", rev = "5d509d1b720fdb8043f3fda2073e83ef1e3d204c" }
 wordcraft-docx = { git = "https://github.com/storytold/wordcraft", rev = "5d509d1b720fdb8043f3fda2073e83ef1e3d204c" }
@@ -64,10 +65,12 @@ wordcraft-render = { git = "https://github.com/storytold/wordcraft", rev = "5d50
 mupdf = { git = "https://github.com/messense/mupdf-rs", rev = "8827c940e321b42a489313f974938bc74394b7dd", default-features = false, features = ["base14-fonts"] }
 rune = { git = "https://github.com/anomalyco/rune", rev = "29ae84f4eb1dff7ffb27ec4bc4f7e371614b82d2", features = ["native-file-dialog"], default-features = false }
 ureq = { version = "3", default-features = false, features = ["native-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["native-tls"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "0.21"
 ureq = { version = "3", default-features = false, features = ["rustls"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 rune = { git = "https://github.com/anomalyco/rune", rev = "29ae84f4eb1dff7ffb27ec4bc4f7e371614b82d2", default-features = false, features = ["ogg-audio"] }

@@ -1699,6 +1699,263 @@ impl Client {
             .map(|(response, _)| response)
     }
 
+    fn request_until_h2(
+        &self,
+        path: &str,
+        range: Option<(&str, &str)>,
+        validator: Option<&str>,
+        deadline: Option<std::time::Instant>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<(ureq::http::Response<ureq::Body>, Url)> {
+        let _span = crate::prof_span!("net::http_get");
+        let req_started = std::time::Instant::now();
+        let endpoint = bench::classify_path(path, false, range.is_some());
+        let mut total_retries = 0u32;
+        let mut total_redirects = 0u32;
+        let mut url = Url::parse(crate::instance::origin())?.join(path)?;
+        let h2 = network::shared_h2_client();
+        for _ in 0..6 {
+            #[cfg(not(test))]
+            let allowed = url.scheme() == "https"
+                && url.host_str() == Some(crate::instance::host())
+                && url.port_or_known_default() == Some(443);
+            #[cfg(test)]
+            let allowed = (url.scheme() == "https"
+                && url.host_str() == Some(crate::instance::host())
+                && url.port_or_known_default() == Some(443))
+                || (url.scheme() == "http" && url.host_str() == Some("127.0.0.1"));
+            ensure!(
+                allowed,
+                "Refusing to send session cookies outside LearningZone."
+            );
+            let mut last_err = None;
+            let mut response = None;
+            let retries = if deadline.is_some() { 0 } else { 2u32 };
+            for attempt in 0..=retries {
+                ensure!(!cancelled(), "Transfer cancelled");
+                if range.is_some() {
+                    wait_for_origin(&url, cancelled)?;
+                }
+                let mut request = h2
+                    .get(url.as_str())
+                    .header("Cookie", &self.cookie)
+                    .header(
+                        "User-Agent",
+                        concat!(
+                            "RustZone/",
+                            env!("CARGO_PKG_VERSION"),
+                            " (student desktop client)"
+                        ),
+                    )
+                    .header("Referer", format!("{BASE}/d2l/home"));
+                if let Some(end) = deadline {
+                    let remaining = end
+                        .checked_duration_since(std::time::Instant::now())
+                        .context("Quiz request timed out")?;
+                    request = request.timeout(remaining);
+                }
+                if let Some(etag) = validator {
+                    request = request.header("If-None-Match", etag);
+                }
+                if let Some((bytes, tag)) = range {
+                    request = request.header("Range", bytes);
+                    if !tag.is_empty() {
+                        request = request.header("If-Range", tag);
+                    }
+                }
+                match request.send() {
+                    Ok(resp) => {
+                        let status = resp.status().as_u16();
+                        if matches!(status, 429 | 502 | 503 | 504) && attempt < retries {
+                            let delay = network::h2_retry_delay(resp.headers(), attempt);
+                            if delay > Duration::from_secs(30) {
+                                response = Some(resp);
+                                break;
+                            }
+                            drop(resp);
+                            total_retries += 1;
+                            if status == 429 {
+                                cool_down(&url, delay);
+                            }
+                            wait_retry(delay, cancelled)?;
+                            continue;
+                        }
+                        response = Some(resp);
+                        break;
+                    }
+                    Err(err) => {
+                        if err.is_connect() || err.is_timeout() {
+                            network::record_host_failure(&url);
+                        }
+                        last_err = Some(err.to_string());
+                        if !network::h2_transient(&err) {
+                            break;
+                        }
+                        if attempt < retries {
+                            total_retries += 1;
+                            wait_retry(backoff(attempt), cancelled)?;
+                            continue;
+                        }
+                    }
+                }
+            }
+            let response = match response {
+                Some(r) => r,
+                None => {
+                    bench::record_http_with_proto(
+                        endpoint,
+                        "GET",
+                        0,
+                        req_started,
+                        total_retries,
+                        total_redirects,
+                        validator.is_some(),
+                        false,
+                        0,
+                    );
+                    let detail = last_err.unwrap_or_else(|| "network error".into());
+                    bail!(
+                        "Could not connect to LearningZone ({detail}). Check your connection and try Refresh."
+                    );
+                }
+            };
+            let status = response.status().as_u16();
+            let is_h2 = response.version() == reqwest::Version::HTTP_2;
+            match status {
+                200..=299 => {
+                    let (converted, is_h2, bytes) = network::h2_to_ureq(response, 32 * 1024 * 1024)?;
+                    bench::record_http_with_proto(
+                        endpoint,
+                        "GET",
+                        status,
+                        req_started,
+                        total_retries,
+                        total_redirects,
+                        validator.is_some(),
+                        is_h2,
+                        bytes,
+                    );
+                    return Ok((converted, url));
+                }
+                400 | 416 if range.is_some_and(|(_, tag)| tag.is_empty()) => {
+                    let (converted, is_h2, bytes) = network::h2_to_ureq(response, 1024 * 1024)?;
+                    bench::record_http_with_proto(
+                        endpoint,
+                        "GET",
+                        status,
+                        req_started,
+                        total_retries,
+                        total_redirects,
+                        validator.is_some(),
+                        is_h2,
+                        bytes,
+                    );
+                    return Ok((converted, url));
+                }
+                304 if validator.is_some() => {
+                    let (converted, is_h2, bytes) = network::h2_to_ureq(response, 64 * 1024)?;
+                    bench::record_http_with_proto(
+                        endpoint,
+                        "GET",
+                        status,
+                        req_started,
+                        total_retries,
+                        total_redirects,
+                        true,
+                        is_h2,
+                        bytes,
+                    );
+                    return Ok((converted, url));
+                }
+                301..=399 => {
+                    total_redirects += 1;
+                    let location = response
+                        .headers()
+                        .get("location")
+                        .and_then(|h| h.to_str().ok())
+                        .context("LearningZone returned a redirect without a destination")?
+                        .to_owned();
+                    drop(response);
+                    let next = url.join(&location)?;
+                    ensure!(
+                        url.origin() == next.origin(),
+                        "Your LearningZone session expired."
+                    );
+                    url = next;
+                    ensure!(
+                        !url.path()
+                            .split('/')
+                            .any(|part| part.eq_ignore_ascii_case("login")
+                                || part.eq_ignore_ascii_case("login.d2l")
+                                || part.eq_ignore_ascii_case("login.aspx")),
+                        "Your LearningZone session expired. Sign in in your browser, paste your cookie and press Refresh."
+                    );
+                }
+                401 => {
+                    bench::record_http_with_proto(
+                        endpoint,
+                        "GET",
+                        401,
+                        req_started,
+                        total_retries,
+                        total_redirects,
+                        validator.is_some(),
+                        is_h2,
+                        0,
+                    );
+                    bail!(
+                        "Your LearningZone session expired or requires sign-in. Sign in in your browser, paste your cookie and press Refresh."
+                    )
+                }
+                403 => {
+                    bench::record_http_with_proto(
+                        endpoint,
+                        "GET",
+                        403,
+                        req_started,
+                        total_retries,
+                        total_redirects,
+                        validator.is_some(),
+                        is_h2,
+                        0,
+                    );
+                    bail!(
+                        "LearningZone denied access (HTTP 403). Refresh your session cookie and try again."
+                    )
+                }
+                404 => {
+                    bench::record_http_with_proto(
+                        endpoint,
+                        "GET",
+                        404,
+                        req_started,
+                        total_retries,
+                        total_redirects,
+                        validator.is_some(),
+                        is_h2,
+                        0,
+                    );
+                    bail!("This course resource is not available (HTTP 404).")
+                }
+                code => {
+                    bench::record_http_with_proto(
+                        endpoint,
+                        "GET",
+                        code,
+                        req_started,
+                        total_retries,
+                        total_redirects,
+                        validator.is_some(),
+                        is_h2,
+                        0,
+                    );
+                    bail!("LearningZone returned HTTP {code}. Try again shortly.")
+                }
+            }
+        }
+        bail!("LearningZone redirected too many times. Refresh your session and try again.")
+    }
+
     fn request_until(
         &self,
         path: &str,
@@ -1708,6 +1965,9 @@ impl Client {
         deadline: Option<std::time::Instant>,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<(ureq::http::Response<ureq::Body>, Url)> {
+        if !download {
+            return self.request_until_h2(path, range, validator, deadline, cancelled);
+        }
         let _span = crate::prof_span!("net::http_get");
         let req_started = std::time::Instant::now();
         let endpoint = bench::classify_path(path, download, range.is_some());
@@ -1773,7 +2033,7 @@ impl Client {
                         .timeout_resolve(Some(Duration::from_secs(15)))
                         .timeout_per_write(Some(Duration::from_secs(30)))
                         .timeout_recv_response(Some(recv))
-                        .timeout_connect(Some(Duration::from_secs(15)))
+                        .timeout_connect(Some(Duration::from_secs(6)))
                         .timeout_per_read(Some(read))
                         .build();
                 }
@@ -1804,6 +2064,9 @@ impl Client {
                         break;
                     }
                     Err(err) => {
+                        if matches!(err, ureq::Error::ConnectionFailed | ureq::Error::Timeout(_)) {
+                            network::record_host_failure(&url);
+                        }
                         if matches!(err, ureq::Error::ConnectionFailed) {
                             network::invalidate_dns(&url);
                         }
@@ -2206,11 +2469,13 @@ impl Client {
         }
         let mut retried_403 = false;
         let mut transient_attempt = 0u32;
+        let started = std::time::Instant::now();
+        let h2 = network::shared_h2_client();
         loop {
             let csrf = self.csrf_token()?;
-            let resp = self
-                .agent
-                .post(&format!("{BASE}/d2l/lp/auth/oauth2/token"))
+            let url = format!("{BASE}/d2l/lp/auth/oauth2/token");
+            let resp = h2
+                .post(&url)
                 .header("Cookie", &self.cookie)
                 .header(
                     "User-Agent",
@@ -2220,43 +2485,81 @@ impl Client {
                         " (student desktop client)"
                     ),
                 )
-                .header("Referer", &format!("{BASE}/d2l/home"))
+                .header("Referer", format!("{BASE}/d2l/home"))
                 .header("Origin", crate::instance::origin())
                 .header("X-Csrf-Token", csrf.as_str())
                 .header("Content-Type", "application/x-www-form-urlencoded")
-                .send("scope=*:*:*");
-            let mut resp = match resp {
+                .body("scope=*:*:*")
+                .send();
+            let resp = match resp {
                 Ok(r) => r,
-                Err(err) if transient(&err) && transient_attempt < 2 => {
+                Err(err) if network::h2_transient(&err) && transient_attempt < 2 => {
+                    if let Ok(parsed) = Url::parse(&url) {
+                        network::record_host_failure(&parsed);
+                    }
                     std::thread::sleep(backoff(transient_attempt));
                     transient_attempt += 1;
                     continue;
                 }
                 Err(err) => {
+                    bench::record_http_with_proto(
+                        "oauth",
+                        "POST",
+                        0,
+                        started,
+                        transient_attempt,
+                        0,
+                        false,
+                        false,
+                        0,
+                    );
                     return Err(err).context("Failed to request Brightspace OAuth token");
                 }
             };
             let status = resp.status().as_u16();
+            let is_h2 = resp.version() == reqwest::Version::HTTP_2;
             self.check_session_status(status, &csrf);
             if status == 403 && !retried_403 {
                 retried_403 = true;
-                drain(resp);
+                drop(resp);
                 continue;
             }
             if matches!(status, 429 | 502 | 503 | 504) && transient_attempt < 2 {
-                let delay = retry_delay(&resp, transient_attempt);
+                let delay = network::h2_retry_delay(resp.headers(), transient_attempt);
                 if delay <= Duration::from_secs(15) {
-                    drain(resp);
+                    drop(resp);
                     std::thread::sleep(delay);
                     transient_attempt += 1;
                     continue;
                 }
             }
-            ensure!(
-                status == 200,
-                "Brightspace OAuth token request returned HTTP {status}"
+            if status != 200 {
+                bench::record_http_with_proto(
+                    "oauth",
+                    "POST",
+                    status,
+                    started,
+                    transient_attempt,
+                    0,
+                    false,
+                    is_h2,
+                    0,
+                );
+                bail!("Brightspace OAuth token request returned HTTP {status}");
+            }
+            let body = resp.bytes().context("Failed to read Brightspace OAuth token")?;
+            bench::record_http_with_proto(
+                "oauth",
+                "POST",
+                200,
+                started,
+                transient_attempt,
+                0,
+                false,
+                is_h2,
+                body.len() as u64,
             );
-            let token: OAuthToken = resp.body_mut().read_json()?;
+            let token: OAuthToken = serde_json::from_slice(&body)?;
             let seconds = |v: serde_json::Value| {
                 v.as_u64().or_else(|| {
                     v.as_str()?
@@ -2341,11 +2644,13 @@ impl Client {
         auth: &str,
         accept: &str,
     ) -> Result<ureq::http::Response<ureq::Body>> {
+        let started = std::time::Instant::now();
+        let endpoint = bench::classify_path(url, false, false);
+        let h2 = network::shared_h2_client();
         let mut refreshed = None;
         for attempt in 0..3 {
             let auth = refreshed.as_deref().unwrap_or(auth);
-            let response = self
-                .agent
+            let response = h2
                 .get(url)
                 .header("Authorization", auth)
                 .header("Accept", accept)
@@ -2357,7 +2662,7 @@ impl Client {
                         " (student desktop client)"
                     ),
                 )
-                .call();
+                .send();
             let delay = match response {
                 Ok(resp) => {
                     let status = resp.status().as_u16();
@@ -2366,23 +2671,70 @@ impl Client {
                     {
                         self.invalidate_oauth_token(t);
                         if refreshed.is_none() && attempt < 2 {
-                            drain(resp);
+                            drop(resp);
                             refreshed = Some(format!("Bearer {}", self.oauth_token()?));
                             continue;
                         }
                     }
                     if attempt == 2 || !matches!(status, 429 | 502 | 503 | 504) {
-                        return Ok(resp);
+                        let (converted, is_h2, bytes) =
+                            network::h2_to_ureq(resp, 16 * 1024 * 1024)?;
+                        bench::record_http_with_proto(
+                            endpoint,
+                            "GET",
+                            status,
+                            started,
+                            attempt,
+                            0,
+                            false,
+                            is_h2,
+                            bytes,
+                        );
+                        return Ok(converted);
                     }
-                    let delay = retry_delay(&resp, attempt);
+                    let delay = network::h2_retry_delay(resp.headers(), attempt);
                     if delay > Duration::from_secs(30) {
-                        return Ok(resp);
+                        let (converted, is_h2, bytes) =
+                            network::h2_to_ureq(resp, 16 * 1024 * 1024)?;
+                        bench::record_http_with_proto(
+                            endpoint,
+                            "GET",
+                            status,
+                            started,
+                            attempt,
+                            0,
+                            false,
+                            is_h2,
+                            bytes,
+                        );
+                        return Ok(converted);
                     }
-                    drain(resp);
+                    drop(resp);
                     delay
                 }
-                Err(e) if attempt == 2 || !transient(&e) => return Err(e.into()),
-                Err(_) => backoff(attempt),
+                Err(e) if attempt == 2 || !network::h2_transient(&e) => {
+                    if let Ok(parsed) = Url::parse(url) {
+                        network::record_host_failure(&parsed);
+                    }
+                    bench::record_http_with_proto(
+                        endpoint,
+                        "GET",
+                        0,
+                        started,
+                        attempt,
+                        0,
+                        false,
+                        false,
+                        0,
+                    );
+                    return Err(e.into());
+                }
+                Err(_) => {
+                    if let Ok(parsed) = Url::parse(url) {
+                        network::record_host_failure(&parsed);
+                    }
+                    backoff(attempt)
+                }
             };
             std::thread::sleep(delay);
         }
