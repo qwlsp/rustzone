@@ -58,41 +58,23 @@ impl DnsState {
 struct Dns(Arc<Mutex<DnsState>>, Arc<Condvar>);
 static RESOLVER: std::sync::LazyLock<Dns> = std::sync::LazyLock::new(Dns::default);
 
-fn dns_key(scheme: &str, host: &str, port: u16) -> String {
-    format!("{scheme}://{host}:{port}")
-}
-
-fn url_dns_key(url: &url::Url) -> Option<String> {
-    let host = url.host_str()?;
-    let port = url.port_or_known_default()?;
-    Some(dns_key(url.scheme(), host, port))
-}
-
-pub(super) fn invalidate_dns(url: &url::Url) {
-    if let Some(key) = url_dns_key(url) {
-        let mut st = RESOLVER.0.lock().unwrap_or_else(|e| e.into_inner());
-        st.entries.remove(&key);
-        if let Some(host) = url.host_str() {
-            st.entries.remove(&format!("host://{host}"));
-        }
-    }
+fn host_dns_key(host: &str) -> String {
+    format!("host://{host}")
 }
 
 /// Demotes the primary IP for `url` for 60 s so the next retry immediately fails over
 /// to a healthy peer IP (e.g., when one AWS ELB node drops SYNs).
 pub(super) fn record_host_failure(url: &url::Url) {
+    let Some(host) = url.host_str() else {
+        return;
+    };
     let mut st = RESOLVER.0.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(key) = url_dns_key(url) {
-        st.record_failure(&key);
-    }
-    if let Some(host) = url.host_str() {
-        st.record_failure(&format!("host://{host}"));
-    }
+    st.record_failure(&host_dns_key(host));
 }
 
 impl Dns {
     fn resolve_host(&self, host: &str) -> std::io::Result<Vec<SocketAddr>> {
-        let key = format!("host://{host}");
+        let key = host_dns_key(host);
         let started = Instant::now();
         let mut waited = false;
         {
@@ -182,7 +164,7 @@ impl Resolver for Dns {
         let scheme = uri.scheme_str().unwrap_or("");
         let host = uri.host().unwrap_or("");
         let port = uri.port_u16().unwrap_or(if scheme == "http" { 80 } else { 443 });
-        let key = dns_key(scheme, host, port);
+        let key = host_dns_key(host);
         let started = Instant::now();
         let budget = timeout.after;
         let mut waited = false;
@@ -199,8 +181,9 @@ impl Resolver for Dns {
                     }
                     let sorted = st.sorted_addrs(&addrs);
                     let mut out = self.empty();
-                    for a in sorted {
+                    for mut a in sorted {
                         if out.len() < 16 {
+                            a.set_port(port);
                             out.push(a);
                         }
                     }
@@ -254,7 +237,14 @@ impl Resolver for Dns {
         guard.armed = false;
         let result = match result {
             Ok(addrs) => {
-                let vec: Vec<SocketAddr> = addrs.iter().copied().collect();
+                let vec: Vec<SocketAddr> = addrs
+                    .iter()
+                    .copied()
+                    .map(|mut a| {
+                        a.set_port(0);
+                        a
+                    })
+                    .collect();
                 if st.entries.len() >= 32 {
                     st.entries.retain(|_, (t, _)| t.elapsed() < DNS_TTL);
                     if st.entries.len() >= 32
@@ -270,8 +260,9 @@ impl Resolver for Dns {
                 st.entries.insert(key, (Instant::now(), vec.clone()));
                 let sorted = st.sorted_addrs(&vec);
                 let mut out = self.empty();
-                for a in sorted {
+                for mut a in sorted {
                     if out.len() < 16 {
+                        a.set_port(port);
                         out.push(a);
                     }
                 }
@@ -314,7 +305,7 @@ impl reqwest::dns::Resolve for ReqwestDns {
         let host = name.as_str().to_owned();
         // Fast path: cache hit without spawning or blocking.
         {
-            let key = format!("host://{host}");
+            let key = host_dns_key(&host);
             let mut st = RESOLVER.0.lock().unwrap_or_else(|e| e.into_inner());
             if let Some((t, addrs)) = st.entries.get(&key).cloned()
                 && t.elapsed() < DNS_TTL
@@ -438,17 +429,69 @@ pub(super) fn agent() -> ureq::Agent {
         .timeout_connect(Some(Duration::from_secs(4)))
         .max_idle_connections(max_idle)
         .max_idle_connections_per_host(max_idle_per_host)
-        .max_idle_age(Duration::from_secs(150))
+        // Stay below AWS ELB/ALB's 60 s HTTP/1.1 idle keep-alive timeout so we never
+        // pull half-closed sockets from the pool.
+        .max_idle_age(Duration::from_secs(55))
         .max_redirects(0)
         .http_status_as_error(false)
         .build();
     ureq::Agent::with_parts(config, DefaultConnector::default(), RESOLVER.clone())
 }
 
+static LAST_DOWNLOAD_POOL_ACTIVITY: Mutex<Option<Instant>> = Mutex::new(None);
+
+pub(super) fn note_download_activity() {
+    *LAST_DOWNLOAD_POOL_ACTIVITY
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+}
+
 impl Client {
+    /// Pre-warms HTTP/1.1 connections in `self.agent` for parallel range downloads if
+    /// the pool has been idle long enough that keep-alive sockets have expired.
+    pub(crate) fn warm_download_pool(&self) {
+        const REWARM_AFTER: Duration = Duration::from_secs(45);
+        {
+            let mut last = LAST_DOWNLOAD_POOL_ACTIVITY
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if last.is_some_and(|t| t.elapsed() < REWARM_AFTER) {
+                return;
+            }
+            *last = Some(Instant::now());
+        }
+        const COUNT: usize = if cfg!(target_os = "android") { 2 } else { 4 };
+        static POOL: OnceLock<crate::fetch::Pool> = OnceLock::new();
+        let pool = POOL.get_or_init(|| crate::fetch::Pool::io(COUNT));
+        let url = format!("{BASE}/d2l/api/versions/");
+        for _ in 0..COUNT {
+            let agent = self.agent.clone();
+            let url = url.clone();
+            pool.submit(move || {
+                let _span = crate::prof_span!("net::warm_download_pool");
+                let started = Instant::now();
+                // HEAD has no body. Never attach a session cookie to a warm-up.
+                let status = agent
+                    .head(&url)
+                    .config()
+                    .timeout_global(Some(Duration::from_secs(5)))
+                    .build()
+                    .call()
+                    .map(|r| {
+                        let code = r.status().as_u16();
+                        drain(r);
+                        code
+                    })
+                    .unwrap_or(0);
+                bench::record_http("warmup", "HEAD", status, started, 0, 0, false, 0);
+            });
+        }
+    }
+
     pub(crate) fn warm_connections(&self) {
-        // With HTTP/2 multiplexing for APIs, only warm the ActivityFeed origin and
-        // pre-fetch the OAuth token (which shares the single LearningZone H2 connection).
+        // Warm the HTTP/1.1 download pool alongside ActivityFeed + OAuth H2 so the first
+        // file open or download doesn't pay cold TCP+TLS handshakes.
+        self.warm_download_pool();
         const WARM_COUNT: usize = 2;
         static POOL: OnceLock<crate::fetch::Pool> = OnceLock::new();
         let pool = POOL.get_or_init(|| crate::fetch::Pool::io(WARM_COUNT));
@@ -501,7 +544,7 @@ fn quiz_dns_wait_respects_request_timeout() {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .in_flight
-        .insert("https://example.org:443".into());
+        .insert(host_dns_key("example.org"));
     let mut timeout = NextTimeout::default();
     timeout.after = Duration::from_millis(5).into();
     let result = dns.resolve(
@@ -510,4 +553,23 @@ fn quiz_dns_wait_respects_request_timeout() {
         timeout,
     );
     assert!(matches!(result, Err(ureq::Error::Timeout(_))));
+}
+
+#[test]
+fn ureq_and_reqwest_share_dns_cache_entries() {
+    let dns = Dns::default();
+    let ip: IpAddr = "203.0.113.10".parse().unwrap();
+    dns.0.lock().unwrap_or_else(|e| e.into_inner()).entries.insert(
+        host_dns_key("shared.example"),
+        (Instant::now(), vec![SocketAddr::new(ip, 0)]),
+    );
+    let resolved = dns
+        .resolve(
+            &"https://shared.example/file.pdf".parse().unwrap(),
+            &ureq::Agent::config_builder().build(),
+            NextTimeout::default(),
+        )
+        .unwrap();
+    let addrs: Vec<SocketAddr> = resolved.iter().copied().collect();
+    assert_eq!(addrs, vec![SocketAddr::new(ip, 443)]);
 }

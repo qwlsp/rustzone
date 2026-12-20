@@ -59,7 +59,7 @@ impl Topic {
     }
 }
 
-fn video_cdn(url: &Url) -> bool {
+pub(super) fn video_cdn(url: &Url) -> bool {
     url.scheme() == "https"
         && url.host_str()
             == Some(

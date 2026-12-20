@@ -154,6 +154,31 @@ fn median_duration(durations: &[Duration]) -> Option<Duration> {
     Some(sorted[sorted.len() / 2])
 }
 
+pub(super) fn complete_single_chunk(response: &Response<Body>) -> Option<u64> {
+    if response.status() != 206 {
+        return None;
+    }
+    let headers = response.headers();
+    if headers.contains_key("content-encoding") {
+        return None;
+    }
+    let size = headers
+        .get("content-range")?
+        .to_str()
+        .ok()?
+        .split_once('/')?
+        .1
+        .parse::<u64>()
+        .ok()?;
+    if !(1..=BLOCK).contains(&size) {
+        return None;
+    }
+    if headers.get("content-range")? != format!("bytes 0-{}/{size}", size - 1).as_str() {
+        return None;
+    }
+    Some(size)
+}
+
 impl Probe {
     pub(super) fn save(
         &self,
@@ -161,12 +186,13 @@ impl Probe {
         file: &mut fs::File,
         mut progress: impl FnMut(u64, Option<u64>),
         cancel: Option<&AtomicBool>,
+        is_prefetch: bool,
         fetch: impl Fn(&str, &str, &dyn Fn() -> bool) -> Result<Response<Body>> + Send + Sync + 'static,
     ) -> Result<()> {
         let size = self.size;
         ensure!(
             !cancel.is_some_and(|c| c.load(Ordering::Acquire)),
-            "Prefetch cancelled"
+            "Transfer cancelled"
         );
         let stop = Cancel(Arc::new(AtomicBool::new(false)));
         if size <= BLOCK {
@@ -188,7 +214,7 @@ impl Probe {
         }
         let _ = file.set_len(size);
         let mut done = 0;
-        let limit = if cancel.is_some() {
+        let limit = if is_prefetch {
             PREFETCH_WORKERS
         } else {
             MAX_STREAMS
@@ -204,7 +230,7 @@ impl Probe {
         let mut dispatched_at: Vec<Option<Instant>> = vec![None; count];
         let mut durations = Vec::with_capacity(count);
         let (tx, rx) = mpsc::sync_channel(streams.max(4));
-        let base_lane = if cancel.is_some() {
+        let base_lane = if is_prefetch {
             Lane::Prefetch
         } else {
             Lane::Foreground
@@ -283,7 +309,7 @@ impl Probe {
         dispatch(
             0,
             Some(response),
-            if cancel.is_some() {
+            if is_prefetch {
                 Lane::Prefetch
             } else {
                 Lane::Hedge
@@ -358,7 +384,7 @@ impl Probe {
             }
             // Once enough pieces have completed to establish a baseline (or the
             // final wave stalls), hedge stragglers on the dedicated hedge lane.
-            if cancel.is_none() && left > 0 && races < max_hedges {
+            if !is_prefetch && left > 0 && races < max_hedges {
                 let completed = count - left;
                 let hedge_floor = if cfg!(target_os = "android") {
                     Duration::from_millis(500)
@@ -453,6 +479,32 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn complete_single_chunk_accepts_full_small_206_without_strong_etag() {
+        let small = Response::builder()
+            .status(206)
+            .header("content-range", "bytes 0-2/3")
+            .header("etag", "W/\"weak\"")
+            .body(Body::builder().data(b"abc".to_vec()))
+            .unwrap();
+        assert_eq!(complete_single_chunk(&small), Some(3));
+
+        let partial = Response::builder()
+            .status(206)
+            .header("content-range", format!("bytes 0-{}/{}", BLOCK - 1, BLOCK + 1))
+            .body(Body::builder().data(vec![]))
+            .unwrap();
+        assert_eq!(complete_single_chunk(&partial), None);
+
+        let encoded = Response::builder()
+            .status(206)
+            .header("content-range", "bytes 0-2/3")
+            .header("content-encoding", "gzip")
+            .body(Body::builder().data(b"abc".to_vec()))
+            .unwrap();
+        assert_eq!(complete_single_chunk(&encoded), None);
+    }
 }
 
 #[cfg(test)]
@@ -489,6 +541,7 @@ mod transfer_tests {
                 last = done;
             },
             cancel,
+            cancel.is_some(),
             move |range, tag, _| fetch(range, tag),
         );
         let data = fs::read(&path)?;
@@ -555,6 +608,7 @@ mod transfer_tests {
             &mut fs::File::create(&path).unwrap(),
             |_, _| {},
             None,
+            false,
             move |range, _, _| {
                 let _ = tx.send(());
                 Ok(piece(size, range))
@@ -637,6 +691,7 @@ mod transfer_tests {
                 }
             },
             None,
+            false,
             move |range, _, _| {
                 let mut part = piece(size, range);
                 *part.body_mut() = Body::builder().reader(Paused {

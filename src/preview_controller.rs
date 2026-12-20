@@ -77,7 +77,7 @@ impl RustZone {
             _ => (None, None),
         };
         let inherited_progress = self.content_preview_progress.get(&topic.topic_id).cloned();
-        self.clear_inline_previews();
+        self.clear_inline_previews_keeping(Some(topic.topic_id));
         if let Some((id, preview)) = inspector {
             self.content_previews.insert(id, preview);
         }

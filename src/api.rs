@@ -1702,14 +1702,14 @@ impl Client {
     fn request_until_h2(
         &self,
         path: &str,
-        range: Option<(&str, &str)>,
+        stream_html: bool,
         validator: Option<&str>,
         deadline: Option<std::time::Instant>,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<(ureq::http::Response<ureq::Body>, Url)> {
         let _span = crate::prof_span!("net::http_get");
         let req_started = std::time::Instant::now();
-        let endpoint = bench::classify_path(path, false, range.is_some());
+        let endpoint = bench::classify_path(path, stream_html, false);
         let mut total_retries = 0u32;
         let mut total_redirects = 0u32;
         let mut url = Url::parse(crate::instance::origin())?.join(path)?;
@@ -1733,9 +1733,6 @@ impl Client {
             let retries = if deadline.is_some() { 0 } else { 2u32 };
             for attempt in 0..=retries {
                 ensure!(!cancelled(), "Transfer cancelled");
-                if range.is_some() {
-                    wait_for_origin(&url, cancelled)?;
-                }
                 let mut request = h2
                     .get(url.as_str())
                     .header("Cookie", &self.cookie)
@@ -1756,12 +1753,6 @@ impl Client {
                 }
                 if let Some(etag) = validator {
                     request = request.header("If-None-Match", etag);
-                }
-                if let Some((bytes, tag)) = range {
-                    request = request.header("Range", bytes);
-                    if !tag.is_empty() {
-                        request = request.header("If-Range", tag);
-                    }
                 }
                 match request.send() {
                     Ok(resp) => {
@@ -1823,22 +1814,16 @@ impl Client {
             let is_h2 = response.version() == reqwest::Version::HTTP_2;
             match status {
                 200..=299 => {
-                    let (converted, is_h2, bytes) = network::h2_to_ureq(response, 32 * 1024 * 1024)?;
-                    bench::record_http_with_proto(
-                        endpoint,
-                        "GET",
-                        status,
-                        req_started,
-                        total_retries,
-                        total_redirects,
-                        validator.is_some(),
-                        is_h2,
-                        bytes,
-                    );
-                    return Ok((converted, url));
-                }
-                400 | 416 if range.is_some_and(|(_, tag)| tag.is_empty()) => {
-                    let (converted, is_h2, bytes) = network::h2_to_ureq(response, 1024 * 1024)?;
+                    let (converted, bytes) = if stream_html {
+                        // reqwest removes encoded lengths when decompressing. Let save_whole
+                        // enforce the decoded size limit and count bytes as it streams.
+                        let mut builder = ureq::http::Response::builder().status(status);
+                        *builder.headers_mut().unwrap() = response.headers().clone();
+                        (builder.body(ureq::Body::builder().reader(response))?, 0)
+                    } else {
+                        let (body, _, bytes) = network::h2_to_ureq(response, 32 * 1024 * 1024)?;
+                        (body, bytes)
+                    };
                     bench::record_http_with_proto(
                         endpoint,
                         "GET",
@@ -1966,7 +1951,8 @@ impl Client {
         cancelled: &dyn Fn() -> bool,
     ) -> Result<(ureq::http::Response<ureq::Body>, Url)> {
         if !download {
-            return self.request_until_h2(path, range, validator, deadline, cancelled);
+            ensure!(range.is_none(), "Byte ranges require a download request");
+            return self.request_until_h2(path, false, validator, deadline, cancelled);
         }
         let _span = crate::prof_span!("net::http_get");
         let req_started = std::time::Instant::now();
@@ -2033,7 +2019,7 @@ impl Client {
                         .timeout_resolve(Some(Duration::from_secs(15)))
                         .timeout_per_write(Some(Duration::from_secs(30)))
                         .timeout_recv_response(Some(recv))
-                        .timeout_connect(Some(Duration::from_secs(6)))
+                        .timeout_connect(Some(Duration::from_secs(4)))
                         .timeout_per_read(Some(read))
                         .build();
                 }
@@ -2066,9 +2052,6 @@ impl Client {
                     Err(err) => {
                         if matches!(err, ureq::Error::ConnectionFailed | ureq::Error::Timeout(_)) {
                             network::record_host_failure(&url);
-                        }
-                        if matches!(err, ureq::Error::ConnectionFailed) {
-                            network::invalidate_dns(&url);
                         }
                         last_err = Some(err.to_string());
                         if !transient(&err) {
@@ -2104,6 +2087,7 @@ impl Client {
             let status = response.status().as_u16();
             match status {
                 200..=299 => {
+                    network::note_download_activity();
                     bench::record_http(
                         endpoint,
                         "GET",
@@ -2130,6 +2114,7 @@ impl Client {
                     return Ok((response, url));
                 }
                 304 if validator.is_some() => {
+                    network::note_download_activity();
                     bench::record_http(
                         endpoint,
                         "GET",
@@ -4006,10 +3991,12 @@ impl Client {
             })?;
         }
         let started = std::time::Instant::now();
-        // Skip the range probe for HTML topics so gzip/brotli compression stays enabled in 1 RTT.
-        let initial_range = (!allow_html).then_some((ranges::PROBE, ""));
-        let (mut response, mut resolved) =
-            self.file_request(url.as_str(), initial_range, validator, &cancelled)?;
+        let (mut response, mut resolved) = if allow_html && !video::video_cdn(&url) {
+            self.request_until_h2(url.as_str(), true, validator, None, &cancelled)?
+        } else {
+            let initial_range = (!allow_html).then_some((ranges::PROBE, ""));
+            self.file_request(url.as_str(), initial_range, validator, &cancelled)?
+        };
         if response.status() == 304 && target.is_file() {
             if let Ok(meta) = fs::metadata(target) {
                 on_progress(meta.len(), Some(meta.len()));
@@ -4018,11 +4005,18 @@ impl Client {
         }
         ensure!(!cancelled(), "Download cancelled");
         let probe = ranges::parse(&response);
-        if response.status() != 200 && probe.is_none() && !is_prefetch {
+        let single_chunk = probe
+            .is_none()
+            .then(|| ranges::complete_single_chunk(&response))
+            .flatten();
+        if response.status() != 200 && probe.is_none() && single_chunk.is_none() && !is_prefetch {
             drain(response);
             (response, resolved) = self.file_request(url.as_str(), None, None, &cancelled)?;
         }
-        if is_prefetch && probe.as_ref().is_none_or(|p| p.size > 8 * 1024 * 1024) {
+        if is_prefetch
+            && probe.as_ref().is_none_or(|p| p.size > 8 * 1024 * 1024)
+            && single_chunk.is_none()
+        {
             drain(response);
             bail!("Skipping unbounded prefetch");
         }
@@ -4039,7 +4033,7 @@ impl Client {
             );
         }
         ensure!(
-            response.status() == 200 || probe.is_some(),
+            response.status() == 200 || probe.is_some() || single_chunk.is_some(),
             "Expected a complete file response"
         );
         let is_html = response
@@ -4051,14 +4045,18 @@ impl Client {
             !is_html || allow_html,
             "LearningZone returned a sign-in page instead of the file. Refresh your session cookie."
         );
-        let total_bytes = probe.as_ref().map(|p| p.size).or_else(|| {
-            response
-                .headers()
-                .get("content-length")
-                .and_then(|h| h.to_str().ok())
-                .and_then(|s| s.trim().parse::<u64>().ok())
-                .filter(|&n| n > 0)
-        });
+        let total_bytes = probe
+            .as_ref()
+            .map(|p| p.size)
+            .or(single_chunk)
+            .or_else(|| {
+                response
+                    .headers()
+                    .get("content-length")
+                    .and_then(|h| h.to_str().ok())
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+                    .filter(|&n| n > 0)
+            });
         ensure!(
             total_bytes.unwrap_or_default() <= transfer::LIMIT,
             "This file exceeds the 512 MB download limit. Open it in LearningZone instead."
@@ -4079,6 +4077,7 @@ impl Client {
                     &mut file,
                     &mut on_progress,
                     cancel,
+                    is_prefetch,
                     move |bytes, tag, stopped| {
                         client
                             .file_request(download.as_str(), Some((bytes, tag)), None, stopped)
@@ -4114,10 +4113,11 @@ impl Client {
                 Some(response)
             };
             if let Some(mut full) = whole {
-                let length = full
-                    .headers()
-                    .get("content-length")
-                    .and_then(|v| v.to_str().ok()?.parse().ok());
+                let length = single_chunk.or_else(|| {
+                    full.headers()
+                        .get("content-length")
+                        .and_then(|v| v.to_str().ok()?.parse().ok())
+                });
                 ensure!(
                     length.unwrap_or_default() <= transfer::LIMIT,
                     "File too large"

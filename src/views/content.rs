@@ -463,7 +463,7 @@ const PAGE_GAP: f32 = 2.0;
 // Keep the visible window sharp on high-density displays while bounding tall pages.
 fn inspector_pool() -> &'static crate::fetch::Pool {
     static POOL: std::sync::OnceLock<crate::fetch::Pool> = std::sync::OnceLock::new();
-    POOL.get_or_init(|| crate::fetch::Pool::new(2))
+    POOL.get_or_init(|| crate::fetch::Pool::new(4))
 }
 fn inline_raster_width(aspect: f32) -> f32 {
     1536.0_f32
@@ -621,7 +621,10 @@ impl RustZone {
         // Cancel any in-flight inline preview and drop heavy rasterized page buffers,
         // while keeping lightweight parsed HTML/archive/source/assessment previews cached so
         // switching back between topics is instant and doesn't flicker.
+        self.cancel_inline_preview_download(None);
         self.content_preview_gen.fetch_add(1, Ordering::Relaxed);
+        let download_cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.content_preview_cancel = Some((tid, Arc::clone(&download_cancel)));
         self.content_preview_pending.clear();
         self.content_preview_progress.clear();
         self.inspector_read = None;
@@ -655,7 +658,8 @@ impl RustZone {
         let tx = self.tx_msg.clone();
         let waker = self.waker.clone();
         inspector_pool().submit(move || {
-            if gen_counter.load(Ordering::Relaxed) != my_gen {
+            if download_cancel.load(Ordering::Acquire) || gen_counter.load(Ordering::Relaxed) != my_gen
+            {
                 return;
             }
             let send = |msg: AppMsg| {
@@ -752,24 +756,32 @@ impl RustZone {
                     };
                     let k = kind.clone();
                     let mut meter = crate::DownloadMeter::default();
-                    let cancel = std::sync::atomic::AtomicBool::new(false);
-                    match c.download_with_progress_cancel(&topic, Some(&cancel), |dl, total| {
-                        if gen_counter.load(Ordering::Relaxed) != my_gen {
-                            cancel.store(true, Ordering::Release);
-                            return;
-                        }
-                        let detail = meter.detail(dl, total);
-                        let frac = total
-                            .filter(|&t| t > 0)
-                            .map(|t| (dl as f32 / t as f32).clamp(0.0, 1.0));
-                        send_prog(format!("Downloading {k}…"), detail, frac);
-                    }) {
+                    match c.download_with_progress_cancel(
+                        &topic,
+                        Some(download_cancel.as_ref()),
+                        |dl, total| {
+                            if gen_counter.load(Ordering::Relaxed) != my_gen {
+                                return;
+                            }
+                            let detail = meter.detail(dl, total);
+                            let frac = total
+                                .filter(|&t| t > 0)
+                                .map(|t| (dl as f32 / t as f32).clamp(0.0, 1.0));
+                            send_prog(format!("Downloading {k}…"), detail, frac);
+                        },
+                    ) {
                         Ok(p) => {
-                            send(AppMsg::ContentPreviewCached {
+                            let _ = tx.send_blocking(AppMsg::ContentPreviewCached {
                                 topic_id: tid,
                                 rev: rev.clone(),
                                 path: p.clone(),
                             });
+                            if let Some(w) = &waker {
+                                w();
+                            }
+                            if gen_counter.load(Ordering::Relaxed) != my_gen {
+                                return;
+                            }
                             p
                         }
                         Err(e) => {

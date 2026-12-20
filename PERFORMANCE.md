@@ -79,3 +79,71 @@ The deck preview measurement excludes display presentation. The deadline test us
 Run `RUSTZONE_DOWNLOAD_DEBUG=1 cargo run` and open an uncached document. The terminal reports header latency, range count and the number of duplicate requests sent for slow ranges. Validate downloaded bytes separately from timing. Opening a prefetched revision may produce no network request.
 
 Course cards request metadata after 220 ms of hover or focus. Course navigation can fetch up to two eligible documents in the background, each at most 8 MiB. A foreground transfer cancels speculative work. Cancellation cannot recover bytes already in transit. The background transfer uses four workers at most and skips servers without verifiable ranges.
+
+### HTTP/1.1 download client comparison, 21 December 2026
+
+Five Linux debug runs per client used `cargo test --lib net_bench_all -- --ignored --nocapture` with the loopback server's 40 ms delay and a 350 ms stall on every fifth range. A temporary prototype used a shared HTTP/1.1-only reqwest client and streamed bodies into the existing range workers. The table reports median elapsed time.
+
+| Transfer | Current ureq | reqwest prototype |
+| --- | ---: | ---: |
+| 1 MiB ranged | 274.0 ms | 281.5 ms |
+| 4 MiB ranged | 781.3 ms | 781.6 ms |
+| 1 MiB whole | 40.7 ms | 40.8 ms |
+
+The 1 MiB ranged transfer took 2.7% longer in the prototype, so RustZone retains ureq for binary downloads. The prototype also changed request handling and skipped download request telemetry. This comparison cannot isolate the cost of either library. It covers neither live TLS connections nor Android, uploads, authentication or release binary size.
+
+## Linux rebenchmark, 21 December 2026
+
+The working tree included the Content and Files tab warm-up and the streaming HTML changes. Network and search tests used the debug test profile. Desktop launch tests used release builds. A separate release build was running during the initial measurements, so CPU-sensitive timings may vary.
+
+### Live LearningZone
+
+Two runs of `cargo test --locked --lib live_learningzone_bench -- --ignored --nocapture` used separate temporary caches. Each recorded 57 requests, including 53 over HTTP/2, one HTTP error and zero retries. Extra instrumentation on the second run identified a warm-up HEAD returning 404. The timed bursts are separate from those counters. The burst test suppresses individual request errors and compares a fresh HTTP/1.1 client with a warm HTTP/2 client, so it cannot isolate the protocol effect.
+
+| Elapsed time (ms) | Run 1 | Run 2 |
+| --- | ---: | ---: |
+| Identity and 16 courses | 1,181 | 2,168 |
+| Parallel refresh of four courses | 3,246 | 3,568 |
+| 12 versions requests, fresh HTTP/1.1 | 863 | 882 |
+| 12 versions requests, warm HTTP/2 | 289 | 287 |
+
+A temporary test harness used an isolated download directory and a cached 883,281-byte PPTX matching the earlier file size. All six network transfers matched the cached bytes. The first transfer after warming took 2.51 s. The next five took 1.05, 1.03, 1.34, 1.29 and 1.34 s in order. The median was 1.29 s, 41% below the earlier 2.19 s median. Session conditions differed. The measurements cannot attribute this change to the code.
+
+Opening the cached deck and rendering four slides at 900 px took 107 ms initially and 30–31 ms on four repeats, excluding presentation. Five requests for an 8,263-byte HTML topic used HTTP/2 and returned 200 in 345–371 ms (357 ms median). The server supplied no usable ETag for this topic. The local gzip and 304 regression test passed.
+
+### Download pool and deadlines
+
+Three alternating pairs used a fresh HTTP/1.1 pool for each trial. Warm trials invoked the tab's pool warm-up function two seconds before the transfer with the throttle reset in the temporary harness. Each 128 KiB range matched the start of the cached deck. This simulates an empty pool and excludes the two-second lead time. An immediate click may see less benefit.
+
+| Median from request start | Cold pool | Prewarmed pool |
+| --- | ---: | ---: |
+| Response headers | 900 ms | 344 ms |
+| First 128 KiB complete | 1,747 ms | 1,182 ms |
+
+The deck's course returned 32 deadline rows, versus 26 in the earlier report. Across five refreshes with the submission list cache cleared, the first callback took 512 ms median (465–695 ms). The refresh returned after 2.71 s median. With a cached list the next run took 439 ms to first rows and 2.62 s overall. All deadline categories returned, but five submission statuses remained unknown on every run. These elapsed times measure the end of lookup attempts and cannot establish a time to complete submission details.
+
+### Loopback and search
+
+Five runs each of `net_bench_all` and `course_search_timing` used the ignored library tests with `--nocapture`. Each mock run served 100 requests over 16–17 connections with a 40 ms delay and a 350 ms stall on every fifth range.
+
+| Workload | Median (ms) |
+| --- | ---: |
+| Two enrollment pages | 90.4 |
+| 12 courses, 36 metadata requests, cold | 203.1 |
+| Same metadata, 36 HTTP 304 responses | 202.2 |
+| 1 MiB ranged | 274.0 |
+| 4 MiB ranged | 781.2 |
+| 1 MiB whole fallback | 40.7 |
+| Prefetch cancellation | 10.7 |
+| Search 10,000 files, mean per query over 100 queries | 0.488 |
+
+### Desktop release
+
+Four launches per scenario used the isolated profiles described above. Warm columns show medians of the final three launches. First UI measures view construction before presentation. The p95 column measures intervals between builds.
+
+| Scenario | First UI cold / warm (ms) | Peak RSS cold / warm (MiB) | p95 cold / warm (ms) |
+| --- | ---: | ---: | ---: |
+| Scrolling dashboard | 11.38 / 6.82 | 237.0 / 157.9 | 5.23 / 5.13 |
+| Onboarding | 7.31 / 5.20 | 229.7 / 151.6 | 17.35 / 5.27 |
+
+Dashboard scroll reached 983.5 logical points each run. The first onboarding run built 653 views in four seconds versus 777–778 on warm runs. The release executable measured 74,557,960 bytes with the current unwind panic profile. The combined ELF exception sections measured 4,998,704 bytes. The locked test run passed 329 tests with five ignored. Clippy passed with warnings denied. Android, Windows and macOS were outside this Linux run.

@@ -1054,6 +1054,7 @@ pub struct RustZone {
     pub content_preview_pending: HashSet<u64>,
     pub content_preview_progress: HashMap<u64, LoadProgress>,
     pub content_preview_gen: Arc<AtomicU64>,
+    pub(crate) content_preview_cancel: Option<(u64, Arc<std::sync::atomic::AtomicBool>)>,
     pub hover_peek: Arc<Mutex<HoverPeekState>>,
     pub prefetch_candidate: Option<(u64, u64, Instant)>,
     selected_downloads: HashSet<u64>,
@@ -1330,6 +1331,7 @@ impl RustZone {
             content_preview_pending: HashSet::new(),
             content_preview_progress: HashMap::new(),
             content_preview_gen: Arc::new(AtomicU64::new(1)),
+            content_preview_cancel: None,
             hover_peek: Arc::new(Mutex::new(HoverPeekState::default())),
             prefetch_candidate: None,
             selected_downloads: HashSet::new(),
@@ -1566,6 +1568,23 @@ impl RustZone {
         let waker = self.waker.clone();
         static POOL: std::sync::OnceLock<fetch::Pool> = std::sync::OnceLock::new();
         POOL.get_or_init(|| fetch::Pool::new(3))
+            .submit(move || f(tx, waker));
+    }
+
+    // Dedicated pool for user-initiated single-file downloads so they never wait behind
+    // startup hydration, full-text indexing, or batch downloads on `spawn_bulk`.
+    fn spawn_download(
+        &self,
+        f: impl FnOnce(async_channel::Sender<AppMsg>, Option<Waker>) + Send + 'static,
+    ) {
+        #[cfg(debug_assertions)]
+        if self.lecturer_ui {
+            return;
+        }
+        let tx = self.tx_msg.clone();
+        let waker = self.waker.clone();
+        static POOL: std::sync::OnceLock<fetch::Pool> = std::sync::OnceLock::new();
+        POOL.get_or_init(|| fetch::Pool::io(4))
             .submit(move || f(tx, waker));
     }
 
@@ -2754,6 +2773,12 @@ impl RustZone {
             }
         }
         if previous_tab != tab {
+            if matches!(tab, CourseTab::Content | CourseTab::Files)
+                && !self.offline
+                && let Some(client) = &self.client
+            {
+                client.warm_download_pool();
+            }
             if previous_tab == CourseTab::Content
                 && let Some(edit) = self.course_search.files_return.take()
                 && tab == CourseTab::Files
@@ -2936,7 +2961,20 @@ impl RustZone {
         });
     }
 
+    pub(crate) fn cancel_inline_preview_download(&mut self, keep_topic_id: Option<u64>) {
+        if let Some((tid, token)) = self.content_preview_cancel.take()
+            && keep_topic_id != Some(tid)
+        {
+            token.store(true, Ordering::Release);
+        }
+    }
+
     fn clear_inline_previews(&mut self) {
+        self.clear_inline_previews_keeping(None);
+    }
+
+    pub(crate) fn clear_inline_previews_keeping(&mut self, keep_download_topic: Option<u64>) {
+        self.cancel_inline_preview_download(keep_download_topic);
         self.content_preview_gen.fetch_add(1, Ordering::Relaxed);
         self.content_previews.clear();
         self.preview_order.0.clear();
@@ -2975,6 +3013,11 @@ impl RustZone {
         self.close_reader();
         self.close_doc_preview();
         self.clear_inline_previews();
+        if let Some(client) = &self.client
+            && !self.offline
+        {
+            client.warm_download_pool();
+        }
         self.assignment = None;
         self.quiz = None;
         self.module = None;
@@ -3491,7 +3534,7 @@ impl RustZone {
         };
         let transfer_id = self.transfers.begin(label.clone());
         let topic_bg = Arc::clone(&topic);
-        self.spawn_bulk(move |tx, waker| {
+        self.spawn_download(move |tx, waker| {
             let msg = match client.download_with_progress(
                 &topic_bg,
                 transfer::reporter(transfer_id, tx.clone(), waker.clone()),
@@ -3736,7 +3779,7 @@ impl RustZone {
             return;
         };
         let transfer_id = self.transfers.begin(name.clone());
-        self.spawn_bulk(move |tx, waker| {
+        self.spawn_download(move |tx, waker| {
             let msg = match client.download_assignment_file_with_progress(
                 &name,
                 &url,
@@ -3798,7 +3841,7 @@ impl RustZone {
             return;
         }
         let transfer_id = cached.is_none().then(|| self.transfers.begin(name.clone()));
-        self.spawn_bulk(move |tx, waker| {
+        self.spawn_download(move |tx, waker| {
             let result = match cached {
                 Some(path) => Ok(path),
                 None => client
@@ -4611,7 +4654,7 @@ impl RustZone {
             return;
         }
         let transfer_id = self.transfers.begin(title.clone());
-        self.spawn_bulk(move |tx, waker| {
+        self.spawn_download(move |tx, waker| {
             let res = client
                 .download_with_progress(
                     &topic,

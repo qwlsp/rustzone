@@ -614,6 +614,62 @@ mod suite {
     }
 
     #[test]
+    fn html_download_decodes_gzip_and_revalidates_without_ranges() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/topic.html", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            for cached in [false, true] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let headers = BufReader::new(&stream)
+                    .lines()
+                    .map(|line| line.unwrap().to_ascii_lowercase())
+                    .take_while(|line| !line.is_empty())
+                    .collect::<Vec<_>>();
+                assert!(!headers.iter().any(|h| h.starts_with("range:")));
+                assert!(
+                    headers
+                        .iter()
+                        .any(|h| h.starts_with("accept-encoding:") && h.contains("gzip"))
+                );
+                if cached {
+                    assert!(headers.iter().any(|h| h == "if-none-match: \"v1\""));
+                    stream
+                        .write_all(b"HTTP/1.1 304 Not Modified\r\nConnection: close\r\n\r\n")
+                        .unwrap();
+                } else {
+                    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), Default::default());
+                    encoder.write_all(b"<p>Lesson</p>").unwrap();
+                    let body = encoder.finish().unwrap();
+                    write!(stream, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/html\r\nETag: \"v1\"\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\n\r\n", body.len()).unwrap();
+                    stream.write_all(&body).unwrap();
+                }
+            }
+        });
+        let tmp = crate::cache::unique_temp_path(&std::env::temp_dir().join("rustzone-html"));
+        let client = bench_client(&url, tmp.clone());
+        let target = tmp.join("resources/topic.html");
+        let mut tag = None;
+        for _ in 0..2 {
+            tag = client
+                .transfer_file(
+                    &url,
+                    &target,
+                    0o600,
+                    true,
+                    |_, _| {},
+                    None,
+                    false,
+                    tag.as_deref(),
+                )
+                .unwrap();
+            assert_eq!(tag.as_deref(), Some("\"v1\""));
+            assert_eq!(std::fs::read(&target).unwrap(), b"<p>Lesson</p>");
+        }
+        server.join().unwrap();
+        std::fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
     fn transient_retry_preserves_range_and_validator() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/file", listener.local_addr().unwrap());
