@@ -65,7 +65,7 @@ wordcraft-render = { git = "https://github.com/storytold/wordcraft", rev = "5d50
 mupdf = { git = "https://github.com/messense/mupdf-rs", rev = "8827c940e321b42a489313f974938bc74394b7dd", default-features = false, features = ["base14-fonts"] }
 rune = { git = "https://github.com/anomalyco/rune", rev = "29ae84f4eb1dff7ffb27ec4bc4f7e371614b82d2", features = ["native-file-dialog"], default-features = false }
 ureq = { version = "3", default-features = false, features = ["native-tls"] }
-reqwest = { version = "0.12", default-features = false, features = ["native-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["native-tls-alpn"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "0.21"
