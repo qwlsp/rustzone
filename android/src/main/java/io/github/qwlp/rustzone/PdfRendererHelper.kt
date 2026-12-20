@@ -75,6 +75,52 @@ object PdfRendererHelper {
         }
     }
 
+    // Android 15 exposes text runs and link rectangles in PDF page coordinates.
+    // Limit each JNI payload independently of the document-wide page budget.
+    @Synchronized
+    fun pageLayout(path: String, index: Int): String? {
+        if (android.os.Build.VERSION.SDK_INT < 35) return null
+        val renderer = openOrReuseRendererLocked(path) ?: return null
+        return renderer.openPage(index).use { page ->
+            val w = page.width.coerceAtLeast(1).toDouble()
+            val h = page.height.coerceAtLeast(1).toDouble()
+            fun box(r: android.graphics.RectF) = org.json.JSONObject()
+                .put("x0", (r.left / w).coerceIn(0.0, 1.0))
+                .put("x1", (r.right / w).coerceIn(0.0, 1.0))
+                .put("y0", (r.top / h).coerceIn(0.0, 1.0))
+                .put("y1", (r.bottom / h).coerceIn(0.0, 1.0))
+            val text = org.json.JSONArray()
+            var remaining = 32000
+            for (run in page.textContents) {
+                if (remaining <= 0 || text.length() >= 2000) break
+                val r = android.graphics.RectF()
+                for (bound in run.bounds) r.union(bound)
+                if (r.isEmpty) continue
+                val value = run.text.take(remaining).trim()
+                if (value.isEmpty()) continue
+                text.put(box(r).put("text", value))
+                remaining -= value.length
+            }
+            val links = org.json.JSONArray()
+            for (link in page.linkContents.take(128)) {
+                val uri = link.uri
+                if (uri.scheme !in listOf("http", "https") || uri.toString().length > 2048) continue
+                for (r in link.bounds.take(4)) {
+                    links.put(box(r).put("uri", uri.toString()))
+                }
+            }
+            for (link in page.gotoLinks.take(128)) {
+                val dest = link.destination.pageNumber
+                if (dest !in 0 until renderer.pageCount) continue
+                for (r in link.bounds.take(4)) {
+                    links.put(box(r).put("uri", "").put("dest_page", dest))
+                }
+            }
+            org.json.JSONObject().put("aspect", (h / w).coerceIn(0.35, 2.5))
+                .put("words", text).put("links", links).toString()
+        }
+    }
+
     @Synchronized
     fun inspectAspects(path: String): FloatArray? {
         return try {
@@ -134,7 +180,7 @@ object PdfRendererHelper {
                 val srcH = page.height.coerceAtLeast(1)
                 val aspect = srcH.toDouble() / srcW
                 val dstW = minOf(targetWidthPx.coerceIn(128, 2400),
-                    kotlin.math.sqrt(5_000_000.0 / aspect).toInt(),
+                    kotlin.math.sqrt(2_750_000.0 / aspect).toInt(),
                     (4096.0 / aspect).toInt()).coerceAtLeast(1)
                 val dstH = ((dstW.toLong() * srcH.toLong()) / srcW.toLong())
                     .toInt()

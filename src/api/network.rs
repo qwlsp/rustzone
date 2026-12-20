@@ -13,8 +13,17 @@ struct DnsState {
     in_flight: HashSet<String>,
 }
 
-#[derive(Debug, Default)]
-struct Dns(Mutex<DnsState>, Condvar);
+#[derive(Debug, Default, Clone)]
+struct Dns(Arc<Mutex<DnsState>>, Arc<Condvar>);
+static RESOLVER: std::sync::LazyLock<Dns> = std::sync::LazyLock::new(Dns::default);
+pub(super) fn invalidate_dns(url: &url::Url) {
+    RESOLVER
+        .0
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entries
+        .remove(&url.origin().ascii_serialization());
+}
 
 impl Resolver for Dns {
     fn resolve(
@@ -34,7 +43,7 @@ impl Resolver for Dns {
         let budget = timeout.after;
         let mut waited = false;
         {
-            let mut st = self.0.lock().unwrap();
+            let mut st = self.0.lock().unwrap_or_else(|e| e.into_inner());
             loop {
                 if let Some((t, addrs)) = st.entries.get(&key)
                     && t.elapsed() < ttl
@@ -75,7 +84,7 @@ impl Resolver for Dns {
         impl Drop for InFlightGuard<'_> {
             fn drop(&mut self) {
                 if self.armed {
-                    let mut st = self.dns.0.lock().unwrap();
+                    let mut st = self.dns.0.lock().unwrap_or_else(|e| e.into_inner());
                     st.in_flight.remove(&self.key);
                     self.dns.1.notify_all();
                 }
@@ -89,7 +98,7 @@ impl Resolver for Dns {
         let cold_start = Instant::now();
         let result = DefaultResolver::default().resolve(uri, config, timeout);
         bench::record_dns_cold(cold_start.elapsed());
-        let mut st = self.0.lock().unwrap();
+        let mut st = self.0.lock().unwrap_or_else(|e| e.into_inner());
         st.in_flight.remove(&key);
         guard.armed = false;
         if let Ok(ref addrs) = result {
@@ -145,7 +154,7 @@ pub(super) fn agent() -> ureq::Agent {
         .max_redirects(0)
         .http_status_as_error(false)
         .build();
-    ureq::Agent::with_parts(config, DefaultConnector::default(), Dns::default())
+    ureq::Agent::with_parts(config, DefaultConnector::default(), RESOLVER.clone())
 }
 
 impl Client {
@@ -207,7 +216,7 @@ fn quiz_dns_wait_respects_request_timeout() {
     let dns = Dns::default();
     dns.0
         .lock()
-        .unwrap()
+        .unwrap_or_else(|e| e.into_inner())
         .in_flight
         .insert("https://example.org".into());
     let mut timeout = NextTimeout::default();

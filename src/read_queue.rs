@@ -74,7 +74,9 @@ impl RustZone {
                                         break;
                                     }
                                 }
-                                done.lock().unwrap().push((u, c, t));
+                                done.lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .push((u, c, t));
                             }
                         });
                     }

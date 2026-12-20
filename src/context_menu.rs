@@ -14,6 +14,7 @@ use crate::{
 #[derive(Clone)]
 pub enum Target {
     Topic(u64, Arc<Topic>),
+    DocPreview(u64, Arc<Topic>),
     Course(Course),
     Attachment { name: String, url: Option<String> },
     LocalFile(PathBuf),
@@ -40,6 +41,14 @@ enum Action {
     Pin,
     Complete,
     Notes,
+    CopySelection,
+    HighlightSelection,
+    ToggleBookmark,
+    ToggleMarks,
+    ToggleTextMode,
+    ResetZoom,
+    ExportMarkdown,
+    OpenExternal,
     Refresh,
     Settings,
     Home,
@@ -168,8 +177,11 @@ impl RustZone {
 
     pub fn open_workspace_context(&mut self, point: PointerEvent, tx: &mut Tx) {
         let target = if let Some(preview) = &self.doc_preview {
-            Target::Topic(
-                self.course.as_ref().map_or(0, |c| c.id),
+            Target::DocPreview(
+                preview
+                    .course_id
+                    .or_else(|| self.course.as_ref().map(|c| c.id))
+                    .unwrap_or(0),
                 Arc::clone(&preview.topic),
             )
         } else if let Some(reader) = &self.reader {
@@ -207,6 +219,88 @@ impl RustZone {
                 }
                 entries.push(Entry::new(CopyTitle, "Copy filename", "file_text", 1));
             }
+            Target::DocPreview(cid, topic) => {
+                let has_selection = self.preview_selected_text().is_some();
+                if has_selection {
+                    entries.push(Entry::new(CopySelection, "Copy text", "copy", 0));
+                    if *cid != 0 {
+                        entries.push(Entry::new(HighlightSelection, "Highlight", "star", 0));
+                    }
+                }
+                if let Some(prev) = &self.doc_preview {
+                    let is_paged = prev.total_pages > 0;
+                    if is_paged {
+                        if *cid != 0 {
+                            let cur_page = self.current_preview_page().unwrap_or(0);
+                            let bookmarked =
+                                self.annotations
+                                    .is_bookmarked(*cid, topic.topic_id, cur_page);
+                            entries.push(Entry::new(
+                                ToggleBookmark,
+                                if bookmarked {
+                                    "Remove bookmark"
+                                } else {
+                                    "Bookmark page"
+                                },
+                                "book",
+                                1,
+                            ));
+                            entries.push(Entry::new(
+                                ToggleMarks,
+                                if self.annotations_drawer_open {
+                                    "Hide marks"
+                                } else {
+                                    "Marks"
+                                },
+                                "layers",
+                                1,
+                            ));
+                        }
+                        let can_text = !(cfg!(target_os = "android")
+                            && matches!(prev.document, Some(crate::preview::PageDocument::Pdf(_))));
+                        if can_text {
+                            entries.push(Entry::new(
+                                ToggleTextMode,
+                                if prev.text_mode { "Pages" } else { "Text view" },
+                                "file_text",
+                                1,
+                            ));
+                        }
+                        if (prev.zoom - 1.0).abs() > 0.02 {
+                            entries.push(Entry::new(ResetZoom, "Reset zoom", "search", 1));
+                        }
+                    }
+                }
+                if *cid != 0 {
+                    entries.push(Entry::new(Notes, "Notes", "file_text", 2));
+                    entries.push(Entry::new(ExportMarkdown, "Export Markdown", "download", 2));
+                    entries.push(Entry::new(
+                        Pin,
+                        if self.state.is_topic_pinned(*cid, topic.topic_id) {
+                            "Unpin"
+                        } else {
+                            "Pin"
+                        },
+                        "star",
+                        2,
+                    ));
+                }
+                if self
+                    .doc_preview
+                    .as_ref()
+                    .and_then(|p| p.local_path.as_ref())
+                    .is_some()
+                {
+                    entries.push(Entry::new(OpenExternal, "Open externally", "external", 3));
+                    if !cfg!(target_os = "android") {
+                        entries.push(Entry::new(Reveal, "Show in folder", "folder", 3));
+                        entries.push(Entry::new(CopyFile, "Copy file", "copy", 3));
+                    }
+                }
+                if !topic.url.is_empty() {
+                    entries.push(Entry::new(CopyLink, "Copy link", "link", 3));
+                }
+            }
             Target::Topic(cid, topic) => {
                 if !topic.is_locked {
                     entries.push(Entry::new(Open, "Open", "external", 0));
@@ -216,7 +310,8 @@ impl RustZone {
                 }
                 if topic.file() && !topic.is_locked {
                     // File actions validate the path on use. Avoid filesystem I/O on right-click.
-                    let cached = self.downloads
+                    let cached = self
+                        .downloads
                         .get_recorded(topic.topic_id, &cache::topic_revision(topic))
                         .is_some();
                     if !cached
@@ -346,6 +441,47 @@ impl RustZone {
                 }
                 _ => {}
             },
+            Target::DocPreview(cid, topic) => match entry {
+                CopySelection => {
+                    if let Some(selected) = self.preview_selected_text() {
+                        tx.copy(selected);
+                        self.push_toast("Copied text");
+                    }
+                }
+                HighlightSelection => self.highlight_current_preview_selection(),
+                ToggleBookmark => self.toggle_current_preview_bookmark(),
+                ToggleMarks => self.annotations_drawer_open = !self.annotations_drawer_open,
+                ToggleTextMode => self.toggle_preview_text(),
+                ResetZoom => self.set_preview_zoom_target(0.0, None),
+                Notes => self.open_note_editor(cid, topic.topic_id, topic.title.clone()),
+                ExportMarkdown => self.export_course_revision_sheet(),
+                Pin => self.toggle_pin_topic_ui(cid, topic.topic_id),
+                OpenExternal => {
+                    if let Some(path) = self.doc_preview.as_ref().and_then(|p| p.local_path.clone())
+                        && let Err(e) = platform::open_target(&path)
+                    {
+                        self.push_toast(format!("Could not open file: {e}"));
+                    }
+                }
+                Reveal => {
+                    if let Some(path) = self.doc_preview.as_ref().and_then(|p| p.local_path.clone())
+                        && let Err(e) = platform::show_in_folder(&path)
+                    {
+                        self.push_toast(format!("Could not show file: {e}"));
+                    }
+                }
+                CopyFile => {
+                    if let Some(path) = self.doc_preview.as_ref().and_then(|p| p.local_path.clone())
+                    {
+                        self.yank_file_to_clipboard(&path, &topic.title, None);
+                    }
+                }
+                CopyLink => {
+                    tx.copy(absolute_url(&topic.url));
+                    self.push_toast("Link copied");
+                }
+                _ => {}
+            },
             Target::Topic(cid, topic) => match entry {
                 Open => {
                     if cid != 0 {
@@ -457,7 +593,7 @@ impl RustZone {
                 .file_name()
                 .and_then(|name| name.to_str())
                 .unwrap_or("File"),
-            Target::Topic(_, topic) => topic.title.as_str(),
+            Target::Topic(_, topic) | Target::DocPreview(_, topic) => topic.title.as_str(),
             Target::Course(course) => course.title(),
             Target::Workspace => "RustZone",
         };
@@ -1003,16 +1139,18 @@ mod tests {
     #[test]
     fn mobile_content_filter_and_tabs_share_one_row() {
         for width in [320., 360., 390., 412., 480.] {
-            let mut rt = rune::Runtime::new(
-                app(), crate::view, (width, 4000.), rune::Env::new(true, 1.),
-            );
+            let mut rt =
+                rune::Runtime::new(app(), crate::view, (width, 4000.), rune::Env::new(true, 1.));
             rt.frame(0.);
             let (filter, _) = rt.presented("dash/filter").unwrap();
             let mut right = filter[0] + filter[2];
             for ix in 0..3 {
                 let (tab, _) = rt.presented(&format!("dash/files-tab/{ix}")).unwrap();
                 let dy = tab[1] + tab[3] / 2. - filter[1] - filter[3] / 2.;
-                assert!(dy.abs() < 2. && tab[0] >= right, "{width}: {filter:?} {tab:?}");
+                assert!(
+                    dy.abs() < 2. && tab[0] >= right,
+                    "{width}: {filter:?} {tab:?}"
+                );
                 right = tab[0] + tab[2];
             }
             assert!(right <= width);
@@ -1286,6 +1424,10 @@ mod tests {
             .position(|entry| entry.action == Action::Notes)
             .unwrap();
         let (nx, ny) = rt.find(&format!("context/item/{notes}")).unwrap();
+        // Keep the test independent of local study data.
+        rt.state
+            .note_previews
+            .insert((101, 1001), Some(String::new()));
         rt.pointer_down(nx, ny);
         rt.pointer_up(nx, ny);
         rt.frame(0.0);
@@ -1333,7 +1475,10 @@ mod tests {
             let mut state = app();
             state.ui_zoom = crate::zoom::UiZoom::new(zoom);
             let mut rt = rune::Runtime::new(
-                state, crate::view, (1200.0, 900.0), rune::Env::new(true, scale),
+                state,
+                crate::view,
+                (1200.0, 900.0),
+                rune::Env::new(true, scale),
             );
             rt.frame(0.0);
             for (x, y) in [(180.0, 120.0), (1140.0 / zoom, 855.0 / zoom)] {

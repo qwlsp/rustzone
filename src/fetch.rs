@@ -44,6 +44,9 @@ impl CachedCourseHydration {
                 self.fresh.insert((id, kind));
             }
         };
+        for &id in self.activity.keys() {
+            mark(id, Activity, "activity", 600);
+        }
         for &id in self.news.keys() {
             mark(id, News, "news", 600);
         }
@@ -100,7 +103,7 @@ impl Pool {
     }
 
     pub(super) fn submit(&self, task: impl FnOnce() + Send + 'static) {
-        let mut g = self.state.0.lock().unwrap();
+        let mut g = self.state.0.lock().unwrap_or_else(|e| e.into_inner());
         g.queue.push_back(Box::new(task));
         if g.idle > 0 {
             self.state.1.notify_one();
@@ -118,7 +121,7 @@ impl Pool {
                     const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
                     loop {
                         let task = {
-                            let mut g = state.0.lock().unwrap();
+                            let mut g = state.0.lock().unwrap_or_else(|e| e.into_inner());
                             loop {
                                 if let Some(task) = g.queue.pop_front() {
                                     break Some(task);
@@ -147,7 +150,7 @@ impl Pool {
                 })
                 .is_err()
             {
-                let mut g = self.state.0.lock().unwrap();
+                let mut g = self.state.0.lock().unwrap_or_else(|e| e.into_inner());
                 g.workers = g.workers.saturating_sub(1);
             }
         }
@@ -246,7 +249,12 @@ impl Queue {
         }
     }
 
-    fn select(&mut self, id: u64, kinds: &[Resource]) {
+    pub(crate) fn clear_pending(&mut self) {
+        self.pending.clear();
+        self.selected = None;
+    }
+
+    pub(crate) fn select(&mut self, id: u64, kinds: &[Resource]) {
         for &kind in kinds.iter().rev() {
             self.enqueue((id, kind), true);
         }
@@ -353,9 +361,15 @@ impl RustZone {
         if self.fetches.awaiting_cache {
             return;
         }
-        let Some(client) = self.fetches.startup_client.take() else {
+        let Some(client) = self.fetches.startup_client.clone() else {
             return;
         };
+        // If the user already navigated into a course during startup, fetch its active tab first.
+        if self.view == View::Course
+            && let Some(cid) = self.course.as_ref().map(|c| c.id)
+        {
+            self.fetches.select(cid, resources_for_tab(self.course_tab));
+        }
         // Saturate warmed connections immediately while `courses()` is in flight.
         let mut available = BACKGROUND_WORKERS;
         'resources: for kind in [News, Content, Grades] {
@@ -415,7 +429,9 @@ impl RustZone {
                 )
             });
         }
-        self.fetches.fresh.clear();
+        for job in self.fetches.fresh.drain() {
+            self.fetches.recent.entry(job).or_insert_with(Instant::now);
+        }
         let ids = self
             .fetches
             .pending
@@ -436,11 +452,16 @@ impl RustZone {
     }
 
     pub(super) fn request_resources(&mut self, id: u64, kinds: &[Resource]) {
-        if self.client.is_none() {
+        if self.offline {
             return;
         }
         self.fetches.select(id, kinds);
-        self.run_fetches();
+        if self.client.is_some() {
+            self.run_fetches();
+        } else if let Some(client) = self.fetches.startup_client.clone() {
+            // Start fetching the opened course immediately while `courses()` is still in flight.
+            self.run_with_client(client);
+        }
     }
 
     pub(crate) fn open_notifications(&mut self) {
@@ -450,10 +471,12 @@ impl RustZone {
             for c in &self.visible_courses_cache {
                 self.fetches.enqueue((c.id, Activity), true);
                 self.fetches.enqueue((c.id, Grades), true);
+                self.fetches.enqueue((c.id, Content), true);
             }
             if let Some(active) = &self.course {
                 self.fetches.enqueue((active.id, Activity), true);
                 self.fetches.enqueue((active.id, Grades), true);
+                self.fetches.enqueue((active.id, Content), true);
             }
             self.run_fetches();
         }
@@ -463,7 +486,12 @@ impl RustZone {
         if self.client.is_none() {
             return;
         }
-        for c in self.courses.iter().rev().filter(|c| c.year().is_some()) {
+        for c in self
+            .visible_courses_cache
+            .iter()
+            .rev()
+            .filter(|c| c.year().is_some())
+        {
             self.fetches.enqueue((c.id, Grades), true);
         }
         self.fetches.prioritize(&self.visible_courses_cache);

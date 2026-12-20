@@ -735,6 +735,7 @@ mod tests {
         state.notification_limit = 2;
         state.news_cache.clear();
         state.grades_cache.clear();
+        state.content_cache.clear();
         state.activity_cache.insert(
             101,
             (0..5)

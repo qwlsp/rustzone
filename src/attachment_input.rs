@@ -71,7 +71,9 @@ impl RustZone {
         let Some(target) = self.attachment_target() else {
             return 0;
         };
-        let course = self.course.as_ref().unwrap().id;
+        let Some(course) = self.course.as_ref().map(|c| c.id) else {
+            return 0;
+        };
         if self.lecturer.course_id != course || !self.lecturer.loaded {
             self.open_lecturer_studio(course);
             self.course_tab = CourseTab::Content;
@@ -182,7 +184,9 @@ impl RustZone {
         let Some(target) = self.attachment_target() else {
             return;
         };
-        let course = self.course.as_ref().unwrap().id;
+        let Some(course) = self.course.as_ref().map(|c| c.id) else {
+            return;
+        };
         tx.pick_files(
             rune::FileDialogOptions::default(),
             move |s: &mut RustZone, result, _| {

@@ -6,9 +6,9 @@ use crate::{
     reader::{Block, Document, Span},
     theme::palette,
     ui::{
-        button, caption, divider_color, divider_subtle, font_mono, font_prose,
-        font_ui, glass_capsule, glass_circle_button, h_divider, icon, icon_button, pill, r_md,
-        r_sm, rgb, scroll_spec, tint,
+        button, caption, divider_color, divider_subtle, font_mono, font_prose, font_ui,
+        glass_capsule, glass_circle_button, h_divider, icon, icon_button, pill, r_md, r_sm, rgb,
+        scroll_spec, tint,
     },
 };
 use rune::{Cursor, El, SurfaceFit, Tx, col, el, row, text};
@@ -205,6 +205,9 @@ impl RustZone {
             topic.url,
             topic.last_modified_date.as_deref().unwrap_or("")
         );
+        if self.page_cache.contains_key(&key) {
+            self.reader_order.touch(&key);
+        }
         let cached = self.page_cache.get(&key).cloned().or_else(|| {
             match self.content_previews.get(&topic.topic_id) {
                 Some(crate::ContentPreview::Html(doc)) => Some(doc.clone()),
@@ -217,7 +220,10 @@ impl RustZone {
                 .blocks
                 .iter()
                 .filter_map(|block| match block {
-                    Block::Image { url, .. } => self.page_images.get(url).cloned(),
+                    Block::Image { url, .. } => self.page_images.get(url).map(|path| {
+                        self.image_order.touch(url);
+                        path.clone()
+                    }),
                     _ => None,
                 })
                 .collect();
@@ -315,9 +321,38 @@ impl RustZone {
         prose_size: f32,
         scope: &str,
     ) -> El {
+        self.render_block_range(doc, prose_size, scope, 0..doc.blocks.len())
+    }
+
+    fn reader_blocks(&self, doc: &Arc<Document>, size: f32) -> El {
+        if doc.blocks.len() <= 24 {
+            return self.render_doc_blocks(doc, size);
+        }
+        let doc = Arc::clone(doc);
+        col()
+            .w_full()
+            .gap(10.)
+            .key(format!("reader/blocks/{}", self.navigation))
+            .growth(rune::GrowthSpec::default())
+            .virtual_rows::<RustZone>(
+                doc.blocks.len(),
+                72.,
+                |_, ix| format!("reader/row/{ix}").into(),
+                move |s, ix| s.render_block_range(&doc, size, "reader", ix..ix + 1),
+            )
+    }
+
+    fn render_block_range(
+        &self,
+        doc: &Document,
+        prose_size: f32,
+        scope: &str,
+        range: std::ops::Range<usize>,
+    ) -> El {
         let p = palette();
         let mut stack = col().w_full().gap(10.0);
-        for (ix, block) in doc.blocks.iter().enumerate() {
+        for ix in range {
+            let block = &doc.blocks[ix];
             match block {
                 Block::Heading { level, text: spans } => {
                     let sz = match level {
@@ -406,11 +441,8 @@ impl RustZone {
                     );
                 }
                 Block::Embed { url, title } => {
-                    stack = stack.child(reader_embed_card(
-                        format!("{scope}/embed/{ix}"),
-                        url,
-                        title,
-                    ));
+                    stack =
+                        stack.child(reader_embed_card(format!("{scope}/embed/{ix}"), url, title));
                 }
                 Block::Code(code) => {
                     let copy_text = code.clone();
@@ -505,8 +537,7 @@ impl RustZone {
                                 .cursor(Cursor::Pointer)
                                 .pixels_fit(img.pixels(), SurfaceFit::Fit)
                                 .on_press(move |s: &mut RustZone| {
-                                    s.lightbox_image =
-                                        Some((p_clone.clone(), alt_clone.clone()));
+                                    s.lightbox_image = Some((p_clone.clone(), alt_clone.clone()));
                                 }),
                         );
                         if !alt.is_empty() {
@@ -775,7 +806,7 @@ impl RustZone {
                                     .wrap(),
                             )
                             .child(h_divider())
-                            .child(self.render_doc_blocks(doc, self.state.reader_font_size)),
+                            .child(self.reader_blocks(doc, self.state.reader_font_size)),
                     ),
                 );
 
@@ -802,6 +833,11 @@ impl RustZone {
                         text: _,
                     } = b
                     {
+                        let target = if doc.blocks.len() > 24 {
+                            format!("reader/row/{ix}")
+                        } else {
+                            format!("reader/block/{ix}")
+                        };
                         let indent = ((*lvl).saturating_sub(1) as f32) * 10.0;
                         headings = headings.child(
                             el().key(format!("outline/{ix}"))
@@ -812,7 +848,7 @@ impl RustZone {
                                 .hover_fill(tint(p.foreground, 0x10))
                                 .cursor(Cursor::Pointer)
                                 .on_press_tx(move |_: &mut RustZone, tx: &mut Tx| {
-                                    tx.scroll_into_view(format!("reader/block/{ix}"));
+                                    tx.scroll_into_view(target.clone());
                                 })
                                 .child(
                                     text(doc.flat[ix].body.as_str())
@@ -838,11 +874,7 @@ impl RustZone {
                             .child(headings),
                     );
                 } else {
-                    let viewport_w = self
-                        .preview_display
-                        .lock()
-                        .map(|d| d.0)
-                        .unwrap_or(1080.0);
+                    let viewport_w = self.preview_display.lock().map(|d| d.0).unwrap_or(1080.0);
                     let (_left_w, right_w, splitter) = crate::layout::two_pane_horizontal_splitter(
                         "split/reader-outline",
                         crate::layout::SplitterStyle::Flush,

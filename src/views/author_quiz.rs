@@ -1326,7 +1326,7 @@ impl RustZone {
                                 .w_full()
                                 .single_line()
                                 .color(rgb(p.foreground))
-                                .placeholder(&format!("1–{count}"), tint(p.foreground, 0xa0))
+                                .placeholder(format!("1–{count}"), tint(p.foreground, 0xa0))
                                 .on_edit(|s: &mut RustZone| &mut s.lecturer.quiz.destination),
                         ),
                 );

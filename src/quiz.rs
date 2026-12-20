@@ -425,7 +425,7 @@ fn cached_detail(text: &str, quiz_id: u64) -> Option<QuizApiDetail> {
 impl Client {
     pub fn quiz_history(&self, course: u64, quiz: u64) -> Result<Option<QuizHistory>> {
         let path = format!("/d2l/lms/quizzing/user/quiz_submissions.d2l?qi={quiz}&ou={course}");
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
         let html = self
             .quiz_response(&path, deadline)?
             .body_mut()
@@ -510,7 +510,7 @@ impl Client {
         mut progress: impl FnMut(&str, usize, usize),
     ) -> Result<QuizSummary> {
         progress("Loading quiz details…", 0, 3);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
         let page = |name: &str| -> Result<String> {
             let path =
                 format!("/d2l/lms/quizzing/user/quiz_{name}.d2l?qi={quiz_id}&ou={course_id}");
@@ -534,9 +534,17 @@ impl Client {
                     Ok,
                 );
             progress("Checking quiz availability…", 1, 3);
-            let summary = summary.join().unwrap();
+            let summary = summary
+                .join()
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("Quiz worker failed")));
             progress("Loading previous attempts and grades…", 2, 3);
-            (detail, summary, submissions.join().unwrap())
+            (
+                detail,
+                summary,
+                submissions
+                    .join()
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("Quiz worker failed"))),
+            )
         });
         let detail = detail.with_context(|| format!("Could not load quiz {quiz_id}"))?;
         let summary_html = summary_html.context("Could not check quiz availability")?;
@@ -1793,19 +1801,94 @@ fn parse_blank_slots(html: &str) -> Vec<QuizResultBlank> {
     for (i, &(_, end, ref val)) in slots.iter().enumerate() {
         let next_start = slots.get(i + 1).map_or(html.len(), |p| p.0);
         let tail = &html[end..next_start];
-        let slot_tail = tail
-            .find("<d2l-html-block")
-            .map_or(tail, |p| &tail[..p]);
+        let slot_tail = tail.find("<d2l-html-block").map_or(tail, |p| &tail[..p]);
         let correct = response_mark(slot_tail);
-        let expected = extract_expected_span(slot_tail).or_else(|| {
-            (correct == Some(true) && !val.is_empty()).then(|| val.clone())
-        });
+        let expected = extract_expected_span(slot_tail)
+            .or_else(|| (correct == Some(true) && !val.is_empty()).then(|| val.clone()));
         out.push(QuizResultBlank {
             user_answer: val.clone(),
             expected,
             correct,
         });
     }
+    if out.is_empty() {
+        // Fallback for Short Answer (SA) / Multi-Short Answer (MSA) review markup where
+        // Brightspace renders `Answer: <value> [icon] <span class="ds_c">(expected)</span>`
+        // without `<span class="ds_d">`.
+        let after_prompt = extract_all_html_blocks_with_offsets(html)
+            .last()
+            .map(|&(_, end, _)| &html[end..])
+            .unwrap_or(html);
+        let parse_sa_fragment = |frag: &str| -> Option<QuizResultBlank> {
+            let expected = extract_expected_span(frag);
+            let correct = response_mark(frag);
+            if expected.is_none() && correct.is_none() && !frag.contains("Answer") {
+                return None;
+            }
+            let without_expected = strip_ds_c_spans(frag);
+            let plain = strip_html_plain(&html_unescape(&without_expected));
+            let cleaned = plain
+                .replace("Incorrect Response", "")
+                .replace("Correct Response", "");
+            let user_raw = if let Some(pos) = cleaned.find("Answer") {
+                let after = &cleaned[pos + "Answer".len()..];
+                after
+                    .split_once(':')
+                    .map(|(_, v)| v)
+                    .unwrap_or(after)
+                    .trim()
+            } else {
+                cleaned.trim()
+            };
+            let user_answer = if user_raw.len() >= 4 && user_raw.bytes().all(|b| b == b'_') {
+                String::new()
+            } else {
+                user_raw.to_owned()
+            };
+            let expected = expected.or_else(|| {
+                (correct == Some(true) && !user_answer.is_empty()).then(|| user_answer.clone())
+            });
+            if user_answer.is_empty() && expected.is_none() && correct.is_none() {
+                return None;
+            }
+            Some(QuizResultBlank {
+                user_answer,
+                expected,
+                correct,
+            })
+        };
+        for tr in answer_rows(after_prompt) {
+            if let Some(blank) = parse_sa_fragment(tr) {
+                out.push(blank);
+            }
+        }
+        if out.is_empty()
+            && let Some(blank) = parse_sa_fragment(after_prompt)
+        {
+            out.push(blank);
+        }
+    }
+    out
+}
+
+fn strip_ds_c_spans(html: &str) -> String {
+    let mut out = String::with_capacity(html.len());
+    let mut rest = html;
+    while let Some(pos) = rest.find("<span") {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos + 5..];
+        if let Some((attrs, body)) = after.split_once('>')
+            && extract_attr(attrs, "class")
+                .is_some_and(|c| c.split_whitespace().any(|cls| cls == "ds_c"))
+            && let Some((_, tail)) = body.split_once("</span>")
+        {
+            rest = tail;
+            continue;
+        }
+        out.push_str("<span");
+        rest = after;
+    }
+    out.push_str(rest);
     out
 }
 
@@ -2144,7 +2227,10 @@ fn serialize_clean_html(node: &crate::html::Handle, input_ids: &HashSet<String>,
                 out.push_str(name);
                 if name == "a"
                     && let Some(href) = dom_attr(attrs, "href")
-                    && !href.trim_start().to_ascii_lowercase().starts_with("javascript:")
+                    && !href
+                        .trim_start()
+                        .to_ascii_lowercase()
+                        .starts_with("javascript:")
                 {
                     out.push_str(" href=\"");
                     out.push_str(&escape_html_attr(href));
@@ -2388,6 +2474,29 @@ fn find_lca_for_inputs<'a>(
     }
 }
 
+fn extract_all_html_blocks_with_offsets(s: &str) -> Vec<(usize, usize, String)> {
+    let mut blocks = Vec::new();
+    let mut offset = 0usize;
+    while let Some(rel) = s[offset..].find("<d2l-html-block") {
+        let start = offset + rel;
+        let sub = &s[start..];
+        let Some(tag_end) = find_html_tag_end(sub) else {
+            break;
+        };
+        let open_tag = &sub[..=tag_end];
+        let end = start + tag_end + 1;
+        if let Some(raw) = extract_attr(open_tag, "html") {
+            let unescaped = html_unescape(raw);
+            if !unescaped.trim().is_empty() {
+                blocks.push((start, end, unescaped));
+            }
+        }
+        offset = end;
+    }
+    blocks
+}
+
+#[allow(dead_code)]
 fn extract_all_html_blocks_raw(s: &str) -> Vec<String> {
     let mut blocks = Vec::new();
     let mut rest = s;
@@ -2496,9 +2605,7 @@ fn extract_fib_segments(
         .iter()
         .filter(|s| matches!(s, PromptSegment::Blank { .. }))
         .count();
-    let has_html = out
-        .iter()
-        .any(|s| matches!(s, PromptSegment::Html { .. }));
+    let has_html = out.iter().any(|s| matches!(s, PromptSegment::Html { .. }));
     if !has_html || blank_count != inputs.len() {
         return Vec::new();
     }
@@ -3096,69 +3203,70 @@ pub fn parse_attempt_result_html(
             }
         }
 
-        // 2. Parse Matching, Ordering, and Fill-in-the-Blank questions
+        // 2. Parse Matching, Ordering, Fill-in-the-Blank, and Short-Answer/Written questions
         let mut matches = Vec::new();
         let mut blanks = Vec::new();
         let mut order_items = Vec::new();
         let mut answers = Vec::new();
-        if options.is_empty() && (body_chunk.contains("ds_d") || body_chunk.contains("ds_c")) {
-            let choices = numbered_choices(body_chunk);
-            if !choices.is_empty() {
-                for row in answer_rows(body_chunk) {
-                    let Some(number) = written_answers(row).next() else {
-                        continue;
-                    };
-                    let Some(prompt) = extract_first_html_block(row) else {
-                        continue;
-                    };
-                    matches.push(QuizResultMatch {
-                        choice_label: choices.get(&number).cloned().unwrap_or_default(),
-                        choice_num: if number.is_empty() {
-                            "Unanswered".into()
-                        } else {
-                            number
-                        },
-                        prompt,
-                        correct: response_mark(row),
-                    });
-                }
-            }
-            // Ordering questions use `<table class="d_t">` rows with `ds_d` (user rank) or `_____`
-            // (unanswered), optional `ds_c` (expected rank), and `<d2l-html-block>` (statement text).
-            if matches.is_empty() && body_chunk.contains("class=\"d_t\"") {
-                let table_chunk = body_chunk
-                    .split_once("class=\"d_t\"")
-                    .map(|(_, rest)| rest)
-                    .unwrap_or(body_chunk);
-                for row in answer_rows(table_chunk) {
-                    let user_rank_opt = written_answers(row).next();
-                    let expected_opt = extract_expected_span(row);
-                    if user_rank_opt.is_none() && expected_opt.is_none() {
-                        continue;
+        if options.is_empty() {
+            if body_chunk.contains("ds_d") || body_chunk.contains("ds_c") {
+                let choices = numbered_choices(body_chunk);
+                if !choices.is_empty() {
+                    for row in answer_rows(body_chunk) {
+                        let Some(number) = written_answers(row).next() else {
+                            continue;
+                        };
+                        let Some(prompt) = extract_first_html_block(row) else {
+                            continue;
+                        };
+                        matches.push(QuizResultMatch {
+                            choice_label: choices.get(&number).cloned().unwrap_or_default(),
+                            choice_num: if number.is_empty() {
+                                "Unanswered".into()
+                            } else {
+                                number
+                            },
+                            prompt,
+                            correct: response_mark(row),
+                        });
                     }
-                    let Some(label) = extract_first_html_block(row) else {
-                        continue;
-                    };
-                    let user_rank = user_rank_opt.unwrap_or_default();
-                    let correct = response_mark(row);
-                    let expected_rank = expected_opt.or_else(|| {
-                        (correct == Some(true) && !user_rank.is_empty())
-                            .then(|| user_rank.clone())
-                    });
-                    order_items.push(QuizResultOrderItem {
-                        label,
-                        user_rank,
-                        expected_rank,
-                        correct,
-                    });
+                }
+                // Ordering questions use `<table class="d_t">` rows with `ds_d` (user rank) or `_____`
+                // (unanswered), optional `ds_c` (expected rank), and `<d2l-html-block>` (statement text).
+                if matches.is_empty() && body_chunk.contains("class=\"d_t\"") {
+                    let table_chunk = body_chunk
+                        .split_once("class=\"d_t\"")
+                        .map(|(_, rest)| rest)
+                        .unwrap_or(body_chunk);
+                    for row in answer_rows(table_chunk) {
+                        let user_rank_opt = written_answers(row).next();
+                        let expected_opt = extract_expected_span(row);
+                        if user_rank_opt.is_none() && expected_opt.is_none() {
+                            continue;
+                        }
+                        let Some(label) = extract_first_html_block(row) else {
+                            continue;
+                        };
+                        let user_rank = user_rank_opt.unwrap_or_default();
+                        let correct = response_mark(row);
+                        let expected_rank = expected_opt.or_else(|| {
+                            (correct == Some(true) && !user_rank.is_empty())
+                                .then(|| user_rank.clone())
+                        });
+                        order_items.push(QuizResultOrderItem {
+                            label,
+                            user_rank,
+                            expected_rank,
+                            correct,
+                        });
+                    }
                 }
             }
             if matches.is_empty() && order_items.is_empty() {
                 let parsed_blanks = parse_blank_slots(body_chunk);
-                let has_fib_metadata = parsed_blanks
-                    .iter()
-                    .any(|b| b.expected.is_some() || b.correct.is_some())
-                    || parsed_blanks.len() > 1;
+                let has_fib_metadata = parsed_blanks.iter().any(|b| {
+                    b.expected.is_some() || b.correct.is_some() || b.user_answer.is_empty()
+                }) || parsed_blanks.len() > 1;
                 if has_fib_metadata {
                     answers.extend(
                         parsed_blanks
@@ -3167,21 +3275,46 @@ pub fn parse_attempt_result_html(
                             .map(|b| b.user_answer.clone()),
                     );
                     blanks = parsed_blanks;
-                    // Stitch multi-block fill-in-the-blank prompts even if blanks were unanswered.
-                    let blocks = extract_all_html_blocks_raw(body_chunk);
-                    if blocks.len() > 1 {
-                        let mut combined = String::new();
-                        for (bi, blk) in blocks.iter().enumerate() {
-                            if bi > 0 {
-                                combined.push_str(&format!(" <strong>[Blank {bi}]</strong> "));
-                            }
-                            combined.push_str(blk);
-                        }
-                        prompt = strip_html_plain(&combined).trim().to_owned();
-                        prompt_doc = parse_rich_prompt(&combined);
-                    }
                 } else {
                     answers.extend(written_answers(body_chunk).filter(|s| !s.is_empty()));
+                }
+                // Always stitch multi-block non-MCQ prompts (e.g., intro + code/expression block
+                // or fill-in-the-blank segments), including any trailing blank after the last block.
+                let blocks = extract_all_html_blocks_with_offsets(body_chunk);
+                if blocks.len() > 1 || (!blanks.is_empty() && !blocks.is_empty()) {
+                    let mut combined = String::new();
+                    let mut blank_num = 0usize;
+                    for (bi, (start, _end, blk)) in blocks.iter().enumerate() {
+                        if bi > 0 {
+                            let prev_end = blocks[bi - 1].1;
+                            let gap = &body_chunk[prev_end..*start];
+                            let gap_has_blank = !blanks.is_empty()
+                                && (gap.contains("ds_d") || gap.contains("____"));
+                            if gap_has_blank {
+                                blank_num += 1;
+                                combined.push_str(&format!(" <strong>[{blank_num}]</strong> "));
+                            } else {
+                                combined.push('\n');
+                            }
+                        }
+                        combined.push_str(blk);
+                    }
+                    // Append trailing blank markers (e.g. `p = [1] k = [2]` where Blank 2 sits
+                    // after the final `<d2l-html-block>`).
+                    if blank_num > 0
+                        && blank_num < blanks.len()
+                        && let Some(&(_, last_end, _)) = blocks.last()
+                    {
+                        let tail = &body_chunk[last_end..];
+                        if tail.contains("ds_d") || tail.contains("____") {
+                            while blank_num < blanks.len() {
+                                blank_num += 1;
+                                combined.push_str(&format!(" <strong>[{blank_num}]</strong>"));
+                            }
+                        }
+                    }
+                    prompt = strip_html_plain(&combined).trim().to_owned();
+                    prompt_doc = parse_rich_prompt(&combined);
                 }
             }
         }
@@ -3204,9 +3337,13 @@ pub fn parse_attempt_result_html(
         } else if options.iter().any(|o| o.is_expected) {
             // Unanswered MCQ where Brightspace shows the expected answer (`infRight`) without
             // an `infIncorrect` icon on any selected option.
-            let all_expected_picked = options
-                .iter()
-                .all(|o| if o.is_expected { o.selected } else { !o.selected });
+            let all_expected_picked = options.iter().all(|o| {
+                if o.is_expected {
+                    o.selected
+                } else {
+                    !o.selected
+                }
+            });
             Some(all_expected_picked)
         } else if !blanks.is_empty() && blanks.iter().any(|b| b.expected.is_some()) {
             let all_ok = blanks.iter().all(|b| b.correct == Some(true));

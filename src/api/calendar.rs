@@ -4,7 +4,7 @@ use serde_json::Value;
 #[derive(Default)]
 pub(crate) struct CalendarBatch {
     pub ids: Vec<u64>,
-    events: OnceLock<Option<HashMap<u64, Vec<Value>>>>,
+    events: Mutex<Option<HashMap<u64, Vec<Value>>>>,
 }
 
 impl CalendarBatch {
@@ -83,7 +83,10 @@ fn group_events(ids: &[u64], rows: Vec<Value>) -> Option<HashMap<u64, Vec<Value>
 
 impl Client {
     pub(crate) fn remember_calendar(&self, batch: Arc<CalendarBatch>) {
-        self.caches.lock().unwrap().calendar = Some((std::time::Instant::now(), batch));
+        self.caches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .calendar = Some((std::time::Instant::now(), batch));
     }
 
     pub(super) fn calendar_events(
@@ -114,21 +117,25 @@ impl Client {
             .and_then(|v| v.parse::<u32>().ok())
             .is_some_and(|v| v >= 94)
         {
-            if let Some(batch) = batch.filter(|b| b.ids.contains(&course))
-                && let Some(groups) = batch.events.get_or_init(|| {
+            if let Some(batch) = batch.filter(|b| b.ids.contains(&course)) {
+                let mut events = batch.events.lock().unwrap_or_else(|e| e.into_inner());
+                if events.is_none() {
                     let csv = batch
                         .ids
                         .iter()
                         .map(u64::to_string)
                         .collect::<Vec<_>>()
                         .join(",");
-                    group_events(&batch.ids, series(&csv).ok()?)
-                })
-            {
-                return Some(Events {
-                    rows: groups.get(&course).cloned().unwrap_or_default(),
-                    series: true,
-                });
+                    *events = series(&csv)
+                        .ok()
+                        .and_then(|rows| group_events(&batch.ids, rows));
+                }
+                if let Some(groups) = events.as_ref() {
+                    return Some(Events {
+                        rows: groups.get(&course).cloned().unwrap_or_default(),
+                        series: true,
+                    });
+                }
             }
             // Older servers may omit the course ID. Never guess the owner.
             if let Ok(rows) = series(&course.to_string()) {
@@ -202,7 +209,9 @@ fn merge_event(
         return;
     };
     if seen.events.contains(&(time, id))
-        || seen.titles.contains(&(time, title.trim().to_ascii_lowercase()))
+        || seen
+            .titles
+            .contains(&(time, title.trim().to_ascii_lowercase()))
     {
         return;
     }

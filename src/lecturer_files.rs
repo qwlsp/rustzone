@@ -141,7 +141,10 @@ impl Client {
             .context("Missing uploaded topic ID. Check the module before uploading again.")?;
         Ok(Published {
             id,
-            url: metadata["Url"].as_str().unwrap().to_owned(),
+            url: metadata["Url"]
+                .as_str()
+                .context("Missing uploaded file URL")?
+                .to_owned(),
             complete: true,
             message: "File uploaded to LearningZone".into(),
         })

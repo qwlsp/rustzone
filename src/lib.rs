@@ -40,6 +40,7 @@ mod notifications;
 mod office;
 mod platform;
 mod preview;
+mod preview_controller;
 pub mod prof;
 mod quiz;
 mod quiz_export;
@@ -49,6 +50,7 @@ mod reader_ui;
 mod rubric;
 mod scroll;
 mod startup;
+mod study;
 mod syntax;
 mod tar;
 mod theme;
@@ -609,6 +611,36 @@ pub struct DocPreview {
 }
 
 impl DocPreview {
+    fn trim_pages(&mut self) {
+        let image_bytes = |pixels: &Pixels| {
+            let (w, h) = pixels.size();
+            // Include the filtered mip chain (about 1/3 extra).
+            w as usize * h as usize * 4 * 4 / 3
+        };
+        let mut cached_bytes: usize = self.page_images.values().map(image_bytes).sum();
+        while self.page_images.len() > preview::MAX_CACHED_PREVIEW_PAGES
+            || cached_bytes > preview::MAX_CACHED_PREVIEW_BYTES
+        {
+            let center = (self.desired_range.0 + self.desired_range.1) / 2;
+            let Some(evict_ix) = self
+                .page_images
+                .keys()
+                .copied()
+                .filter(|&k| !(self.visible_range.0..self.visible_range.1).contains(&k))
+                .max_by_key(|&k| k.abs_diff(center))
+            else {
+                break;
+            };
+            if let Some(pixels) = self.page_images.remove(&evict_ix) {
+                cached_bytes = cached_bytes.saturating_sub(image_bytes(&pixels));
+            }
+            self.fresh_pages.remove(&evict_ix);
+            // Don't rerender evicted lookahead on every poll.
+            self.deferred_pages.insert(evict_ix);
+        }
+        self.loaded_pages = self.page_images.len();
+    }
+
     /// Computes cumulative page bottoms for the current `zoom` and viewport width.
     fn page_bottoms(&self, page_w: f32, scale: f32) -> Arc<Vec<f32>> {
         if let Some(geometry) = self.bottoms.borrow().as_ref()
@@ -653,6 +685,7 @@ impl DocPreview {
             preview::compute_visible_and_desired_range(offset[1], viewport[1], &bottoms);
         self.visible_range = (vis_s, vis_e);
         self.desired_range = (des_s, des_e);
+        self.trim_pages();
         if let Ok(mut g) = self.last_scroll_window.lock() {
             *g = (des_s, des_e);
         }
@@ -685,7 +718,7 @@ pub enum AppMsg {
     StartupHydrated(CachedCourseHydration),
     StartupDownloads(cache::DownloadManifest),
     StartupCredentials(bool),
-    TrimMemory,
+    TrimMemory(i32),
     AssignmentFiles(u64, Vec<PathBuf>, usize),
     InspectorAssignmentFiles(u64, Vec<PathBuf>, usize),
     StartupThemes(Vec<theme::ThemeEntry>),
@@ -915,6 +948,7 @@ enum DashboardItem {
 }
 
 pub struct DashboardDerived {
+    years: Vec<u32>,
     pub rev: u64,
     pub minute: i64,
     pub files_tab: usize,
@@ -938,7 +972,7 @@ pub struct RustZone {
     pub waker: Option<Waker>,
     pub pull_refresh_armed: Arc<std::sync::atomic::AtomicBool>,
     scroll_memory: Arc<Mutex<ScrollMemory>>,
-    pub image_cache: Option<ImageCache>,
+    pub image_cache: Option<Arc<ImageCache>>,
     app_icons: app_icons::AppIcons,
     decoded_images: HashMap<PathBuf, CachedImage>,
     image_clock: std::cell::Cell<u64>,
@@ -991,6 +1025,9 @@ pub struct RustZone {
     pub reader_history: Vec<Arc<Topic>>,
     pub reader_forward: Vec<Arc<Topic>>,
     pub lightbox_image: Option<(PathBuf, String)>,
+    reader_order: Recency<String>,
+    image_order: Recency<String>,
+    preview_order: Recency<u64>,
     pub page_cache: HashMap<String, Arc<reader::Document>>,
     pub page_images: HashMap<String, PathBuf>,
     module_banners: HashMap<u64, String>,
@@ -1032,7 +1069,7 @@ pub struct RustZone {
     pub palette_edit: TextEdit,
     pub palette_selected: usize,
     pub palette_stack: Vec<PaletteScope>,
-    pub palette_theme_restore: Option<Option<String>>,
+    pub palette_theme_restore: Option<theme::Theme>,
     pub alt_pressed_at: Option<Instant>,
     pub alt_hints_visible: bool,
     pub ctrl_held: bool,
@@ -1080,6 +1117,7 @@ pub struct RustZone {
     pub new_grades: HashSet<(u64, String)>,
     pub available_themes: Vec<theme::ThemeEntry>,
     pub available_fonts: Vec<String>,
+    font_search_names: Vec<String>,
     pub font_dropdown_open: bool,
     pub font_cursor: Option<usize>,
     pub has_saved_credentials: bool,
@@ -1113,13 +1151,22 @@ pub struct RustZone {
     note_previews: HashMap<(u64, u64), Option<String>>,
     notice_cache: std::cell::RefCell<notifications::NoticeCache>,
     rich_cache: std::cell::RefCell<HashMap<String, Arc<reader::Document>>>,
-    palette_cache: std::cell::RefCell<(u64, String, Vec<PaletteScope>, Arc<Vec<PaletteItem>>)>,
+    palette_cache: std::cell::RefCell<PaletteCache>,
     content_index: std::cell::RefCell<Option<views::content::ContentIndex>>,
     pub data_rev: u64,
+    feed_rev: u64,
+    content_rev: u64,
+    palette_rev: u64,
     feed_index: std::cell::RefCell<Option<Arc<views::feeds::FeedIndex>>>,
     pub dashboard_cache: std::cell::RefCell<Option<Arc<DashboardDerived>>>,
 
     // Cross-document full-text search index
+    note_request: u64,
+    index_query: std::cell::RefCell<IndexQuery>,
+    index_revision: u64,
+    index_loading: bool,
+    pending_note_edits: HashSet<(u64, u64)>,
+    index_epoch: u64,
     pub full_text: full_text::FullTextIndex,
     pub full_text_indexing: bool,
 
@@ -1256,6 +1303,9 @@ impl RustZone {
             reader_history: Vec::new(),
             reader_forward: Vec::new(),
             lightbox_image: None,
+            reader_order: Default::default(),
+            image_order: Default::default(),
+            preview_order: Default::default(),
             page_cache: HashMap::new(),
             module_banners: HashMap::new(),
             page_images: HashMap::new(),
@@ -1342,6 +1392,7 @@ impl RustZone {
             new_grades: HashSet::new(),
             available_themes,
             available_fonts: Vec::new(),
+            font_search_names: Vec::new(),
             font_dropdown_open: false,
             font_cursor: None,
             has_saved_credentials,
@@ -1379,17 +1430,26 @@ impl RustZone {
             palette_cache: Default::default(),
             content_index: Default::default(),
             data_rev: 1,
+            feed_rev: 1,
+            content_rev: 1,
+            palette_rev: 1,
             feed_index: Default::default(),
             dashboard_cache: std::cell::RefCell::new(None),
+            note_request: 0,
+            index_query: Default::default(),
+            index_revision: 0,
+            index_loading: false,
+            pending_note_edits: HashSet::new(),
+            index_epoch: 0,
             full_text: full_text::FullTextIndex::default(),
             full_text_indexing: false,
             what_if_open: false,
             what_if_target: 70.0,
             what_if_overrides: HashMap::new(),
             what_if_edits: HashMap::new(),
-            annotations: annotations::AnnotationStore::default(),
+            annotations: annotations::AnnotationStore::load(),
             annotations_drawer_open: false,
-            lecturer_snippets: lecturer_snippets::SnippetStore::default(),
+            lecturer_snippets: lecturer_snippets::SnippetStore::load(),
             snippet_form_open: false,
             snippet_label_edit: TextEdit::default(),
             snippet_body_edit: TextEdit::default(),
@@ -1418,7 +1478,20 @@ impl RustZone {
     }
 
     pub fn bump_data_rev(&mut self) {
+        self.bump_resource_rev(None);
+    }
+    fn bump_resource_rev(&mut self, resource: Option<fetch::Resource>) {
+        use fetch::Resource::*;
         self.data_rev = self.data_rev.wrapping_add(1);
+        if !matches!(resource, Some(Activity | Image)) {
+            self.feed_rev = self.feed_rev.wrapping_add(1);
+        }
+        if matches!(resource, None | Some(Content | Deadlines | Grades)) {
+            self.content_rev = self.content_rev.wrapping_add(1);
+        }
+        if matches!(resource, None | Some(Content | Deadlines)) {
+            self.palette_rev = self.palette_rev.wrapping_add(1);
+        }
     }
 
     pub fn query(&self) -> &str {
@@ -1576,6 +1649,9 @@ impl RustZone {
                 total -= self.decoded_images.remove(&evict).unwrap().bytes;
             }
             let img = cache.file_scaled(&path, max_logical, scale);
+            let bytes = img
+                .size()
+                .map_or(bytes, |[w, h]| w as usize * h as usize * 16 / 3);
             if !img.is_ready() {
                 self.pending_image_decodes.insert(path.clone());
             }
@@ -1645,6 +1721,16 @@ impl RustZone {
                                     h.news.insert(cid, news);
                                 }
                                 if let Some(act) = cache::load_activity_feed(cid) {
+                                    if mark_fresh
+                                        && api::cache_fresh(
+                                            &cache::cache_dir()
+                                                .join("meta")
+                                                .join(format!("activity-{cid}.json")),
+                                            600,
+                                        )
+                                    {
+                                        h.fresh.insert((cid, fetch::Resource::Activity));
+                                    }
                                     h.activity.insert(cid, act);
                                 }
                                 if let Some((grades, mtime)) = cache::load_grades_with_mtime(cid) {
@@ -1703,7 +1789,9 @@ impl RustZone {
         self.waker = Some(waker.clone());
         #[cfg(target_os = "android")]
         android_bridge::register_trim(self.tx_msg.clone(), waker.clone());
-        self.image_cache = Some(ImageCache::new(waker));
+        let images = Arc::new(ImageCache::new(waker));
+        preview::register_image_cache(&images);
+        self.image_cache = Some(images);
         if !self.is_demo_scene && !self.started_data_load {
             self.started_data_load = true;
             startup::record("setup");
@@ -1716,6 +1804,7 @@ impl RustZone {
                 self.hydrate_courses_from_disk(active, true);
             }
             self.fetches.startup = true;
+            self.index_loading = true;
             self.spawn_bulk(|tx, w| {
                 let _s = crate::prof_span!("DownloadManifest::load");
                 let downloads = cache::DownloadManifest::load();
@@ -1726,18 +1815,21 @@ impl RustZone {
             });
             self.spawn_bulk(|tx, w| {
                 let _s = crate::prof_span!("study_stores::load");
-                let annotations = annotations::AnnotationStore::load();
-                let snippets = lecturer_snippets::SnippetStore::load();
+
                 let full_text = full_text::FullTextIndex::load();
                 let _ = tx.send_blocking(AppMsg::Ui(Box::new(move |s| {
-                    if s.annotations.topics.is_empty() && !annotations.topics.is_empty() {
-                        s.annotations = annotations;
-                    }
-                    if !snippets.items.is_empty() {
-                        s.lecturer_snippets = snippets;
-                    }
-                    if s.full_text.is_empty() && !full_text.is_empty() {
-                        s.full_text = full_text;
+                    s.index_loading = false;
+                    let edits = std::mem::take(&mut s.pending_note_edits);
+                    if s.index_epoch == 0 && (!full_text.is_empty() || !edits.is_empty()) {
+                        let mut full_text = full_text;
+                        for &(cid, tid) in &edits {
+                            full_text.upsert_note(cid, tid, "", "");
+                        }
+                        s.index_revision += 1;
+                        s.full_text.merge_loaded(full_text);
+                        if !edits.is_empty() {
+                            s.full_text.save();
+                        }
                         s.bump_data_rev();
                     }
                 })));
@@ -1805,7 +1897,7 @@ impl RustZone {
             self.update_status = Some("Checking for updates…".into());
         }
         self.spawn_bulk(move |tx, waker| {
-            let result = updater::check_for_update().map_err(|e| format!("{e:#}"));
+            let result = updater::check_for_update(manual).map_err(|e| format!("{e:#}"));
             let _ = tx.send_blocking(AppMsg::UpdateChecked { manual, result });
             if let Some(w) = waker {
                 w();
@@ -1868,7 +1960,11 @@ impl RustZone {
             self.push_toast("Lecturer UI preview — live requests are disabled");
             return;
         }
-        if self.checking_reauth || self.auth_in_progress || self.fetches.listing || self.fetches.refreshing {
+        if self.checking_reauth
+            || self.auth_in_progress
+            || self.fetches.listing
+            || self.fetches.refreshing
+        {
             return;
         }
         self.fetches.listing = true;
@@ -2807,130 +2903,6 @@ impl RustZone {
         });
     }
 
-    pub fn open_note_editor(&mut self, course_id: u64, topic_id: u64, title: String) {
-        let existing = self
-            .note_previews
-            .get(&(course_id, topic_id))
-            .cloned()
-            .flatten()
-            .unwrap_or_else(|| cache::load_topic_note(course_id, topic_id));
-        let editor = NoteEditor::new(course_id, topic_id, title, existing, &mut self.note_edit);
-        self.note_editor = Some(editor);
-        self.palette_open = false;
-        self.settings_modal = false;
-        self.cookie_modal = false;
-    }
-
-    pub fn save_note_editor(&mut self) {
-        if let Some(editor) = &mut self.note_editor {
-            let key = (editor.course_id, editor.topic_id);
-            let title = editor.title.clone();
-            let content = self.note_edit.text.clone();
-            self.note_previews.insert(key, Some(content.clone()));
-            self.full_text.upsert_note(key.0, key.1, &title, &content);
-            editor.mark_saved(&self.note_edit);
-            let tx = self.tx_msg.clone();
-            let w = self.waker.clone();
-            cache::queue_write(cache::note_path(key.0, key.1), move || {
-                let result =
-                    cache::save_topic_note(key.0, key.1, &content).map_err(|e| e.to_string());
-                let _ = tx.try_send(AppMsg::NoteSaved(result));
-                if let Some(w) = w {
-                    w();
-                }
-            });
-        }
-    }
-
-    pub fn save_and_close_note_editor(&mut self) {
-        self.save_note_editor();
-        self.note_editor = None;
-    }
-
-    /// Inserts a clickable `[Slide N]`, `[Page N]`, or `[MM:SS]` reference from the active
-    /// preview into the open study note.
-    pub fn insert_preview_link_into_note(&mut self) {
-        let Some(prev) = &self.doc_preview else {
-            self.push_toast("Open a document or lecture video to insert a link");
-            return;
-        };
-        let snippet = if let Some(player) = &prev.player {
-            let secs = player.time().max(0.0) as u64;
-            if secs >= 3600 {
-                format!("[{}:{:02}:{:02}] ", secs / 3600, (secs % 3600) / 60, secs % 60)
-            } else {
-                format!("[{}:{:02}] ", secs / 60, secs % 60)
-            }
-        } else if let Some(page_ix) = self.current_preview_page() {
-            let unit = if prev.kind.eq_ignore_ascii_case("PPTX") {
-                "Slide"
-            } else {
-                "Page"
-            };
-            format!("[{unit} {}] ", page_ix + 1)
-        } else {
-            self.push_toast("No active page or media timestamp to link");
-            return;
-        };
-        self.note_edit.insert(&snippet);
-    }
-
-    /// Toggles a local bookmark on the currently visible page/slide of the active preview.
-    pub fn toggle_current_preview_bookmark(&mut self) {
-        let Some(prev) = &self.doc_preview else {
-            return;
-        };
-        let Some(course_id) = prev.course_id else {
-            return;
-        };
-        let topic_id = prev.topic.topic_id;
-        let Some(page_ix) = self.current_preview_page() else {
-            return;
-        };
-        let unit = if prev.kind.eq_ignore_ascii_case("PPTX") {
-            "Slide"
-        } else {
-            "Page"
-        };
-        let label = format!("{unit} {}", page_ix + 1);
-        let added = self
-            .annotations
-            .toggle_bookmark(course_id, topic_id, page_ix, label.clone());
-        self.push_toast(if added {
-            format!("Bookmarked {label}")
-        } else {
-            format!("Removed bookmark on {label}")
-        });
-    }
-
-    /// Saves the currently selected PDF/Office text as a local highlight.
-    pub fn highlight_current_preview_selection(&mut self) {
-        let Some(selected) = self.preview_selected_text() else {
-            self.push_toast("Select text in the document first to highlight it");
-            return;
-        };
-        let Some(prev) = &self.doc_preview else {
-            return;
-        };
-        let Some(course_id) = prev.course_id else {
-            return;
-        };
-        let topic_id = prev.topic.topic_id;
-        let page_ix = prev
-            .selection
-            .as_ref()
-            .map(|sel| sel.anchor.0.min(sel.focus.0))
-            .or_else(|| self.current_preview_page())
-            .unwrap_or(0);
-        let id = self
-            .annotations
-            .add_highlight(course_id, topic_id, page_ix, selected, "accent");
-        if id != 0 {
-            self.annotations_drawer_open = true;
-            self.push_toast(format!("Saved highlight on page {}", page_ix + 1));
-        }
-    }
-
     pub fn clear_file_cache(&mut self) {
         if self.clearing_file_cache {
             return;
@@ -2939,6 +2911,10 @@ impl RustZone {
             client.cancel_prefetch();
         }
         self.clearing_file_cache = true;
+        self.index_epoch += 1;
+        self.index_revision += 1;
+        self.full_text.clear();
+        self.bump_data_rev();
         self.clear_inline_previews();
         let entries = self
             .downloads
@@ -2947,6 +2923,7 @@ impl RustZone {
             .map(|(&id, e)| (id, e.path.clone()))
             .collect::<Vec<_>>();
         self.spawn_bulk(move |tx, waker| {
+            cache::flush_writes();
             let result = cache::clear_file_cache(&cache::cache_dir()).map_err(|e| e.to_string());
             let _ = tx.send_blocking(AppMsg::FileCacheCleared(
                 result,
@@ -2962,6 +2939,7 @@ impl RustZone {
     fn clear_inline_previews(&mut self) {
         self.content_preview_gen.fetch_add(1, Ordering::Relaxed);
         self.content_previews.clear();
+        self.preview_order.0.clear();
         self.content_preview_pending.clear();
         self.content_preview_progress.clear();
         self.inspector_read = None;
@@ -3045,10 +3023,19 @@ impl RustZone {
     }
 
     fn course_topic(&self, cid: u64, tid: u64) -> Option<Arc<Topic>> {
-        self.content_cache.get(&cid)
+        self.content_cache
+            .get(&cid)
             .and_then(|toc| toc.modules.iter().find_map(|m| m.find_topic(tid)))
-            .cloned().map(Arc::new)
-            .or_else(|| self.feed_index().standalone.get(&cid)?.iter().find(|t| t.topic_id == tid).cloned())
+            .cloned()
+            .map(Arc::new)
+            .or_else(|| {
+                self.feed_index()
+                    .standalone
+                    .get(&cid)?
+                    .iter()
+                    .find(|t| t.topic_id == tid)
+                    .cloned()
+            })
     }
 
     fn remember_course_item(&mut self, cid: u64, tid: u64) {
@@ -3116,12 +3103,11 @@ impl RustZone {
         }
         let kind = topic.kind();
         // The reader and preview also record direct opens outside this route.
-        if !topic.file()
-            || (!preview::is_previewable(&kind) && !matches!(kind.as_str(), "HTML" | "HTM"))
+        if (!topic.file()
+            || (!preview::is_previewable(&kind) && !matches!(kind.as_str(), "HTML" | "HTM")))
+            && let Some(cid) = course_id
         {
-            if let Some(cid) = course_id {
-                self.remember_course_item(cid, topic.topic_id);
-            }
+            self.remember_course_item(cid, topic.topic_id);
         }
         if kind == "HTML" || kind == "HTM" {
             self.read_page_in_course(course_id, topic, true);
@@ -3349,8 +3335,15 @@ impl RustZone {
         self.request_app_icons(&kinds);
         self.available_kinds = kinds;
 
+        self.sort_rows();
+    }
+    fn sort_rows(&mut self) {
         use cache::ResourceSort::*;
         let sort = self.state.resource_sort;
+        if sort == CourseOrder && !self.rows.is_empty() {
+            self.rows
+                .sort_by_key(|row| self.course_search.order(row.topic.topic_id));
+        }
         match sort {
             CourseOrder => {}
             Name | NameDesc => self.rows.sort_by_cached_key(|r| r.title.to_lowercase()),
@@ -3393,626 +3386,6 @@ impl RustZone {
         self.module = id;
         self.content_selected = 0;
         self.ensure_content_preview_for_selected();
-    }
-
-    pub fn open_doc_preview(&mut self, topic: Arc<Topic>) {
-        self.begin_preview(topic, None, None);
-    }
-
-    pub(crate) fn open_doc_preview_in_course(
-        &mut self,
-        course_id: Option<u64>,
-        topic: Arc<Topic>,
-    ) {
-        self.begin_preview(topic, course_id, None);
-    }
-
-    fn preview_member(&mut self, index: usize, crc: u32, name: String) {
-        let Some(parent) = self.doc_preview.take() else {
-            return;
-        };
-        let course_id = parent.course_id;
-        let mut topic = (*parent.topic).clone();
-        topic.url = format!("zip:{}/{index}/{crc}/{name}", topic.topic_id);
-        topic.topic_id = cache::assignment_file_id(&topic.url);
-        topic.title = name;
-        topic.activity_type = None;
-        topic.tool_item_id = None;
-        self.begin_preview(
-            Arc::new(topic),
-            course_id,
-            Some((Box::new(parent), index, crc)),
-        );
-    }
-
-    fn begin_preview(
-        &mut self,
-        topic: Arc<Topic>,
-        course_id: Option<u64>,
-        archive_parent: Option<(Box<DocPreview>, usize, u32)>,
-    ) {
-        let course_id = course_id.or_else(|| self.course.as_ref().map(|c| c.id));
-        let mut kind = topic.kind();
-        if (kind == "FILE" || kind == "LINK")
-            && let Some(ext) = topic.title.rsplit('.').next()
-            && !ext.is_empty()
-            && ext.len() <= 6
-            && ext != topic.title
-        {
-            kind = ext.to_ascii_uppercase();
-        }
-        self.clear_active_scroll();
-        self.navigation += 1;
-        let nav = self.navigation;
-        // Keep only the visible, completed inspector preview. A linked file can
-        // have a different topic ID. Interrupted page windows must reload on Back.
-        let inspector = (self.view == View::Course && self.course_tab == CourseTab::Content)
-            .then(|| self.selected_content_topic())
-            .flatten()
-            .and_then(|selected| {
-                let id = selected.topic_id;
-                match self.content_previews.get(&id)? {
-                    ContentPreview::Html(_) | ContentPreview::Pages {
-                        source: preview::PageDocument::Pdf(_),
-                        loading_more: false,
-                        ..
-                    } => self.content_previews.remove_entry(&id),
-                    _ => None,
-                }
-            });
-        // Stop any competing inline content preview renders or previous DocPreview worker jobs
-        // so PdfRenderer / CPU aren't contended during inspectAspects.
-        let (promoted, promoted_slides) = match self.content_previews.remove(&topic.topic_id) {
-            Some(ContentPreview::Workbook(wb)) => (Some(wb), None),
-            Some(ContentPreview::Pages {
-                source: doc @ (preview::PageDocument::Slides(_) | preview::PageDocument::Word(_)),
-                revision,
-                ..
-            }) if !revision.is_empty() && revision == cache::topic_revision(&topic) => {
-                (None, Some(doc))
-            }
-            _ => (None, None),
-        };
-        let inherited_progress = self.content_preview_progress.get(&topic.topic_id).cloned();
-        self.clear_inline_previews();
-        if let Some((id, preview)) = inspector {
-            self.content_previews.insert(id, preview);
-        }
-        if let Some(prev) = &self.doc_preview {
-            prev.active_render_gen.store(0, Ordering::Relaxed);
-            #[cfg(target_os = "android")]
-            if let Some(preview::PageDocument::Pdf(path)) = &prev.document {
-                android_bridge::close_pdf(path);
-            }
-        }
-        self.page_worker = None;
-        if archive_parent.is_none()
-            && let Some(cid) = course_id
-        {
-            self.remember_course_item(cid, topic.topic_id);
-        }
-        let (viewport_w, display_scale) = *self
-            .preview_display
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let initial_raster_width = preview::preview_target_width_px(viewport_w, 1.0, display_scale);
-        let active_render_gen = Arc::new(AtomicU64::new(1));
-        self.doc_preview = Some(DocPreview {
-            pending_nav: Some(nav),
-            course_id,
-            source: None,
-            image: None,
-            archive_parent,
-            zip: None,
-            topic: Arc::clone(&topic),
-            kind: kind.clone(),
-            local_path: None,
-            player: None,
-            scrub: None,
-            document: promoted_slides,
-            office: promoted,
-            active_sheet: 0,
-            text_mode: false,
-            page_images: HashMap::new(),
-            fresh_pages: HashSet::new(),
-            in_flight_pages: (0..preview::INITIAL_RENDER_PAGES).collect(),
-            failed_attempts: HashMap::new(),
-            failed_pages: HashSet::new(),
-            loaded_pages: 0,
-            total_pages: 0,
-            visible_range: (0, preview::INITIAL_RENDER_PAGES),
-            desired_range: (0, preview::INITIAL_RENDER_PAGES),
-            last_scroll_window: Arc::new(Mutex::new((0, preview::INITIAL_RENDER_PAGES))),
-            media_playing: false,
-            last_media_tick: None,
-            page_label: LiveText::new(""),
-            scroll_pos: Arc::new(Mutex::new(([0.0, 0.0], [1000.0, 700.0]))),
-            page_layouts: Vec::new(),
-            page_texts: Vec::new(),
-            deferred_pages: HashSet::new(),
-            bottoms: Default::default(),
-            last_page: Default::default(),
-            selection: None,
-            drag_anchor: None,
-            zoom: 1.0,
-            zoom_target: 1.0,
-            zoom_anchor: None,
-            zoom_last_tick: None,
-            zoom_reraster_at: None,
-            raster_width: initial_raster_width,
-            display_scale: preview::preview_display_scale(display_scale),
-            zoom_gen: 1,
-            render_gen: 1,
-            active_render_gen: Arc::clone(&active_render_gen),
-            match_index: 0,
-            pending_page_jump: None,
-            pending_media_seek: None,
-            loading: true,
-            loading_more: true,
-            progress: inherited_progress.or_else(|| {
-                Some(LoadProgress {
-                    label: format!("Opening {}…", kind),
-                    detail: None,
-                    fraction: Some(0.05),
-                })
-            }),
-            error: None,
-        });
-
-        self.resume_pending_preview();
-    }
-
-    fn resume_pending_preview(&mut self) {
-        let Some(prev) = &mut self.doc_preview else {
-            return;
-        };
-        let Some(nav) = prev.pending_nav else { return };
-        if nav != self.navigation {
-            return;
-        }
-        let rev = cache::topic_revision(&prev.topic);
-        let existing = self
-            .downloads
-            .get_existing(prev.topic.topic_id, &rev)
-            .or_else(|| {
-                // Before startup finishes, a revision-specific cache hit is enough
-                // to open the document without waiting for the manifest or network.
-                if rev.is_empty() || (self.client.is_some() && !self.downloads.loading) {
-                    return None;
-                }
-                let root = self
-                    .client
-                    .as_ref()
-                    .map(|c| c.cache.clone())
-                    .unwrap_or_else(cache::cache_dir);
-                cache::resource_target_path(&root, &prev.topic).filter(|p| p.is_file())
-            });
-        let member = prev
-            .archive_parent
-            .as_ref()
-            .map(|(parent, index, crc)| (parent.local_path.clone(), *index, *crc));
-        if existing.is_none() && member.is_none() {
-            let checking_cache = self.started_data_load && self.downloads.loading;
-            let connecting = self.client.is_none()
-                && (self.fetches.listing || self.auth_in_progress || self.checking_reauth);
-            if checking_cache || connecting {
-                if let Some(progress) = &mut prev.progress {
-                    progress.label = if checking_cache {
-                        "Checking downloaded files…"
-                    } else {
-                        "Connecting to LearningZone…"
-                    }
-                    .into();
-                    progress.fraction = None;
-                }
-                return;
-            }
-        }
-        prev.pending_nav = None;
-        let promoted = prev.office.take();
-        let promoted_slides = prev.document.take();
-        let topic = Arc::clone(&prev.topic);
-        let kind = prev.kind.clone();
-        let initial_raster_width = prev.raster_width;
-        let active_render_gen = Arc::clone(&prev.active_render_gen);
-        let client = self.client.clone();
-        let cache_limit = self.state.preview_cache_limit_mb;
-        self.spawn_dedicated(move |tx, waker| {
-            let send = |m: AppMsg| {
-                let _ = tx.send_blocking(m);
-                if let Some(w) = &waker {
-                    w();
-                }
-            };
-            let send_prog = |label: String, detail: Option<String>, fraction: Option<f32>| {
-                send(AppMsg::DocPreviewProgress {
-                    nav,
-                    progress: LoadProgress {
-                        label,
-                        detail,
-                        fraction,
-                    },
-                });
-            };
-            if active_render_gen.load(Ordering::Relaxed) == 0 {
-                return;
-            }
-            if kind == "MP4"
-                && topic.file()
-                && existing.is_none()
-                && member.is_none()
-                && let Some(c) = &client
-            {
-                send_prog("Starting video…".into(), None, None);
-                if let Ok(stream) = c.video_stream(&topic) {
-                    if active_render_gen.load(Ordering::Relaxed) != 0 {
-                        send(AppMsg::VideoStream {
-                            nav,
-                            stream: Box::new(stream),
-                        });
-                    }
-                    return;
-                }
-            }
-            let local = if let Some((path, index, crc)) = member {
-                path.ok_or_else(|| anyhow::anyhow!("Missing ZIP file"))
-                    .and_then(|path| {
-                        preview::archive::preview_member(
-                            &path,
-                            index,
-                            crc,
-                            &topic.title,
-                            &preview::preview_target_dir(topic.topic_id, &rev).join("source"),
-                            cache_limit,
-                        )
-                    })
-            } else {
-                match existing {
-                    Some(p) => {
-                        send_prog(format!("Reading cached {}…", kind), None, None);
-                        Ok(p)
-                    }
-                    None => match client {
-                        Some(c) if api::is_assignment_file_url(&topic.url) => {
-                            let k = kind.clone();
-                            let mut meter = crate::DownloadMeter::default();
-                            c.download_assignment_file_with_progress(
-                                &topic.title,
-                                &topic.url,
-                                false,
-                                |dl, total| {
-                                    let detail = meter.detail(dl, total);
-                                    let frac = total
-                                        .filter(|&t| t > 0)
-                                        .map(|t| (dl as f32 / t as f32).clamp(0.0, 1.0));
-                                    send_prog(format!("Downloading {k}…"), detail, frac);
-                                },
-                            )
-                        }
-                        Some(c) => {
-                            let k = kind.clone();
-                            let mut meter = crate::DownloadMeter::default();
-                            c.download_with_progress(&topic, |dl, total| {
-                                let detail = meter.detail(dl, total);
-                                let frac = total
-                                    .filter(|&t| t > 0)
-                                    .map(|t| (dl as f32 / t as f32).clamp(0.0, 1.0));
-                                send_prog(format!("Downloading {k}…"), detail, frac);
-                            })
-                        }
-                        None => Err(anyhow::anyhow!("Offline and file not cached locally")),
-                    },
-                }
-            };
-            let local_path = match local {
-                Ok(p) => p,
-                Err(e) => {
-                    send(AppMsg::DocPreviewReady {
-                        nav,
-                        local_path: PathBuf::new(),
-                        document: None,
-                        office: None,
-                        total_pages: 0,
-                        layouts: Vec::new(),
-                        error: Some(e.to_string()),
-                    });
-                    return;
-                }
-            };
-
-            if active_render_gen.load(Ordering::Relaxed) == 0 {
-                return;
-            }
-            if kind == "ZIP" || preview::listing::is_source(&kind) {
-                let result = if kind == "ZIP" {
-                    preview::archive::list(&local_path)
-                        .map(|listing| AppMsg::ZipReady { nav, listing })
-                } else {
-                    std::fs::File::open(&local_path)
-                        .map_err(anyhow::Error::from)
-                        .and_then(preview::listing::read_source)
-                        .map(|source| AppMsg::SourceReady { nav, source })
-                };
-                let error = result.map(send).err().map(|e| e.to_string());
-                send(AppMsg::DocPreviewReady {
-                    nav,
-                    local_path,
-                    document: None,
-                    office: None,
-                    total_pages: 0,
-                    layouts: vec![],
-                    error,
-                });
-                return;
-            }
-            if preview::media::supported(&kind) || preview::archive::image_kind(&kind) {
-                send(AppMsg::DocPreviewReady {
-                    nav,
-                    local_path,
-                    document: None,
-                    office: None,
-                    total_pages: 0,
-                    layouts: vec![],
-                    error: None,
-                });
-                return;
-            }
-            if active_render_gen.load(Ordering::Relaxed) == 0 {
-                return;
-            }
-            if office::is_native_office(&kind) {
-                send_prog(format!("Parsing {} spreadsheet…", kind), None, None);
-                match promoted.map_or_else(
-                    || office::parse_office_file(&local_path, topic.topic_id, &rev, &kind),
-                    Ok,
-                ) {
-                    Ok(doc) => {
-                        send(AppMsg::DocPreviewReady {
-                            nav,
-                            local_path,
-                            document: None,
-                            office: Some(doc),
-                            total_pages: 0,
-                            layouts: Vec::new(),
-                            error: None,
-                        });
-                    }
-                    Err(e) => {
-                        send(AppMsg::DocPreviewReady {
-                            nav,
-                            local_path,
-                            document: None,
-                            office: None,
-                            total_pages: 0,
-                            layouts: Vec::new(),
-                            error: Some(e.to_string()),
-                        });
-                    }
-                }
-                return;
-            }
-
-            if kind != "PDF" {
-                send_prog(
-                    format!("Preparing {kind}…"),
-                    Some("Preparing document layout".into()),
-                    None,
-                );
-            } else {
-                send_prog("Preparing PDF…".into(), None, None);
-            }
-            if active_render_gen.load(Ordering::Relaxed) == 0 {
-                return;
-            }
-            let document = match promoted_slides.map_or_else(
-                || {
-                    preview::prepare_pages(
-                        &local_path,
-                        topic.topic_id,
-                        &rev,
-                        &kind,
-                        cache_limit,
-                        || active_render_gen.load(Ordering::Relaxed) != 0,
-                    )
-                    .and_then(|source| source.open())
-                },
-                Ok,
-            ) {
-                Ok(p) => p,
-                Err(e) => {
-                    send(AppMsg::DocPreviewReady {
-                        nav,
-                        local_path,
-                        document: None,
-                        office: None,
-                        total_pages: 0,
-                        layouts: Vec::new(),
-                        error: Some(e.to_string()),
-                    });
-                    return;
-                }
-            };
-
-            send_prog("Inspecting pages…".into(), None, None);
-            // Fast aspect-only pass first so the document opens immediately without blocking on
-            // full text/link extraction across all pages.
-            if active_render_gen.load(Ordering::Relaxed) == 0 {
-                return;
-            }
-            let (total_pages, aspects) = match document.aspects() {
-                Ok(res) => res,
-                Err(e) => {
-                    send(AppMsg::DocPreviewReady {
-                        nav,
-                        local_path,
-                        document: Some(document),
-                        office: None,
-                        total_pages: 0,
-                        layouts: Vec::new(),
-                        error: Some(e.to_string()),
-                    });
-                    return;
-                }
-            };
-            let layouts: Vec<preview::PdfPageLayout> = aspects
-                .into_iter()
-                .map(|aspect| preview::PdfPageLayout {
-                    aspect,
-                    words: Vec::new(),
-                    links: Vec::new(),
-                })
-                .collect();
-
-            send(AppMsg::DocPreviewReady {
-                nav,
-                local_path,
-                document: Some(document.clone()),
-                office: None,
-                total_pages,
-                layouts,
-                error: None,
-            });
-
-            let initial_end = total_pages.min(preview::INITIAL_RENDER_PAGES);
-            let initial_pages: Vec<usize> = (0..initial_end).collect();
-            let initial_w = initial_raster_width;
-            let _ = document.stream(
-                &initial_pages,
-                initial_w,
-                || active_render_gen.load(Ordering::Relaxed) == 1,
-                |ix, px, aspect| {
-                    if active_render_gen.load(Ordering::Relaxed) != 1 {
-                        return false;
-                    }
-                    send(AppMsg::DocPreviewPage {
-                        nav,
-                        zoom_gen: 1,
-                        page_ix: ix,
-                        pixels: px,
-                        aspect,
-                    });
-                    true
-                },
-            );
-            if active_render_gen.load(Ordering::Relaxed) == 1 {
-                send(AppMsg::DocPreviewBatchDone {
-                    nav,
-                    render_gen: 1,
-                    requested_pages: initial_pages,
-                });
-            }
-
-            // Text mode needs the whole document, including slides outside the viewport.
-            let active = || active_render_gen.load(Ordering::Relaxed) != 0;
-            if active()
-                && (!cfg!(target_os = "android")
-                    || matches!(
-                        document,
-                        preview::PageDocument::Slides(_) | preview::PageDocument::Word(_)
-                    ))
-                && let Ok(full_layouts) = document.layouts(active)
-            {
-                send(AppMsg::DocPreviewLayoutsReady {
-                    nav,
-                    layouts: full_layouts,
-                });
-            }
-        });
-    }
-
-    /// Renders any missing or stale-zoom pages within the current visible + lookahead range.
-    pub fn ensure_preview_pages(&mut self) {
-        let Some(prev) = &mut self.doc_preview else {
-            return;
-        };
-        if prev.total_pages == 0 {
-            return;
-        }
-        let Some(document) = prev.document.clone() else {
-            return;
-        };
-        let (viewport_w, display_scale) = *self
-            .preview_display
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let requested_w = preview::preview_target_width_px(viewport_w, prev.zoom, display_scale);
-        prev.display_scale = preview::preview_display_scale(display_scale);
-        let zoom_settled =
-            (prev.zoom_target - prev.zoom).abs() <= 0.0008 && prev.zoom_reraster_at.is_none();
-        if zoom_settled && preview::preview_resolution_changed(prev.raster_width, requested_w) {
-            // Keep existing images visible while replacing them at the new density.
-            // Cancel old-size batches so they cannot overwrite the sharper pages.
-            prev.zoom_gen += 1;
-            prev.render_gen += 1;
-            prev.active_render_gen
-                .store(prev.render_gen, Ordering::Relaxed);
-            prev.raster_width = requested_w;
-            prev.page_images
-                .retain(|ix, _| (prev.visible_range.0..prev.visible_range.1).contains(ix));
-            prev.fresh_pages.clear();
-            prev.deferred_pages.clear();
-            prev.in_flight_pages.clear();
-            prev.failed_attempts.clear();
-            prev.failed_pages.clear();
-            prev.loading_more = false;
-        }
-        let start = prev.desired_range.0.min(prev.total_pages);
-        let end = prev.desired_range.1.min(prev.total_pages);
-        let vis_start = prev.visible_range.0.min(prev.total_pages);
-        let vis_end = prev.visible_range.1.min(prev.total_pages);
-        let mut missing: Vec<usize> = (start..end)
-            .filter(|ix| {
-                !prev.fresh_pages.contains(ix)
-                    && !prev.failed_pages.contains(ix)
-                    && (!prev.deferred_pages.contains(ix) || (vis_start..vis_end).contains(ix))
-            })
-            .collect();
-        if missing.is_empty() {
-            return;
-        }
-        // Prioritize currently visible pages closest to the viewport center, then lookahead pages.
-        let vis_center = (vis_start + vis_end) / 2;
-        missing.sort_by_key(|&ix| {
-            let is_vis = ix >= vis_start && ix < vis_end;
-            (!is_vis, ix.abs_diff(vis_center))
-        });
-
-        if prev.loading_more {
-            // If all missing *visible* pages are already in flight, wait for the current batch.
-            // Otherwise the user scrolled/zoomed away: preempt the stale offscreen batch!
-            let needs_preempt = missing
-                .iter()
-                .any(|&ix| ix >= vis_start && ix < vis_end && !prev.in_flight_pages.contains(&ix));
-            if !needs_preempt {
-                return;
-            }
-            prev.render_gen += 1;
-            prev.active_render_gen
-                .store(prev.render_gen, Ordering::Relaxed);
-            prev.in_flight_pages.clear();
-        }
-
-        prev.loading_more = true;
-        prev.in_flight_pages = missing.iter().copied().collect();
-        let nav = self.navigation;
-        let zoom_gen = prev.zoom_gen;
-        let render_gen = prev.render_gen;
-        let active_gen = Arc::clone(&prev.active_render_gen);
-        let target_w = prev.raster_width;
-        let tx = self.tx_msg.clone();
-        let waker = self.waker.clone();
-        let worker = self
-            .page_worker
-            .get_or_insert_with(|| PageRenderWorker::new(tx, waker));
-        worker.submit(PageRenderJob {
-            nav,
-            document,
-            pages: missing,
-            target_w,
-            zoom_gen,
-            render_gen,
-            active_gen,
-        });
     }
 
     fn benchmark_scroll(&self) -> Option<Arc<std::sync::atomic::AtomicU32>> {
@@ -4073,552 +3446,6 @@ impl RustZone {
                 armed.store(false, std::sync::atomic::Ordering::SeqCst);
             }
         })
-    }
-
-    /// Sets a new multiplicative zoom target (or resets to 1.0 when `factor <= 0.0`)
-    /// and animates smoothly via `tick_preview_zoom` in `poll`.
-    pub fn set_preview_zoom_target(&mut self, factor: f32, anchor: Option<(f32, f32)>) {
-        let Some(prev) = &mut self.doc_preview else {
-            return;
-        };
-        let next_target = if factor <= 0.0 {
-            1.0
-        } else {
-            (prev.zoom_target * factor).clamp(0.25, 10.0)
-        };
-        if (next_target - prev.zoom_target).abs() < 0.0005
-            && (next_target - prev.zoom).abs() < 0.0005
-        {
-            return;
-        }
-        prev.zoom_target = next_target;
-        prev.zoom_anchor = anchor;
-        if let Some(w) = &self.waker {
-            w();
-        }
-    }
-
-    /// Applies an immediate zoom step (for 1:1 native trackpad/touchscreen pinch gestures).
-    /// Defers re-rasterization until the pinch settles (~160ms) so active pinches stay 60/120fps
-    /// and never spawn overlapping render jobs.
-    pub fn adjust_preview_zoom_immediate(
-        &mut self,
-        factor: f32,
-        anchor: Option<(f32, f32)>,
-        tx: &mut Tx,
-    ) {
-        let Some(prev) = &self.doc_preview else {
-            return;
-        };
-        let next = if factor <= 0.0 {
-            1.0
-        } else {
-            (prev.zoom * factor).clamp(0.25, 10.0)
-        };
-        if let Some(pr) = &mut self.doc_preview {
-            pr.zoom_target = next;
-            pr.zoom_anchor = anchor;
-            pr.zoom_last_tick = None;
-            pr.zoom_reraster_at = Some(Instant::now() + Duration::from_millis(160));
-        }
-        self.apply_preview_zoom_value(next, anchor, tx, false);
-        if let Some(w) = &self.waker {
-            w();
-        }
-    }
-
-    /// Steps the smooth zoom animation toward `zoom_target` each frame in `poll`.
-    fn tick_preview_zoom(&mut self, now_secs: f64, tx: &mut Tx) -> bool {
-        let Some(prev) = &mut self.doc_preview else {
-            return false;
-        };
-        let diff = prev.zoom_target - prev.zoom;
-        if diff.abs() <= 0.0008 {
-            prev.zoom_last_tick = None;
-            if let Some(deadline) = prev.zoom_reraster_at {
-                if Instant::now() >= deadline {
-                    prev.zoom_reraster_at = None;
-                    let settled_zoom = prev.zoom;
-                    self.settle_preview_zoom_reraster(settled_zoom);
-                    return true;
-                }
-                tx.wake_after(deadline.saturating_duration_since(Instant::now()));
-            }
-            return false;
-        }
-        let dt = prev
-            .zoom_last_tick
-            .map(|t| (now_secs - t).clamp(0.001, 0.05) as f32)
-            .unwrap_or(1.0 / 60.0);
-        prev.zoom_last_tick = Some(now_secs);
-        let alpha = 1.0 - (-dt * 14.0).exp();
-        let settled = diff.abs() < 0.002;
-        let next = if settled {
-            prev.zoom_target
-        } else {
-            prev.zoom + diff * alpha
-        };
-        let anchor = prev.zoom_anchor;
-        if settled {
-            prev.zoom_last_tick = None;
-            prev.zoom_reraster_at = None;
-        }
-        self.apply_preview_zoom_value(next, anchor, tx, settled);
-        if !settled {
-            tx.wake_after(Duration::from_millis(16));
-        }
-        true
-    }
-
-    fn settle_preview_zoom_reraster(&mut self, _next: f32) {
-        if let Some(prev) = &mut self.doc_preview {
-            prev.sync_ranges_from_scroll();
-        }
-        // Refresh in either direction so settled text is rasterized at device size.
-        self.ensure_preview_pages();
-    }
-
-    fn apply_preview_zoom_value(
-        &mut self,
-        next: f32,
-        anchor: Option<(f32, f32)>,
-        tx: &mut Tx,
-        allow_reraster: bool,
-    ) {
-        let Some(prev) = &mut self.doc_preview else {
-            return;
-        };
-        let old_zoom = prev.zoom;
-        if (next - old_zoom).abs() < 0.0001 && !allow_reraster {
-            return;
-        }
-        // Keep the document point under the cursor / viewport center pinned in place.
-        if let Ok(mut guard) = prev.scroll_pos.lock() {
-            let (offset, viewport) = *guard;
-            let (ax, ay) = anchor.unwrap_or((viewport[0] * 0.5, viewport[1] * 0.5));
-            let base_w = viewport[0].max(240.0);
-            let old_w = preview::preview_page_width(base_w, old_zoom, prev.display_scale);
-            let new_w = preview::preview_page_width(base_w, next, prev.display_scale);
-            let ratio = new_w / old_w;
-            let old_left = ((viewport[0] - old_w) * 0.5).max(0.0);
-            let new_left = ((viewport[0] - new_w) * 0.5).max(0.0);
-            let new_content_w = new_w.max(viewport[0]);
-            let max_x = (new_content_w - viewport[0]).max(0.0);
-            let page_x = offset[0] + ax - old_left;
-            let new_x = (new_left + page_x * ratio - ax).clamp(0.0, max_x);
-            let new_y = ((offset[1] + ay) * ratio - ay).max(0.0);
-            *guard = ([new_x, new_y], viewport);
-            tx.scroll_to_instant("scroll/preview", new_x, new_y);
-        }
-
-        prev.zoom = next;
-        // Zooming out can bring additional pages into view even when the zoom delta is too small
-        // to trigger a full re-raster; always resync visible/desired ranges and page label.
-        prev.sync_ranges_from_scroll();
-        if !allow_reraster {
-            return;
-        }
-        self.settle_preview_zoom_reraster(next);
-    }
-
-    /// Smoothly scrolls the PDF viewer to the previous (`-1`) or next (`+1`) page.
-    pub fn step_preview_page(&mut self, delta: isize, tx: &mut Tx) {
-        let Some(prev) = &self.doc_preview else {
-            return;
-        };
-        if prev.total_pages == 0 {
-            return;
-        }
-        if let Ok(mut guard) = prev.scroll_pos.lock() {
-            let (offset, viewport) = *guard;
-            let base_w = viewport[0].max(240.0);
-            let page_w = preview::preview_page_width(base_w, prev.zoom, prev.display_scale);
-            let mut tops = Vec::with_capacity(prev.total_pages);
-            let mut bottoms = Vec::with_capacity(prev.total_pages);
-            let mut y = 0.0f32;
-            for ix in 0..prev.total_pages {
-                let aspect = prev.page_layouts.get(ix).map_or(1.414, |l| l.aspect);
-                let h = preview::preview_page_height(page_w, aspect, prev.display_scale);
-                tops.push(y);
-                y += h;
-                bottoms.push(y);
-            }
-            let cur_ix = preview::compute_page_indicator(offset[1], viewport[1], 0.0, &bottoms);
-            let target_ix =
-                (cur_ix as isize + delta).clamp(0, prev.total_pages as isize - 1) as usize;
-            let target_y = tops[target_ix];
-            guard.0[1] = target_y;
-            tx.scroll_to("scroll/preview", offset[0], target_y);
-        }
-    }
-
-    /// Returns the 0-based page/slide index currently visible in the active document preview.
-    pub fn current_preview_page(&self) -> Option<usize> {
-        let prev = self.doc_preview.as_ref()?;
-        if prev.total_pages == 0 {
-            return None;
-        }
-        Some(
-            prev.last_page
-                .load(Ordering::Relaxed)
-                .min(prev.total_pages.saturating_sub(1)),
-        )
-    }
-
-    /// Scrolls the active document preview to 0-based `target_ix` (or queues the jump if still loading).
-    pub fn jump_preview_to_page(&mut self, target_ix: usize, tx: Option<&mut Tx>) {
-        let Some(prev) = &mut self.doc_preview else {
-            return;
-        };
-        if prev.total_pages == 0 {
-            prev.pending_page_jump = Some(target_ix);
-            return;
-        }
-        let target_ix = target_ix.min(prev.total_pages - 1);
-        prev.pending_page_jump = None;
-        let Ok(mut guard) = prev.scroll_pos.lock() else {
-            return;
-        };
-        let (offset, viewport) = *guard;
-        let base_w = viewport[0].max(240.0);
-        let page_w = preview::preview_page_width(base_w, prev.zoom, prev.display_scale);
-        let bottoms = prev.page_bottoms(page_w, prev.display_scale);
-        let target_y = if target_ix == 0 {
-            0.0
-        } else {
-            bottoms[target_ix - 1]
-        };
-        guard.0[1] = target_y;
-        prev.last_page.store(target_ix, Ordering::Relaxed);
-        prev.page_label
-            .set(format!("{} / {}", target_ix + 1, prev.total_pages));
-        if let Some(tx) = tx {
-            tx.scroll_to("scroll/preview", offset[0], target_y);
-        }
-    }
-
-    /// Jumps to a topic and opens it at a specific 0-based page or slide index.
-    pub fn jump_to_topic_at_page(&mut self, course_id: u64, topic_id: u64, page_ix: usize) {
-        self.jump_to_topic(course_id, topic_id);
-        if let Some(prev) = &mut self.doc_preview {
-            prev.pending_page_jump = Some(page_ix);
-        }
-    }
-
-    /// Persists the current media player's playback position so lectures resume where you left off.
-    pub fn save_current_media_position(&mut self) {
-        let Some(prev) = &self.doc_preview else {
-            return;
-        };
-        let Some(player) = &prev.player else {
-            return;
-        };
-        let tid = prev.topic.topic_id;
-        let pos = player.time();
-        let dur = player.duration().unwrap_or(0.0);
-        if dur > 0.0 && pos >= (dur - 10.0).max(0.0) {
-            if self.state.media_positions.remove(&tid).is_some() {
-                self.state.save();
-            }
-        } else if pos >= 5.0 {
-            let changed = self
-                .state
-                .media_positions
-                .get(&tid)
-                .is_none_or(|old| (old - pos).abs() >= 3.0);
-            if changed {
-                self.state.media_positions.insert(tid, pos);
-                self.state.save();
-            }
-        }
-    }
-
-    /// Rebuilds/updates the local cross-document full-text index in the background.
-    /// Runs filesystem probing and document extraction completely off the UI thread
-    /// on `spawn_bulk` so interactive API requests on `spawn_bg` are never starved.
-    pub fn rebuild_full_text_index(&mut self, notify: bool) {
-        if self.full_text_indexing {
-            return;
-        }
-        self.full_text_indexing = true;
-        let existing_meta = self.full_text.existing_file_meta();
-        let manifest = self.downloads.clone();
-        let tocs: Vec<(u64, Arc<Toc>)> = self
-            .content_cache
-            .iter()
-            .map(|(&cid, toc)| (cid, Arc::clone(toc)))
-            .collect();
-
-        self.spawn_bulk(move |tx, waker| {
-            let mut work: Vec<(u64, u64, String, String, PathBuf)> = Vec::new();
-            let mut topic_titles: HashMap<(u64, u64), String> = HashMap::new();
-            fn collect_files(
-                cid: u64,
-                mods: &[Module],
-                manifest: &cache::DownloadManifest,
-                work: &mut Vec<(u64, u64, String, String, PathBuf)>,
-                titles: &mut HashMap<(u64, u64), String>,
-            ) {
-                for m in mods {
-                    for t in &m.topics {
-                        titles.insert((cid, t.topic_id), t.title.clone());
-                        if let Some(path) = cache::cached_resource_path_with_manifest(t, manifest) {
-                            work.push((cid, t.topic_id, t.title.clone(), t.kind(), path));
-                        }
-                    }
-                    collect_files(cid, &m.modules, manifest, work, titles);
-                }
-            }
-            for (cid, toc) in &tocs {
-                collect_files(*cid, &toc.modules, &manifest, &mut work, &mut topic_titles);
-            }
-
-            let mut new_docs = Vec::new();
-            for (cid, tid, title, kind, path) in &work {
-                if let Some(doc) = full_text::FullTextIndex::extract_file_doc(
-                    *cid,
-                    *tid,
-                    title,
-                    kind,
-                    path,
-                    existing_meta.get(&(*cid, *tid)),
-                ) {
-                    new_docs.push(doc);
-                }
-            }
-            let notes: Vec<(u64, u64, String, String)> = cache::list_notes()
-                .into_iter()
-                .map(|(cid, tid, body)| {
-                    let title = topic_titles
-                        .get(&(cid, tid))
-                        .cloned()
-                        .unwrap_or_else(|| format!("Topic {tid}"));
-                    (cid, tid, title, body)
-                })
-                .collect();
-            let updated = new_docs.len();
-            let _ = tx.send_blocking(AppMsg::Ui(Box::new(move |s| {
-                let mut changed = !new_docs.is_empty();
-                for doc in new_docs {
-                    s.full_text.upsert_doc(doc);
-                }
-                for (cid, tid, title, body) in notes {
-                    s.full_text.upsert_note(cid, tid, &title, &body);
-                    changed = true;
-                }
-                if changed {
-                    s.full_text.save();
-                }
-                s.full_text_indexing = false;
-                s.bump_data_rev();
-                if notify {
-                    let total = s.full_text.len();
-                    s.push_toast(format!(
-                        "Search index ready ({total} documents, {updated} newly indexed)"
-                    ));
-                }
-            })));
-            if let Some(w) = waker {
-                w();
-            }
-        });
-    }
-
-    /// Exports all bookmarks, highlights, and study notes for the active course to Markdown.
-    pub fn export_course_revision_sheet(&mut self) {
-        let Some(course) = self.course.clone() else {
-            self.push_toast("Open a course first to export its revision sheet");
-            return;
-        };
-        let cid = course.id;
-        let title = course.title().to_owned();
-        let mut topic_titles = HashMap::new();
-        if let Some(toc) = self.content_cache.get(&cid) {
-            fn gather(mods: &[Module], map: &mut HashMap<u64, String>) {
-                for m in mods {
-                    for t in &m.topics {
-                        map.insert(t.topic_id, t.title.clone());
-                    }
-                    gather(&m.modules, map);
-                }
-            }
-            gather(&toc.modules, &mut topic_titles);
-        }
-        let store = self.annotations.clone();
-        self.spawn_bg(move |tx, waker| {
-            let msg = match store.export_revision_sheet(cid, &title, &topic_titles) {
-                Ok(Some(path)) => {
-                    let _ = crate::platform::show_in_folder(&path);
-                    format!("Saved revision sheet to {}", path.display())
-                }
-                Ok(None) => "No bookmarks, highlights, or notes found for this course".to_owned(),
-                Err(e) => format!("Revision export failed: {e}"),
-            };
-            let _ = tx.send_blocking(AppMsg::Ui(Box::new(move |s| s.push_toast(msg))));
-            if let Some(w) = waker {
-                w();
-            }
-        });
-    }
-
-    /// Starts a Quick Drill session from flashcards extracted from the current course's study notes.
-    pub fn start_course_note_flashcards(&mut self) {
-        let Some(course) = self.course.clone() else {
-            self.push_toast("Open a course first to drill note flashcards");
-            return;
-        };
-        let cid = course.id;
-        let title = course.title().to_owned();
-        let mut topic_titles = HashMap::new();
-        if let Some(toc) = self.content_cache.get(&cid) {
-            fn gather(mods: &[Module], map: &mut HashMap<u64, String>) {
-                for m in mods {
-                    for t in &m.topics {
-                        map.insert(t.topic_id, t.title.clone());
-                    }
-                    gather(&m.modules, map);
-                }
-            }
-            gather(&toc.modules, &mut topic_titles);
-        }
-        self.spawn_bulk(move |tx, waker| {
-            let mut cards = Vec::new();
-            for (tid, body) in cache::list_notes_for_course(cid) {
-                let ttitle = topic_titles
-                    .get(&tid)
-                    .cloned()
-                    .unwrap_or_else(|| format!("Topic {tid}"));
-                cards.extend(flashcards::from_markdown_note(&ttitle, &body));
-            }
-            let drill = flashcards::FlashcardDrill::new(format!("{title} Notes"), cards);
-            let _ = tx.send_blocking(AppMsg::Ui(Box::new(move |s| match drill {
-                Some(d) => s.flashcard_drill = Some(d),
-                None => s.push_toast(
-                    "No Q:/A: or ## Heading flashcards found in this course's notes",
-                ),
-            })));
-            if let Some(w) = waker {
-                w();
-            }
-        });
-    }
-
-    /// Exports flashcards from the current course's notes to an Anki-ready TSV file.
-    pub fn export_course_note_flashcards(&mut self) {
-        let Some(course) = self.course.clone() else {
-            self.push_toast("Open a course first to export flashcards");
-            return;
-        };
-        let cid = course.id;
-        let title = course.title().to_owned();
-        let mut topic_titles = HashMap::new();
-        if let Some(toc) = self.content_cache.get(&cid) {
-            fn gather(mods: &[Module], map: &mut HashMap<u64, String>) {
-                for m in mods {
-                    for t in &m.topics {
-                        map.insert(t.topic_id, t.title.clone());
-                    }
-                    gather(&m.modules, map);
-                }
-            }
-            gather(&toc.modules, &mut topic_titles);
-        }
-        self.spawn_bulk(move |tx, waker| {
-            let mut cards = Vec::new();
-            for (tid, body) in cache::list_notes_for_course(cid) {
-                let ttitle = topic_titles
-                    .get(&tid)
-                    .cloned()
-                    .unwrap_or_else(|| format!("Topic {tid}"));
-                cards.extend(flashcards::from_markdown_note(&ttitle, &body));
-            }
-            let msg = if cards.is_empty() {
-                "No Q:/A: or ## Heading flashcards found in this course's notes".to_owned()
-            } else {
-                match flashcards::export_anki_tsv(&title, &cards) {
-                    Ok(path) => {
-                        let _ = crate::platform::show_in_folder(&path);
-                        format!("Exported {} flashcards to {}", cards.len(), path.display())
-                    }
-                    Err(e) => format!("Flashcard export failed: {e}"),
-                }
-            };
-            let _ = tx.send_blocking(AppMsg::Ui(Box::new(move |s| s.push_toast(msg))));
-            if let Some(w) = waker {
-                w();
-            }
-        });
-    }
-
-    pub fn close_doc_preview(&mut self) {
-        self.save_current_media_position();
-        if let Some(prev) = &self.doc_preview {
-            prev.active_render_gen.store(0, Ordering::Relaxed);
-            #[cfg(target_os = "android")]
-            if let Some(preview::PageDocument::Pdf(path)) = &prev.document {
-                android_bridge::close_pdf(path);
-            }
-        }
-        self.page_worker = None;
-        #[cfg(target_os = "android")]
-        if let Some(preview::PageDocument::Pdf(path)) =
-            self.doc_preview.as_ref().and_then(|p| p.document.as_ref())
-        {
-            android_bridge::close_pdf(path);
-        }
-        self.doc_preview = None;
-    }
-
-    pub fn preview_selected_text(&self) -> Option<String> {
-        let prev = self.doc_preview.as_ref()?;
-        let sel = prev.selection?;
-        let ((sp, _), (ep, _)) = sel.ordered();
-        let mut parts = Vec::new();
-        for page_ix in sp..=ep {
-            let Some(layout) = prev.page_layouts.get(page_ix) else {
-                continue;
-            };
-            if let Some((start, end)) = sel.page_range(page_ix, layout.words.len()) {
-                let txt = layout.extract_text(start, end);
-                if !txt.is_empty() {
-                    parts.push(txt);
-                }
-            }
-        }
-        if parts.is_empty() {
-            None
-        } else {
-            Some(parts.join("\n\n"))
-        }
-    }
-
-    pub fn select_all_preview_text(&mut self) -> bool {
-        let Some(prev) = &mut self.doc_preview else {
-            return false;
-        };
-        let first = prev
-            .page_layouts
-            .iter()
-            .enumerate()
-            .find(|(_, l)| !l.words.is_empty())
-            .map(|(p, _)| (p, 0));
-        let last = prev
-            .page_layouts
-            .iter()
-            .enumerate()
-            .rev()
-            .find(|(_, l)| !l.words.is_empty())
-            .map(|(p, l)| (p, l.words.len() - 1));
-        if let (Some(anchor), Some(focus)) = (first, last) {
-            prev.selection = Some(PdfSelection {
-                anchor,
-                focus,
-                dragging: false,
-            });
-            true
-        } else {
-            false
-        }
     }
 
     fn yank_topic_path(&mut self, path: &std::path::Path, topic: &Arc<Topic>) {
@@ -4820,7 +3647,9 @@ impl RustZone {
     }
 
     fn resume_pending_assignment(&mut self) {
-        let Some(a) = &mut self.assignment else { return };
+        let Some(a) = &mut self.assignment else {
+            return;
+        };
         let Some(nav) = a.pending_nav else { return };
         if nav != self.navigation {
             return;
@@ -5122,16 +3951,19 @@ impl RustZone {
         self.quiz_failed.clear();
         self.quiz_text_edit.clear();
         self.quiz_picker = None;
-        let cached_summary = review.is_none().then(|| {
-            self.content_previews.values().find_map(|prev| match prev {
-                ContentPreview::Quiz(summary)
-                    if summary.course_id == course_id && summary.quiz_id == quiz_id =>
-                {
-                    Some(summary.as_ref().clone())
-                }
-                _ => None,
+        let cached_summary = review
+            .is_none()
+            .then(|| {
+                self.content_previews.values().find_map(|prev| match prev {
+                    ContentPreview::Quiz(summary)
+                        if summary.course_id == course_id && summary.quiz_id == quiz_id =>
+                    {
+                        Some(summary.as_ref().clone())
+                    }
+                    _ => None,
+                })
             })
-        }).flatten();
+            .flatten();
         let has_cached = cached_summary.is_some();
         self.quiz = Some(views::quiz::QuizSession {
             course_id,
@@ -5623,7 +4455,9 @@ impl RustZone {
         tx.pick_files(
             rune::FileDialogOptions::default(),
             move |s: &mut RustZone, res, _| {
-                if nav == s.navigation && let Ok(Some(handles)) = res {
+                if nav == s.navigation
+                    && let Ok(Some(handles)) = res
+                {
                     s.add_assignment_files(handles);
                 }
             },
@@ -5631,7 +4465,9 @@ impl RustZone {
     }
 
     fn add_assignment_files(&mut self, handles: Vec<rune::FileHandle>) {
-        let Some(a) = &mut self.assignment else { return };
+        let Some(a) = &mut self.assignment else {
+            return;
+        };
         a.drop_hover = false;
         if a.submitting || a.loading || a.detail.is_none() {
             return;
@@ -5831,11 +4667,12 @@ impl RustZone {
                 for _ in 0..ids.len().min(4) {
                     scope.spawn(|| {
                         loop {
-                            let Some(t) = work.lock().unwrap().next() else {
+                            let Some(t) = work.lock().unwrap_or_else(|e| e.into_inner()).next()
+                            else {
                                 break;
                             };
                             if let Ok(path) = client.download(&t) {
-                                saved.lock().unwrap().push((
+                                saved.lock().unwrap_or_else(|e| e.into_inner()).push((
                                     t.topic_id,
                                     path,
                                     cache::topic_revision(&t),
@@ -6322,20 +5159,24 @@ impl RustZone {
         let refresh_icon = if is_refreshing {
             let mut spinner = icon("loader", 14.0, rgb(p.accent))
                 .key("header/fetch")
-                .looping(LoopSpec::rotation(1.0))
+                .animate_if_enabled(LoopSpec::rotation(1.0))
                 .role("progressbar");
             if self.session_pending() {
                 refresh_hint = self.session_progress_label().to_owned();
             } else if let Some(progress) = fetch {
-                refresh_hint = progress.label;
-                if let Some(course) = progress.detail {
-                    refresh_hint.push(' ');
-                    refresh_hint.push_str(&course);
-                }
-                if let Some(fraction) = progress.fraction {
-                    refresh_hint.push_str(&format!(" · {:.0}%", fraction * 100.0));
-                    spinner = spinner.range_value(fraction as f64, 0.0, 1.0);
-                }
+                let base = progress.label.trim_end_matches('…');
+                refresh_hint = match (progress.detail.as_deref(), progress.fraction) {
+                    (Some(course), Some(fraction)) => {
+                        spinner = spinner.range_value(fraction as f64, 0.0, 1.0);
+                        format!("{base}: {course} ({:.0}%)", fraction * 100.0)
+                    }
+                    (Some(course), None) => format!("{base}: {course}"),
+                    (None, Some(fraction)) => {
+                        spinner = spinner.range_value(fraction as f64, 0.0, 1.0);
+                        format!("{base} ({:.0}%)", fraction * 100.0)
+                    }
+                    (None, None) => progress.label,
+                };
             }
             spinner.label(&refresh_hint)
         } else {
@@ -6417,12 +5258,10 @@ impl RustZone {
                 glass_group = glass_group.child(notifications);
             }
             (
-                glass_group
-                    .child(refresh)
-                    .child(
-                        icon_button("header/settings", "settings", "Settings")
-                            .on_press(|s: &mut RustZone| s.open_settings()),
-                    ),
+                glass_group.child(refresh).child(
+                    icon_button("header/settings", "settings", "Settings")
+                        .on_press(|s: &mut RustZone| s.open_settings()),
+                ),
                 search_row,
             )
         } else {
@@ -6537,7 +5376,11 @@ impl RustZone {
                 row()
                     .w_full()
                     .pt(10.0)
-                    .pb(if mobile_search_row.is_some() { 4.0 } else { 6.0 })
+                    .pb(if mobile_search_row.is_some() {
+                        4.0
+                    } else {
+                        6.0
+                    })
                     .pl(inset + chrome_insets.leading)
                     .pr(inset + chrome_insets.trailing)
                     .items_center()
@@ -7113,11 +5956,7 @@ impl RustZone {
                     .items_center()
                     .justify_between()
                     .gap(8.0)
-                    .child(
-                        text(badge)
-                            .font(font_mono(9.5, 700.0))
-                            .color(rgb(p.accent)),
-                    )
+                    .child(text(badge).font(font_mono(9.5, 700.0)).color(rgb(p.accent)))
                     .child(
                         text(meta_line)
                             .font(font_mono(10.0, 500.0))
@@ -7139,7 +5978,12 @@ impl RustZone {
             );
         Some(
             el().key("app/hover-peek-wrap")
-                .pin(None, None, Some(14.0 + safe_right), Some(14.0 + bottom_inset))
+                .pin(
+                    None,
+                    None,
+                    Some(14.0 + safe_right),
+                    Some(14.0 + bottom_inset),
+                )
                 .child(card),
         )
     }
@@ -7421,7 +6265,7 @@ impl RustZone {
                             .child(
                                 icon("loader", 14.0, rgb(p.accent))
                                     .key("update/banner-spin")
-                                    .looping(LoopSpec::rotation(0.9)),
+                                    .animate_if_enabled(LoopSpec::rotation(0.9)),
                             )
                             .child(
                                 text(prog_stage)
@@ -7623,7 +6467,6 @@ impl RustZone {
             .key("app/shell")
             .w_full()
             .h_full()
-            .on_key_preview(|s: &mut RustZone, ev, tx| s.on_key_preview(ev, tx))
             .on_secondary_press_local(|s: &mut RustZone, point, tx| {
                 s.open_workspace_context(point, tx)
             })
@@ -8198,6 +7041,7 @@ fn is_tiling_linux_desktop() -> bool {
 
 pub fn main_desktop() -> anyhow::Result<()> {
     prof::init();
+    let _instance_lock;
     #[cfg(target_os = "linux")]
     rune::set_app_id("rustzone");
     let app = {
@@ -8214,7 +7058,13 @@ pub fn main_desktop() -> anyhow::Result<()> {
         let is_rune_tooling = args.iter().any(|a| {
             matches!(
                 a.as_str(),
-                "--snap" | "--tree" | "--scene" | "--list-scenes" | "--script" | "--trace" | "--video"
+                "--snap"
+                    | "--tree"
+                    | "--scene"
+                    | "--list-scenes"
+                    | "--script"
+                    | "--trace"
+                    | "--video"
             )
         });
 
@@ -8234,6 +7084,19 @@ pub fn main_desktop() -> anyhow::Result<()> {
                             );
                         }
                     }
+                    let dir = cache::state_dir();
+                    api::private_dir(&dir)?;
+                    _instance_lock = std::fs::File::options()
+                        .read(true)
+                        .write(true)
+                        .create(true)
+                        .truncate(false)
+                        .open(dir.join("gui.lock"))?;
+                    _instance_lock.try_lock().map_err(|e| {
+                        anyhow::anyhow!(
+                            "Cannot lock RustZone state (another window may be running): {e}"
+                        )
+                    })?;
                     let _ = CLI_OPTIONS.set(Mutex::new(Some(opts)));
                 }
             }
@@ -8254,7 +7117,7 @@ pub fn main_desktop() -> anyhow::Result<()> {
         rune::App::new(build_app_spec())
             .titlebar(titlebar)
             .modifier_keys()
-            .on_key_capture(|s, ev, tx| s.on_key_preview(ev, tx))
+            .on_key_capture(|s, ev, tx| !s.palette_open && s.on_key_preview(ev, tx))
     };
     app.run();
     cache::flush_writes();
@@ -8267,7 +7130,9 @@ pub fn android_entry() {
     startup::init();
     // Currently a no-op on surface-dependent backends.
     rune::prewarm_gpu();
-    rune::run(build_app_spec());
+    rune::App::new(build_app_spec())
+        .on_key_capture(|s, ev, tx| !s.palette_open && s.on_key_preview(ev, tx))
+        .run();
     cache::flush_writes();
 }
 
@@ -8348,7 +7213,12 @@ mod assignment_submission_tests {
             let other = file.with_file_name("Cargo.lock");
             rt.frame(0.);
             rt.drop_files(
-                vec![file.clone(), file.clone(), other.clone(), file.parent().unwrap().into()],
+                vec![
+                    file.clone(),
+                    file.clone(),
+                    other.clone(),
+                    file.parent().unwrap().into(),
+                ],
                 Some((400., y)),
             );
             rt.frame(0.1);
@@ -8356,7 +7226,14 @@ mod assignment_submission_tests {
                 rt.update(|s, tx| {
                     s.poll(0.1 + i as f64 * 0.01, tx);
                 });
-                if !rt.state.assignment.as_ref().unwrap().selected_files.is_empty() {
+                if !rt
+                    .state
+                    .assignment
+                    .as_ref()
+                    .unwrap()
+                    .selected_files
+                    .is_empty()
+                {
                     break;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(5));
@@ -8389,7 +7266,10 @@ mod assignment_submission_tests {
                 assert!(refresh[0] + refresh[2] <= width - 15.0);
                 let (title, _) = rt.presented("header/course-title").unwrap();
                 let (header, _) = rt.presented("app/header").unwrap();
-                assert!(header[3] <= nav[3] + 17.0, "width={width} header={header:?}");
+                assert!(
+                    header[3] <= nav[3] + 17.0,
+                    "width={width} header={header:?}"
+                );
 
                 assert!(
                     nav[0] + nav[2] < title[0] && title[0] + title[2] < refresh[0],
@@ -8517,10 +7397,7 @@ mod assignment_submission_tests {
         s.open_course_topic(course_id, 9002);
         assert_eq!(s.view, View::Courses);
         assert!(s.course.is_none());
-        let reader = s
-            .reader
-            .as_ref()
-            .expect("HTML topic should open in reader");
+        let reader = s.reader.as_ref().expect("HTML topic should open in reader");
         assert_eq!(reader.course_id, Some(course_id));
         s.navigate_back();
         assert_eq!(s.view, View::Courses);
@@ -8538,8 +7415,15 @@ mod assignment_submission_tests {
         });
         rt.frame(0.);
         rt.frame(0.8);
-        let tid = rt.state.rows.iter().rev()
-            .find(|r| r.folder == "Assessments").unwrap().topic.topic_id;
+        let tid = rt
+            .state
+            .rows
+            .iter()
+            .rev()
+            .find(|r| r.folder == "Assessments")
+            .unwrap()
+            .topic
+            .topic_id;
         rt.click(&format!("files/folder/{tid}"));
         rt.frame(1.);
         assert_eq!(rt.state.course_tab, CourseTab::Content);
@@ -8547,10 +7431,13 @@ mod assignment_submission_tests {
         assert_eq!(rt.state.selected_content_topic().unwrap().topic_id, tid);
         assert!(rt.state.assignment.is_none());
         rt.update(|s, tx| {
-            assert!(s.on_key(&rune::KeyEvent {
-                key: rune::Key::Escape,
-                mods: Default::default(),
-            }, tx));
+            assert!(s.on_key(
+                &rune::KeyEvent {
+                    key: rune::Key::Escape,
+                    mods: Default::default(),
+                },
+                tx
+            ));
         });
         rt.frame(1.2);
         assert_eq!(rt.state.course_tab, CourseTab::Files);
@@ -8607,9 +7494,8 @@ mod assignment_submission_tests {
             s.open_course_at(course, CourseTab::Files);
         });
         // The course fixture also includes standalone assessments.
-        let first_file = |rows: &[ResourceRow]| {
-            rows.iter().find(|r| r.topic.file()).unwrap().topic.topic_id
-        };
+        let first_file =
+            |rows: &[ResourceRow]| rows.iter().find(|r| r.topic.file()).unwrap().topic.topic_id;
         rt.frame(0.);
         rt.frame(0.8);
         rt.click("files/select/21");
@@ -8701,7 +7587,7 @@ mod assignment_submission_tests {
             .state
             .scroll_memory
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .offsets
             .get(&dest)
             .copied()
@@ -8734,7 +7620,7 @@ mod assignment_submission_tests {
             .state
             .scroll_memory
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .offsets
             .get(&dest)
             .copied()
@@ -9190,7 +8076,7 @@ mod assignment_submission_tests {
     fn scaled_rasters_and_eviction_keep_recent_images() {
         let mut rt = runtime();
         let s = &mut rt.state;
-        s.image_cache = Some(ImageCache::new(Arc::new(|| {})));
+        s.image_cache = Some(Arc::new(ImageCache::new(Arc::new(|| {}))));
         let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("packaging/msix/logo-150.png");
         let original = s.image_cache.as_ref().unwrap().file(&path, 16., 2.);
         original.wait().unwrap();
@@ -9420,7 +8306,9 @@ mod assignment_submission_tests {
             s.fetches.listing = false;
             s.client = Some(Client::test_with_teaching_courses(&[]));
             s.tx_msg.try_send(AppMsg::Ui(Box::new(|_| {}))).unwrap();
-            rt.update(|s, tx| { s.poll(0.1, tx); });
+            rt.update(|s, tx| {
+                s.poll(0.1, tx);
+            });
             if close {
                 assert!(rt.state.assignment.is_none());
             } else {
@@ -9786,7 +8674,8 @@ impl ResourceRow {
             self.topic.created_date.as_deref()
         } else {
             self.topic.last_modified_date.as_deref()
-        }.filter(|s| !s.trim().is_empty())
+        }
+        .filter(|s| !s.trim().is_empty())
     }
 
     fn folder_label(&self) -> &str {
@@ -9795,4 +8684,49 @@ impl ResourceRow {
     fn selectable(&self, state: &RustZone) -> bool {
         self.topic.file() && !self.is_cached && !state.downloading.contains(&self.topic.topic_id)
     }
+}
+
+use crate::motion::MotionExt as _;
+
+type PaletteCache = (u64, String, Vec<PaletteScope>, Arc<Vec<PaletteItem>>);
+
+#[derive(Default)]
+struct IndexQuery {
+    text: String,
+    limit: usize,
+    revision: u64,
+    marker: Arc<()>,
+    hits: Vec<full_text::FullTextHit>,
+}
+
+#[derive(Default)]
+struct Recency<K>(std::collections::VecDeque<K>);
+impl<K: Eq + std::hash::Hash + Clone> Recency<K> {
+    fn touch(&mut self, key: &K) {
+        self.0.retain(|old| old != key);
+        self.0.push_back(key.clone());
+    }
+    fn make_room<V>(&mut self, cache: &mut HashMap<K, V>, key: &K, cap: usize) {
+        self.0.retain(|k| cache.contains_key(k));
+        if !cache.contains_key(key) {
+            while cache.len() >= cap {
+                let Some(old) = self.0.pop_front().or_else(|| cache.keys().next().cloned()) else {
+                    break;
+                };
+                cache.remove(&old);
+            }
+        }
+        self.touch(key);
+    }
+}
+
+#[test]
+fn recently_reused_entries_survive_eviction() {
+    let mut order = Recency::default();
+    let mut cache = HashMap::new();
+    for key in [1, 2, 1, 3] {
+        order.make_room(&mut cache, &key, 2);
+        cache.insert(key, key);
+    }
+    assert_eq!(cache, HashMap::from([(1, 1), (3, 3)]));
 }

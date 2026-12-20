@@ -840,7 +840,10 @@ impl Client {
         }
         self.author_json(course, "POST", &path, body.clone())?;
         let mut saved = current;
-        for (key, value) in body.as_object().unwrap() {
+        for (key, value) in body
+            .as_object()
+            .ok_or_else(|| anyhow::anyhow!("Invalid feedback payload"))?
+        {
             saved[key] = value.clone();
         }
         Ok(self.json(&path).unwrap_or(saved))
@@ -1077,7 +1080,12 @@ impl RustZone {
             let (folder, entries) = std::thread::scope(|s| {
                 let folder_h = s.spawn(|| c.managed_detail(id, Kind::Assignment, folder_id));
                 let entries = c.teaching_submissions(id, folder_id);
-                (folder_h.join().unwrap(), entries)
+                (
+                    folder_h
+                        .join()
+                        .unwrap_or_else(|_| Err(anyhow::anyhow!("Assignment worker failed"))),
+                    entries,
+                )
             });
             Ok(ManageData::Submissions {
                 folder: folder?,

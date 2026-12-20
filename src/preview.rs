@@ -20,16 +20,22 @@ fn open_pdf(path: &Path) -> Result<MuDocument> {
 }
 
 static CONVERSION_LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
-static PDF_IMAGE_CACHE: OnceLock<ImageCache> = OnceLock::new();
+static IMAGES: Mutex<std::sync::Weak<ImageCache>> = Mutex::new(std::sync::Weak::new());
+pub(crate) fn register_image_cache(cache: &Arc<ImageCache>) {
+    *IMAGES.lock().unwrap_or_else(|e| e.into_inner()) = Arc::downgrade(cache);
+}
 
 /// Raw pixels show immediately; filtered mip levels replace them asynchronously.
 /// Pixels' live source wakes the windows displaying the page when mips are ready.
 fn pdf_pixels(width: u32, height: u32, rgba: impl Into<Arc<[u8]>>) -> Pixels {
     let bytes: Arc<[u8]> = rgba.into();
     let pixels = Pixels::from_shared(width, height, Arc::clone(&bytes));
-    PDF_IMAGE_CACHE
-        .get_or_init(|| ImageCache::new(Arc::new(|| {})))
-        .rgba_into(&pixels, width, height, bytes);
+    let cache = IMAGES.lock().unwrap_or_else(|e| e.into_inner()).upgrade();
+    #[cfg(test)]
+    let cache = cache.or_else(|| Some(Arc::new(ImageCache::new(Arc::new(|| {})))));
+    if let Some(cache) = cache {
+        cache.rgba_into(&pixels, width, height, bytes);
+    }
     pixels
 }
 
@@ -81,7 +87,7 @@ pub fn preview_target_width_px(viewport_w: f32, zoom: f32, display_scale: f32) -
 }
 
 pub fn preview_resolution_changed(rendered_width: f32, target_width: f32) -> bool {
-    (rendered_width - target_width).abs() >= 1.0
+    (rendered_width - target_width).abs() >= (rendered_width * 0.02).max(2.0)
 }
 
 /// Bound individual page allocations and texture dimensions, not PDF point scale.
@@ -91,7 +97,7 @@ fn bounded_raster_width(target: f32, aspect: f32) -> f32 {
     let max_side = 8190.0;
     let aspect = aspect.max(0.01);
     let max_pixels: f32 = if cfg!(target_os = "android") {
-        5_000_000.0
+        2_750_000.0
     } else {
         18_000_000.0
     };
@@ -304,10 +310,7 @@ pub mod media;
 pub fn is_previewable(kind: &str) -> bool {
     media::supported(kind)
         || listing::supports(kind)
-        || matches!(
-            kind,
-            "PDF" | "DOCX" | "PPTX" | "XLSX" | "ODS"
-        )
+        || matches!(kind, "PDF" | "DOCX" | "PPTX" | "XLSX" | "ODS")
 }
 
 pub fn preview_target_dir(topic_id: u64, revision: &str) -> PathBuf {
@@ -350,18 +353,56 @@ pub(crate) fn warm_slide_fonts() {
     });
 }
 
+fn straight_rgba(mut pixels: Vec<u8>) -> Vec<u8> {
+    for pixel in pixels.as_chunks_mut::<4>().0 {
+        let alpha = u32::from(pixel[3]);
+        if alpha != 0 && alpha != 255 {
+            for c in &mut pixel[..3] {
+                *c = ((u32::from(*c) * 255 + alpha / 2) / alpha).min(255) as u8;
+            }
+        }
+    }
+    pixels
+}
+const INPUT_LIMIT: u64 = if cfg!(target_os = "android") {
+    48 << 20
+} else {
+    256 << 20
+};
+fn office_bytes(path: &Path) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let mut data = Vec::new();
+    fs::File::open(path)?
+        .take(INPUT_LIMIT + 1)
+        .read_to_end(&mut data)?;
+    anyhow::ensure!(
+        data.len() as u64 <= INPUT_LIMIT,
+        "Office document too large"
+    );
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(&data))?;
+    anyhow::ensure!(zip.len() <= 16384, "Too many Office document parts");
+    let mut remaining = INPUT_LIMIT * 2;
+    for ix in 0..zip.len() {
+        let entry = zip.by_index_raw(ix)?;
+        remaining = remaining
+            .checked_sub(entry.size())
+            .ok_or_else(|| anyhow::anyhow!("Office document expands beyond preview limit"))?;
+    }
+    drop(zip);
+    Ok(data)
+}
 impl PageSource {
     pub fn open(&self) -> Result<PageDocument> {
         match self {
             Self::Pdf(path) => Ok(PageDocument::Pdf(path.clone())),
             Self::Pptx(path) => {
                 warm_slide_fonts();
-                let deck = deckcraft_pptx::import(&fs::read(path)?)
+                let deck = deckcraft_pptx::import(&office_bytes(path)?)
                     .map_err(|e| anyhow::anyhow!("Could not read PPTX presentation: {e}"))?;
                 Ok(PageDocument::Slides(Arc::new(slides::Slides::new(deck)?)))
             }
             Self::Docx(path) => {
-                let bytes = fs::read(path)?;
+                let bytes = office_bytes(path)?;
                 let doc = wordcraft_docx::read(&bytes)
                     .map_err(|e| anyhow::anyhow!("Could not read DOCX document: {e}"))?;
                 drop(bytes);
@@ -445,12 +486,13 @@ impl PageDocument {
                 // Render the opening window in bounded parallel chunks (1 on Android, 2 on desktop)
                 // to cap peak RGBA slide memory while keeping initial slides responsive.
                 let max_parallel = if cfg!(target_os = "android") { 1 } else { 2 };
-                if max_parallel > 1 && indices.len() > 1 && indices.len() <= INITIAL_RENDER_PAGES && active() {
-                    let valid: Vec<usize> = indices
-                        .iter()
-                        .copied()
-                        .filter(|&i| i < s.len())
-                        .collect();
+                if max_parallel > 1
+                    && indices.len() > 1
+                    && indices.len() <= INITIAL_RENDER_PAGES
+                    && active()
+                {
+                    let valid: Vec<usize> =
+                        indices.iter().copied().filter(|&i| i < s.len()).collect();
                     for chunk in valid.chunks(max_parallel) {
                         if !active() {
                             break;
@@ -487,12 +529,13 @@ impl PageDocument {
             }
             Self::Word(doc) => {
                 let max_parallel = if cfg!(target_os = "android") { 1 } else { 2 };
-                if max_parallel > 1 && indices.len() > 1 && indices.len() <= INITIAL_RENDER_PAGES && active() {
-                    let valid: Vec<usize> = indices
-                        .iter()
-                        .copied()
-                        .filter(|&i| i < doc.len())
-                        .collect();
+                if max_parallel > 1
+                    && indices.len() > 1
+                    && indices.len() <= INITIAL_RENDER_PAGES
+                    && active()
+                {
+                    let valid: Vec<usize> =
+                        indices.iter().copied().filter(|&i| i < doc.len()).collect();
                     for chunk in valid.chunks(max_parallel) {
                         if !active() {
                             break;
@@ -551,8 +594,8 @@ pub fn prepare_pages(
     anyhow::ensure!(active(), "Preview closed");
     if kind != "PDF" {
         anyhow::ensure!(
-            fs::metadata(source)?.len() <= 256 * 1024 * 1024,
-            "Preview input exceeds 256 MiB"
+            fs::metadata(source)?.len() <= INPUT_LIMIT,
+            "Preview input exceeds the size limit"
         );
     }
     match kind {
@@ -822,14 +865,21 @@ fn inspect_pdf_layouts(
     let aspects = crate::android_bridge::pdf_inspect_aspects(pdf_path)?;
     let total = aspects.len();
     anyhow::ensure!(active(), "Preview closed");
-    let layouts = aspects
+    let mut layouts: Vec<_> = aspects
         .into_iter()
         .map(|aspect| PdfPageLayout {
             aspect: aspect.clamp(0.35, 2.5),
-            words: Vec::new(),
-            links: Vec::new(),
+            ..Default::default()
         })
         .collect();
+    for (ix, layout) in layouts.iter_mut().take(100).enumerate() {
+        anyhow::ensure!(active(), "Preview closed");
+        match crate::android_bridge::pdf_page_layout(pdf_path, ix) {
+            Ok(Some(page)) => *layout = page,
+            Ok(None) => break,
+            Err(_) => continue,
+        }
+    }
     Ok((total, layouts))
 }
 
@@ -877,6 +927,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn office_rgba_conversion_reuses_the_allocation() {
+        let data = vec![64, 0, 128, 128, 1, 2, 3, 255];
+        let ptr = data.as_ptr();
+        let straight = straight_rgba(data);
+        assert_eq!(ptr, straight.as_ptr());
+        assert_eq!(straight, [128, 0, 255, 128, 1, 2, 3, 255]);
+    }
+    #[test]
     fn pdf_pages_gain_filtered_mipmaps_without_losing_the_full_resolution() {
         let pixels = pdf_pixels(256, 256, vec![255; 256 * 256 * 4]);
         assert_eq!(pixels.size(), (256, 256));
@@ -903,7 +961,7 @@ mod tests {
         for aspect in [0.5, 1.414, 4.0, 20.0] {
             let width = bounded_raster_width(8192.0, aspect);
             let max_pixels = if cfg!(target_os = "android") {
-                5_000_000.0
+                2_750_000.0
             } else {
                 24_000_000.0
             };
@@ -1077,7 +1135,11 @@ thread_local! {
 
 /// Drops any cached `MuDocument` held on the current worker thread (used by long-lived pools
 /// like `INSPECTOR_POOL` so they don't permanently retain open PDFs across views).
-pub(crate) fn release_thread_pdf() {
+pub(crate) fn release_thread_pdf(_doc: &PageDocument) {
+    #[cfg(target_os = "android")]
+    if let PageDocument::Pdf(path) = _doc {
+        crate::android_bridge::close_pdf(path);
+    }
     #[cfg(not(target_os = "android"))]
     OPEN_PDF.with(|slot| {
         slot.borrow_mut().take();

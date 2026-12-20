@@ -20,10 +20,11 @@ pub fn register_trim(tx: async_channel::Sender<crate::AppMsg>, wake: rune::Waker
 pub extern "system" fn Java_io_github_qwlp_rustzone_RustZoneBridge_nativeTrimMemory(
     _: JNIEnv<'_>,
     _: JClass<'_>,
+    level: i32,
 ) {
     let _ = std::panic::catch_unwind(|| {
         if let Some((tx, wake)) = TRIM.lock().unwrap_or_else(|e| e.into_inner()).clone() {
-            let _ = tx.try_send(crate::AppMsg::TrimMemory);
+            let _ = tx.try_send(crate::AppMsg::TrimMemory(level));
             wake();
         }
     });
@@ -43,8 +44,7 @@ pub extern "system" fn Java_io_github_qwlp_rustzone_RustZoneBridge_nativeSystemT
 }
 
 pub fn is_dark_mode() -> bool {
-    with_bridge(|env, obj| Ok(env.call_method(obj, "isDarkMode", "()Z", &[])?.z()?))
-        .unwrap_or(true)
+    with_bridge(|env, obj| Ok(env.call_method(obj, "isDarkMode", "()Z", &[])?.z()?)).unwrap_or(true)
 }
 
 pub fn set_light_system_bars(light: bool) {
@@ -639,4 +639,58 @@ pub fn app_icon(ext: &str) -> Option<Vec<u8>> {
     })
     .ok()
     .flatten()
+}
+
+pub fn pdf_page_layout(path: &Path, index: usize) -> Result<Option<crate::preview::PdfPageLayout>> {
+    with_bridge(|env, bridge| {
+        let path = env.new_string(path.to_string_lossy())?;
+        let obj = env
+            .call_method(
+                bridge,
+                "pdfPageLayout",
+                "(Ljava/lang/String;I)Ljava/lang/String;",
+                &[JValue::Object(&path), JValue::Int(index as i32)],
+            )?
+            .l()?;
+        if obj.is_null() {
+            return Ok(None);
+        }
+        let data = java_text(env, &JString::from(obj));
+        Ok(Some(serde_json::from_str(&data)?))
+    })
+}
+pub fn copy_local_file(path: &Path) -> Result<()> {
+    with_bridge(|env, bridge| {
+        let path = env.new_string(path.to_string_lossy())?;
+        env.call_method(
+            bridge,
+            "copyLocalFile",
+            "(Ljava/lang/String;)V",
+            &[JValue::Object(&path)],
+        )?;
+        Ok(())
+    })
+}
+pub fn paste_local_files() -> Result<Vec<PathBuf>> {
+    with_bridge(|env, bridge| {
+        let root = env.new_string(
+            crate::cache::cache_dir()
+                .join("lecturer-attachments")
+                .to_string_lossy(),
+        )?;
+        let obj = env
+            .call_method(
+                bridge,
+                "pasteLocalFiles",
+                "(Ljava/lang/String;)Ljava/lang/String;",
+                &[JValue::Object(&root)],
+            )?
+            .l()?;
+        let data = java_text(env, &JString::from(obj));
+        let paths: Vec<PathBuf> = serde_json::from_str(&data)?;
+        for path in &paths {
+            crate::cache::touch_download(&crate::cache::cache_dir(), path);
+        }
+        Ok(paths)
+    })
 }

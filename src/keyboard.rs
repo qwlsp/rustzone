@@ -136,10 +136,12 @@ impl RustZone {
             }
             let move_next = event.key == Key::Down
                 || (event.key == Key::Tab && !event.mods.shift)
-                || (event.mods.ctrl && matches!(&event.key, Key::Text(c) if c.eq_ignore_ascii_case("n")));
+                || (event.mods.ctrl
+                    && matches!(&event.key, Key::Text(c) if c.eq_ignore_ascii_case("n")));
             let move_prev = event.key == Key::Up
                 || (event.key == Key::Tab && event.mods.shift)
-                || (event.mods.ctrl && matches!(&event.key, Key::Text(c) if c.eq_ignore_ascii_case("p")));
+                || (event.mods.ctrl
+                    && matches!(&event.key, Key::Text(c) if c.eq_ignore_ascii_case("p")));
             if move_next || move_prev || matches!(event.key, Key::PageDown | Key::PageUp) {
                 let len = self.palette_results().len();
                 if len > 0 {
@@ -153,7 +155,14 @@ impl RustZone {
                         _ => (current + len - 1) % len,
                     };
                     self.sync_palette_theme_preview();
-                    tx.scroll_into_view_in("scroll/palette", format!("pal/item/{}", self.palette_selected));
+                    tx.scroll_into_view_in(
+                        "scroll/palette",
+                        format!(
+                            "pal/{}/{}",
+                            if len > 16 { "row" } else { "item" },
+                            self.palette_selected
+                        ),
+                    );
                 }
                 return true;
             }
@@ -182,10 +191,6 @@ impl RustZone {
     }
 
     pub(super) fn on_key(&mut self, event: &KeyEvent, tx: &mut Tx) -> bool {
-        if self.on_key_preview(event, tx) {
-            return true;
-        }
-
         // Any non-modifier key cancels Hold-Alt dwell so Alt+Tab / Alt+Left never flash hints.
         if !event.mods.alt {
             self.alt_pressed_at = None;
@@ -204,7 +209,10 @@ impl RustZone {
             && self.assignment.is_none()
             && self.quiz.is_none()
             && let Key::Text(ref t) = event.key
-            && let Some(digit) = t.chars().next().filter(|c| t.len() == 1 && ('1'..='6').contains(c))
+            && let Some(digit) = t
+                .chars()
+                .next()
+                .filter(|c| t.len() == 1 && ('1'..='6').contains(c))
         {
             let idx = (digit as u8 - b'1') as usize;
             let teaching = self
@@ -381,7 +389,10 @@ impl RustZone {
             && !event.mods.cmd
             && !event.mods.alt
             && self.note_editor.is_none()
-            && self.doc_preview.as_ref().is_some_and(|p| p.player.is_some())
+            && self
+                .doc_preview
+                .as_ref()
+                .is_some_and(|p| p.player.is_some())
         {
             match &event.key {
                 Key::Text(t) if t == "," => {
@@ -407,35 +418,34 @@ impl RustZone {
             && !self.palette_open
             && !self.settings_modal
             && self.note_editor.is_none()
+            && let Key::Text(ref t) = event.key
         {
-            if let Key::Text(ref t) = event.key {
-                if t == "["
-                    && let Some(idx) = self.lecturer.manage.selected_entry
-                    && idx > 0
-                {
-                    self.lecturer.manage.select_entry(idx - 1);
-                    self.lecturer_active_criterion = 0;
-                    return true;
-                }
-                if t == "]"
-                    && let Some(idx) = self.lecturer.manage.selected_entry
-                    && idx + 1 < self.lecturer.manage.entries.len()
-                {
-                    self.lecturer.manage.select_entry(idx + 1);
-                    self.lecturer_active_criterion = 0;
-                    return true;
-                }
-                if t.len() == 1
-                    && let Some(ch) = t.chars().next()
-                    && ('1'..='9').contains(&ch)
-                    && !self.lecturer.manage.criteria.is_empty()
-                {
-                    let len = self.lecturer.manage.criteria.len();
-                    let ix = self.lecturer_active_criterion.min(len - 1);
-                    self.lecturer.manage.criteria[ix].score = rune::TextEdit::new(t);
-                    self.lecturer_active_criterion = (ix + 1) % len;
-                    return true;
-                }
+            if t == "["
+                && let Some(idx) = self.lecturer.manage.selected_entry
+                && idx > 0
+            {
+                self.lecturer.manage.select_entry(idx - 1);
+                self.lecturer_active_criterion = 0;
+                return true;
+            }
+            if t == "]"
+                && let Some(idx) = self.lecturer.manage.selected_entry
+                && idx + 1 < self.lecturer.manage.entries.len()
+            {
+                self.lecturer.manage.select_entry(idx + 1);
+                self.lecturer_active_criterion = 0;
+                return true;
+            }
+            if t.len() == 1
+                && let Some(ch) = t.chars().next()
+                && ('1'..='9').contains(&ch)
+                && !self.lecturer.manage.criteria.is_empty()
+            {
+                let len = self.lecturer.manage.criteria.len();
+                let ix = self.lecturer_active_criterion.min(len - 1);
+                self.lecturer.manage.criteria[ix].score = rune::TextEdit::new(t);
+                self.lecturer_active_criterion = (ix + 1) % len;
+                return true;
             }
         }
 
@@ -729,17 +739,17 @@ impl RustZone {
             || self.lightbox_image.is_some()
             || self.note_editor.is_some();
         if !modal_open {
-            if (event.mods.alt && event.key == Key::Left) || event.is_command('[') {
-                if self.can_navigate_back() {
-                    self.navigate_back();
-                    return true;
-                }
+            if ((event.mods.alt && event.key == Key::Left) || event.is_command('['))
+                && self.can_navigate_back()
+            {
+                self.navigate_back();
+                return true;
             }
-            if (event.mods.alt && event.key == Key::Right) || event.is_command(']') {
-                if self.can_navigate_forward() {
-                    self.navigate_forward();
-                    return true;
-                }
+            if ((event.mods.alt && event.key == Key::Right) || event.is_command(']'))
+                && self.can_navigate_forward()
+            {
+                self.navigate_forward();
+                return true;
             }
         }
 

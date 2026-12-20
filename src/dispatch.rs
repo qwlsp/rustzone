@@ -4,6 +4,10 @@ impl RustZone {
     pub(super) fn poll(&mut self, now_secs: f64, tx: &mut Tx) -> bool {
         let _span = crate::prof_span!("RustZone::poll");
         let mut changed = false;
+        if let Some(message) = cache::take_storage_notice() {
+            self.push_toast(message);
+            changed = true;
+        }
         if theme::tick_transition() {
             changed = true;
             if theme::is_transitioning() {
@@ -56,7 +60,9 @@ impl RustZone {
             if elapsed >= dwell {
                 self.prefetch_candidate = None;
                 self.warm_topic_note(cid, tid);
-                if self.selected_content_topic().is_some_and(|t| t.topic_id == tid)
+                if self
+                    .selected_content_topic()
+                    .is_some_and(|t| t.topic_id == tid)
                     && let Some(toc) = self.content_cache.get(&cid).cloned()
                     && let Some(topic) = toc.modules.iter().find_map(|m| m.find_topic(tid))
                 {
@@ -85,8 +91,10 @@ impl RustZone {
             if let Some(cid) = self.course.as_ref().map(|c| c.id)
                 && let Ok(mut mem) = self.scroll_memory.lock()
             {
-                mem.offsets.remove(&Destination::Course(cid, CourseTab::Content));
-                mem.offsets.remove(&Destination::Course(cid, CourseTab::Files));
+                mem.offsets
+                    .remove(&Destination::Course(cid, CourseTab::Content));
+                mem.offsets
+                    .remove(&Destination::Course(cid, CourseTab::Files));
                 mem.pending_restore = None;
             }
             tx.scroll_to("scroll/content-list", 0., 0.);
@@ -109,7 +117,7 @@ impl RustZone {
                         && let Some(&offset) = mem.offsets.get(&dest)
                         && (offset[0] > 0.5 || offset[1] > 0.5)
                     {
-                        mem.pending_restore = Some((dest, offset, 2));
+                        mem.pending_restore = Some((dest, offset, 0));
                         tx.scroll_to_instant(key, offset[0], offset[1]);
                         changed = true;
                     } else {
@@ -248,11 +256,8 @@ impl RustZone {
                 self.spawn_bulk(move |tx, waker| {
                     let stamp = theme::ThemeStamp::current(&theme::theme_source_path());
                     if stamp != prev_stamp {
-                        let loaded = theme::Theme::load_with_overrides(
-                            None,
-                            ui_font.as_deref(),
-                            ui_size,
-                        );
+                        let loaded =
+                            theme::Theme::load_with_overrides(None, ui_font.as_deref(), ui_size);
                         let _ = tx.send_blocking(AppMsg::Ui(Box::new(move |s| {
                             if s.state.theme_override.is_none() {
                                 s.theme_stamp = stamp;
@@ -289,7 +294,10 @@ impl RustZone {
                         let added = a.selected_files.len() - before;
                         if added > 0 {
                             a.show_submission_form = true;
-                            self.push_toast(format!("Attached {added} file{}", if added == 1 { "" } else { "s" }));
+                            self.push_toast(format!(
+                                "Attached {added} file{}",
+                                if added == 1 { "" } else { "s" }
+                            ));
                         } else if failed == 0 {
                             self.push_toast("Files already attached");
                         }
@@ -324,9 +332,27 @@ impl RustZone {
                         }
                     }
                 }
-                AppMsg::TrimMemory => {
+                AppMsg::TrimMemory(level) => {
+                    if level < 15 {
+                        self.decoded_images.retain(|_, entry| {
+                            entry.used.get().saturating_add(8) >= self.image_clock.get()
+                        });
+                        if let Some(prev) = &mut self.doc_preview {
+                            prev.trim_pages();
+                        }
+                        continue;
+                    }
+                    if level >= 60
+                        && self.doc_preview.as_ref().is_some_and(|p| {
+                            p.document.is_some() || p.office.is_some() || p.archive_parent.is_some()
+                        })
+                    {
+                        self.close_doc_preview();
+                        self.push_toast("Closed preview to free memory");
+                    }
                     self.clear_inline_previews();
                     self.page_cache.clear();
+                    self.reader_order.0.clear();
                     self.notification_cache.set(None);
                     *self.notice_cache.borrow_mut() = Default::default();
                     self.rich_cache.borrow_mut().clear();
@@ -339,13 +365,13 @@ impl RustZone {
                     *self.palette_cache.borrow_mut() = Default::default();
                     self.app_icons.clear();
                     self.full_text.clear();
-                    self.what_if_edits.clear();
+                    self.index_epoch += 1;
+                    self.index_revision += 1;
+                    self.lightbox_image = None;
                     let keep_course = self.course.as_ref().map(|c| c.id);
                     let visible_ids: HashSet<u64> =
                         self.visible_courses_cache.iter().map(|c| c.id).collect();
-                    let keep = |cid: &u64| {
-                        visible_ids.contains(cid) || keep_course == Some(*cid)
-                    };
+                    let keep = |cid: &u64| visible_ids.contains(cid) || keep_course == Some(*cid);
                     self.content_cache.retain(|cid, _| keep(cid));
                     self.news_cache.retain(|cid, _| keep(cid));
                     self.activity_cache.retain(|cid, _| keep(cid));
@@ -359,6 +385,7 @@ impl RustZone {
                     });
                     if self.reader.is_none() {
                         self.page_images.clear();
+                        self.image_order.0.clear();
                     }
                     if let Some(prev) = &mut self.doc_preview {
                         let visible = prev.visible_range.0..prev.visible_range.1;
@@ -504,8 +531,14 @@ impl RustZone {
                         self.course_tab = CourseTab::Activity;
                     }
                     self.client = Some(client);
-                    if self.course_tab == CourseTab::Grades && let Some(course) = &self.course {
-                        self.fetch_course_quizzes(course.id);
+                    if let Some(cid) = self.course.as_ref().map(|c| c.id) {
+                        if matches!(self.course_tab, CourseTab::Grades | CourseTab::Quizzes) {
+                            self.fetch_course_quizzes(cid);
+                        }
+                        if self.view == View::Course {
+                            self.fetches
+                                .select(cid, fetch::resources_for_tab(self.course_tab));
+                        }
                     }
                     self.courses = courses;
                     self.bump_data_rev();
@@ -540,7 +573,7 @@ impl RustZone {
                 }
                 AppMsg::ContentLoaded(id, toc) => {
                     self.content_cache.insert(id, Arc::clone(&toc));
-                    self.bump_data_rev();
+                    self.bump_resource_rev(Some(fetch::Resource::Content));
                     if self.course.as_ref().map(|c| c.id) == Some(id) {
                         self.toc = Some(Arc::clone(&toc));
                         self.load_module_banners();
@@ -562,7 +595,7 @@ impl RustZone {
                         }
                     }
                     self.news_cache.insert(id, news);
-                    self.bump_data_rev();
+                    self.bump_resource_rev(Some(fetch::Resource::News));
                 }
                 AppMsg::ActivityLoaded(id, items) => {
                     if self.course.as_ref().map(|c| c.id) == Some(id) {
@@ -573,12 +606,12 @@ impl RustZone {
                         }
                     }
                     self.activity_cache.insert(id, items);
-                    self.bump_data_rev();
+                    self.bump_resource_rev(Some(fetch::Resource::Activity));
                 }
                 AppMsg::GradesLoaded(id, grades) => {
                     self.observe_grades(id, &grades);
                     self.grades_cache.insert(id, grades);
-                    self.bump_data_rev();
+                    self.bump_resource_rev(Some(fetch::Resource::Grades));
                     if self.course.as_ref().is_some_and(|c| c.id == id) {
                         rows_dirty = true;
                     }
@@ -591,7 +624,7 @@ impl RustZone {
                         cache::save_deadlines(id, &deadlines);
                     }
                     self.deadlines_cache.insert(id, deadlines);
-                    self.bump_data_rev();
+                    self.bump_resource_rev(Some(fetch::Resource::Deadlines));
                     if self.course.as_ref().is_some_and(|c| c.id == id) {
                         rows_dirty = true;
                     }
@@ -752,18 +785,13 @@ impl RustZone {
                     if nav == self.navigation {
                         match result {
                             Ok(doc) => {
-                                if !key.is_empty()
-                                    && self.page_cache.len() >= 24
-                                    && let Some(evict) = self.page_cache.keys().next().cloned()
-                                {
-                                    self.page_cache.remove(&evict);
-                                }
                                 if let Some(r) = &self.reader
                                     && !r.is_announcement
                                 {
                                     self.record_file_read(r.topic.topic_id);
                                 }
                                 if !key.is_empty() {
+                                    self.reader_order.make_room(&mut self.page_cache, &key, 24);
                                     self.page_cache.insert(key, Arc::clone(&doc));
                                 }
                                 let mut missing_imgs = Vec::new();
@@ -771,6 +799,7 @@ impl RustZone {
                                 for b in &doc.blocks {
                                     if let reader::Block::Image { url, .. } = b {
                                         if let Some(path) = self.page_images.get(url) {
+                                            self.image_order.touch(url);
                                             cached_paths.push(path.clone());
                                         } else {
                                             missing_imgs.push(url.clone());
@@ -799,11 +828,7 @@ impl RustZone {
                     }
                 }
                 AppMsg::ReaderImageLoaded { url, path } => {
-                    if self.page_images.len() >= 512
-                        && let Some(key) = self.page_images.keys().next().cloned()
-                    {
-                        self.page_images.remove(&key);
-                    }
+                    self.image_order.make_room(&mut self.page_images, &url, 512);
                     self.page_images.insert(url, path.clone());
                     self.ensure_image_loaded(path);
                 }
@@ -877,10 +902,9 @@ impl RustZone {
                                     .lock()
                                     .map(|d| d.1.clamp(1.0, 2.0))
                                     .unwrap_or(1.0);
-                                prev.image = self
-                                    .image_cache
-                                    .as_ref()
-                                    .map(|cache| cache.file_scaled(&local_path, max_logical, scale));
+                                prev.image = self.image_cache.as_ref().map(|cache| {
+                                    cache.file_scaled(&local_path, max_logical, scale)
+                                });
                             }
                             if preview::media::supported(&prev.kind) {
                                 let result = url::Url::from_file_path(&local_path)
@@ -893,23 +917,28 @@ impl RustZone {
                                         )
                                     });
                                 match result {
+                                    #[allow(unused_mut)]
                                     Ok(mut player) => {
                                         let saved_rate = self.state.media_playback_rate;
                                         if (saved_rate - 1.0).abs() > 0.01 {
                                             player.set_rate(saved_rate);
                                         }
-                                        let resume_pos = prev
-                                            .pending_media_seek
-                                            .take()
-                                            .or_else(|| self.state.media_positions.get(&prev.topic.topic_id).copied());
+                                        let resume_pos =
+                                            prev.pending_media_seek.take().or_else(|| {
+                                                self.state
+                                                    .media_positions
+                                                    .get(&prev.topic.topic_id)
+                                                    .copied()
+                                            });
                                         if let Some(pos) = resume_pos
                                             && pos >= 5.0
                                         {
                                             player.seek(pos);
                                             let mins = (pos as u64) / 60;
                                             let secs = (pos as u64) % 60;
-                                            pending_toast =
-                                                Some(format!("Resumed playback at {mins}:{secs:02}"));
+                                            pending_toast = Some(format!(
+                                                "Resumed playback at {mins}:{secs:02}"
+                                            ));
                                         }
                                         prev.player = Some(player);
                                     }
@@ -1018,36 +1047,7 @@ impl RustZone {
                         prev.in_flight_pages.remove(&page_ix);
                         prev.failed_attempts.remove(&page_ix);
                         prev.failed_pages.remove(&page_ix);
-                        let image_bytes = |pixels: &Pixels| {
-                            let (w, h) = pixels.size();
-                            // Include the filtered mip chain (about 1/3 extra).
-                            w as usize * h as usize * 4 * 4 / 3
-                        };
-                        let mut cached_bytes: usize =
-                            prev.page_images.values().map(image_bytes).sum();
-                        while prev.page_images.len() > preview::MAX_CACHED_PREVIEW_PAGES
-                            || cached_bytes > preview::MAX_CACHED_PREVIEW_BYTES
-                        {
-                            let center = (prev.desired_range.0 + prev.desired_range.1) / 2;
-                            let Some(evict_ix) = prev
-                                .page_images
-                                .keys()
-                                .copied()
-                                .filter(|&k| {
-                                    !(prev.visible_range.0..prev.visible_range.1).contains(&k)
-                                })
-                                .max_by_key(|&k| k.abs_diff(center))
-                            else {
-                                break;
-                            };
-                            if let Some(pixels) = prev.page_images.remove(&evict_ix) {
-                                cached_bytes = cached_bytes.saturating_sub(image_bytes(&pixels));
-                            }
-                            prev.fresh_pages.remove(&evict_ix);
-                            // Don't rerender evicted lookahead on every poll.
-                            prev.deferred_pages.insert(evict_ix);
-                        }
-                        prev.loaded_pages = prev.page_images.len();
+                        prev.trim_pages();
                     }
                 }
                 AppMsg::DocPreviewBatchDone {
@@ -1091,6 +1091,7 @@ impl RustZone {
                         );
                         prev.desired_range =
                             (start.min(prev.total_pages), end.min(prev.total_pages));
+                        prev.trim_pages();
                         self.ensure_preview_pages();
                     }
                 }
@@ -1128,6 +1129,7 @@ impl RustZone {
                             for block in &doc.blocks {
                                 if let reader::Block::Image { url, .. } = block {
                                     if let Some(path) = self.page_images.get(url) {
+                                        self.image_order.touch(url);
                                         cached_paths.push(path.clone());
                                     } else {
                                         missing.push(url.clone());
@@ -1159,6 +1161,7 @@ impl RustZone {
                                 for block in &doc.blocks {
                                     if let reader::Block::Image { url, .. } = block {
                                         if let Some(path) = self.page_images.get(url) {
+                                            self.image_order.touch(url);
                                             cached_paths.push(path.clone());
                                         } else {
                                             missing.push(url.clone());
@@ -1176,10 +1179,10 @@ impl RustZone {
                         ContentPreview::Quiz(summary) => {
                             let (course, quiz) = (summary.course_id, summary.quiz_id);
                             if !summary.attempts.is_empty()
-                                && let Some(item) =
-                                    self.course_quizzes.get_mut(&course).and_then(|list| {
-                                        list.iter_mut().find(|q| q.quiz_id == quiz)
-                                    })
+                                && let Some(item) = self
+                                    .course_quizzes
+                                    .get_mut(&course)
+                                    .and_then(|list| list.iter_mut().find(|q| q.quiz_id == quiz))
                             {
                                 item.history = Some(crate::quiz::QuizHistory::from_records(
                                     &summary.attempts,
@@ -1608,16 +1611,15 @@ impl RustZone {
                                     .course_quizzes
                                     .get_mut(&course)
                                     .and_then(|list| list.iter_mut().find(|q| q.quiz_id == quiz))
+                                    && let Some(summary) = &qs.summary
                                 {
-                                    if let Some(summary) = &qs.summary {
-                                        item.history = Some(crate::quiz::QuizHistory {
-                                            fetched: std::time::Instant::now(),
-                                            used: summary.completed_attempts + 1,
-                                            ongoing: false,
-                                            review: Some(attempt_id),
-                                            grade: None,
-                                        });
-                                    }
+                                    item.history = Some(crate::quiz::QuizHistory {
+                                        fetched: std::time::Instant::now(),
+                                        used: summary.completed_attempts + 1,
+                                        ongoing: false,
+                                        review: Some(attempt_id),
+                                        grade: None,
+                                    });
                                 }
                                 self.update_assessment_status(
                                     api::DeadlineKind::Quiz,
@@ -1728,9 +1730,13 @@ impl RustZone {
                                 let imgs: Vec<String> = res
                                     .questions
                                     .iter()
-                                    .flat_map(|q| q.prompt_doc.iter().chain(
-                                        q.options.iter().filter_map(|opt| opt.label_doc.as_ref())
-                                    ))
+                                    .flat_map(|q| {
+                                        q.prompt_doc.iter().chain(
+                                            q.options
+                                                .iter()
+                                                .filter_map(|opt| opt.label_doc.as_ref()),
+                                        )
+                                    })
                                     .flat_map(|d| d.blocks.iter())
                                     .filter_map(|b| match b {
                                         reader::Block::Image { url, .. } => Some(url.clone()),
@@ -1982,6 +1988,7 @@ impl RustZone {
                 } => {
                     self.available_themes = themes;
                     if let Some(f) = fonts {
+                        self.font_search_names = f.iter().map(|n| n.to_lowercase()).collect();
                         self.available_fonts = f;
                     }
                     self.cache_stats = cache_stats;
@@ -2032,6 +2039,8 @@ impl RustZone {
                 AppMsg::Error(e) => {
                     self.fetches.startup_client = None;
                     self.fetches.listing = false;
+                    self.fetches.startup_client = None;
+                    self.fetches.clear_pending();
                     self.loading = false;
                     self.offline = true;
                     if looks_like_auth_error(&e)
@@ -2101,12 +2110,23 @@ impl RustZone {
             if qs.last_timer_display_secs != Some(displayed) {
                 let prev = qs.last_timer_display_secs;
                 qs.last_timer_display_secs = Some(displayed);
-                qs.timer_label.set(crate::views::quiz::format_quiz_countdown(displayed));
+                qs.timer_label
+                    .set(crate::views::quiz::format_quiz_countdown(displayed));
                 let warn = timer
                     .total_limit_secs
                     .map(|limit| (limit / 5).clamp(60, 300))
                     .unwrap_or(300);
-                let bucket = |s: i64| if s <= 0 { 0 } else if s <= 60 { 1 } else if s <= warn { 2 } else { 3 };
+                let bucket = |s: i64| {
+                    if s <= 0 {
+                        0
+                    } else if s <= 60 {
+                        1
+                    } else if s <= warn {
+                        2
+                    } else {
+                        3
+                    }
+                };
                 if prev.is_none_or(|p| bucket(p) != bucket(displayed)) {
                     changed = true;
                 }

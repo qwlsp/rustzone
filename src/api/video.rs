@@ -102,30 +102,81 @@ impl Client {
         source: &str,
         range: Option<(&str, &str)>,
         validator: Option<&str>,
+        cancelled: &dyn Fn() -> bool,
     ) -> Result<(ureq::http::Response<ureq::Body>, Url)> {
-        let url = Url::parse(source)?;
+        let mut url = Url::parse(source)?;
         if !video_cdn(&url) {
-            return self.request(source, true, range, validator);
+            return self.request_until(source, true, range, validator, None, cancelled);
         }
-        let mut req = self.agent.get(source).header("Accept-Encoding", "identity");
-        if let Some((bytes, tag)) = range {
-            req = req.header("Range", bytes);
-            if !tag.is_empty() {
-                req = req.header("If-Range", tag);
+        let mut retries = 0;
+        for _ in 0..6 {
+            ensure!(!cancelled(), "Video cancelled");
+            wait_for_origin(&url, cancelled)?;
+            let mut req = self
+                .agent
+                .get(url.as_str())
+                .header("Accept-Encoding", "identity");
+            if let Some((bytes, tag)) = range {
+                req = req.header("Range", bytes);
+                if !tag.is_empty() {
+                    req = req.header("If-Range", tag);
+                }
             }
+            let result = req
+                .config()
+                .timeout_global(None)
+                .timeout_resolve(Some(Duration::from_secs(10)))
+                .timeout_connect(Some(Duration::from_secs(10)))
+                .timeout_per_write(Some(Duration::from_secs(15)))
+                .timeout_recv_response(Some(Duration::from_secs(20)))
+                .timeout_per_read(Some(Duration::from_secs(30)))
+                .build()
+                .call();
+            let response = match result {
+                Ok(resp) => resp,
+                Err(e) if transient(&e) && retries < 2 => {
+                    wait_retry(backoff(retries), cancelled)?;
+                    retries += 1;
+                    continue;
+                }
+                Err(e) => bail!(
+                    "Video transfer failed: {}",
+                    match e {
+                        ureq::Error::Timeout(_) => "timeout",
+                        ureq::Error::ConnectionFailed => "connection failed",
+                        _ => "network error",
+                    }
+                ),
+            };
+            let status = response.status().as_u16();
+            if matches!(status, 301 | 302 | 303 | 307 | 308) {
+                let next = url.join(
+                    response
+                        .headers()
+                        .get("location")
+                        .and_then(|v| v.to_str().ok())
+                        .context("Missing video redirect")?,
+                )?;
+                ensure!(video_cdn(&next), "Unexpected video redirect");
+                drain(response);
+                url = next;
+                continue;
+            }
+            if retries < 2 && matches!(status, 429 | 502 | 503 | 504) {
+                let delay = retry_delay(&response, retries);
+                if delay <= Duration::from_secs(30) {
+                    if status == 429 {
+                        cool_down(&url, delay);
+                    }
+                    drain(response);
+                    wait_retry(delay, cancelled)?;
+                    retries += 1;
+                    continue;
+                }
+            }
+            return Ok((response, url));
         }
-        let response = req
-            .config()
-            .timeout_global(None)
-            .timeout_resolve(Some(Duration::from_secs(10)))
-            .timeout_connect(Some(Duration::from_secs(10)))
-            .timeout_per_write(Some(Duration::from_secs(15)))
-            .timeout_recv_response(Some(Duration::from_secs(20)))
-            .timeout_per_read(Some(Duration::from_secs(30)))
-            .build()
-            .call()
-            .map_err(|_| anyhow::anyhow!("Video transfer failed"))?;
-        Ok((response, url))
+        bail!("Too many video redirects")
     }
 }
 
@@ -141,11 +192,15 @@ pub struct Stream {
     pub length: u64,
     topic: Option<Topic>,
     cache: Vec<(u64, Vec<u8>)>,
+    cancelled: Arc<std::sync::atomic::AtomicBool>,
     prefetch: Option<(u64, std::sync::mpsc::Receiver<Result<Vec<u8>>>)>,
 }
 
 #[cfg(target_os = "linux")]
 impl Stream {
+    pub(crate) fn set_cancel(&mut self, token: Arc<std::sync::atomic::AtomicBool>) {
+        self.cancelled = token;
+    }
     /// Fetches a bounded `[start, end_inclusive]` byte range so the HTTP/1.1
     /// connection always completes cleanly and returns to the keep-alive pool
     /// (avoiding TCP+TLS teardown on every seek or MP4 `moov` probe).
@@ -154,9 +209,11 @@ impl Stream {
         url: &str,
         start: u64,
         end_inclusive: u64,
+        cancel: &std::sync::atomic::AtomicBool,
     ) -> Result<(u64, Vec<u8>)> {
         let range_hdr = format!("bytes={start}-{end_inclusive}");
-        let (response, _) = client.file_request(url, Some((&range_hdr, "")), None)?;
+        let stopped = || cancel.load(std::sync::atomic::Ordering::Acquire);
+        let (response, _) = client.file_request(url, Some((&range_hdr, "")), None, &stopped)?;
         ensure!(
             response.status() == 206,
             "Video server does not support seeking"
@@ -177,23 +234,43 @@ impl Stream {
         );
         let expected_len = (expected_end - start + 1) as usize;
         let mut data = Vec::with_capacity(expected_len);
-        response
+        let mut reader = response
             .into_body()
             .into_reader()
-            .read_to_end(&mut data)?;
+            .take(expected_len as u64 + 1);
+        let mut buf = [0u8; 32768];
+        loop {
+            ensure!(!stopped(), "Video cancelled");
+            let n = reader.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            data.extend_from_slice(&buf[..n]);
+        }
         ensure!(data.len() == expected_len, "Video chunk truncated");
         Ok((length, data))
     }
 
     fn fetch_chunk(&mut self, chunk_start: u64) -> Result<Vec<u8>> {
         let end = (chunk_start + VIDEO_CHUNK - 1).min(self.length - 1);
-        let (len, data) = match Self::fetch_chunk_raw(&self.client, &self.url, chunk_start, end) {
-            Err(_) if self.topic.is_some() => {
-                self.url = self.client.video_url(self.topic.as_ref().unwrap())?;
-                Self::fetch_chunk_raw(&self.client, &self.url, chunk_start, end)?
-            }
-            result => result?,
-        };
+        let (len, data) =
+            match Self::fetch_chunk_raw(&self.client, &self.url, chunk_start, end, &self.cancelled)
+            {
+                Err(_)
+                    if self.topic.is_some()
+                        && !self.cancelled.load(std::sync::atomic::Ordering::Acquire) =>
+                {
+                    self.url = self.client.video_url(self.topic.as_ref().unwrap())?;
+                    Self::fetch_chunk_raw(
+                        &self.client,
+                        &self.url,
+                        chunk_start,
+                        end,
+                        &self.cancelled,
+                    )?
+                }
+                result => result?,
+            };
         ensure!(len == self.length, "Video changed");
         Ok(data)
     }
@@ -211,18 +288,39 @@ impl Stream {
     fn maybe_prefetch(&mut self, next_start: u64) {
         if next_start >= self.length
             || self.cache.iter().any(|(s, _)| *s == next_start)
-            || self.prefetch.as_ref().is_some_and(|(s, _)| *s == next_start)
+            || self
+                .prefetch
+                .as_ref()
+                .is_some_and(|(s, _)| *s == next_start)
         {
             return;
         }
         let client = self.client.clone();
         let url = self.url.clone();
+        let cancel = self.cancelled.clone();
         let end = (next_start + VIDEO_CHUNK - 1).min(self.length - 1);
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        std::thread::spawn(move || {
-            let res = Self::fetch_chunk_raw(&client, &url, next_start, end).map(|(_, data)| data);
-            let _ = tx.send(res);
-        });
+        type Task = Box<dyn FnOnce() + Send>;
+        static WORKER: std::sync::LazyLock<std::sync::mpsc::SyncSender<Task>> =
+            std::sync::LazyLock::new(|| {
+                let (send, recv) = std::sync::mpsc::sync_channel::<Task>(1);
+                std::thread::spawn(move || {
+                    for task in recv {
+                        task();
+                    }
+                });
+                send
+            });
+        if WORKER
+            .try_send(Box::new(move || {
+                let res = Self::fetch_chunk_raw(&client, &url, next_start, end, &cancel)
+                    .map(|(_, data)| data);
+                let _ = tx.send(res);
+            }))
+            .is_err()
+        {
+            return;
+        }
         self.prefetch = Some((next_start, rx));
     }
 
@@ -282,7 +380,9 @@ impl Client {
         };
         #[cfg(target_os = "linux")]
         {
-            let (length, first_chunk) = Stream::fetch_chunk_raw(self, &url, 0, VIDEO_CHUNK - 1)?;
+            let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let (length, first_chunk) =
+                Stream::fetch_chunk_raw(self, &url, 0, VIDEO_CHUNK - 1, &cancelled)?;
             let mut stream = Stream {
                 client: self.clone(),
                 url,
@@ -290,9 +390,10 @@ impl Client {
                 topic: topic.hosted_video().then(|| topic.clone()),
                 cache: Vec::with_capacity(VIDEO_CACHE_CHUNKS),
                 prefetch: None,
+                cancelled,
             };
             stream.insert_cache(0, first_chunk);
-            stream.maybe_prefetch(VIDEO_CHUNK);
+
             Ok(stream)
         }
         #[cfg(not(target_os = "linux"))]

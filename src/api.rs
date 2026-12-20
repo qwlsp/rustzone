@@ -144,7 +144,7 @@ impl DownloadGate {
                     if !st.active {
                         // Brief wait if the holder used `.lock()` without `acquire_with_progress`.
                         drop(st);
-                        std::thread::yield_now();
+                        std::thread::sleep(Duration::from_millis(5));
                     }
                 }
             }
@@ -387,7 +387,12 @@ pub struct Topic {
     pub is_hidden: bool,
     #[serde(default)]
     pub last_modified_date: Option<String>,
-    #[serde(default, alias = "DateCreated", alias = "CreationDate", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        alias = "DateCreated",
+        alias = "CreationDate",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub created_date: Option<String>,
     #[serde(default)]
     pub tool_item_id: Option<u64>,
@@ -401,14 +406,23 @@ impl Topic {
         self.unread == Some(false)
     }
     pub(crate) fn quiz_id(&self) -> Option<u64> {
-        if !self.url.contains("quizzing") && self.type_identifier != "Quiz" { return None; }
+        if !self.url.contains("quizzing") && self.type_identifier != "Quiz" {
+            return None;
+        }
         self.tool_item_id.or_else(|| {
-            self.url.split_once("qi=")?.1.split(['&', '#']).next()?.parse().ok()
+            self.url
+                .split_once("qi=")?
+                .1
+                .split(['&', '#'])
+                .next()?
+                .parse()
+                .ok()
         })
     }
 
     pub(crate) fn assessment_key(&self) -> Option<(DeadlineKind, u64)> {
-        self.dropbox_folder_id().map(|id| (DeadlineKind::Assignment, id))
+        self.dropbox_folder_id()
+            .map(|id| (DeadlineKind::Assignment, id))
             .or_else(|| self.quiz_id().map(|id| (DeadlineKind::Quiz, id)))
     }
 
@@ -426,7 +440,9 @@ impl Topic {
         let base = Url::parse(crate::instance::origin()).ok()?;
         let url = base.join(&self.url).ok()?;
         (url.origin() == base.origin()
-            && url.path().eq_ignore_ascii_case("/d2l/common/dialogs/quickLink/quickLink.d2l")
+            && url
+                .path()
+                .eq_ignore_ascii_case("/d2l/common/dialogs/quickLink/quickLink.d2l")
             && url.query_pairs().any(|(key, value)| {
                 key.eq_ignore_ascii_case("type") && value.eq_ignore_ascii_case("lti")
             }))
@@ -887,7 +903,7 @@ impl DeadlineUpdate {
                     let queue = &queue;
                     scope.spawn(move || {
                         loop {
-                            let next = queue.lock().unwrap().next();
+                            let next = queue.lock().unwrap_or_else(|e| e.into_inner()).next();
                             let Some((i, id)) = next else { break };
                             if tx.send((i, lookup(id))).is_err() {
                                 break;
@@ -1123,38 +1139,10 @@ pub fn export_deadlines_ics(deadlines: &[Deadline], courses: &[Course]) -> Strin
 /// Formats an ISO-8601 timestamp (e.g. `2026-11-30T23:59:00.000Z`) as `2026-11-30 23:59`.
 #[cfg(unix)]
 fn local_ymd_hm(unix_secs: i64) -> Option<(i32, u32, u32, u32, u32)> {
-    #[repr(C)]
-    struct Tm {
-        tm_sec: std::ffi::c_int,
-        tm_min: std::ffi::c_int,
-        tm_hour: std::ffi::c_int,
-        tm_mday: std::ffi::c_int,
-        tm_mon: std::ffi::c_int,
-        tm_year: std::ffi::c_int,
-        tm_wday: std::ffi::c_int,
-        tm_yday: std::ffi::c_int,
-        tm_isdst: std::ffi::c_int,
-        tm_gmtoff: std::ffi::c_long,
-        tm_zone: *const std::ffi::c_char,
-    }
-    unsafe extern "C" {
-        fn localtime_r(timep: *const std::ffi::c_long, result: *mut Tm) -> *mut Tm;
-    }
-    let t = std::ffi::c_long::try_from(unix_secs).ok()?;
-    let mut tm = Tm {
-        tm_sec: 0,
-        tm_min: 0,
-        tm_hour: 0,
-        tm_mday: 0,
-        tm_mon: 0,
-        tm_year: 0,
-        tm_wday: 0,
-        tm_yday: 0,
-        tm_isdst: 0,
-        tm_gmtoff: 0,
-        tm_zone: std::ptr::null(),
-    };
-    let ptr = unsafe { localtime_r(&t, &mut tm) };
+    let t = libc::time_t::try_from(unix_secs).ok()?;
+    // SAFETY: localtime_r writes into a live, correctly aligned platform tm.
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    let ptr = unsafe { libc::localtime_r(&t, &mut tm) };
     if ptr.is_null() {
         return None;
     }
@@ -1298,7 +1286,9 @@ pub fn format_iso_short(iso: &str) -> String {
         {
             return local;
         }
-        format!("{} {}", &trimmed[..10], &trimmed[11..16])
+        trimmed
+            .get(11..16)
+            .map_or_else(|| trimmed.to_owned(), |t| format!("{} {t}", &trimmed[..10]))
     } else if is_iso_date {
         trimmed[..10].to_owned()
     } else {
@@ -1428,9 +1418,17 @@ pub struct Client {
 }
 
 pub fn private_dir(path: &Path) -> Result<()> {
-    fs::create_dir_all(path)?;
     #[cfg(unix)]
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(path)?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    }
+    #[cfg(not(unix))]
+    fs::create_dir_all(path)?;
     Ok(())
 }
 
@@ -1440,13 +1438,45 @@ fn open_with_mode(opts: &mut fs::OpenOptions, _mode: u32) -> &mut fs::OpenOption
     opts
 }
 
+static COOLDOWNS: std::sync::LazyLock<Mutex<HashMap<String, std::time::Instant>>> =
+    std::sync::LazyLock::new(Default::default);
+fn cool_down(url: &Url, delay: Duration) {
+    let until = std::time::Instant::now() + delay.min(Duration::from_secs(30));
+    COOLDOWNS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(url.origin().ascii_serialization())
+        .and_modify(|t| *t = (*t).max(until))
+        .or_insert(until);
+}
+fn wait_retry(delay: Duration, cancelled: &dyn Fn() -> bool) -> Result<()> {
+    let start = std::time::Instant::now();
+    while let Some(left) = delay.checked_sub(start.elapsed()) {
+        ensure!(!cancelled(), "Transfer cancelled");
+        std::thread::sleep(left.min(Duration::from_millis(50)));
+    }
+    Ok(())
+}
+fn wait_for_origin(url: &Url, cancelled: &dyn Fn() -> bool) -> Result<()> {
+    let origin = url.origin().ascii_serialization();
+    let until = COOLDOWNS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&origin)
+        .copied();
+    if let Some(t) = until {
+        wait_retry(
+            t.saturating_duration_since(std::time::Instant::now()),
+            cancelled,
+        )?;
+    }
+    Ok(())
+}
 fn backoff(attempt: u32) -> Duration {
-    let jitter = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .subsec_nanos()
-        % 125;
-    Duration::from_millis((250 << attempt) + jitter as u64)
+    use std::hash::BuildHasher;
+    let base = 250u64 << attempt.min(6);
+    let jitter = std::collections::hash_map::RandomState::new().hash_one(attempt) % (base / 2);
+    Duration::from_millis(base + jitter)
 }
 fn transient(e: &ureq::Error) -> bool {
     matches!(
@@ -1465,9 +1495,15 @@ fn retry_delay(resp: &ureq::http::Response<ureq::Body>, attempt: u32) -> Duratio
     resp.headers()
         .get("retry-after")
         .and_then(|h| h.to_str().ok())
-        .and_then(|s| s.parse::<u64>().ok())
-        .map(Duration::from_secs)
-        .unwrap_or(backoff(attempt))
+        .and_then(|s| {
+            s.parse::<u64>().ok().map(Duration::from_secs).or_else(|| {
+                let date = chrono::DateTime::parse_from_rfc2822(s).ok()?;
+                Some(Duration::from_secs(
+                    date.timestamp().saturating_sub(now_unix_secs()).max(0) as u64,
+                ))
+            })
+        })
+        .unwrap_or_else(|| backoff(attempt))
 }
 
 pub(crate) fn cache_fresh(path: &Path, seconds: u64) -> bool {
@@ -1565,12 +1601,16 @@ impl Client {
         {
             client.lp = hint.lp;
             client.le = hint.le;
-            client.caches.lock().unwrap().startup_uid = hint.uid;
+            client
+                .caches
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .startup_uid = hint.uid;
             let mut check = client.clone();
             std::thread::spawn(move || {
                 if check.load_versions().is_ok() {
                     let uid = {
-                        let mut state = check.caches.lock().unwrap();
+                        let mut state = check.caches.lock().unwrap_or_else(|e| e.into_inner());
                         state.refreshed_versions = Some((check.lp.clone(), check.le.clone()));
                         state.whoami_id.or(hint.uid)
                     };
@@ -1584,7 +1624,10 @@ impl Client {
     }
 
     pub(crate) fn startup_uid(&self) -> Option<u64> {
-        self.caches.lock().unwrap().startup_uid
+        self.caches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .startup_uid
     }
 
     pub(crate) fn save_hint(&self, uid: Option<u64>) {
@@ -1592,7 +1635,7 @@ impl Client {
         let (lp, le) = self
             .caches
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .refreshed_versions
             .clone()
             .unwrap_or_else(|| (self.lp.clone(), self.le.clone()));
@@ -1644,7 +1687,7 @@ impl Client {
         range: Option<(&str, &str)>,
         validator: Option<&str>,
     ) -> Result<(ureq::http::Response<ureq::Body>, Url)> {
-        self.request_until(path, download, range, validator, None)
+        self.request_until(path, download, range, validator, None, &|| false)
     }
 
     pub(crate) fn quiz_response(
@@ -1652,7 +1695,7 @@ impl Client {
         path: &str,
         deadline: std::time::Instant,
     ) -> Result<ureq::http::Response<ureq::Body>> {
-        self.request_until(path, false, None, None, Some(deadline))
+        self.request_until(path, false, None, None, Some(deadline), &|| false)
             .map(|(response, _)| response)
     }
 
@@ -1663,6 +1706,7 @@ impl Client {
         range: Option<(&str, &str)>,
         validator: Option<&str>,
         deadline: Option<std::time::Instant>,
+        cancelled: &dyn Fn() -> bool,
     ) -> Result<(ureq::http::Response<ureq::Body>, Url)> {
         let _span = crate::prof_span!("net::http_get");
         let req_started = std::time::Instant::now();
@@ -1687,20 +1731,24 @@ impl Client {
             let mut last_err = None;
             let mut response = None;
             // Interactive requests share one deadline across redirects and retry manually.
-            // Range piece fetches manage their own retries in `ranges.rs`.
-            let retries = if deadline.is_some() || range.is_some() {
-                0
-            } else {
-                2u32
-            };
+            // Retry transport and status failures here. Range workers handle body errors.
+            let retries = if deadline.is_some() { 0 } else { 2u32 };
             for attempt in 0..=retries {
+                ensure!(!cancelled(), "Transfer cancelled");
+                if range.is_some() {
+                    wait_for_origin(&url, cancelled)?;
+                }
                 let mut request = self
                     .agent
                     .get(url.as_str())
                     .header("Cookie", &self.cookie)
                     .header(
                         "User-Agent",
-                        concat!("RustZone/", env!("CARGO_PKG_VERSION"), " (student desktop client)"),
+                        concat!(
+                            "RustZone/",
+                            env!("CARGO_PKG_VERSION"),
+                            " (student desktop client)"
+                        ),
                     )
                     .header("Referer", &format!("{BASE}/d2l/home"));
                 if let Some(end) = deadline {
@@ -1746,20 +1794,26 @@ impl Client {
                             }
                             drain(resp);
                             total_retries += 1;
-                            std::thread::sleep(delay);
+                            if status == 429 {
+                                cool_down(&url, delay);
+                            }
+                            wait_retry(delay, cancelled)?;
                             continue;
                         }
                         response = Some(resp);
                         break;
                     }
                     Err(err) => {
+                        if matches!(err, ureq::Error::ConnectionFailed) {
+                            network::invalidate_dns(&url);
+                        }
                         last_err = Some(err.to_string());
                         if !transient(&err) {
                             break;
                         }
                         if attempt < retries {
                             total_retries += 1;
-                            std::thread::sleep(backoff(attempt));
+                            wait_retry(backoff(attempt), cancelled)?;
                             continue;
                         }
                     }
@@ -1840,7 +1894,11 @@ impl Client {
                     );
                     url = next;
                     ensure!(
-                        !url.path().contains("login") && !url.path().contains("Login"),
+                        !url.path()
+                            .split('/')
+                            .any(|part| part.eq_ignore_ascii_case("login")
+                                || part.eq_ignore_ascii_case("login.d2l")
+                                || part.eq_ignore_ascii_case("login.aspx")),
                         "Your LearningZone session expired. Sign in in your browser, paste your cookie and press Refresh."
                     );
                 }
@@ -2039,8 +2097,10 @@ impl Client {
     ) -> Result<T> {
         let file = self.cache.join("meta").join(format!("{name}-{id}.json"));
         let path = format!("/d2l/api/le/{}/{id}/{route}", self.le);
+        let lock = lock_download_target(&file);
+        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         crate::cache::revalidate(&file, &path, |tag| {
-            let (mut response, _) = self.request(&path, false, None, tag)?;
+            let (response, _) = self.request(&path, false, None, tag)?;
             if response.status().as_u16() == 304 {
                 return Ok(None);
             }
@@ -2049,7 +2109,7 @@ impl Client {
                 .get("etag")
                 .and_then(|v| v.to_str().ok())
                 .map(str::to_owned);
-            Ok(Some((response.body_mut().read_json()?, etag)))
+            Ok(Some((Self::read_json_response(response)?, etag)))
         })
     }
 
@@ -2154,7 +2214,11 @@ impl Client {
                 .header("Cookie", &self.cookie)
                 .header(
                     "User-Agent",
-                    concat!("RustZone/", env!("CARGO_PKG_VERSION"), " (student desktop client)"),
+                    concat!(
+                        "RustZone/",
+                        env!("CARGO_PKG_VERSION"),
+                        " (student desktop client)"
+                    ),
                 )
                 .header("Referer", &format!("{BASE}/d2l/home"))
                 .header("Origin", crate::instance::origin())
@@ -2202,11 +2266,15 @@ impl Client {
                 })
             };
             let ttl = token
-                .expires_at
+                .expires_in
                 .and_then(seconds)
-                .map(|n| if n > 100_000_000_000 { n / 1000 } else { n })
-                .map(|n| n.saturating_sub(now_unix_secs() as u64))
-                .or_else(|| token.expires_in.and_then(seconds))
+                .or_else(|| {
+                    token
+                        .expires_at
+                        .and_then(seconds)
+                        .map(|n| if n > 100_000_000_000 { n / 1000 } else { n })
+                        .map(|n| n.saturating_sub(now_unix_secs() as u64))
+                })
                 .unwrap_or(510)
                 .saturating_sub(30)
                 .min(86400);
@@ -2273,13 +2341,22 @@ impl Client {
         auth: &str,
         accept: &str,
     ) -> Result<ureq::http::Response<ureq::Body>> {
+        let mut refreshed = None;
         for attempt in 0..3 {
+            let auth = refreshed.as_deref().unwrap_or(auth);
             let response = self
                 .agent
                 .get(url)
                 .header("Authorization", auth)
                 .header("Accept", accept)
-                .header("User-Agent", concat!("RustZone/", env!("CARGO_PKG_VERSION"), " (student desktop client)"))
+                .header(
+                    "User-Agent",
+                    concat!(
+                        "RustZone/",
+                        env!("CARGO_PKG_VERSION"),
+                        " (student desktop client)"
+                    ),
+                )
                 .call();
             let delay = match response {
                 Ok(resp) => {
@@ -2288,6 +2365,11 @@ impl Client {
                         && let Some(t) = auth.strip_prefix("Bearer ")
                     {
                         self.invalidate_oauth_token(t);
+                        if refreshed.is_none() && attempt < 2 {
+                            drain(resp);
+                            refreshed = Some(format!("Bearer {}", self.oauth_token()?));
+                            continue;
+                        }
                     }
                     if attempt == 2 || !matches!(status, 429 | 502 | 503 | 504) {
                         return Ok(resp);
@@ -2546,6 +2628,7 @@ impl Client {
             let _ = fs::remove_file(&temporary);
             write_res?;
         }
+        crate::cache::touch_download(&self.cache, &target);
         Ok(target)
     }
 
@@ -2569,8 +2652,8 @@ impl Client {
             "/d2l/api/le/{}/{course_id}/dropbox/folders/{folder_id}",
             self.le
         );
-        let (folder, (submissions_json, fallback), rubric_defs, history, list) =
-            std::thread::scope(|scope| {
+        let (folder, (submissions_json, fallback), rubric_defs, history, list) = std::thread::scope(
+            |scope| {
                 let subs = scope.spawn(|| {
                     let subs = self.json::<Vec<serde_json::Value>>(&format!(
                         "{root}/submissions/mysubmissions/"
@@ -2621,12 +2704,17 @@ impl Client {
                 });
                 (
                     self.json::<serde_json::Value>(&root),
-                    subs.join().unwrap(),
-                    rubric_defs.join().unwrap(),
-                    history.join().unwrap(),
-                    list.join().unwrap(),
+                    subs.join().unwrap_or_else(|_| {
+                        (Err(anyhow::anyhow!("Submissions worker failed")), None)
+                    }),
+                    rubric_defs.join().unwrap_or_default(),
+                    history
+                        .join()
+                        .unwrap_or_else(|_| Err(anyhow::anyhow!("History worker failed"))),
+                    list.join().unwrap_or(None),
                 )
-            });
+            },
+        );
         let rubrics = submissions_json
             .as_ref()
             .ok()
@@ -2917,7 +3005,14 @@ impl Client {
             .agent
             .post(&url)
             .header("Cookie", &self.cookie)
-            .header("User-Agent", concat!("RustZone/", env!("CARGO_PKG_VERSION"), " (student desktop client)"))
+            .header(
+                "User-Agent",
+                concat!(
+                    "RustZone/",
+                    env!("CARGO_PKG_VERSION"),
+                    " (student desktop client)"
+                ),
+            )
             .header("Referer", &format!("{BASE}/d2l/home/{course_id}"))
             .header("Origin", crate::instance::origin())
             .header("X-Csrf-Token", csrf.as_str())
@@ -2943,7 +3038,11 @@ impl Client {
             (200..=299).contains(&status),
             "LearningZone rejected the submission (HTTP {status})."
         );
-        self.caches.lock().unwrap().folders.remove(&course_id);
+        self.caches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .folders
+            .remove(&course_id);
         Ok(())
     }
 
@@ -2951,7 +3050,7 @@ impl Client {
         let slot = self
             .caches
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .folders
             .entry(course_id)
             .or_default()
@@ -3008,7 +3107,12 @@ impl Client {
         confirmed: &HashSet<u64>,
         mut early: impl FnMut(DeadlineUpdate),
     ) -> DeadlineUpdate {
-        let cached = self.caches.lock().unwrap().calendar.clone();
+        let cached = self
+            .caches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .calendar
+            .clone();
         let batch = batch.or_else(|| {
             cached
                 .as_ref()
@@ -3017,17 +3121,15 @@ impl Client {
                 })
                 .map(|(_, b)| b.as_ref())
         });
-        // Start the slow HTML status scrape alongside dropbox/folders when the
-        // course may have assignments; detach cleanly if none exist.
-        let mut statuses = overlap_statuses.then(|| {
-            let client = self.clone();
-            std::thread::spawn(move || {
-                client
-                    .folder_list(course_id)
-                    .map(|html| parse_folders_list_status_html(&html))
-            })
-        });
         std::thread::scope(|scope| {
+            let mut statuses = overlap_statuses.then(|| {
+                let client = self.clone();
+                scope.spawn(move || {
+                    client
+                        .folder_list(course_id)
+                        .map(|html| parse_folders_list_status_html(&html))
+                })
+            });
             let quizzes = scope.spawn(|| self.quiz_list::<QuizPage>(course_id));
             let calendar = scope.spawn(|| self.calendar_events(course_id, batch));
             let mut items = Vec::new();
@@ -3059,14 +3161,16 @@ impl Client {
                 statuses = None;
             } else if statuses.is_none() {
                 let client = self.clone();
-                statuses = Some(std::thread::spawn(move || {
+                statuses = Some(scope.spawn(move || {
                     client
                         .folder_list(course_id)
                         .map(|html| parse_folders_list_status_html(&html))
                 }));
             }
-            let quizzes = quizzes.join().unwrap();
-            let calendar = calendar.join().unwrap();
+            let quizzes = quizzes
+                .join()
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("Quiz list worker failed")));
+            let calendar = calendar.join().unwrap_or(None);
             let mut missing = Vec::new();
             if !folders_ok {
                 missing.push(DeadlineKind::Assignment);
@@ -3191,6 +3295,7 @@ impl Client {
             let _ = fs::remove_file(&temp);
             write_res?;
         }
+        crate::cache::touch_download(&self.cache, &target);
         Ok(target)
     }
 
@@ -3247,7 +3352,7 @@ impl Client {
             let cached = self
                 .caches
                 .lock()
-                .unwrap()
+                .unwrap_or_else(|e| e.into_inner())
                 .attachments
                 .get(&target)
                 .filter(|(_, mtime, _)| Some(*mtime) == meta)
@@ -3256,7 +3361,15 @@ impl Client {
                 .as_ref()
                 .is_none_or(|(at, _, _)| at.elapsed() >= Duration::from_secs(60))
             {
-                let tag = cached.and_then(|(_, _, tag)| tag);
+                let sidecar = self.cache.join("validators").join(format!(
+                    "{:x}.json",
+                    crate::cache::assignment_file_id(&topic.url)
+                ));
+                let tag = cached.and_then(|(_, _, tag)| tag).or_else(|| {
+                    let (mtime, tag): (std::time::SystemTime, String) =
+                        crate::cache::read_json(&sidecar)?;
+                    (Some(mtime) == meta).then_some(tag)
+                });
                 let tag = self.transfer_file(
                     &topic.url,
                     &target,
@@ -3264,11 +3377,17 @@ impl Client {
                     matches!(topic.kind().as_str(), "HTML" | "HTM"),
                     report,
                     cancel,
+                    false,
                     tag.as_deref(),
                 )?;
                 crate::cache::touch_download(&self.cache, &target);
                 if let Ok(mtime) = fs::metadata(&target).and_then(|m| m.modified()) {
-                    let mut caches = self.caches.lock().unwrap();
+                    if let Some(tag) = &tag {
+                        let _ = crate::cache::write_json_atomic(&sidecar, &(mtime, tag));
+                    } else {
+                        let _ = fs::remove_file(sidecar);
+                    }
+                    let mut caches = self.caches.lock().unwrap_or_else(|e| e.into_inner());
                     caches
                         .attachments
                         .retain(|_, (at, _, _)| at.elapsed() < Duration::from_secs(300));
@@ -3292,6 +3411,7 @@ impl Client {
                 matches!(topic.kind().as_str(), "HTML" | "HTM"),
                 report,
                 cancel,
+                false,
                 None,
             )?;
             crate::cache::touch_download(&self.cache, &target);
@@ -3424,12 +3544,27 @@ impl Client {
         allow_html: bool,
         on_progress: impl FnMut(u64, Option<u64>),
     ) -> Result<()> {
-        self.transfer_file(source, target, mode, allow_html, on_progress, None, None)
-            .map(|_| ())
+        self.transfer_file(
+            source,
+            target,
+            mode,
+            allow_html,
+            on_progress,
+            None,
+            false,
+            None,
+        )
+        .map(|_| ())
     }
 
     pub(crate) fn cancel_prefetch(&self) {
-        if let Some(token) = self.caches.lock().unwrap().prefetch.take() {
+        if let Some(token) = self
+            .caches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .prefetch
+            .take()
+        {
             token.store(true, std::sync::atomic::Ordering::Release);
         }
     }
@@ -3439,7 +3574,10 @@ impl Client {
             return;
         }
         let token = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        self.caches.lock().unwrap().prefetch = Some(token.clone());
+        self.caches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .prefetch = Some(token.clone());
         let client = self.clone();
         static POOL: OnceLock<crate::fetch::Pool> = OnceLock::new();
         POOL.get_or_init(|| crate::fetch::Pool::new(1))
@@ -3478,6 +3616,7 @@ impl Client {
                             false,
                             |_, _| {},
                             Some(&token),
+                            true,
                             None,
                         )
                         .is_ok()
@@ -3501,9 +3640,10 @@ impl Client {
         allow_html: bool,
         mut on_progress: impl FnMut(u64, Option<u64>),
         cancel: Option<&std::sync::atomic::AtomicBool>,
+        is_prefetch: bool,
         validator: Option<&str>,
     ) -> Result<Option<String>> {
-        if cancel.is_none() {
+        if !is_prefetch {
             self.cancel_prefetch();
         }
         let cancelled = || cancel.is_some_and(|t| t.load(std::sync::atomic::Ordering::Acquire));
@@ -3517,24 +3657,22 @@ impl Client {
         // Skip the range probe for HTML topics so gzip/brotli compression stays enabled in 1 RTT.
         let initial_range = (!allow_html).then_some((ranges::PROBE, ""));
         let (mut response, mut resolved) =
-            self.file_request(url.as_str(), initial_range, validator)?;
+            self.file_request(url.as_str(), initial_range, validator, &cancelled)?;
         if response.status() == 304 && target.is_file() {
             if let Ok(meta) = fs::metadata(target) {
                 on_progress(meta.len(), Some(meta.len()));
             }
             return Ok(validator.map(str::to_owned));
         }
-        ensure!(!cancelled(), "Prefetch cancelled");
+        ensure!(!cancelled(), "Download cancelled");
         let probe = ranges::parse(&response);
-        if response.status() != 200 && probe.is_none() && cancel.is_none() {
+        if response.status() != 200 && probe.is_none() && !is_prefetch {
             drain(response);
-            (response, resolved) = self.file_request(url.as_str(), None, None)?;
+            (response, resolved) = self.file_request(url.as_str(), None, None, &cancelled)?;
         }
-        if cancel.is_some() {
-            ensure!(
-                probe.as_ref().is_some_and(|p| p.size <= 8 * 1024 * 1024),
-                "Skipping unbounded prefetch"
-            );
+        if is_prefetch && probe.as_ref().is_none_or(|p| p.size > 8 * 1024 * 1024) {
+            drain(response);
+            bail!("Skipping unbounded prefetch");
         }
         let mut etag = response
             .headers()
@@ -3589,15 +3727,15 @@ impl Client {
                     &mut file,
                     &mut on_progress,
                     cancel,
-                    move |bytes, tag| {
+                    move |bytes, tag, stopped| {
                         client
-                            .file_request(download.as_str(), Some((bytes, tag)), None)
+                            .file_request(download.as_str(), Some((bytes, tag)), None, stopped)
                             .map(|(part, _)| part)
                     },
                 );
                 match ranged {
                     Ok(()) => None,
-                    Err(e) if cancel.is_some() => return Err(e),
+                    Err(e) if is_prefetch || cancelled() => return Err(e),
                     Err(e) => {
                         if transfer::diagnostics() {
                             eprintln!("Range fallback: {e}");
@@ -3605,7 +3743,7 @@ impl Client {
                         use std::io::Seek;
                         file.set_len(0)?;
                         file.rewind()?;
-                        let (full, _) = self.file_request(url.as_str(), None, None)?;
+                        let (full, _) = self.file_request(url.as_str(), None, None, &cancelled)?;
                         ensure!(
                             full.status() == 200
                                 && (allow_html
@@ -3635,7 +3773,9 @@ impl Client {
                 // A server that ignored the probe must not be sent more ranges.
                 transfer::save_whole(&mut full, length, &mut file, on_progress)?;
             }
-            let lock = cancel.map(|_| lock_download_target(target));
+            // Cancellable previews already hold the target lock. Only background
+            // prefetches need to acquire it before publishing their temporary file.
+            let lock = is_prefetch.then(|| lock_download_target(target));
             let _guard = match &lock {
                 Some(lock) => Some(
                     lock.try_lock()
@@ -3643,10 +3783,8 @@ impl Client {
                 ),
                 None => None,
             };
-            ensure!(
-                !cancelled() && (cancel.is_none() || !target.exists()),
-                "Prefetch cancelled"
-            );
+            ensure!(!cancelled(), "Download cancelled");
+            ensure!(!is_prefetch || !target.exists(), "Prefetch cancelled");
             file.flush()?;
             drop(file);
             crate::cache::rename_replacing(&temp, target)
@@ -3704,6 +3842,7 @@ impl Client {
             let _ = fs::remove_file(&temp);
             write_res?;
         }
+        crate::cache::touch_download(&self.cache, &target);
         Ok(target)
     }
 }
@@ -4251,13 +4390,14 @@ fn folder_status(dom: &crate::html::Dom) -> HashMap<u64, (bool, Option<String>)>
         };
         let sub_text = clean_text(&cells[1]);
         let sub_lower = sub_text.to_ascii_lowercase();
-        let submitted = if sub_lower.contains("not submitted") || sub_lower.starts_with("0 submissions") {
-            false
-        } else if sub_lower.contains("submission") || sub_lower.contains("submitted") {
-            true
-        } else {
-            continue;
-        };
+        let submitted =
+            if sub_lower.contains("not submitted") || sub_lower.starts_with("0 submissions") {
+                false
+            } else if sub_lower.contains("submission") || sub_lower.contains("submitted") {
+                true
+            } else {
+                continue;
+            };
 
         let raw_score = clean_text(&cells[2]);
         let score = if !raw_score.is_empty()
@@ -4465,12 +4605,18 @@ mod tests {
     #[test]
     fn csrf_is_scoped_to_client_and_rejection_invalidates_only_matching_token() {
         let client = Client::test_with_teaching_courses(&[]);
-        let slot = client.caches.lock().unwrap().csrf.clone();
-        *slot.lock().unwrap() = Some(("current".into(), std::time::Instant::now()));
+        let slot = client
+            .caches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .csrf
+            .clone();
+        *slot.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(("current".into(), std::time::Instant::now()));
         client.check_session_status(403, "expired");
         assert_eq!(client.clone().csrf_token().unwrap(), "current");
         client.check_session_status(403, "current");
-        assert!(slot.lock().unwrap().is_none());
+        assert!(slot.lock().unwrap_or_else(|e| e.into_inner()).is_none());
     }
 
     #[test]

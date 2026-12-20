@@ -65,7 +65,9 @@ impl RustZone {
             }
         }
         if self.module_banners.len() < toc.modules.len()
-            && let Some(path) = self.course.as_ref()
+            && let Some(path) = self
+                .course
+                .as_ref()
                 .and_then(|c| self.images.get(&c.id))
                 .cloned()
         {
@@ -123,7 +125,12 @@ impl RustZone {
 
     fn module_cover(&self, mid: u64) -> Option<&std::path::PathBuf> {
         let path = self.images.get(&self.course.as_ref()?.id)?;
-        self.toc.as_ref()?.modules.iter().any(|m| m.module_id == mid).then_some(path)
+        self.toc
+            .as_ref()?
+            .modules
+            .iter()
+            .any(|m| m.module_id == mid)
+            .then_some(path)
     }
 
     fn module_art(&self, mid: u64) -> Option<El> {
@@ -253,7 +260,7 @@ impl RustZone {
         let mut cache = self.content_index.borrow_mut();
         let course = self.course.as_ref().map(|c| c.id);
         if let Some(c) = cache.as_ref()
-            && c.revision == self.data_rev
+            && c.revision == self.content_rev
             && c.course == course
             && c.module == self.module
             && c.query == self.course_search.query()
@@ -291,7 +298,7 @@ impl RustZone {
         let rows = Arc::new(rows);
         *cache = Some(ContentIndex {
             path,
-            revision: self.data_rev,
+            revision: self.content_rev,
             course,
             module: self.module,
             query: self.course_search.query().to_owned(),
@@ -426,16 +433,13 @@ fn content_filename(tid: u64, title: &str, kind: &str, file: bool, done: bool) -
         (title, "")
     };
     let label = |name: &str| text(name).font(font_ui(13., 500.)).color(rgb(p.foreground));
-    let mut line = row()
-        .w_full()
-        .items_center()
-        .child(
-            label(stem)
-                .shrink()
-                .min_w(0.)
-                .truncate()
-                .help_when_truncated(title.to_owned()),
-        );
+    let mut line = row().w_full().items_center().child(
+        label(stem)
+            .shrink()
+            .min_w(0.)
+            .truncate()
+            .help_when_truncated(title.to_owned()),
+    );
     if !suffix.is_empty() {
         line = line.child(
             label(suffix)
@@ -457,6 +461,10 @@ const CONTENT_ROW_HEIGHT: f32 = 55.;
 const PAGE_GAP: f32 = 2.0;
 
 // Keep the visible window sharp on high-density displays while bounding tall pages.
+fn inspector_pool() -> &'static crate::fetch::Pool {
+    static POOL: std::sync::OnceLock<crate::fetch::Pool> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| crate::fetch::Pool::new(2))
+}
 fn inline_raster_width(aspect: f32) -> f32 {
     1536.0_f32
         .min((4_000_000.0 / aspect.max(0.01)).sqrt())
@@ -464,7 +472,7 @@ fn inline_raster_width(aspect: f32) -> f32 {
 }
 
 impl RustZone {
-    pub(super) fn show_file_in_content(&mut self, tid: u64) {
+    pub(crate) fn focus_content_topic(&mut self, tid: u64) {
         fn containing_module(modules: &[crate::api::Module], tid: u64) -> Option<u64> {
             modules.iter().find_map(|m| {
                 if m.topics.iter().any(|t| t.topic_id == tid) {
@@ -477,21 +485,31 @@ impl RustZone {
 
         let Some(toc) = &self.toc else { return };
         self.module = containing_module(&toc.modules, tid);
-        self.course_search.files_return = Some(std::mem::take(&mut self.course_search.edit));
         // Standalone assessments are indexed for search but have no module.
         if self.module.is_none() {
             self.course_search.edit.text = "Assessments".into();
         }
         // Consume this query change here so poll preserves the target selection.
-        self.course_search.previous.clone_from(&self.course_search.edit.text);
-        self.content_selected = self.content_rows(toc).iter().position(|entry| {
-            matches!(entry, Entry::Topic(t) if t.topic_id == tid)
-        }).unwrap_or(0);
-        self.set_course_tab(crate::CourseTab::Content);
+        self.course_search
+            .previous
+            .clone_from(&self.course_search.edit.text);
+        self.content_selected = self
+            .content_rows(toc)
+            .iter()
+            .position(|entry| matches!(entry, Entry::Topic(t) if t.topic_id == tid))
+            .unwrap_or(0);
+        self.set_course_tab_inner(crate::CourseTab::Content, false);
         if let Ok(mut mem) = self.scroll_memory.lock() {
             let y = self.content_selected.saturating_sub(1) as f32 * (CONTENT_ROW_HEIGHT + 6.);
             mem.offsets.insert(self.destination(), [0., y]);
         }
+    }
+
+    pub(super) fn show_file_in_content(&mut self, tid: u64) {
+        let previous = self.destination();
+        self.course_search.files_return = Some(std::mem::take(&mut self.course_search.edit));
+        self.focus_content_topic(tid);
+        self.record_departure(previous);
     }
 
     pub fn selected_content_topic(&self) -> Option<Arc<Topic>> {
@@ -569,6 +587,7 @@ impl RustZone {
         let tid = topic.topic_id;
         self.warm_topic_note(course_id, tid);
         if self.content_previews.contains_key(&tid) || self.content_preview_pending.contains(&tid) {
+            self.preview_order.touch(&tid);
             return;
         }
         let assessment = (!topic.is_locked && course_id != 0)
@@ -589,7 +608,10 @@ impl RustZone {
                 return;
             }
             let rev = cache::topic_revision(&topic);
-            let existing = self.downloads.get_existing(tid, &rev);
+            let existing = self
+                .downloads
+                .get_recorded(tid, &rev)
+                .map(std::path::Path::to_owned);
             if existing.is_none() && (!topic.file() || self.client.is_none()) {
                 return;
             }
@@ -604,15 +626,14 @@ impl RustZone {
         self.content_preview_progress.clear();
         self.inspector_read = None;
         self.content_previews.retain(|_, p| {
-            !matches!(p, ContentPreview::Pages { .. } | ContentPreview::Workbook(_))
+            !matches!(
+                p,
+                ContentPreview::Pages { .. } | ContentPreview::Workbook(_)
+            )
         });
         let preview_cap = if cfg!(target_os = "android") { 8 } else { 16 };
-        while self.content_previews.len() >= preview_cap {
-            let Some(evict) = self.content_previews.keys().next().copied() else {
-                break;
-            };
-            self.content_previews.remove(&evict);
-        }
+        self.preview_order
+            .make_room(&mut self.content_previews, &tid, preview_cap);
         self.content_preview_pending.insert(tid);
         self.content_preview_progress.insert(
             tid,
@@ -633,23 +654,19 @@ impl RustZone {
         let my_gen = gen_counter.load(Ordering::Relaxed);
         let tx = self.tx_msg.clone();
         let waker = self.waker.clone();
-        static INSPECTOR_POOL: std::sync::OnceLock<crate::fetch::Pool> =
-            std::sync::OnceLock::new();
-        INSPECTOR_POOL
-            .get_or_init(|| crate::fetch::Pool::new(2))
-            .submit(move || {
+        inspector_pool().submit(move || {
+            if gen_counter.load(Ordering::Relaxed) != my_gen {
+                return;
+            }
+            let send = |msg: AppMsg| {
                 if gen_counter.load(Ordering::Relaxed) != my_gen {
                     return;
                 }
-                let send = |msg: AppMsg| {
-                    if gen_counter.load(Ordering::Relaxed) != my_gen {
-                        return;
-                    }
-                    let _ = tx.send_blocking(msg);
-                    if let Some(w) = &waker {
-                        w();
-                    }
-                };
+                let _ = tx.send_blocking(msg);
+                if let Some(w) = &waker {
+                    w();
+                }
+            };
             let send_prog = |label: String, detail: Option<String>, fraction: Option<f32>| {
                 send(AppMsg::ContentPreviewProgress {
                     topic_id: tid,
@@ -677,20 +694,19 @@ impl RustZone {
                             |label, completed, total| {
                                 send_prog(
                                     label.to_owned(),
-                                    Some(format!(
-                                        "{completed} of {total} loading steps complete"
-                                    )),
+                                    Some(format!("{completed} of {total} loading steps complete")),
                                     Some(completed as f32 / total.max(1) as f32),
                                 );
                             },
                         ) {
                             Ok(detail) => {
-                                let instructions = (!detail.instructions_html.is_empty()).then(|| {
-                                    Arc::new(crate::reader::Document::parse(
-                                        &detail.instructions_html,
-                                        url::Url::parse(crate::instance::origin()).unwrap(),
-                                    ))
-                                });
+                                let instructions =
+                                    (!detail.instructions_html.is_empty()).then(|| {
+                                        Arc::new(crate::reader::Document::parse(
+                                            &detail.instructions_html,
+                                            url::Url::parse(crate::instance::origin()).unwrap(),
+                                        ))
+                                    });
                                 ContentPreview::Assignment {
                                     detail: Box::new(detail),
                                     instructions,
@@ -701,19 +717,13 @@ impl RustZone {
                         }
                     }
                     api::DeadlineKind::Quiz => {
-                        match c.quiz_summary(
-                            course_id,
-                            assessment_id,
-                            |label, completed, total| {
-                                send_prog(
-                                    label.to_owned(),
-                                    Some(format!(
-                                        "{completed} of {total} loading steps complete"
-                                    )),
-                                    Some(completed as f32 / total.max(1) as f32),
-                                );
-                            },
-                        ) {
+                        match c.quiz_summary(course_id, assessment_id, |label, completed, total| {
+                            send_prog(
+                                label.to_owned(),
+                                Some(format!("{completed} of {total} loading steps complete")),
+                                Some(completed as f32 / total.max(1) as f32),
+                            );
+                        }) {
                             Ok(summary) => ContentPreview::Quiz(Box::new(summary)),
                             Err(e) => ContentPreview::Error(format!("{e:#}")),
                         }
@@ -727,7 +737,7 @@ impl RustZone {
                 return;
             }
 
-            let local_path = match existing {
+            let local_path = match existing.filter(|p| p.is_file()) {
                 Some(p) => {
                     send_prog(format!("Reading cached {}…", kind), None, Some(0.55));
                     p
@@ -814,7 +824,7 @@ impl RustZone {
                         })?;
                     let doc = source.open()?;
                     let aspects_res = doc.aspects();
-                    preview::release_thread_pdf();
+                    preview::release_thread_pdf(&doc);
                     let (total, aspects) = aspects_res?;
                     anyhow::ensure!(total > 0, "Empty document");
                     Ok(ContentPreview::Pages {
@@ -868,7 +878,9 @@ impl RustZone {
         let source = source.clone();
         let gen_counter = Arc::clone(&self.content_preview_gen);
         let my_gen = gen_counter.load(Ordering::Relaxed);
-        self.spawn_dedicated(move |tx, waker| {
+        let tx = self.tx_msg.clone();
+        let waker = self.waker.clone();
+        inspector_pool().submit(move || {
             let mut batch = Vec::with_capacity(missing.len());
             {
                 let doc = source;
@@ -884,6 +896,7 @@ impl RustZone {
                         true
                     },
                 );
+                preview::release_thread_pdf(&doc);
             }
             if gen_counter.load(Ordering::Relaxed) != my_gen {
                 return;
@@ -937,10 +950,7 @@ impl RustZone {
             let mod_ids: Vec<Option<u64>> = std::iter::once(None)
                 .chain(toc.modules.iter().map(|m| Some(m.module_id)))
                 .collect();
-            let cur_ix = mod_ids
-                .iter()
-                .position(|&m| m == self.module)
-                .unwrap_or(0);
+            let cur_ix = mod_ids.iter().position(|&m| m == self.module).unwrap_or(0);
             match &event.key {
                 rune::Key::Down => {
                     let next = (cur_ix + 1).min(mod_ids.len().saturating_sub(1));
@@ -1220,7 +1230,11 @@ impl RustZone {
                         .child(pane_icon(
                             "modules",
                             "Modules",
-                            icon("layers", 14., rgb(if all_active { p.accent } else { p.muted })),
+                            icon(
+                                "layers",
+                                14.,
+                                rgb(if all_active { p.accent } else { p.muted }),
+                            ),
                         ))
                         .child(
                             text("All Modules")
@@ -1637,7 +1651,9 @@ impl RustZone {
             &|id, solved_w, _solved_h| match id {
                 "modules" => sidebar_cell.borrow_mut().take().unwrap_or_else(el),
                 "topics" => middle_cell.borrow_mut().take().unwrap_or_else(el),
-                "inspector" => self.content_inspector_pane(&entries, course_id, viewport_w, solved_w),
+                "inspector" => {
+                    self.content_inspector_pane(&entries, course_id, viewport_w, solved_w)
+                }
                 _ => el(),
             },
         )
@@ -1670,16 +1686,17 @@ impl RustZone {
                 )
         };
 
-        let mut badges = row()
-            .w_full()
-            .items_center()
-            .gap(6.0)
-            .flex_wrap()
-            .child(if detail.submitted {
-                badge("check", "Submitted", p.green)
-            } else {
-                badge("upload", "Not submitted", p.foreground)
-            });
+        let mut badges =
+            row()
+                .w_full()
+                .items_center()
+                .gap(6.0)
+                .flex_wrap()
+                .child(if detail.submitted {
+                    badge("check", "Submitted", p.green)
+                } else {
+                    badge("upload", "Not submitted", p.foreground)
+                });
         if let Some(date) = &detail.due_date {
             badges = badges.child(badge(
                 "calendar",
@@ -1998,15 +2015,19 @@ impl RustZone {
                                 .wrap(),
                         )
                         .child(
-                            icon_button(format!("inspector/assign-rm/{tid}/{ix}"), "trash", "Remove")
-                                .on_press(move |s: &mut RustZone| {
-                                    if let Some(ContentPreview::Assignment { submit, .. }) =
-                                        s.content_previews.get_mut(&tid)
-                                        && ix < submit.selected_files.len()
-                                    {
-                                        submit.selected_files.remove(ix);
-                                    }
-                                }),
+                            icon_button(
+                                format!("inspector/assign-rm/{tid}/{ix}"),
+                                "trash",
+                                "Remove",
+                            )
+                            .on_press(move |s: &mut RustZone| {
+                                if let Some(ContentPreview::Assignment { submit, .. }) =
+                                    s.content_previews.get_mut(&tid)
+                                    && ix < submit.selected_files.len()
+                                {
+                                    submit.selected_files.remove(ix);
+                                }
+                            }),
                         ),
                 );
             }
@@ -2117,9 +2138,7 @@ impl RustZone {
             });
             history.sort_by_cached_key(|(_, sub)| {
                 let timestamp = if dated {
-                    sub.submission_date
-                        .as_deref()
-                        .and_then(api::parse_iso_unix)
+                    sub.submission_date.as_deref().and_then(api::parse_iso_unix)
                 } else {
                     None
                 };
@@ -3183,7 +3202,7 @@ fn cached_html_renders_in_inspector_and_opens_offline() {
     let rev = cache::topic_revision(topic);
     s.downloads.record_unsaved(1001, path.clone(), rev);
     s.rebuild_rows();
-    *s.preview_display.lock().unwrap() = (1440., 1.);
+    *s.preview_display.lock().unwrap_or_else(|e| e.into_inner()) = (1440., 1.);
     s.select_module(Some(1));
     assert!(s.content_preview_pending.contains(&1001));
     let start = std::time::Instant::now();
@@ -3391,7 +3410,7 @@ fn module_tiles_render_art_progress_and_open_the_module() {
             let url = s.module_banners[&11].clone();
             let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
                 .join("packaging/msix/logo-150.png");
-            s.image_cache = Some(rune::ImageCache::new(Arc::new(|| {})));
+            s.image_cache = Some(Arc::new(rune::ImageCache::new(Arc::new(|| {}))));
             s.images.insert(s.course.as_ref().unwrap().id, path.clone());
             s.page_images.insert(url, path.clone());
             s.load_module_banners();
@@ -3400,8 +3419,13 @@ fn module_tiles_render_art_progress_and_open_the_module() {
         rt.frame(0.3);
         rt.frame(0.8);
         assert_eq!(before, rt.presented("mod/progress/11").unwrap().0);
-        for key in ["module/art/11", "module/image/11", "mod/progress/11",
-                    "module/image/12", "module/image/13"] {
+        for key in [
+            "module/art/11",
+            "module/image/11",
+            "mod/progress/11",
+            "module/image/12",
+            "module/image/13",
+        ] {
             let b = rt
                 .presented(key)
                 .unwrap_or_else(|| panic!("missing {key} at {width} sidebar={sidebar}"))
@@ -3427,8 +3451,12 @@ fn resource_list_offers_a_live_tool_in_the_inspector() {
         let topic = &mut Arc::make_mut(s.toc.as_mut().unwrap()).modules[0].topics[0];
         topic.title = "Resources List".into();
         topic.type_identifier = "Link".into();
-        topic.url = "/d2l/common/dialogs/quickLink/quickLink.d2l?ou=101&type=lti&rcode=example".into();
-        assert_eq!(topic.learning_tool_url().unwrap(), format!("{}{}", crate::instance::origin(), topic.url));
+        topic.url =
+            "/d2l/common/dialogs/quickLink/quickLink.d2l?ou=101&type=lti&rcode=example".into();
+        assert_eq!(
+            topic.learning_tool_url().unwrap(),
+            format!("{}{}", crate::instance::origin(), topic.url)
+        );
         let mut other = topic.clone();
         other.url = format!("https://unrelated.example{}", topic.url);
         assert!(other.learning_tool_url().is_none());

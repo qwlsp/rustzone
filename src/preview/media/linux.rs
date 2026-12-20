@@ -79,6 +79,7 @@ impl Player {
                     })
                     .new_sample(move |appsink| {
                         if let Ok(sample) = appsink.pull_sample()
+                            && slot_sample.lock().is_ok_and(|g| g.is_none())
                             && let Some(px) = decode_frame(&sample)
                         {
                             let old = slot_sample.lock().ok().and_then(|mut g| g.replace(px));
@@ -316,6 +317,9 @@ fn decode_frame(sample: &gst::Sample) -> Option<Pixels> {
 impl Drop for Player {
     fn drop(&mut self) {
         self.cancelled.store(true, Ordering::Release);
+        if let Some(bus) = self.pipeline.bus() {
+            bus.set_flushing(true);
+        }
         if let Some(sink) = &self.sink {
             sink.set_callbacks(gstreamer_app::AppSinkCallbacks::builder().build());
         }
@@ -334,6 +338,7 @@ fn configure_source(
 ) {
     use gstreamer_app::{AppSrcCallbacks, AppStreamType};
     use std::sync::atomic::AtomicU64;
+    stream.set_cancel(cancelled.clone());
     source.set_stream_type(AppStreamType::Seekable);
     source.set_format(gst::Format::Bytes);
     source.set_size(stream.length as i64);
@@ -361,7 +366,8 @@ fn configure_source(
                     return;
                 };
                 let read_res = {
-                    let Some(mut map) = gst_buf.get_mut().and_then(|b| b.map_writable().ok()) else {
+                    let Some(mut map) = gst_buf.get_mut().and_then(|b| b.map_writable().ok())
+                    else {
                         let _ = src.end_of_stream();
                         return;
                     };

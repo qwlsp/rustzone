@@ -572,6 +572,7 @@ fn popover_option(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn anchored_popover(
     anchor_key: &str,
     menu_key: &str,

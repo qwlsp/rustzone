@@ -90,7 +90,7 @@ fn resolve(batch: Vec<String>) -> Vec<(String, Vec<u8>)> {
         .collect()
 }
 
-#[cfg(not(target_os = "android"))]
+#[cfg(target_os = "linux")]
 fn base64_decode(input: &str) -> Option<Vec<u8>> {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len() * 3 / 4);
@@ -118,55 +118,17 @@ fn base64_decode(input: &str) -> Option<Vec<u8>> {
 }
 
 #[cfg(target_os = "windows")]
-fn base64_encode(bytes: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let b0 = u32::from(chunk[0]);
-        let b1 = u32::from(*chunk.get(1).unwrap_or(&0));
-        let b2 = u32::from(*chunk.get(2).unwrap_or(&0));
-        let n = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TABLE[((n >> 18) & 63) as usize] as char);
-        out.push(TABLE[((n >> 12) & 63) as usize] as char);
-        out.push(if chunk.len() > 1 { TABLE[((n >> 6) & 63) as usize] as char } else { '=' });
-        out.push(if chunk.len() > 2 { TABLE[(n & 63) as usize] as char } else { '=' });
-    }
-    out
-}
-
-#[cfg(not(target_os = "android"))]
+mod windows;
+#[cfg(target_os = "windows")]
+use windows::resolve;
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "macos")]
+use macos::resolve;
+#[cfg(target_os = "linux")]
 fn resolve(batch: Vec<String>) -> Vec<(String, Vec<u8>)> {
-    use std::process::Command;
-    #[cfg(target_os = "linux")]
-    let mut cmd = Command::new("python3");
-    #[cfg(target_os = "linux")]
+    let mut cmd = std::process::Command::new("python3");
     cmd.args(["-I", "-c", include_str!("linux.py")]);
-    #[cfg(target_os = "macos")]
-    let mut cmd = Command::new("/usr/bin/osascript");
-    #[cfg(target_os = "macos")]
-    cmd.args(["-l", "JavaScript", "-e", include_str!("macos.js")]);
-    #[cfg(target_os = "windows")]
-    let mut cmd = {
-        use std::os::windows::process::CommandExt;
-        let mut cmd = Command::new(
-            std::path::PathBuf::from(
-                std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into()),
-            )
-            .join(r"System32\WindowsPowerShell\v1.0\powershell.exe"),
-        );
-        // Preserve the embedded C# here-string across Windows argument quoting.
-        let script: Vec<u8> = include_str!("windows.ps1")
-            .encode_utf16()
-            .flat_map(u16::to_le_bytes)
-            .collect();
-        cmd.creation_flags(0x08000000).args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-EncodedCommand",
-            &base64_encode(&script),
-        ]);
-        cmd
-    };
     let Ok(output) = cmd.env("RUSTZONE_EXTENSIONS", batch.join(" ")).output() else {
         return vec![];
     };

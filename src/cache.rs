@@ -40,21 +40,40 @@ pub fn sweep_stale_temp_files() {
         .checked_sub(std::time::Duration::from_secs(3600))
         .unwrap_or(SystemTime::UNIX_EPOCH);
     let root = cache_dir();
-    for sub in ["resources", "updates"] {
-        let Ok(entries) = fs::read_dir(root.join(sub)) else {
-            continue;
-        };
-        for entry in entries.flatten() {
+    let mut dirs = vec![state_dir(), study_dir(), notes_dir(), root.clone()];
+    dirs.extend(
+        [
+            "resources",
+            "updates",
+            "feedback",
+            "page-images",
+            "avatars",
+            "actors",
+            "lecturer-attachments",
+            "meta",
+            "previews",
+        ]
+        .map(|s| root.join(s)),
+    );
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let Ok(meta) = entry.metadata() else { continue };
+            let old = meta.modified().is_ok_and(|m| m < cutoff);
             let name = entry.file_name();
-            let Some(s) = name.to_str() else { continue };
-            if !s.contains(".part-") {
-                continue;
-            }
-            if entry
-                .metadata()
-                .ok()
-                .and_then(|m| m.modified().ok())
-                .is_some_and(|m| m < cutoff)
+            let name = name.to_string_lossy();
+            if meta.is_dir() {
+                if old && dir == root.join("updates") && name.starts_with("extract-") {
+                    let _ = fs::remove_dir_all(entry.path());
+                } else if dir != root && dir.starts_with(&root) {
+                    dirs.push(entry.path());
+                }
+            } else if old
+                && meta.is_file()
+                && name.rsplit_once(".part-").is_some_and(|(_, suffix)| {
+                    suffix.split_once('-').is_some_and(|(pid, seq)| {
+                        pid.parse::<u32>().is_ok() && seq.parse::<u64>().is_ok()
+                    })
+                })
             {
                 let _ = fs::remove_file(entry.path());
             }
@@ -144,7 +163,7 @@ pub fn save_cookie_atomic(path: &Path, raw: &str) -> Result<()> {
     let temp = unique_temp_path(path);
     let result = (|| -> Result<()> {
         let mut opts = fs::OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
+        opts.write(true).create_new(true);
         #[cfg(unix)]
         opts.mode(0o600);
         let mut file = opts.open(&temp)?;
@@ -160,11 +179,32 @@ pub fn save_cookie_atomic(path: &Path, raw: &str) -> Result<()> {
     result
 }
 
+// Never overwrite durable data with defaults after a failed read or backup.
+static BLOCKED_WRITES: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+fn protect_unreadable(path: &Path, error: std::io::Error) {
+    BLOCKED_WRITES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(path.to_owned());
+    storage_notice(format!(
+        "Could not preserve {}. Saving disabled for this file until restart. {error}",
+        path.display()
+    ));
+}
+
 pub(crate) fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+    if BLOCKED_WRITES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|p| p == path)
+    {
+        anyhow::bail!("Saving disabled for unreadable file {}", path.display());
+    }
     let temp = unique_temp_path(path);
     let result = (|| -> Result<()> {
         let mut opts = fs::OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
+        opts.write(true).create_new(true);
         #[cfg(unix)]
         opts.mode(0o600);
         let file = match opts.open(&temp) {
@@ -180,6 +220,9 @@ pub(crate) fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<
         let mut file = std::io::BufWriter::with_capacity(32 * 1024, file);
         serde_json::to_writer(&mut file, value)?;
         file.flush()?;
+        if durable(path) {
+            file.get_ref().sync_all()?;
+        }
         drop(file);
         rename_replacing(&temp, path)?;
         Ok(())
@@ -190,9 +233,74 @@ pub(crate) fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<
     result
 }
 
+fn durable(path: &Path) -> bool {
+    path.parent()
+        .is_some_and(|p| p == state_dir() || p == study_dir())
+}
+#[cfg(test)]
+thread_local! { static TEST_NOTICE: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) }; }
+#[cfg(test)]
+pub fn take_storage_notice() -> Option<String> {
+    TEST_NOTICE.with(|notice| notice.take())
+}
+#[cfg(test)]
+fn storage_notice(message: String) {
+    TEST_NOTICE.with(|notice| notice.replace(Some(message)));
+}
+#[cfg(not(test))]
+static STORAGE_NOTICE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+#[cfg(not(test))]
+pub fn take_storage_notice() -> Option<String> {
+    STORAGE_NOTICE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+}
+#[cfg(not(test))]
+fn storage_notice(message: String) {
+    eprintln!("{message}");
+    *STORAGE_NOTICE.lock().unwrap_or_else(|e| e.into_inner()) = Some(message);
+}
+
 pub(crate) fn read_json<T: DeserializeOwned>(path: &Path) -> Option<T> {
-    let bytes = fs::read(path).ok()?;
-    serde_json::from_slice(&bytes).ok()
+    read_json_inner(path, || durable(path))
+}
+
+fn read_json_inner<T: DeserializeOwned>(path: &Path, is_durable: impl Fn() -> bool) -> Option<T> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            if error.kind() != std::io::ErrorKind::NotFound && is_durable() {
+                protect_unreadable(path, error);
+            }
+            return None;
+        }
+    };
+    match serde_json::from_slice(&bytes) {
+        Ok(data) => Some(data),
+        Err(e) => {
+            if is_durable() {
+                let mut backup = path.as_os_str().to_owned();
+                backup.push(format!(
+                    ".corrupt-{}-{}",
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_nanos(),
+                    TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed)
+                ));
+                let backup = PathBuf::from(backup);
+                match fs::rename(path, &backup) {
+                    Ok(()) => storage_notice(format!(
+                        "Invalid data preserved at {}: {e}",
+                        backup.display()
+                    )),
+                    Err(err) => protect_unreadable(path, err),
+                }
+            }
+            None
+        }
+    }
 }
 
 pub(crate) fn read_json_with_mtime<T: DeserializeOwned>(
@@ -219,7 +327,7 @@ static WRITER: std::sync::OnceLock<Writer> = std::sync::OnceLock::new();
 pub(crate) fn save_snapshot(path: PathBuf, value: impl Serialize + Send + 'static) {
     queue_write(path.clone(), move || {
         if let Err(e) = write_json_atomic(&path, &value) {
-            eprintln!("Could not save {}: {e}", path.display());
+            storage_notice(format!("Could not save {}: {e}", path.display()));
         }
     });
 }
@@ -233,8 +341,7 @@ pub(crate) fn queue_write(path: PathBuf, task: impl FnOnce() + Send + 'static) {
             while let Ok(mut barrier) = rx.recv() {
                 if barrier.is_none() {
                     let deadline = std::time::Instant::now() + DEBOUNCE;
-                    while let Some(rem) =
-                        deadline.checked_duration_since(std::time::Instant::now())
+                    while let Some(rem) = deadline.checked_duration_since(std::time::Instant::now())
                     {
                         match rx.recv_timeout(rem) {
                             Ok(Some(done)) => {
@@ -246,7 +353,7 @@ pub(crate) fn queue_write(path: PathBuf, task: impl FnOnce() + Send + 'static) {
                         }
                     }
                 }
-                let batch = std::mem::take(&mut *tasks.lock().unwrap());
+                let batch = std::mem::take(&mut *tasks.lock().unwrap_or_else(|e| e.into_inner()));
                 for task in batch.into_values() {
                     if std::panic::catch_unwind(std::panic::AssertUnwindSafe(task)).is_err() {
                         eprintln!("Cache write failed");
@@ -259,7 +366,11 @@ pub(crate) fn queue_write(path: PathBuf, task: impl FnOnce() + Send + 'static) {
         });
         Writer { pending, signal }
     });
-    writer.pending.lock().unwrap().insert(path, Box::new(task));
+    writer
+        .pending
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(path, Box::new(task));
     let _ = writer.signal.try_send(None);
 }
 
@@ -308,10 +419,6 @@ pub(crate) fn revalidate<T: Serialize + DeserializeOwned + Clone + Send + 'stati
     } else {
         get(None)?.ok_or_else(|| anyhow::anyhow!("Missing data for unchanged resource"))?
     };
-    if tag.is_none() && !had_validator {
-        save_snapshot(file.to_owned(), value.clone());
-        return Ok(value);
-    }
     if write_json_atomic(file, &value).is_ok() {
         if let Some(tag) = tag
             && let Ok(meta) = file.metadata()
@@ -338,7 +445,30 @@ pub fn load_courses() -> Option<Vec<Course>> {
 }
 
 pub fn save_courses(courses: &[Course]) {
-    save_snapshot(cache_dir().join("courses.json"), courses.to_vec());
+    let ids: HashSet<_> = courses.iter().map(|c| c.id).collect();
+    let root = cache_dir();
+    let key = root.join("meta");
+    if !ids.is_empty() {
+        queue_write(key.clone(), move || {
+            for e in fs::read_dir(key).into_iter().flatten().flatten() {
+                let path = e.path();
+                if matches!(
+                    path.extension().and_then(|e| e.to_str()),
+                    Some("json" | "etag")
+                ) && let Some((name, id)) = path
+                    .file_stem()
+                    .and_then(|n| n.to_str())
+                    .and_then(|n| n.rsplit_once('-'))
+                    && matches!(name, "activity" | "toc" | "grades" | "news" | "deadlines")
+                    && let Ok(id) = id.parse::<u64>()
+                    && !ids.contains(&id)
+                {
+                    let _ = fs::remove_file(path);
+                }
+            }
+        });
+    }
+    save_snapshot(root.join("courses.json"), courses.to_vec());
 }
 
 pub(crate) fn load_toc_with_mtime(course_id: u64) -> Option<(Toc, Option<SystemTime>)> {
@@ -381,7 +511,9 @@ pub(crate) fn load_deadlines_with_mtime(
     )
 }
 
-pub(crate) fn cached_course_image_with_mtime(course_id: u64) -> Option<(PathBuf, Option<SystemTime>)> {
+pub(crate) fn cached_course_image_with_mtime(
+    course_id: u64,
+) -> Option<(PathBuf, Option<SystemTime>)> {
     let target = cache_dir().join(format!("course-{course_id}.image"));
     let meta = fs::metadata(&target).ok()?;
     meta.is_file().then(|| (target, meta.modified().ok()))
@@ -850,6 +982,7 @@ pub fn cache_stats() -> CacheStats {
         "page-images",
         "avatars",
         "actors",
+        "validators",
     ]
     .iter()
     .map(|name| dir_size(&cache_dir().join(name)).0)
@@ -874,6 +1007,7 @@ pub fn clear_file_cache(root: &Path) -> Result<u64> {
         "page-images",
         "avatars",
         "actors",
+        "validators",
     ] {
         let dir = root.join(name);
         if dir.is_dir() {
@@ -884,7 +1018,10 @@ pub fn clear_file_cache(root: &Path) -> Result<u64> {
     if let Ok(entries) = fs::read_dir(root) {
         for entry in entries.flatten() {
             let name = entry.file_name();
-            if name.to_string_lossy().starts_with("page-image-")
+            let name = name.to_string_lossy();
+            if (name.starts_with("page-image-")
+                || name == "fulltext_index.json"
+                || course_media(&name))
                 && let Ok(meta) = entry.metadata()
                 && meta.is_file()
                 && fs::remove_file(entry.path()).is_ok()
@@ -897,7 +1034,7 @@ pub fn clear_file_cache(root: &Path) -> Result<u64> {
 }
 
 /// Enforces an LRU byte limit on `$XDG_CACHE_HOME/rustzone/previews/` by evicting oldest directories first.
-pub fn enforce_preview_cache_limit(limit_bytes: u64) -> u64 {
+fn enforce_preview_cache_limit(limit_bytes: u64, skip: &Path) -> u64 {
     if limit_bytes == 0 {
         return 0;
     }
@@ -927,7 +1064,7 @@ pub fn enforce_preview_cache_limit(limit_bytes: u64) -> u64 {
         if total.saturating_sub(freed) <= limit_bytes {
             break;
         }
-        if fs::remove_dir_all(&path).is_ok() {
+        if path != skip && fs::remove_dir_all(&path).is_ok() {
             freed += sz;
         }
     }
@@ -971,6 +1108,51 @@ pub fn load_topic_note(course_id: u64, topic_id: u64) -> String {
     fs::read_to_string(note_path(course_id, topic_id)).unwrap_or_default()
 }
 
+/// Publish a complete private export without overwriting a previous export.
+pub(crate) fn export_file(path: &Path, bytes: &[u8]) -> std::io::Result<PathBuf> {
+    let temp = unique_temp_path(path);
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    opts.mode(0o600);
+    let mut out = opts.open(&temp)?;
+    let result = (|| {
+        out.write_all(bytes)?;
+        out.sync_all()?;
+        drop(out);
+        for n in 0..1000 {
+            let target = if n == 0 {
+                path.to_path_buf()
+            } else {
+                let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+                let ext = path.extension().unwrap_or_default().to_string_lossy();
+                path.with_file_name(format!("{stem}-{n}.{ext}"))
+            };
+            match fs::hard_link(&temp, &target) {
+                Ok(()) => return Ok(target),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                // Android shared storage and FAT do not support hard links.
+                Err(_) => {
+                    let mut dest = match opts.open(&target) {
+                        Ok(f) => f,
+                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                        Err(e) => return Err(e),
+                    };
+                    if let Err(e) = dest.write_all(bytes).and_then(|_| dest.sync_all()) {
+                        drop(dest);
+                        let _ = fs::remove_file(&target);
+                        return Err(e);
+                    }
+                    return Ok(target);
+                }
+            }
+        }
+        Err(std::io::ErrorKind::AlreadyExists.into())
+    })();
+    let _ = fs::remove_file(temp);
+    result
+}
+
 pub fn save_topic_note(course_id: u64, topic_id: u64, content: &str) -> Result<()> {
     let path = note_path(course_id, topic_id);
     if content.trim().is_empty() {
@@ -981,7 +1163,17 @@ pub fn save_topic_note(course_id: u64, topic_id: u64, content: &str) -> Result<(
     }
     private_dir(&notes_dir())?;
     let temp = unique_temp_path(&path);
-    if let Err(e) = fs::write(&temp, content).and_then(|_| rename_replacing(&temp, &path)) {
+    if let Err(e) = (|| -> std::io::Result<()> {
+        let mut opts = fs::OpenOptions::new();
+        opts.create_new(true).write(true);
+        #[cfg(unix)]
+        opts.mode(0o600);
+        let mut f = opts.open(&temp)?;
+        f.write_all(content.as_bytes())?;
+        f.sync_all()?;
+        drop(f);
+        rename_replacing(&temp, &path)
+    })() {
         let _ = fs::remove_file(temp);
         return Err(e.into());
     }
@@ -1604,6 +1796,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn failed_reads_protect_original_data() {
+        let dir = unique_temp_path(&std::env::temp_dir().join("rustzone-protected"));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("state.json");
+        fs::write(&path, b"{").unwrap();
+        assert_eq!(read_json_inner::<u64>(&path, || true), None);
+        let backup = fs::read_dir(&dir).unwrap().next().unwrap().unwrap().path();
+        assert!(
+            take_storage_notice()
+                .unwrap()
+                .contains("Invalid data preserved")
+        );
+        assert_ne!(backup, path);
+        assert_eq!(fs::read(backup).unwrap(), b"{");
+        fs::create_dir(&path).unwrap();
+        assert_eq!(read_json_inner::<u64>(&path, || true), None);
+        fs::remove_dir(&path).unwrap();
+        assert!(write_json_atomic(&path, &42).is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn snapshot_writer_preserves_latest_and_flushes_both_files() {
         let dir = unique_temp_path(&std::env::temp_dir().join("rustzone-writer"));
         let first = dir.join("first.json");
@@ -1956,6 +2170,19 @@ mod tests {
     }
 
     #[test]
+    fn exports_never_replace_an_existing_user_file() {
+        let root = unique_temp_path(&std::env::temp_dir().join("rz-export"));
+        fs::create_dir(&root).unwrap();
+        let path = root.join("study.md");
+        let first = export_file(&path, b"first").unwrap();
+        let second = export_file(&path, b"second").unwrap();
+        assert_ne!(first, second);
+        assert_eq!(fs::read(first).unwrap(), b"first");
+        assert_eq!(fs::read(second).unwrap(), b"second");
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
     fn write_json_atomic_handles_concurrent_writers() {
         let dir = std::env::temp_dir().join(format!("rustzone-atomic-test-{}", std::process::id()));
         let target = dir.join("state.json");
@@ -1988,22 +2215,35 @@ pub(crate) fn maintain_previews(dir: &Path, mb: u64) {
     if mb != 0 && last.is_none_or(|t| t.elapsed().as_secs() >= 300) {
         *last = Some(std::time::Instant::now());
         drop(last);
+        let skip = dir.to_path_buf();
         let limit = mb.saturating_mul(1024 * 1024);
         let _ = std::thread::Builder::new()
             .name("rz-preview-gc".into())
             .spawn(move || {
-                enforce_preview_cache_limit(limit);
+                enforce_preview_cache_limit(limit, &skip);
             });
     }
 }
 
-fn evict_dir_lru(dirs: &[PathBuf], skip: Option<&Path>, limit_bytes: u64) {
+fn course_media(name: &str) -> bool {
+    name.starts_with("course-") && (name.ends_with(".image") || name.ends_with(".etag"))
+}
+fn evict_dir_lru(
+    media_root: Option<&Path>,
+    dirs: &[PathBuf],
+    skip: Option<&Path>,
+    limit_bytes: u64,
+) {
     let now = SystemTime::now();
     let mut files = Vec::new();
     let mut bytes = 0u64;
     let mut stack: Vec<PathBuf> = dirs.to_vec();
     while let Some(dir) = stack.pop() {
+        let only_courses = media_root == Some(dir.as_path());
         for e in fs::read_dir(dir).into_iter().flatten().flatten() {
+            if only_courses && !course_media(&e.file_name().to_string_lossy()) {
+                continue;
+            }
             if let Ok(meta) = e.metadata() {
                 if meta.is_dir() {
                     stack.push(e.path());
@@ -2024,6 +2264,11 @@ fn evict_dir_lru(dirs: &[PathBuf], skip: Option<&Path>, limit_bytes: u64) {
         }
         if skip != Some(path.as_path()) && fs::remove_file(&path).is_ok() {
             bytes -= size;
+            if let Some(parent) = path.parent()
+                && !dirs.iter().any(|root| root == parent)
+            {
+                let _ = fs::remove_dir(parent);
+            }
         }
     }
 }
@@ -2055,13 +2300,25 @@ pub(crate) fn touch_download(root: &Path, target: &Path) {
             const MEDIA_CAP: u64 = 256 * 1024 * 1024;
 
             evict_dir_lru(
-                &[root.join("resources"), root.join("feedback")],
+                None,
+                &[
+                    root.join("resources"),
+                    root.join("feedback"),
+                    root.join("lecturer-attachments"),
+                ],
                 Some(&target),
                 DOWNLOAD_CAP,
             );
             evict_dir_lru(
-                &[root.join("page-images"), root.join("avatars")],
-                None,
+                Some(&root),
+                &[
+                    root.join("page-images"),
+                    root.join("avatars"),
+                    root.join("actors"),
+                    root.join("validators"),
+                    root.clone(),
+                ],
+                Some(&target),
                 MEDIA_CAP,
             );
         });

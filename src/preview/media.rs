@@ -221,7 +221,23 @@ pub fn view(player: &Player, scrub: Option<f32>, viewport_w: f32) -> El {
                 .as_ref()
                 .is_none_or(|e| e.course_id != cid || e.topic_id != tid)
             {
-                s.open_note_editor(cid, tid, title);
+                let secs = s
+                    .doc_preview
+                    .as_ref()
+                    .and_then(|p| p.player.as_ref())
+                    .map_or(0, |p| p.time().max(0.) as u64);
+                let stamp = if secs >= 3600 {
+                    format!(
+                        "[{}:{:02}:{:02}] ",
+                        secs / 3600,
+                        (secs % 3600) / 60,
+                        secs % 60
+                    )
+                } else {
+                    format!("[{}:{:02}] ", secs / 60, secs % 60)
+                };
+                s.open_note_with_link(cid, tid, title, Some(stamp));
+                return;
             }
             if let Some(ed) = &mut s.note_editor {
                 ed.docked = true;
@@ -304,11 +320,7 @@ impl RustZone {
         let ix = RATES
             .iter()
             .enumerate()
-            .min_by(|(_, a), (_, b)| {
-                (**a - current)
-                    .abs()
-                    .total_cmp(&(**b - current).abs())
-            })
+            .min_by(|(_, a), (_, b)| (**a - current).abs().total_cmp(&(**b - current).abs()))
             .map(|(i, _)| i)
             .unwrap_or(2);
         let next_ix = (ix as isize + delta).clamp(0, RATES.len() as isize - 1) as usize;

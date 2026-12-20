@@ -205,6 +205,7 @@ impl Client {
             .header("Content-Type", content_type)
             .config()
             .timeout_global(None)
+            .timeout_per_read(Some(std::time::Duration::from_secs(30)))
             .timeout_per_write(Some(std::time::Duration::from_secs(30)))
             .timeout_recv_response(Some(std::time::Duration::from_secs(60)))
             .build()

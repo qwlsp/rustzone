@@ -225,10 +225,7 @@ impl Sheet {
     }
 }
 
-fn compute_column_layout(
-    rows: &[SheetRow],
-    hints: &HashMap<usize, f32>,
-) -> (usize, Vec<f32>) {
+fn compute_column_layout(rows: &[SheetRow], hints: &HashMap<usize, f32>) -> (usize, Vec<f32>) {
     let col_count = rows
         .iter()
         .map(|r| r.cells.len())
@@ -669,8 +666,10 @@ fn parse_xlsx_styles(xml: &str) -> Vec<CellStyle> {
             } if in_fill && cur_solid => {
                 if let Some(rgb) = get_attr(attrs, "rgb") {
                     let upper = rgb.to_ascii_uppercase();
-                    cur_has_color = upper != "FFFFFFFF" && upper != "00FFFFFF" && upper != "00000000";
-                } else if get_attr(attrs, "theme").is_some() || get_attr(attrs, "indexed").is_some() {
+                    cur_has_color =
+                        upper != "FFFFFFFF" && upper != "00FFFFFF" && upper != "00000000";
+                } else if get_attr(attrs, "theme").is_some() || get_attr(attrs, "indexed").is_some()
+                {
                     cur_has_color = true;
                 }
             }
@@ -714,9 +713,7 @@ fn parse_shared_strings(xml: &str) -> Vec<String> {
     while let Some(tok) = scan.next_token() {
         match tok {
             XmlToken::Start {
-                name: "si",
-                empty,
-                ..
+                name: "si", empty, ..
             } => {
                 current.clear();
                 if empty {
@@ -986,6 +983,7 @@ fn parse_ods_tables(xml: &str) -> Vec<(String, Vec<SheetRow>)> {
     let mut rows: Vec<SheetRow> = Vec::new();
     let mut row_num = 0u32;
     let mut in_row = false;
+    let mut remaining = 16usize * 1024 * 1024;
     let mut row_repeat = 1usize;
     let mut cur_row: Vec<Cell> = Vec::new();
     let mut in_cell = false;
@@ -1000,6 +998,9 @@ fn parse_ods_tables(xml: &str) -> Vec<(String, Vec<SheetRow>)> {
                 attrs,
                 empty: false,
             } => {
+                if tables.len() >= 64 || remaining == 0 {
+                    break;
+                }
                 in_table = true;
                 table_name =
                     get_attr(attrs, "name").unwrap_or_else(|| format!("Sheet{}", tables.len() + 1));
@@ -1024,7 +1025,16 @@ fn parse_ods_tables(xml: &str) -> Vec<(String, Vec<SheetRow>)> {
             }
             XmlToken::End("table-row") if in_row => {
                 if cur_row.iter().any(|c| !c.text.is_empty()) {
+                    let cost = cur_row
+                        .iter()
+                        .map(|c| std::mem::size_of::<Cell>() + c.text.len())
+                        .sum::<usize>();
                     for _ in 0..row_repeat {
+                        if cost > remaining {
+                            remaining = 0;
+                            break;
+                        }
+                        remaining -= cost;
                         if rows.len() >= MAX_ROWS {
                             break;
                         }
@@ -1078,13 +1088,19 @@ fn parse_ods_tables(xml: &str) -> Vec<(String, Vec<SheetRow>)> {
                 empty: false,
                 ..
             } if in_cell => {
-                if !cell_text.is_empty() {
+                if !cell_text.is_empty() && cell_text.len() < 4096 {
                     cell_text.push('\n');
                 }
                 in_p = true;
             }
             XmlToken::End("p") => in_p = false,
-            XmlToken::Text(t) if in_p => cell_text.push_str(&decode_xml_entities(t)),
+            XmlToken::Text(t) if in_p && cell_text.len() < 4096 => {
+                let decoded = decode_xml_entities(t);
+                cell_text.push_str(
+                    &decoded[..decoded
+                        .floor_char_boundary((4096 - cell_text.len()).min(decoded.len()))],
+                );
+            }
             _ => {}
         }
     }
@@ -1095,6 +1111,29 @@ fn parse_ods_tables(xml: &str) -> Vec<(String, Vec<SheetRow>)> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn ods_repetitions_respect_the_combined_workbook_limit() {
+        let cell = "日".repeat(5000);
+        let table = format!(
+            r#"<table:table><table:table-row table:number-rows-repeated="500"><table:table-cell table:number-columns-repeated="24"><text:p>{cell}</text:p></table:table-cell></table:table-row></table:table>"#
+        );
+        let sheets = parse_ods_tables(&table.repeat(3));
+        assert!(!sheets[0].1.is_empty());
+        let mut bytes = 0;
+        for (_, rows) in sheets {
+            for row in rows {
+                for cell in row.cells {
+                    assert!(cell.text.len() <= 4096);
+                    bytes += cell.text.len();
+                }
+            }
+        }
+        assert!(bytes <= 16 * 1024 * 1024);
+        assert_eq!(
+            parse_ods_tables(&"<table:table></table:table>".repeat(100)).len(),
+            64
+        );
+    }
     #[test]
     fn parses_xlsx_xml_with_styles_merges_and_widths() {
         let shared = parse_shared_strings(

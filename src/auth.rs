@@ -1,11 +1,13 @@
 use crate::{api::BASE, cache};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
+#[cfg(not(target_os = "android"))]
+use std::process::{Command, Stdio};
 use std::{
     io::{Read, Write},
     net::{TcpListener, TcpStream},
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::Child,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -31,7 +33,7 @@ pub enum LoginOutcome {
     Cancelled,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct LoginOptions {
     pub silent: bool,
     /// Credentials supplied directly by the UI (e.g. onboarding or Settings) for this attempt.
@@ -76,12 +78,19 @@ pub struct LoginReport {
     pub keyring_warning: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct SavedCredentials {
     pub username: String,
     pub password: String,
 }
 
+impl Drop for SavedCredentials {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.username.zeroize();
+        self.password.zeroize();
+    }
+}
 pub fn auth_profile_dir() -> PathBuf {
     cache::state_dir().join("auth-profile")
 }
@@ -224,7 +233,13 @@ pub fn save_credentials(username: &str, password: &str) -> Result<()> {
         };
         let mut target = win_cred_target();
         let mut user: Vec<u16> = username.encode_utf16().chain(std::iter::once(0)).collect();
-        let mut blob = payload.into_bytes();
+        let mut blob = zeroize::Zeroizing::new(payload.into_bytes());
+        anyhow::ensure!(
+            blob.len()
+                <= windows_sys::Win32::Security::Credentials::CRED_MAX_CREDENTIAL_BLOB_SIZE
+                    as usize,
+            "Credential too long for Windows Credential Manager"
+        );
         let cred = CREDENTIALW {
             Flags: 0,
             Type: CRED_TYPE_GENERIC,
@@ -391,7 +406,7 @@ pub fn saved_username() -> Option<String> {
     }
     #[cfg(not(target_os = "macos"))]
     {
-        load_credentials().map(|c| c.username)
+        load_credentials().map(|c| c.username.clone())
     }
 }
 
@@ -588,12 +603,9 @@ fn cmdline_contains_flag(args: &str, needle: &str, case_insensitive: bool) -> bo
     while let Some(pos) = haystack[offset..].find(pat) {
         let start = offset + pos;
         let end = start + pat.len();
-        let left_ok = start == 0
-            || bytes[start - 1].is_ascii_whitespace()
-            || bytes[start - 1] == b'"';
-        let right_ok = end == bytes.len()
-            || bytes[end].is_ascii_whitespace()
-            || bytes[end] == b'"';
+        let left_ok =
+            start == 0 || bytes[start - 1].is_ascii_whitespace() || bytes[start - 1] == b'"';
+        let right_ok = end == bytes.len() || bytes[end].is_ascii_whitespace() || bytes[end] == b'"';
         if left_ok && right_ok {
             return true;
         }
@@ -776,8 +788,9 @@ pub fn cleanup_stale_auth_browsers(profile: &Path) {
             }
             std::thread::sleep(Duration::from_millis(100));
         }
+        let remaining = find_matching_browser_pids(&needle, my_pid);
         for &pid in &pids {
-            if pid_is_alive(pid) {
+            if remaining.contains(&pid) && pid_is_alive(pid) {
                 send_signal(pid, true);
             }
         }
@@ -866,7 +879,12 @@ impl Drop for BrowserGuard {
         }
         #[cfg(target_os = "windows")]
         if job_reaped {
-            for lock in ["SingletonLock", "SingletonSocket", "SingletonCookie", "lockfile"] {
+            for lock in [
+                "SingletonLock",
+                "SingletonSocket",
+                "SingletonCookie",
+                "lockfile",
+            ] {
                 let path = self.profile.join(lock);
                 if path.symlink_metadata().is_ok() {
                     let _ = std::fs::remove_file(&path);
@@ -901,7 +919,6 @@ fn should_retry_browser_startup(exit_code: Option<i32>, windows: bool) -> bool {
 }
 
 #[cfg(not(target_os = "android"))]
-#[allow(clippy::too_many_arguments)]
 #[allow(clippy::too_many_arguments)]
 fn launch_and_monitor_browser(
     browser: &Path,
@@ -939,19 +956,7 @@ fn launch_and_monitor_browser(
     cmd.arg("--disable-features=msEdgeStartupBoost")
         .arg("--no-service-autorun");
 
-    // On Linux, pin Chromium's cookie encryption to the profile-local basic store for both
-    // interactive and headless runs so `--headless=new` can always decrypt Microsoft Entra ID
-    // persistent MFA/KMSI cookies saved by interactive sign-in (instead of hitting a
-    // libsecret v11 vs headless v10 OSCrypt mismatch). `auth-profile` is already 0700 private.
-    #[cfg(all(
-        not(target_os = "macos"),
-        not(target_os = "windows"),
-        not(target_os = "android")
-    ))]
-    cmd.arg("--password-store=basic");
-    #[cfg(target_os = "macos")]
-    cmd.arg("--use-mock-keychain");
-
+    // Let Chromium choose the platform credential store in both login modes.
     if silent {
         // Start on about:blank so we can clear stale Brightspace session cookies via the
         // page target's Network.deleteCookies before navigating to LearningZone SSO.
@@ -997,12 +1002,8 @@ fn launch_and_monitor_browser(
         // Legacy orphan or an existing profile lock: fall back to profile-specific cleanup.
         guard.job.take();
     }
-    // Once we have a verified, atomically saved cookie, detach Chromium shutdown/cleanup
-    // onto a background thread so the UI transitions out of "Signing in automatically..."
-    // immediately instead of waiting 1.5–3.5s for Chromium to exit.
-    if matches!(result, Ok(MonitorResult::Outcome(LoginOutcome::SignedIn))) {
-        std::thread::spawn(move || drop(guard));
-    }
+    // Finish profile cleanup while the caller still holds LOGIN_IO.
+    drop(guard);
     result
 }
 
@@ -1235,7 +1236,9 @@ pub fn browser_login_with_options(
                     let fallback_profile = cache::state_dir()
                         .join(format!("auth-profile-tmp-{}-{nonce}", std::process::id()));
                     let fallback_creds = creds.or_else(|| {
-                        async_creds_rx.take().and_then(|rx| rx.recv().ok().flatten())
+                        async_creds_rx
+                            .take()
+                            .and_then(|rx| rx.recv().ok().flatten())
                     });
                     match launch_and_monitor_browser(
                         &browser,
@@ -1498,9 +1501,7 @@ fn monitor_cdp_for_cookies(
             bail!("Sign-in timed out after 5 minutes.");
         }
 
-        if !creds_done
-            && let Some(rx) = creds_rx
-        {
+        if !creds_done && let Some(rx) = creds_rx {
             match rx.try_recv() {
                 Ok(loaded) => {
                     resolved_creds = loaded;
@@ -1537,7 +1538,7 @@ fn monitor_cdp_for_cookies(
                     if should_test {
                         last_tested_cookie = header.clone();
                         last_tested_at = Some(Instant::now());
-                        if verify_cookie_live_with(&verify_agent, &header) {
+                        if verify_cookie_live_with(verify_agent, &header) {
                             if cancel.is_some_and(|v| v.load(Ordering::Relaxed)) {
                                 return Ok(MonitorResult::Outcome(LoginOutcome::Cancelled));
                             }
@@ -1749,7 +1750,8 @@ fn handle_page_step(
         let click_kmsi = retry_ready(state.kmsi_attempts, 2, state.kmsi_last_at);
         // After federation, let Microsoft process the DMU response and handle MFA.
         let creds = creds.filter(|_| !state.visited_idp);
-        let click_tile = !state.visited_idp && retry_ready(state.tile_attempts, 2, state.tile_last_at);
+        let click_tile =
+            !state.visited_idp && retry_ready(state.tile_attempts, 2, state.tile_last_at);
         let fill_email =
             creds.is_some() && retry_ready(state.ms_email_attempts, 2, state.ms_email_last_at);
         let fill_pass = !state.submitted_ms_pass && creds.is_some();
@@ -1973,13 +1975,18 @@ fn verify_cookie_live_with(agent: &ureq::Agent, cookie_header: &str) -> bool {
         product_code: String,
         latest_version: String,
     }
-    static CACHED_VERSIONS: std::sync::OnceLock<std::sync::Mutex<Option<(String, String)>>> =
-        std::sync::OnceLock::new();
+    static CACHED_VERSIONS: std::sync::OnceLock<
+        std::sync::Mutex<Option<(String, String, String)>>,
+    > = std::sync::OnceLock::new();
     let cached = CACHED_VERSIONS
         .get_or_init(|| std::sync::Mutex::new(None))
         .lock()
         .ok()
-        .and_then(|g| g.clone());
+        .and_then(|g| {
+            g.as_ref()
+                .filter(|(host, _, _)| host == crate::instance::host())
+                .map(|(_, lp, le)| (lp.clone(), le.clone()))
+        });
     let (lp_version, le_version) = if let Some((lp, le)) = cached {
         (Some(lp), Some(le))
     } else {
@@ -1988,7 +1995,11 @@ fn verify_cookie_live_with(agent: &ureq::Agent, cookie_header: &str) -> bool {
             .header("Cookie", cookie_header)
             .header(
                 "User-Agent",
-                concat!("RustZone/", env!("CARGO_PKG_VERSION"), " (student desktop client)"),
+                concat!(
+                    "RustZone/",
+                    env!("CARGO_PKG_VERSION"),
+                    " (student desktop client)"
+                ),
             )
             .header("Referer", &format!("{BASE}/d2l/home"))
             .config()
@@ -2018,7 +2029,11 @@ fn verify_cookie_live_with(agent: &ureq::Agent, cookie_header: &str) -> bool {
                 .get_or_init(|| std::sync::Mutex::new(None))
                 .lock()
         {
-            *g = Some((lp_s.clone(), le_s.clone()));
+            *g = Some((
+                crate::instance::host().to_owned(),
+                lp_s.clone(),
+                le_s.clone(),
+            ));
         }
         (lp, le)
     };
@@ -2035,7 +2050,11 @@ fn verify_cookie_live_with(agent: &ureq::Agent, cookie_header: &str) -> bool {
             .header("Cookie", cookie_header)
             .header(
                 "User-Agent",
-                concat!("RustZone/", env!("CARGO_PKG_VERSION"), " (student desktop client)"),
+                concat!(
+                    "RustZone/",
+                    env!("CARGO_PKG_VERSION"),
+                    " (student desktop client)"
+                ),
             )
             .header("Referer", &format!("{BASE}/d2l/home"))
             .config()

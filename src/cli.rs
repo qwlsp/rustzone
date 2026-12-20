@@ -90,13 +90,13 @@ Keep the cookie file private. Refresh rereads it when your session changes."#
 
         print!("DMU password: ");
         io::stdout().flush()?;
-        let mut password = String::new();
+        let mut password = zeroize::Zeroizing::new(String::new());
         let read_res = read_password_line(&mut password);
         println!();
         read_res?;
-        let password = password.trim_end_matches(['\r', '\n']).to_owned();
+        let password = password.trim_end_matches(['\r', '\n']);
 
-        crate::auth::save_credentials(&username, &password)?;
+        crate::auth::save_credentials(&username, password)?;
         println!("Saved DMU credentials to system keyring.");
         return Ok(CliAction::Exit);
     }
@@ -321,9 +321,49 @@ fn read_password_line(buf: &mut String) -> std::io::Result<usize> {
 
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = std::process::Command::new("stty").arg("-echo").status();
-        let res = std::io::stdin().read_line(buf);
-        let _ = std::process::Command::new("stty").arg("echo").status();
-        res
+        use std::io::{self, IsTerminal, Read};
+        if !io::stdin().is_terminal() {
+            return io::stdin().read_line(buf);
+        }
+        struct Terminal(libc::termios);
+        impl Drop for Terminal {
+            fn drop(&mut self) {
+                // SAFETY: restore the exact settings saved from stdin.
+                unsafe {
+                    libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &self.0);
+                }
+            }
+        }
+        let mut saved = std::mem::MaybeUninit::uninit();
+        // SAFETY: tcgetattr initializes saved on success.
+        if unsafe { libc::tcgetattr(libc::STDIN_FILENO, saved.as_mut_ptr()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: tcgetattr succeeded.
+        let terminal = Terminal(unsafe { saved.assume_init() });
+        let mut mode = terminal.0;
+        // Receive Ctrl+C as a byte so unwinding always restores echo.
+        mode.c_lflag &= !(libc::ECHO | libc::ISIG | libc::ICANON);
+        mode.c_cc[libc::VMIN] = 1;
+        mode.c_cc[libc::VTIME] = 0;
+        // SAFETY: mode is derived from this terminal's attributes.
+        if unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &mode) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut bytes = zeroize::Zeroizing::new(Vec::<u8>::new());
+        for byte in io::stdin().lock().bytes() {
+            match byte? {
+                3 | 4 => return Err(io::ErrorKind::Interrupted.into()),
+                b'\n' | b'\r' => break,
+                8 | 127 => while bytes.pop().is_some_and(|c| c & 0xc0 == 0x80) {},
+                21 => {
+                    use zeroize::Zeroize;
+                    bytes.zeroize();
+                }
+                b => bytes.push(b),
+            }
+        }
+        buf.push_str(std::str::from_utf8(&bytes).map_err(|_| io::ErrorKind::InvalidData)?);
+        Ok(bytes.len())
     }
 }

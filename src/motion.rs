@@ -2,6 +2,19 @@
 use rune::{Curve, Easing, Edge, El, Spring, Transition};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+pub(crate) trait MotionExt {
+    fn animate_if_enabled(self, spec: rune::LoopSpec) -> Self;
+}
+impl MotionExt for El {
+    fn animate_if_enabled(self, spec: rune::LoopSpec) -> Self {
+        if reduced_motion() {
+            self
+        } else {
+            self.looping(spec)
+        }
+    }
+}
+
 static REDUCED_MOTION: AtomicBool = AtomicBool::new(false);
 
 pub fn set_reduced_motion(enabled: bool) {
@@ -38,11 +51,7 @@ pub fn smooth() -> Spring {
 }
 
 pub fn pop() -> Spring {
-    if reduced_motion() {
-        Spring::NONE
-    } else {
-        POP
-    }
+    if reduced_motion() { Spring::NONE } else { POP }
 }
 
 /// Near-instant hover enter / fast exponential-feel exit curves.

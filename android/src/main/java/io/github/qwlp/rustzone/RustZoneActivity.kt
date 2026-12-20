@@ -101,13 +101,13 @@ class RustZoneActivity : RuneActivity() {
 
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
-        if (level >= 10) RustZoneBridge.trim()
+        if (level >= 10) RustZoneBridge.trim(level)
     }
 
     @Suppress("DEPRECATION")
     override fun onLowMemory() {
         super.onLowMemory()
-        RustZoneBridge.trim()
+        RustZoneBridge.trim(80)
     }
 
     override fun onDestroy() {

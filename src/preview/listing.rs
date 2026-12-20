@@ -41,7 +41,15 @@ pub(crate) fn is_source(kind: &str) -> bool {
     )
 }
 
-type HighlightCache = Option<(Option<&'static str>, (u32, u32, u32, u32, u32), Vec<rune::Span>)>;
+pub(crate) struct CodeChunk {
+    pub text: String,
+    pub spans: Vec<rune::Span>,
+}
+type HighlightCache = Option<(
+    Option<&'static str>,
+    (u32, u32, u32, u32, u32),
+    Arc<Vec<CodeChunk>>,
+)>;
 
 pub struct Source {
     pub text: String,
@@ -51,11 +59,11 @@ pub struct Source {
 }
 
 impl Source {
-    pub fn highlighted_spans(
+    pub(crate) fn highlighted_chunks(
         &self,
         lang: Option<&'static str>,
         colors: (u32, u32, u32, u32, u32),
-    ) -> Vec<rune::Span> {
+    ) -> Arc<Vec<CodeChunk>> {
         let mut cache = self
             .highlight_cache
             .lock()
@@ -67,8 +75,42 @@ impl Source {
             return spans.clone();
         }
         let spans = crate::syntax::highlight(lang, &self.text);
-        *cache = Some((lang, colors, spans.clone()));
-        spans
+        let mut chunks = Vec::new();
+        let mut start = 0;
+        let mut offset = 0;
+        let mut first = 0;
+        for (i, line) in self.text.split_inclusive('\n').enumerate() {
+            offset += line.len();
+            if (i + 1) % 50 != 0 && offset < self.text.len() {
+                continue;
+            }
+            let text = self.text[start..offset]
+                .strip_suffix('\n')
+                .unwrap_or(&self.text[start..offset]);
+            let end = start + text.len();
+            while first < spans.len() && spans[first].end as usize <= start {
+                first += 1;
+            }
+            let local = spans[first..]
+                .iter()
+                .take_while(|s| (s.start as usize) < end)
+                .filter(|s| s.end as usize > start)
+                .map(|s| {
+                    let mut span = s.clone();
+                    span.start = span.start.saturating_sub(start as u32);
+                    span.end = span.end.min(end as u32) - start as u32;
+                    span
+                })
+                .collect();
+            chunks.push(CodeChunk {
+                text: text.to_owned(),
+                spans: local,
+            });
+            start = offset;
+        }
+        let chunks = Arc::new(chunks);
+        *cache = Some((lang, colors, chunks.clone()));
+        chunks
     }
 }
 
@@ -247,4 +289,24 @@ fn source_keeps_indentation_and_handles_utf8_at_limit() {
     assert!(source.truncated);
     assert_eq!(source.text.len(), 512 * 1024 - 1);
     assert!(read_source(&[0xff][..]).is_err());
+}
+
+#[test]
+fn large_code_files_reuse_chunks_with_local_span_offsets() {
+    let code = "let x = \"日\";\n".repeat(121);
+    let src = read_source(code.as_bytes()).unwrap();
+    let chunks = src.highlighted_chunks(Some("rust"), (1, 2, 3, 4, 5));
+    assert_eq!(chunks.len(), 3);
+    assert!(Arc::ptr_eq(
+        &chunks,
+        &src.highlighted_chunks(Some("rust"), (1, 2, 3, 4, 5))
+    ));
+    for chunk in chunks.iter() {
+        assert!(
+            chunk
+                .spans
+                .iter()
+                .all(|s| chunk.text.get(s.start as usize..s.end as usize).is_some())
+        );
+    }
 }

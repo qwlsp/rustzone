@@ -76,20 +76,20 @@ pub fn parse_document(html: &str) -> Dom {
                 continue;
             }
             // Closing tag: </name ...>
-            if let Some(after_slash) = rest.strip_prefix('/') {
-                if let Some(gt) = find_tag_end(after_slash) {
-                    let raw = after_slash[..gt].trim();
-                    let name = raw
-                        .split(|c: char| c.is_ascii_whitespace())
-                        .next()
-                        .unwrap_or("")
-                        .to_ascii_lowercase();
-                    if !name.is_empty() {
-                        close_tag(&mut stack, &name);
-                    }
-                    pos += 2 + gt + 1;
-                    continue;
+            if let Some(after_slash) = rest.strip_prefix('/')
+                && let Some(gt) = find_tag_end(after_slash)
+            {
+                let raw = after_slash[..gt].trim();
+                let name = raw
+                    .split(|c: char| c.is_ascii_whitespace())
+                    .next()
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if !name.is_empty() {
+                    close_tag(&mut stack, &name);
                 }
+                pos += 2 + gt + 1;
+                continue;
             }
             // Opening tag: <name ...>
             if rest.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
@@ -242,8 +242,7 @@ fn auto_close_for(stack: &mut Vec<Frame>, next: &str) {
             }
         }
         "tr" => {
-            if let Some(idx) =
-                find_in_scope(stack, &["tr"], &["table", "thead", "tbody", "tfoot"])
+            if let Some(idx) = find_in_scope(stack, &["tr"], &["table", "thead", "tbody", "tfoot"])
             {
                 while stack.len() > idx {
                     pop_frame(stack);
@@ -257,10 +256,8 @@ fn auto_close_for(stack: &mut Vec<Frame>, next: &str) {
                 }
             }
         }
-        "option" => {
-            if stack.last().and_then(Frame::tag) == Some("option") {
-                pop_frame(stack);
-            }
+        "option" if stack.last().and_then(Frame::tag) == Some("option") => {
+            pop_frame(stack);
         }
         _ => {}
     }

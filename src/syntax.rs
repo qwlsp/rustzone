@@ -4,6 +4,7 @@ use crate::theme::palette;
 use crate::ui::rgb;
 use rune::{Color, Cursor, Drag, El, Phase, Span, Tx, el, row};
 
+#[allow(clippy::too_many_arguments)]
 pub fn slider<S: 'static>(
     key: impl Into<String>,
     value: f32,
@@ -144,14 +145,15 @@ pub fn highlight(lang: Option<&str>, code: &str) -> Vec<Span> {
         // HTML comments <!-- ... -->
         if lang == "html" && code[i..].starts_with("<!--") {
             let start = i;
-            i = code[i + 4..]
-                .find("-->")
-                .map_or(len, |rel| i + 4 + rel + 3);
+            i = code[i + 4..].find("-->").map_or(len, |rel| i + 4 + rel + 3);
             push(start, i, c_comment);
             continue;
         }
         // Quoted strings
-        if b == b'"' || b == b'\'' || (b == b'`' && matches!(lang, "javascript" | "typescript" | "go" | "shell")) {
+        if b == b'"'
+            || b == b'\''
+            || (b == b'`' && matches!(lang, "javascript" | "typescript" | "go" | "shell"))
+        {
             let quote = b;
             let start = i;
             i += 1;

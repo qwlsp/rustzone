@@ -45,7 +45,9 @@ impl FlashcardDrill {
         match card {
             Some(DrillCard::Quiz(q)) => (
                 (0..q.order_items.len()).collect(),
-                (0..q.blanks.len()).map(|_| rune::TextEdit::default()).collect(),
+                (0..q.blanks.len())
+                    .map(|_| rune::TextEdit::default())
+                    .collect(),
             ),
             _ => (Vec::new(), Vec::new()),
         }
@@ -269,10 +271,7 @@ pub fn from_markdown_note(topic_title: &str, markdown: &str) -> Vec<Flashcard> {
             i += 1;
             while i < lines.len() {
                 let next = lines[i].trim();
-                if let Some(a) = next
-                    .strip_prefix("A:")
-                    .or_else(|| next.strip_prefix("a:"))
-                {
+                if let Some(a) = next.strip_prefix("A:").or_else(|| next.strip_prefix("a:")) {
                     answer_lines.push(a.trim().to_owned());
                     i += 1;
                     while i < lines.len() {
@@ -360,13 +359,7 @@ pub fn export_anki_tsv(name: &str, cards: &[Flashcard]) -> Result<PathBuf> {
         "flashcards-{slug}-{}.tsv",
         crate::api::now_unix_secs()
     ));
-    let mut options = fs::OpenOptions::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options.write(true).create_new(true).open(&path)?;
+    let mut file = Vec::new();
     writeln!(file, "#separator:tab")?;
     writeln!(file, "#html:true")?;
     writeln!(file, "#tags column:3")?;
@@ -379,7 +372,7 @@ pub fn export_anki_tsv(name: &str, cards: &[Flashcard]) -> Result<PathBuf> {
             tsv_cell(&card.tag)
         )?;
     }
-    Ok(path)
+    Ok(cache::export_file(&path, &file)?)
 }
 
 #[cfg(test)]

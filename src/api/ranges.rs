@@ -9,9 +9,9 @@ use ureq::{Body, http::Response};
 
 const BLOCK: u64 = 128 * 1024;
 pub(super) const PROBE: &str = "bytes=0-131071";
-const MAX_STREAMS: usize = if cfg!(target_os = "android") { 6 } else { 16 };
-const FOREGROUND_WORKERS: usize = if cfg!(target_os = "android") { 8 } else { 24 };
-const HEDGE_WORKERS: usize = if cfg!(target_os = "android") { 2 } else { 6 };
+const MAX_STREAMS: usize = if cfg!(target_os = "android") { 6 } else { 10 };
+const FOREGROUND_WORKERS: usize = if cfg!(target_os = "android") { 8 } else { 14 };
+const HEDGE_WORKERS: usize = if cfg!(target_os = "android") { 2 } else { 3 };
 const PREFETCH_WORKERS: usize = if cfg!(target_os = "android") { 2 } else { 4 };
 const MAX_PIECE: u64 = 1024 * 1024;
 
@@ -112,7 +112,7 @@ fn piece_offsets(size: u64, streams: usize) -> Vec<u64> {
         .div_ceil(MAX_PIECE)
         .max(streams.saturating_sub(1) as u64);
     let tail = if pieces > streams as u64 {
-        (streams as u64).min(pieces - 1)
+        (streams.max(16) as u64).min(pieces - 1)
     } else {
         0
     };
@@ -161,7 +161,7 @@ impl Probe {
         file: &mut fs::File,
         mut progress: impl FnMut(u64, Option<u64>),
         cancel: Option<&AtomicBool>,
-        fetch: impl Fn(&str, &str) -> Result<Response<Body>> + Send + Sync + 'static,
+        fetch: impl Fn(&str, &str, &dyn Fn() -> bool) -> Result<Response<Body>> + Send + Sync + 'static,
     ) -> Result<()> {
         let size = self.size;
         ensure!(
@@ -224,7 +224,9 @@ impl Probe {
                     let range = format!("bytes={start}-{}", end - 1);
                     let mut part = match first {
                         Some(part) => part,
-                        None => fetch(&range, &tag)?,
+                        None => fetch(&range, &tag, &|| {
+                            stop.load(Ordering::Acquire) || piece_done[i].load(Ordering::Acquire)
+                        })?,
                     };
                     if stop.load(Ordering::Acquire) || piece_done[i].load(Ordering::Acquire) {
                         bail!("Transfer cancelled");
@@ -244,7 +246,18 @@ impl Probe {
                                 && !stop.load(Ordering::Acquire)
                                 && !piece_done[i].load(Ordering::Acquire) =>
                         {
-                            let mut retry = fetch(&range, &tag)?;
+                            for _ in 0..10 {
+                                if stop.load(Ordering::Acquire)
+                                    || piece_done[i].load(Ordering::Acquire)
+                                {
+                                    bail!("Transfer cancelled");
+                                }
+                                std::thread::sleep(Duration::from_millis(25));
+                            }
+                            let mut retry = fetch(&range, &tag, &|| {
+                                stop.load(Ordering::Acquire)
+                                    || piece_done[i].load(Ordering::Acquire)
+                            })?;
                             read_piece(
                                 &mut retry,
                                 start,
@@ -352,11 +365,13 @@ impl Probe {
                 } else {
                     Duration::from_millis(180)
                 };
-                let tail_stall = if cfg!(target_os = "android") {
-                    Duration::from_millis(250)
-                } else {
-                    Duration::from_millis(80)
-                };
+                let tail_stall = median_duration(&durations).unwrap_or(hedge_floor).max(
+                    if cfg!(target_os = "android") {
+                        Duration::from_millis(250)
+                    } else {
+                        Duration::from_millis(180)
+                    },
+                );
                 let cutoff = if completed >= (count / 3).max(2) {
                     median_duration(&durations).map(|med| {
                         let mult = if cfg!(target_os = "android") {
@@ -474,7 +489,7 @@ mod transfer_tests {
                 last = done;
             },
             cancel,
-            fetch,
+            move |range, tag, _| fetch(range, tag),
         );
         let data = fs::read(&path)?;
         fs::remove_file(path)?;
@@ -521,7 +536,7 @@ mod transfer_tests {
                 if self.cursor.position() == 0 {
                     self.rx
                         .lock()
-                        .unwrap()
+                        .unwrap_or_else(|e| e.into_inner())
                         .recv_timeout(Duration::from_secs(2))
                         .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "serial"))?;
                 }
@@ -540,7 +555,7 @@ mod transfer_tests {
             &mut fs::File::create(&path).unwrap(),
             |_, _| {},
             None,
-            move |range, _| {
+            move |range, _, _| {
                 let _ = tx.send(());
                 Ok(piece(size, range))
             },
@@ -549,7 +564,12 @@ mod transfer_tests {
         fs::remove_file(path).unwrap();
         res.unwrap();
         assert_eq!(written.len() as u64, size);
-        assert!(written.iter().enumerate().all(|(i, &b)| b == (i % 251) as u8));
+        assert!(
+            written
+                .iter()
+                .enumerate()
+                .all(|(i, &b)| b == (i % 251) as u8)
+        );
     }
 
     #[test]
@@ -593,7 +613,7 @@ mod transfer_tests {
                 if self.cursor.position() == 16384 {
                     self.resume
                         .lock()
-                        .unwrap()
+                        .unwrap_or_else(|e| e.into_inner())
                         .recv_timeout(Duration::from_secs(3))
                         .unwrap();
                 }
@@ -617,10 +637,16 @@ mod transfer_tests {
                 }
             },
             None,
-            move |range, _| {
+            move |range, _, _| {
                 let mut part = piece(size, range);
                 *part.body_mut() = Body::builder().reader(Paused {
-                    resume: std::sync::Mutex::new(resume.lock().unwrap().take().unwrap()),
+                    resume: std::sync::Mutex::new(
+                        resume
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .take()
+                            .unwrap(),
+                    ),
                     cursor: std::io::Cursor::new(vec![0; BLOCK as usize]),
                 });
                 Ok(part)
@@ -664,7 +690,7 @@ mod transfer_tests {
             let first_tail = format!("bytes={BLOCK}-");
             if range.starts_with(&first_tail) && first.swap(false, Ordering::AcqRel) {
                 wait.lock()
-                    .unwrap()
+                    .unwrap_or_else(|e| e.into_inner())
                     .recv_timeout(Duration::from_secs(5))
                     .unwrap();
                 bail!("late failure")

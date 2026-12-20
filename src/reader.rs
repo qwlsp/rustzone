@@ -178,7 +178,7 @@ fn has_class(node: &Handle, needle: &str) -> bool {
     false
 }
 
-fn find_body<'a>(node: &'a Handle, depth: usize) -> Option<&'a Handle> {
+fn find_body(node: &Handle, depth: usize) -> Option<&Handle> {
     if depth > 32 {
         return None;
     }
@@ -283,10 +283,9 @@ fn tag(node: &Handle) -> &str {
 }
 fn attr(node: &Handle, key: &str) -> Option<String> {
     match &node.data {
-        NodeData::Element { attrs, .. } => attrs
-            .iter()
-            .find(|(k, _)| k == key)
-            .map(|(_, v)| v.clone()),
+        NodeData::Element { attrs, .. } => {
+            attrs.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone())
+        }
         _ => None,
     }
 }
@@ -850,7 +849,7 @@ impl Document {
             return;
         }
         match tag(node) {
-            "ul" | "ol" => return,
+            "ul" | "ol" => (),
             "img" => {
                 if let Some(url) = attr(node, "src").and_then(|s| resolve(&self.base, &s)) {
                     self.blocks.push(Block::Image {
@@ -990,7 +989,8 @@ mod tests {
         assert!(interactive.interactive);
         assert_eq!(interactive.flat[0].body, "Swap them Leave them");
 
-        let prose = parse("<html><body><h1>Overview</h1><p>Just plain lecture notes.</p></body></html>");
+        let prose =
+            parse("<html><body><h1>Overview</h1><p>Just plain lecture notes.</p></body></html>");
         assert!(!prose.interactive);
 
         let brightspace = parse(
@@ -1002,9 +1002,13 @@ mod tests {
 
     #[test]
     fn malformed_iframe_style_still_produces_a_video_card() {
-        let doc = parse(r#"<div><iframe src="https://school.panopto.eu/Panopto/Pages/Embed.aspx?pid=123&amp;interactivity=all%22 style=" border:="" 1px="" border-box;"="" allow="autoplay" aria-description="Using LearningZone"></iframe></div><p title = "a > b">Next</p>"#);
-        assert!(matches!(&doc.blocks[..], [Block::Embed { url, title }, Block::Paragraph(_)]
-            if url.ends_with("?pid=123&interactivity=all") && title == "Using LearningZone"));
+        let doc = parse(
+            r#"<div><iframe src="https://school.panopto.eu/Panopto/Pages/Embed.aspx?pid=123&amp;interactivity=all%22 style=" border:="" 1px="" border-box;"="" allow="autoplay" aria-description="Using LearningZone"></iframe></div><p title = "a > b">Next</p>"#,
+        );
+        assert!(
+            matches!(&doc.blocks[..], [Block::Embed { url, title }, Block::Paragraph(_)]
+            if url.ends_with("?pid=123&interactivity=all") && title == "Using LearningZone")
+        );
         assert_eq!(doc.blocks[1].plain(), "Next");
     }
 

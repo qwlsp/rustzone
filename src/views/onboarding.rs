@@ -99,7 +99,7 @@ fn stagger_rise(key: impl Into<String>, delay: f64, child: El) -> El {
         .key(key.into())
         .w_full()
         .items_center()
-        .looping(LoopSpec::sequence(Sequence::new(RISE_ENTER).delay(delay)))
+        .animate_if_enabled(LoopSpec::sequence(Sequence::new(RISE_ENTER).delay(delay)))
         .child(child)
 }
 
@@ -181,7 +181,6 @@ fn r2l_tile(size: f32, radius: f32, shimmer: bool) -> El {
                     el().key("onboard/r2l-bar")
                         .absolute(0.0, 0.0)
                         .size(mark, mark)
-                        .looping(LoopSpec::opacity(2.6, 0.0, 0.74, 1.0))
                         .child(icon("brand-bar", mark, rgb(brand_green))),
                 ),
         );
@@ -193,7 +192,9 @@ fn r2l_tile(size: f32, radius: f32, shimmer: bool) -> El {
                 .h(size * 1.5)
                 .rotate(0.32)
                 .fill(tint(0xffffff, 0x34))
-                .looping(LoopSpec::slide(2.2, [-1.8, 0.0], [4.5, 0.0]).easing(Easing::LINEAR)),
+                .animate_if_enabled(
+                    LoopSpec::slide(2.2, [-1.8, 0.0], [4.5, 0.0]).easing(Easing::LINEAR),
+                ),
         );
     }
     tile
@@ -255,11 +256,11 @@ impl RustZone {
                 // ── Step 0: Minimal Welcome — Silky Tilting R²L + Gloss Sheen
                 let hero = el()
                     .key("onboard/s0-hero-enter")
-                    .looping(LoopSpec::sequence(Sequence::new(HERO_ENTER)))
+                    .animate_if_enabled(LoopSpec::sequence(Sequence::new(HERO_ENTER)))
                     .child(
                         el().key("onboard/r2l-alive")
-                            .looping(LoopSpec::sequence(Sequence::new(LOGO_ALIVE).repeating()))
-                            .child(r2l_tile(88.0, 22.0, true)),
+                            .animate_if_enabled(LoopSpec::sequence(Sequence::new(LOGO_ALIVE)))
+                            .child(r2l_tile(88.0, 22.0, false)),
                     );
 
                 col()
@@ -328,8 +329,8 @@ impl RustZone {
                             .h(h)
                             .radius(2.0)
                             .fill(rgb(wave_color))
-                            .looping(LoopSpec::sequence(
-                                Sequence::new(SIGNAL_WAVE).delay(delay).repeating(),
+                            .animate_if_enabled(LoopSpec::sequence(
+                                Sequence::new(SIGNAL_WAVE).delay(delay),
                             )),
                     );
                 }
@@ -339,10 +340,12 @@ impl RustZone {
                     let node_ic = if self.auth_in_progress {
                         icon("refresh", 20.0, rgb(p.accent))
                             .key("onboard/node-spin")
-                            .looping(LoopSpec::rotation(0.9))
+                            .animate_if_enabled(LoopSpec::rotation(0.9))
                     } else if signed_in {
                         el().key("onboard/node-check-pop")
-                            .looping(LoopSpec::sequence(Sequence::new(CHECK_POP).delay(0.10)))
+                            .animate_if_enabled(LoopSpec::sequence(
+                                Sequence::new(CHECK_POP).delay(0.10),
+                            ))
                             .child(icon("check", 22.0, Color::WHITE))
                     } else {
                         icon("lock", 20.0, rgb(p.foreground)).key("onboard/node-lock")
@@ -371,7 +374,7 @@ impl RustZone {
                         .center()
                         .child(node_ic);
 
-                    if signed_in {
+                    if signed_in && self.auth_in_progress && !motion::reduced_motion() {
                         box_el = box_el.child(
                             el().key("onboard/verified-sheen")
                                 .absolute(0.0, -14.0)
@@ -379,7 +382,7 @@ impl RustZone {
                                 .h(84.0)
                                 .rotate(0.32)
                                 .fill(tint(0xffffff, 0x38))
-                                .looping(
+                                .animate_if_enabled(
                                     LoopSpec::slide(2.2, [-1.8, 0.0], [4.5, 0.0])
                                         .easing(Easing::LINEAR),
                                 ),
@@ -390,7 +393,7 @@ impl RustZone {
 
                 let connection_stage = el()
                     .key("onboard/s1-hero-enter")
-                    .looping(LoopSpec::sequence(Sequence::new(HERO_ENTER)))
+                    .animate_if_enabled(LoopSpec::sequence(Sequence::new(HERO_ENTER)))
                     .child(
                         row()
                             .items_center()
@@ -691,14 +694,14 @@ impl RustZone {
                         .fill(rgb(color))
                         .border(1.0, tint(p.foreground, 0x26))
                         .motion(motion::smooth())
-                        .looping(LoopSpec::sequence(
-                            Sequence::new(CHIP_BREATHE).delay(delay).repeating(),
+                        .animate_if_enabled(LoopSpec::sequence(
+                            Sequence::new(CHIP_BREATHE).delay(delay),
                         ))
                 };
 
                 let floating_palette = el()
                     .key("onboard/s3-hero-enter")
-                    .looping(LoopSpec::sequence(Sequence::new(HERO_ENTER)))
+                    .animate_if_enabled(LoopSpec::sequence(Sequence::new(HERO_ENTER)))
                     .child(
                         row()
                             .items_center()
@@ -908,3 +911,5 @@ impl RustZone {
             .child(card)
     }
 }
+
+use crate::motion::MotionExt as _;

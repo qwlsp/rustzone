@@ -55,8 +55,14 @@ impl CourseSearch {
 
     // Keep the Files tab's sort order and active type filter.
     pub fn set_file_order(&mut self, rows: &[crate::ResourceRow]) {
-        self.file_order
-            .extend(rows.iter().map(|row| self.by_id[&row.topic.topic_id]));
+        self.files.get_mut().take();
+        self.file_order.clear();
+        self.file_order.extend(rows.iter().map(|row| {
+            self.by_id
+                .get(&row.topic.topic_id)
+                .copied()
+                .unwrap_or(usize::MAX)
+        }));
     }
 
     pub fn file_indices(&self, rows: &[crate::ResourceRow]) -> Arc<Vec<usize>> {
@@ -76,7 +82,9 @@ impl CourseSearch {
                 self.file_order
                     .iter()
                     .enumerate()
-                    .filter_map(|(i, &topic)| matches(&self.topics[topic]).then_some(i))
+                    .filter_map(|(i, &topic)| {
+                        self.topics.get(topic).is_some_and(&matches).then_some(i)
+                    })
                     .collect(),
             )
         };
@@ -84,8 +92,14 @@ impl CourseSearch {
         indices
     }
 
+    pub fn order(&self, id: u64) -> usize {
+        self.by_id.get(&id).copied().unwrap_or(usize::MAX)
+    }
     pub fn folder(&self, id: u64) -> &str {
-        &self.topics[self.by_id[&id]].folder
+        self.by_id
+            .get(&id)
+            .and_then(|&i| self.topics.get(i))
+            .map_or("", |item| &item.folder)
     }
 }
 

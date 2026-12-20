@@ -50,8 +50,11 @@ impl Slides {
         };
         let image = render_slide(&self.deck, self.visible[page], &opts);
         ensure!(image.width > 0 && image.height > 0, "Empty slide image");
-        let (w, h, rgba) = (image.width, image.height, image.to_straight());
-        drop(image);
+        let (w, h, rgba) = (
+            image.width,
+            image.height,
+            super::straight_rgba(image.pixels),
+        );
         Ok(pdf_pixels(w, h, rgba))
     }
 

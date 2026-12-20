@@ -157,6 +157,56 @@ class RustZoneBridge private constructor(private val appContext: Context) {
         return CredentialStore.clear(appContext)
     }
 
+    fun pdfPageLayout(path: String, index: Int): String? =
+        PdfRendererHelper.pageLayout(path, index)
+
+    fun copyLocalFile(path: String) {
+        val uri = RustZoneFileProvider.uriForFile(File(path))
+        val clipboard = appContext.getSystemService(android.content.ClipboardManager::class.java)
+        clipboard.setPrimaryClip(ClipData.newUri(appContext.contentResolver, "RustZone file", uri))
+    }
+
+    // Called from a Rust I/O worker. Copy content URIs while the clipboard grant is live.
+    fun pasteLocalFiles(root: String): String {
+        val clipboard = appContext.getSystemService(android.content.ClipboardManager::class.java)
+        val clip = clipboard.primaryClip ?: return "[]"
+        val resolver = appContext.contentResolver
+        val result = org.json.JSONArray()
+        var remaining = 128L * 1024 * 1024
+        for (i in 0 until minOf(clip.itemCount, 16)) {
+            val uri = clip.getItemAt(i).uri ?: continue
+            if (uri.scheme != "content" || remaining <= 0) continue
+            val dir = File(root, java.util.UUID.randomUUID().toString())
+            if (!dir.mkdirs()) continue
+            try {
+                val column = android.provider.OpenableColumns.DISPLAY_NAME
+                val raw = resolver.query(uri, arrayOf(column), null, null, null)?.use {
+                    if (it.moveToFirst()) it.getString(0) else null
+                } ?: uri.lastPathSegment.orEmpty()
+                val name = raw.substringAfterLast('/').replace('\\', '_').take(120)
+                    .takeUnless { it.isBlank() || it == "." || it == ".." } ?: "attachment"
+                val target = File(dir, name)
+                val input = resolver.openInputStream(uri) ?: throw java.io.IOException()
+                input.use { src ->
+                    target.outputStream().use { dst ->
+                        val buf = ByteArray(65536)
+                        while (true) {
+                            val n = src.read(buf)
+                            if (n < 0) break
+                            remaining -= n
+                            if (remaining < 0) throw java.io.IOException("Clipboard limit exceeded")
+                            dst.write(buf, 0, n)
+                        }
+                    }
+                }
+                result.put(target.absolutePath)
+            } catch (_: Exception) {
+                dir.deleteRecursively()
+            }
+        }
+        return result.toString()
+    }
+
     /** Inspects PDF page aspect ratios using Android's native [android.graphics.pdf.PdfRenderer]. */
     fun inspectPdfAspects(path: String): FloatArray? {
         return PdfRendererHelper.inspectAspects(path)
@@ -269,9 +319,9 @@ class RustZoneBridge private constructor(private val appContext: Context) {
             io.execute { nativeFlushWrites() }
         }
 
-        fun trim() {
+        fun trim(level: Int) {
             io.execute { PdfRendererHelper.close() }
-            nativeTrimMemory()
+            nativeTrimMemory(level)
         }
 
         fun notifySystemThemeChanged() {
@@ -279,7 +329,7 @@ class RustZoneBridge private constructor(private val appContext: Context) {
         }
 
         @JvmStatic external fun nativeFlushWrites()
-        @JvmStatic external fun nativeTrimMemory()
+        @JvmStatic external fun nativeTrimMemory(level: Int)
         @JvmStatic external fun nativeSystemThemeChanged()
         private const val NOTIFICATION_CHANNEL_ID = "rustzone_updates"
         private val nextNotificationId = AtomicInteger(1000)
@@ -309,7 +359,7 @@ class RustZoneBridge private constructor(private val appContext: Context) {
             bridge.updateActivity(activity)
             val downloadsDir = appCtx.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
                 ?: File(appCtx.filesDir, "downloads")
-            Thread { downloadsDir.mkdirs() }.start()
+            downloadsDir.mkdirs()
             nativeInit(
                 bridge,
                 appCtx.filesDir.absolutePath,

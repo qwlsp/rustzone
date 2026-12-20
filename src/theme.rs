@@ -1,18 +1,18 @@
 #[cfg(any(all(not(target_os = "macos"), not(target_os = "windows")), test))]
 use std::collections::HashMap;
-use std::{
-    cell::RefCell,
-    path::{Path, PathBuf},
-    rc::Rc,
-};
+#[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+use std::fs;
 #[cfg(all(
     not(target_os = "macos"),
     not(target_os = "windows"),
     not(target_os = "android")
 ))]
 use std::time::SystemTime;
-#[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
-use std::fs;
+use std::{
+    cell::RefCell,
+    path::{Path, PathBuf},
+    rc::Rc,
+};
 
 pub const DEFAULT_TEXT_SIZE: f32 = 16.;
 
@@ -812,7 +812,31 @@ pub fn builtin_theme_entries() -> Vec<ThemeEntry> {
         .collect()
 }
 
+static PREVIEWS: std::sync::Mutex<Vec<(Option<String>, Theme)>> = std::sync::Mutex::new(Vec::new());
+
+pub fn preview_theme(name: Option<&str>) -> Option<Theme> {
+    PREVIEWS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|(n, _)| n.as_deref() == name)
+        .map(|(_, t)| t.clone())
+        .or_else(|| name.and_then(builtin_theme))
+}
+
 pub fn available_themes() -> Vec<ThemeEntry> {
+    let entries = scan_themes();
+    let system = Theme::load_with_overrides(None, None, None);
+    let mut previews = vec![(None, system.clone())];
+    for entry in &entries {
+        let t = Theme::load_with_overrides(Some(&entry.name), None, Some(system.font_size));
+        previews.push((Some(entry.name.clone()), t));
+    }
+    *PREVIEWS.lock().unwrap_or_else(|e| e.into_inner()) = previews;
+    entries
+}
+
+fn scan_themes() -> Vec<ThemeEntry> {
     #[cfg_attr(target_os = "android", allow(unused_mut))]
     let mut entries = builtin_theme_entries();
 

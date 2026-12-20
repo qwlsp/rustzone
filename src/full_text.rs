@@ -1,6 +1,7 @@
 //! Local cross-document full-text search index over cached course files and study notes.
 use crate::cache;
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 use std::{
     collections::HashMap,
     fs,
@@ -45,10 +46,10 @@ pub struct FullTextHit {
     pub score: i32,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default)]
 pub struct FullTextIndex {
     /// Keyed by `(course_id, topic_id, is_note)`
-    docs: HashMap<(u64, u64, bool), IndexedDoc>,
+    docs: HashMap<(u64, u64, bool), Arc<IndexedDoc>>,
 }
 
 impl FullTextIndex {
@@ -57,7 +58,16 @@ impl FullTextIndex {
     }
 
     pub fn load() -> Self {
-        let mut idx: Self = cache::read_json(&Self::path()).unwrap_or_default();
+        let docs = cache::read_json(&Self::path()).unwrap_or_default();
+        Self::from_docs(docs)
+    }
+    fn from_docs(docs: Vec<Arc<IndexedDoc>>) -> Self {
+        let mut idx = Self {
+            docs: docs
+                .into_iter()
+                .map(|d| ((d.course_id, d.topic_id, d.is_note), d))
+                .collect(),
+        };
         idx.enforce_limits();
         idx
     }
@@ -66,7 +76,27 @@ impl FullTextIndex {
         if cfg!(test) {
             return;
         }
-        cache::save_snapshot(Self::path(), self.clone());
+        cache::save_snapshot(Self::path(), self.snapshot());
+    }
+    fn snapshot(&self) -> Vec<Arc<IndexedDoc>> {
+        self.docs.values().cloned().collect()
+    }
+    pub fn merge_loaded(&mut self, loaded: Self) {
+        for (key, doc) in loaded.docs {
+            self.docs.entry(key).or_insert(doc);
+        }
+        self.enforce_limits();
+    }
+
+    pub fn prune(
+        &mut self,
+        known: &std::collections::HashSet<u64>,
+        present: &std::collections::HashSet<(u64, u64, bool)>,
+    ) -> bool {
+        let before = self.docs.len();
+        self.docs
+            .retain(|key, _| (!key.2 && !known.contains(&key.0)) || present.contains(key));
+        before != self.docs.len()
     }
 
     pub fn clear(&mut self) {
@@ -138,7 +168,7 @@ impl FullTextIndex {
 
     pub fn upsert_doc(&mut self, doc: IndexedDoc) {
         let key = (doc.course_id, doc.topic_id, doc.is_note);
-        self.docs.insert(key, doc);
+        self.docs.insert(key, Arc::new(doc));
         self.enforce_limits();
     }
 
@@ -174,17 +204,27 @@ impl FullTextIndex {
         self.docs.is_empty()
     }
 
-    pub fn upsert_note(&mut self, course_id: u64, topic_id: u64, title: &str, content: &str) {
+    pub fn upsert_note(
+        &mut self,
+        course_id: u64,
+        topic_id: u64,
+        title: &str,
+        content: &str,
+    ) -> bool {
         let trimmed = content.trim();
         let key = (course_id, topic_id, true);
         if trimmed.is_empty() {
-            self.docs.remove(&key);
-            return;
+            return self.docs.remove(&key).is_some();
         }
         let page = truncate_chars(trimmed, MAX_PAGE_CHARS);
+        if self.docs.get(&key).is_some_and(|d| {
+            d.title == title && d.byte_len == trimmed.len() as u64 && d.pages.first() == Some(&page)
+        }) {
+            return false;
+        }
         self.docs.insert(
             key,
-            IndexedDoc {
+            Arc::new(IndexedDoc {
                 course_id,
                 topic_id,
                 title: title.to_owned(),
@@ -193,8 +233,10 @@ impl FullTextIndex {
                 modified_secs: 0,
                 byte_len: trimmed.len() as u64,
                 pages: vec![page],
-            },
+            }),
         );
+        self.enforce_limits();
+        true
     }
 
     pub fn index_file(
@@ -231,7 +273,7 @@ impl FullTextIndex {
         }
         self.docs.insert(
             key,
-            IndexedDoc {
+            Arc::new(IndexedDoc {
                 course_id,
                 topic_id,
                 title: title.to_owned(),
@@ -240,7 +282,7 @@ impl FullTextIndex {
                 modified_secs,
                 byte_len,
                 pages,
-            },
+            }),
         );
         self.enforce_limits();
         true
@@ -516,6 +558,23 @@ fn extract_pdf_pages(_path: &Path) -> Option<Vec<String>> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn snapshots_round_trip_and_preserve_early_edits() {
+        let mut idx = FullTextIndex::default();
+        assert!(idx.upsert_note(4, 5, "Topic", "old"));
+        assert!(!idx.upsert_note(4, 5, "Topic", "old"));
+        idx.upsert_note(4, 6, "Other", "another");
+        let raw = serde_json::to_vec(&idx.snapshot()).unwrap();
+        let mut edited = FullTextIndex::default();
+        edited.upsert_note(4, 5, "Topic", "newer");
+        edited.merge_loaded(FullTextIndex::from_docs(
+            serde_json::from_slice(&raw).unwrap(),
+        ));
+        assert_eq!(edited.len(), 2);
+        assert_eq!(edited.search("newer", None, 2).len(), 1);
+        assert!(edited.upsert_note(4, 5, "Topic", ""));
+        assert!(!edited.upsert_note(4, 5, "Topic", ""));
+    }
     #[test]
     fn full_text_search_indexes_notes_and_text_files_with_snippets() {
         let mut idx = FullTextIndex::default();

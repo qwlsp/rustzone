@@ -56,8 +56,11 @@ impl WordDoc {
         let opts = RenderOptions::default();
         let image = render_page(&self.doc, page, scale, &opts);
         ensure!(image.width > 0 && image.height > 0, "Empty Word page image");
-        let (w, h, rgba) = (image.width, image.height, image.to_straight());
-        drop(image);
+        let (w, h, rgba) = (
+            image.width,
+            image.height,
+            super::straight_rgba(image.pixels),
+        );
         Ok(pdf_pixels(w, h, rgba))
     }
 
@@ -203,26 +206,24 @@ impl WordDoc {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wordcraft_doc::{
-        Block,
-        para::Paragraph,
-        props::CharProps,
-    };
+    use wordcraft_doc::{Block, para::Paragraph, props::CharProps};
 
     #[test]
     fn word_doc_renders_and_extracts_words_and_links() {
         let mut doc = Document::new();
-        doc.body.push(std::sync::Arc::new(Block::Para(Paragraph::with_text(
-            "Hello RustZone",
-            CharProps::default(),
-        ))));
-        doc.body.push(std::sync::Arc::new(Block::Para(Paragraph::with_text(
-            "Visit DMU",
-            CharProps {
-                link: Some("https://www.dmu.ac.uk".into()),
-                ..Default::default()
-            },
-        ))));
+        doc.body
+            .push(std::sync::Arc::new(Block::Para(Paragraph::with_text(
+                "Hello RustZone",
+                CharProps::default(),
+            ))));
+        doc.body
+            .push(std::sync::Arc::new(Block::Para(Paragraph::with_text(
+                "Visit DMU",
+                CharProps {
+                    link: Some("https://www.dmu.ac.uk".into()),
+                    ..Default::default()
+                },
+            ))));
         let word = WordDoc::new(doc).expect("layout word document");
         assert!(word.len() >= 1);
         let _px = word.render(0, 600.0).expect("render page 0");

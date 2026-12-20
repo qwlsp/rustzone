@@ -36,7 +36,34 @@ struct Notice {
     time: i64,
     cid: u64,
     news: Option<u64>,
+    topic: Option<u64>,
     target: Option<(CourseTab, String)>,
+}
+fn topic_notice_time(t: &crate::api::Topic) -> Option<i64> {
+    t.last_modified_date
+        .as_deref()
+        .or(t.created_date.as_deref())
+        .and_then(api::parse_iso_unix)
+        .filter(|&ts| ts > 0)
+}
+fn visit_visible_topics<'a>(
+    mods: &'a [crate::api::Module],
+    f: &mut impl FnMut(&'a crate::api::Topic) -> bool,
+) -> bool {
+    for m in mods {
+        if m.is_hidden {
+            continue;
+        }
+        for t in &m.topics {
+            if !t.is_hidden && !f(t) {
+                return false;
+            }
+        }
+        if !visit_visible_topics(&m.modules, f) {
+            return false;
+        }
+    }
+    true
 }
 fn fingerprint(g: &GradeValue) -> u64 {
     let mut h = DefaultHasher::new();
@@ -150,6 +177,7 @@ impl RustZone {
                         when,
                     }),
                     news: None,
+                    topic: None,
                 });
             }
             for a in self.activity_cache.get(&cid).into_iter().flatten() {
@@ -175,6 +203,7 @@ impl RustZone {
                     time,
                     target: Some((CourseTab::Activity, format!("activity/{}", a.id))),
                     news: None,
+                    topic: None,
                 });
             }
             for n in self
@@ -199,6 +228,7 @@ impl RustZone {
                         .and_then(api::parse_iso_unix)
                         .unwrap_or_default(),
                     news: Some(n.id),
+                    topic: None,
                     target: None,
                 });
             }
@@ -225,6 +255,32 @@ impl RustZone {
                     target: Some((CourseTab::Grades, format!("cgrade/{cid}/{ix}"))),
                     time,
                     news: None,
+                    topic: None,
+                });
+            }
+            if let Some(toc) = self.content_cache.get(&cid) {
+                visit_visible_topics(&toc.modules, &mut |t| {
+                    if self.state.updated_files.contains(&t.topic_id) {
+                        return true;
+                    }
+                    let Some(time) = topic_notice_time(t) else {
+                        return true;
+                    };
+                    out.push(Notice {
+                        reminder: None,
+                        key: format!("content/{cid}/{}/{time}", t.topic_id),
+                        course: course.to_owned(),
+                        cid,
+                        title: t.title.clone(),
+                        kind: "Content added",
+                        glyph: "file_text",
+                        score: None,
+                        time,
+                        news: None,
+                        topic: Some(t.topic_id),
+                        target: None,
+                    });
+                    true
                 });
             }
             if !self.state.updated_files.is_empty()
@@ -259,6 +315,7 @@ impl RustZone {
                         target: Some((CourseTab::Files, format!("updated/{tid}"))),
                         time: now,
                         news: None,
+                        topic: None,
                     });
                 }
             }
@@ -354,11 +411,36 @@ impl RustZone {
                     continue;
                 };
                 if time > since
-                    && !self.state.read_notifications.contains(&format!(
-                        "grade/{cid}/{}/{time}",
-                        g.grade_object_identifier
-                    ))
+                    && !self
+                        .state
+                        .read_notifications
+                        .contains(&format!("grade/{cid}/{}/{time}", g.grade_object_identifier))
                 {
+                    value = true;
+                    break 'scan;
+                }
+            }
+            if let Some(toc) = self.content_cache.get(&cid) {
+                let mut found = false;
+                visit_visible_topics(&toc.modules, &mut |t| {
+                    if self.state.updated_files.contains(&t.topic_id) {
+                        return true;
+                    }
+                    let Some(time) = topic_notice_time(t) else {
+                        return true;
+                    };
+                    if time > since
+                        && !self
+                            .state
+                            .read_notifications
+                            .contains(&format!("content/{cid}/{}/{time}", t.topic_id))
+                    {
+                        found = true;
+                        return false;
+                    }
+                    true
+                });
+                if found {
                     value = true;
                     break 'scan;
                 }
@@ -437,6 +519,7 @@ impl RustZone {
 
             let cid = n.cid;
             let news = n.news;
+            let topic = n.topic;
             let target = n.target.clone();
             let key = n.key.clone();
             let title = n.title.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -516,16 +599,11 @@ impl RustZone {
                     Color::TRANSPARENT
                 })
                 .hover_fill(tint(p.foreground, 0x0e))
-                .child(
-                    el().size(6., 6.)
-                        .radius(3.)
-                        .shrink_by(0.)
-                        .fill(if unread {
-                            rgb(p.accent)
-                        } else {
-                            Color::TRANSPARENT
-                        }),
-                )
+                .child(el().size(6., 6.).radius(3.).shrink_by(0.).fill(if unread {
+                    rgb(p.accent)
+                } else {
+                    Color::TRANSPARENT
+                }))
                 .child(
                     el().size(28., 28.)
                         .radius(8.)
@@ -560,6 +638,11 @@ impl RustZone {
                             DeadlineKind::Event if !r.url.is_empty() => s.open_url(&r.url),
                             DeadlineKind::Event => s.set_view(crate::View::Deadlines),
                         }
+                    } else if let Some(tid) = topic {
+                        if let Some(course) = s.courses.iter().find(|c| c.id == cid).cloned() {
+                            s.open_course_at(course, CourseTab::Content);
+                            s.focus_content_topic(tid);
+                        }
                     } else if let Some((tab, anchor)) = &target {
                         if let Some(course) = s.courses.iter().find(|c| c.id == cid).cloned() {
                             s.open_course_at(course, *tab);
@@ -582,11 +665,7 @@ impl RustZone {
                                 }
                             })
                             .unwrap_or_default();
-                        s.read_announcement(
-                            title.clone(),
-                            html,
-                            format!("/d2l/home/{cid}"),
-                        );
+                        s.read_announcement(title.clone(), html, format!("/d2l/home/{cid}"));
                     }
                 });
             if ix > 0 {
@@ -680,16 +759,11 @@ impl RustZone {
             )
         };
 
-        let mut header_left = row()
-            .items_center()
-            .gap(8.)
-            .grow(1.)
-            .min_w(0.)
-            .child(
-                text("Notifications")
-                    .font(font_ui(14., 650.))
-                    .color(rgb(p.foreground)),
-            );
+        let mut header_left = row().items_center().gap(8.).grow(1.).min_w(0.).child(
+            text("Notifications")
+                .font(font_ui(14., 650.))
+                .color(rgb(p.foreground)),
+        );
         if unread_total > 0 {
             header_left = header_left.child(
                 row()
@@ -835,6 +909,7 @@ mod tests {
         s.activity_cache.clear();
         s.grades_cache.clear();
         s.news_cache.clear();
+        s.content_cache.clear();
         let due = api::now_unix_secs() + 3600;
         let mut d = s.deadlines_cache[&101][0].clone();
         d.due_date = Some(api::utc_iso(due));
@@ -872,6 +947,7 @@ mod tests {
             s.activity_cache.clear();
             s.grades_cache.clear();
             s.news_cache.clear();
+            s.content_cache.clear();
             s.deadlines_cache.get_mut(&101).unwrap()[0].due_date = Some(api::utc_iso(due));
             s.bump_data_rev();
             s.notification_limit = 8;
@@ -883,6 +959,102 @@ mod tests {
         rt.frame(0.2);
         let assignment = rt.state.assignment.as_ref().unwrap();
         assert_eq!((assignment.course_id, assignment.folder_id), (101, 42));
+        rt.state.bump_data_rev();
+        assert!(!rt.state.has_notifications());
+    }
+
+    #[test]
+    fn content_added_notifications_route_and_mark_read() {
+        let mut rt = crate::assignment_submission_tests::runtime();
+        rt.set_viewport((1280., 740.), 1.);
+        let added = "2026-12-17T07:15:28Z";
+        let stamp = api::parse_iso_unix(added).unwrap();
+        let toc: api::Toc = serde_json::from_value(serde_json::json!({
+            "Modules": [
+                {
+                    "ModuleId": 10,
+                    "Title": "Week 4",
+                    "Modules": [
+                        {
+                            "ModuleId": 11,
+                            "Title": "Lecture Materials",
+                            "Topics": [
+                                {
+                                    "TopicId": 7099200,
+                                    "Title": "The Bridge Problem",
+                                    "TypeIdentifier": "File",
+                                    "Url": "/content/enforced/101/bridge.pdf",
+                                    "LastModifiedDate": added
+                                },
+                                {
+                                    "TopicId": 7099201,
+                                    "Title": "Hidden Draft",
+                                    "TypeIdentifier": "File",
+                                    "Url": "/content/enforced/101/draft.pdf",
+                                    "IsHidden": true,
+                                    "LastModifiedDate": added
+                                },
+                                {
+                                    "TopicId": 7099202,
+                                    "Title": "Undated Item",
+                                    "TypeIdentifier": "File",
+                                    "Url": "/content/enforced/101/undated.pdf"
+                                }
+                            ]
+                        }
+                    ]
+                },
+                {
+                    "ModuleId": 12,
+                    "Title": "Hidden Module",
+                    "IsHidden": true,
+                    "Topics": [
+                        {
+                            "TopicId": 7099203,
+                            "Title": "Secret File",
+                            "TypeIdentifier": "File",
+                            "Url": "/content/enforced/101/secret.pdf",
+                            "LastModifiedDate": added
+                        }
+                    ]
+                }
+            ]
+        }))
+        .unwrap();
+
+        rt.update(|s, tx| {
+            s.home();
+            s.client = None;
+            s.courses.truncate(1);
+            s.courses[0].id = 101;
+            s.activity_cache.clear();
+            s.grades_cache.clear();
+            s.news_cache.clear();
+            s.deadlines_cache.clear();
+            s.content_cache
+                .insert(101, std::sync::Arc::new(toc.with_course(101)));
+            s.bump_data_rev();
+            s.notification_limit = 8;
+            tx.instant();
+        });
+        rt.frame(0.1);
+
+        let notices = rt.state.build_notices(api::now_unix_secs());
+        assert_eq!(notices.items.len(), 1);
+        assert_eq!(notices.items[0].title, "The Bridge Problem");
+        assert_eq!(notices.items[0].time, stamp);
+        assert!(rt.state.has_notifications());
+
+        rt.click(&format!("notifications/content/101/7099200/{stamp}"));
+        rt.frame(0.2);
+
+        assert_eq!(rt.state.notification_limit, 0);
+        assert_eq!(rt.state.course_tab, CourseTab::Content);
+        assert_eq!(rt.state.module, Some(11));
+        assert_eq!(
+            rt.state.selected_content_topic().map(|t| t.topic_id),
+            Some(7099200)
+        );
         rt.state.bump_data_rev();
         assert!(!rt.state.has_notifications());
     }

@@ -2,13 +2,7 @@
 use crate::cache;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
-use std::{
-    collections::HashMap,
-    fmt::Write as _,
-    fs,
-    io::Write as _,
-    path::PathBuf,
-};
+use std::{collections::HashMap, fmt::Write as _, fs, io::Write as _, path::PathBuf};
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PageBookmark {
@@ -35,7 +29,7 @@ pub struct TopicAnnotations {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct AnnotationStore {
     /// Keyed by `"{course_id}-{topic_id}"`
-    pub topics: HashMap<String, TopicAnnotations>,
+    pub topics: HashMap<String, std::sync::Arc<TopicAnnotations>>,
     #[serde(default)]
     next_id: u64,
 }
@@ -67,7 +61,7 @@ impl AnnotationStore {
         let _ = write!(cur, "{course_id}-{topic_id}");
         let len = cur.position() as usize;
         let key = std::str::from_utf8(&buf[..len]).ok()?;
-        self.topics.get(key)
+        self.topics.get(key).map(AsRef::as_ref)
     }
 
     pub fn is_bookmarked(&self, course_id: u64, topic_id: u64, page_ix: usize) -> bool {
@@ -84,7 +78,7 @@ impl AnnotationStore {
         label: String,
     ) -> bool {
         let key = Self::key(course_id, topic_id);
-        let entry = self.topics.entry(key.clone()).or_default();
+        let entry = std::sync::Arc::make_mut(self.topics.entry(key.clone()).or_default());
         if let Some(pos) = entry.bookmarks.iter().position(|b| b.page_ix == page_ix) {
             entry.bookmarks.remove(pos);
             if entry.bookmarks.is_empty() && entry.highlights.is_empty() {
@@ -122,6 +116,7 @@ impl AnnotationStore {
             .topics
             .entry(Self::key(course_id, topic_id))
             .or_default();
+        let entry = std::sync::Arc::make_mut(entry);
         entry.highlights.push(TextHighlight {
             id,
             page_ix,
@@ -137,6 +132,7 @@ impl AnnotationStore {
     pub fn remove_highlight(&mut self, course_id: u64, topic_id: u64, id: u64) {
         let key = Self::key(course_id, topic_id);
         if let Some(entry) = self.topics.get_mut(&key) {
+            let entry = std::sync::Arc::make_mut(entry);
             entry.highlights.retain(|h| h.id != id);
             if entry.bookmarks.is_empty() && entry.highlights.is_empty() {
                 self.topics.remove(&key);
@@ -162,7 +158,10 @@ impl AnnotationStore {
                 topic_ids.push(tid);
             }
         }
-        for (tid, _) in cache::list_notes_for_course(course_id) {
+        let notes: HashMap<_, _> = cache::list_notes_for_course(course_id)
+            .into_iter()
+            .collect();
+        for &tid in notes.keys() {
             if !topic_ids.contains(&tid) {
                 topic_ids.push(tid);
             }
@@ -180,7 +179,7 @@ impl AnnotationStore {
                 .cloned()
                 .unwrap_or_else(|| format!("Topic {tid}"));
             let ann = self.get(course_id, tid);
-            let note = cache::load_topic_note(course_id, tid);
+            let note = notes.get(&tid).map_or("", String::as_str);
             let has_ann = ann.is_some_and(|a| !a.bookmarks.is_empty() || !a.highlights.is_empty());
             let has_note = !note.trim().is_empty();
             if !has_ann && !has_note {
@@ -199,7 +198,13 @@ impl AnnotationStore {
                 if !a.highlights.is_empty() {
                     writeln!(out, "### Highlights\n").unwrap();
                     for h in &a.highlights {
-                        writeln!(out, "> {} *(Page {})*\n", h.text.replace('\n', "\n> "), h.page_ix + 1).unwrap();
+                        writeln!(
+                            out,
+                            "> {} *(Page {})*\n",
+                            h.text.replace('\n', "\n> "),
+                            h.page_ix + 1
+                        )
+                        .unwrap();
                     }
                 }
             }
@@ -228,15 +233,7 @@ impl AnnotationStore {
             "revision-{slug}-{}.md",
             crate::api::now_unix_secs()
         ));
-        let mut options = fs::OpenOptions::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.write(true).create_new(true).open(&path)?;
-        file.write_all(body.as_bytes())?;
-        Ok(Some(path))
+        Ok(Some(cache::export_file(&path, body.as_bytes())?))
     }
 }
 
@@ -263,7 +260,8 @@ mod tests {
                     color: "accent".into(),
                     created_at: 1,
                 }],
-            },
+            }
+            .into(),
         );
         assert!(store.is_bookmarked(42, 100, 4));
         let mut titles = HashMap::new();

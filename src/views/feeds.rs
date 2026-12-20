@@ -18,7 +18,7 @@ use std::{collections::HashMap, sync::Arc};
 pub(crate) fn format_compact_due(iso: &str) -> String {
     let short = format_iso_short(iso);
     let b = short.as_bytes();
-    if b.len() >= 10 && b[4] == b'-' && b[7] == b'-' {
+    if short.is_ascii() && b.len() >= 10 && b[4] == b'-' && b[7] == b'-' {
         let month = match &short[5..7] {
             "01" => "Jan",
             "02" => "Feb",
@@ -66,7 +66,7 @@ fn format_day_group_header(iso: &str, today: (i32, u32, u32)) -> (String, bool) 
     let compact = format_compact_due(iso);
     let date_only = compact.split(',').next().unwrap_or(&compact).trim();
     let b = short.as_bytes();
-    if b.len() >= 10 && b[4] == b'-' && b[7] == b'-' {
+    if short.is_ascii() && b.len() >= 10 && b[4] == b'-' && b[7] == b'-' {
         let y = short[0..4].parse::<i32>().unwrap_or(0);
         let m = short[5..7].parse::<u32>().unwrap_or(0);
         let d = short[8..10].parse::<u32>().unwrap_or(0);
@@ -91,7 +91,7 @@ fn format_day_group_header(iso: &str, today: (i32, u32, u32)) -> (String, bool) 
 fn format_month_group_header(iso: &str) -> String {
     let short = format_iso_short(iso);
     let b = short.as_bytes();
-    if b.len() >= 7 && b[4] == b'-' {
+    if short.is_ascii() && b.len() >= 7 && b[4] == b'-' {
         let month = match &short[5..7] {
             "01" => "JANUARY",
             "02" => "FEBRUARY",
@@ -496,12 +496,12 @@ impl RustZone {
 
     pub(crate) fn feed_index(&self) -> std::sync::Arc<FeedIndex> {
         if let Some(index) = self.feed_index.borrow().as_ref()
-            && index.revision == self.data_rev
+            && index.revision == self.feed_rev
         {
             return index.clone();
         }
         let mut index = FeedIndex {
-            revision: self.data_rev,
+            revision: self.feed_rev,
             ..Default::default()
         };
         let positions: HashMap<_, _> = self
@@ -633,12 +633,11 @@ impl RustZone {
                 let date = format_iso_short(iso);
                 if let (Some(month), Some(day)) =
                     (date.get(..8), date.get(8..10).and_then(|d| d.parse().ok()))
+                    && let Some(&pos) = positions.get(&cid)
                 {
-                    if let Some(&pos) = positions.get(&cid) {
-                        let grouped = index.calendar.entry(month.to_owned()).or_default();
-                        grouped.days.entry(day).or_default().push((cid, pos, ix));
-                        grouped.all.push((cid, pos, ix));
-                    }
+                    let grouped = index.calendar.entry(month.to_owned()).or_default();
+                    grouped.days.entry(day).or_default().push((cid, pos, ix));
+                    grouped.all.push((cid, pos, ix));
                 }
             }
         }
@@ -655,12 +654,24 @@ impl RustZone {
                         DeadlineKind::Quiz => GradeTarget::Quiz(d.id),
                         DeadlineKind::Event => return None,
                     };
-                    Some((target, index.deadline_info[&cid][pos].norm.clone(), d.score.is_some()))
+                    Some((
+                        target,
+                        index.deadline_info[&cid][pos].norm.clone(),
+                        d.score.is_some(),
+                    ))
                 })
                 .collect();
-            let quizzes = self.course_quizzes.get(&cid).map(Vec::as_slice).unwrap_or_default();
+            let quizzes = self
+                .course_quizzes
+                .get(&cid)
+                .map(Vec::as_slice)
+                .unwrap_or_default();
             assessments.extend(quizzes.iter().map(|q| {
-                (GradeTarget::Quiz(q.quiz_id), normalize_assessment_key(&q.name), false)
+                (
+                    GradeTarget::Quiz(q.quiz_id),
+                    normalize_assessment_key(&q.name),
+                    false,
+                )
             }));
             index.grades.insert(
                 cid,
@@ -680,7 +691,8 @@ impl RustZone {
                             .filter(|s| !s.is_empty());
                         let name = g.grade_object_name.trim().to_lowercase();
                         let norm = normalize_assessment_key(&name);
-                        let target = grade_target(&g.grade_object_identifier, &norm, quizzes, &assessments);
+                        let target =
+                            grade_target(&g.grade_object_identifier, &norm, quizzes, &assessments);
                         GradeInfo {
                             name,
                             norm,
@@ -2900,7 +2912,8 @@ mod deadline_layout_tests {
         app.show_other_deadlines = true;
         app.bump_data_rev();
 
-        let mut rt = rune::Runtime::new(app, crate::view, (1240.0, 900.0), rune::Env::new(true, 1.0));
+        let mut rt =
+            rune::Runtime::new(app, crate::view, (1240.0, 900.0), rune::Env::new(true, 1.0));
         rt.frame(0.0);
 
         // Submitted work with a future due date stays in Upcoming (index 0).
@@ -2969,5 +2982,19 @@ mod deadline_layout_tests {
         assert_eq!(dates[5], dec10);
         // Ungraded future item lands in the recent week without jumping above today's uploads.
         assert_eq!(dates[6], Some(now - 86_400));
+    }
+}
+
+#[test]
+fn malformed_dates_keep_utf8_boundaries() {
+    for value in [
+        "2026-01-日",
+        "2026-01-01T12:日",
+        "2026-日-01",
+        "2026-01-01T12:3日",
+    ] {
+        assert!(!format_compact_due(value).is_empty());
+        let _ = format_day_group_header(value, (2026, 1, 1));
+        let _ = format_month_group_header(value);
     }
 }

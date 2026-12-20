@@ -243,12 +243,12 @@ pub(crate) fn disambiguate_palette_items(items: &mut [PaletteItem]) {
 impl RustZone {
     pub fn palette_results(&self) -> std::sync::Arc<Vec<PaletteItem>> {
         let mut cache = self.palette_cache.borrow_mut();
-        if cache.0 != self.data_rev
+        if cache.0 != self.palette_rev
             || cache.1 != self.palette_query()
             || cache.2 != self.palette_stack
         {
             *cache = (
-                self.data_rev,
+                self.palette_rev,
                 self.palette_query().to_owned(),
                 self.palette_stack.clone(),
                 std::sync::Arc::new(self.build_palette_results()),
@@ -270,7 +270,7 @@ impl RustZone {
 
     pub fn push_palette_scope(&mut self, scope: PaletteScope) {
         if matches!(scope, PaletteScope::Themes) && self.palette_theme_restore.is_none() {
-            self.palette_theme_restore = Some(self.state.theme_override.clone());
+            self.palette_theme_restore = Some((*palette()).clone());
         }
         self.palette_stack.push(scope);
         self.palette_edit.clear();
@@ -293,11 +293,7 @@ impl RustZone {
 
     pub fn restore_palette_theme_preview(&mut self) {
         if let Some(orig) = self.palette_theme_restore.take() {
-            theme::apply_animated(theme::Theme::load_with_overrides(
-                orig.as_deref(),
-                self.state.ui_font_override.as_deref(),
-                self.state.ui_font_size,
-            ));
+            theme::apply_animated(orig);
         }
     }
 
@@ -308,13 +304,17 @@ impl RustZone {
             && let PaletteAction::ApplyTheme(target) = &item.action
         {
             if self.palette_theme_restore.is_none() {
-                self.palette_theme_restore = Some(self.state.theme_override.clone());
+                self.palette_theme_restore = Some((*palette()).clone());
             }
-            theme::apply_animated(theme::Theme::load_with_overrides(
-                target.as_deref(),
-                self.state.ui_font_override.as_deref(),
-                self.state.ui_font_size,
-            ));
+            if let Some(mut preview) = theme::preview_theme(target.as_deref()) {
+                if let Some(font) = &self.state.ui_font_override {
+                    preview.font = font.clone();
+                }
+                if let Some(size) = self.state.ui_font_size {
+                    preview.font_size = size;
+                }
+                theme::apply_animated(preview);
+            }
         } else if !matches!(self.palette_stack.last(), Some(PaletteScope::Themes))
             && !self.palette_query().trim_start().starts_with(':')
         {
@@ -394,6 +394,47 @@ impl RustZone {
         scored.into_iter().map(|(_, _, item)| item).collect()
     }
 
+    fn index_hits(&self, q: &str, limit: usize) -> Vec<crate::full_text::FullTextHit> {
+        if self.full_text.is_empty() || q.len() < 2 {
+            return Vec::new();
+        }
+        let mut cached = self.index_query.borrow_mut();
+        if cached.text == q && cached.limit == limit && cached.revision == self.index_revision {
+            return cached.hits.clone();
+        }
+        let revision = self.index_revision;
+        let query = q.to_owned();
+        let marker = std::sync::Arc::new(());
+        let weak = std::sync::Arc::downgrade(&marker);
+        *cached = crate::IndexQuery {
+            text: query.clone(),
+            limit,
+            revision,
+            marker,
+            hits: Vec::new(),
+        };
+        let index = self.full_text.clone();
+        self.spawn_bg(move |tx, wake| {
+            if weak.strong_count() == 0 {
+                return;
+            }
+            let hits = index.search(&query, None, limit);
+            let _ = tx.send_blocking(crate::AppMsg::Ui(Box::new(move |s| {
+                let cached = s.index_query.get_mut();
+                if weak.ptr_eq(&std::sync::Arc::downgrade(&cached.marker))
+                    && revision == s.index_revision
+                {
+                    cached.hits = hits;
+                    s.palette_cache.get_mut().0 = s.palette_rev.wrapping_sub(1);
+                }
+            })));
+            if let Some(w) = wake {
+                w();
+            }
+        });
+        Vec::new()
+    }
+
     fn build_palette_results(&self) -> Vec<PaletteItem> {
         let raw_q = self.palette_query().trim();
 
@@ -401,7 +442,10 @@ impl RustZone {
         if let Some(scope) = self.palette_stack.last() {
             match scope {
                 PaletteScope::Themes => return self.build_theme_palette_items(raw_q),
-                PaletteScope::Course { id: cid, title: cname } => {
+                PaletteScope::Course {
+                    id: cid,
+                    title: cname,
+                } => {
                     let mut scored: Vec<(i32, u8, PaletteItem)> = Vec::new();
                     if let Some(toc) = self.content_cache.get(cid) {
                         collect_palette_topics(*cid, cname, &toc.modules, raw_q, &mut scored);
@@ -541,14 +585,22 @@ impl RustZone {
                     "Refresh data",
                     "Sync courses & content now",
                     "Action",
-                    Some(if cfg!(target_os = "macos") { "⌘R" } else { "Ctrl+R" }),
+                    Some(if cfg!(target_os = "macos") {
+                        "⌘R"
+                    } else {
+                        "Ctrl+R"
+                    }),
                     PaletteAction::Refresh,
                 ),
                 (
                     "Toggle Module Sidebar",
                     "Collapse or expand the course modules sidebar",
                     "Action",
-                    Some(if cfg!(target_os = "macos") { "⌘\\" } else { "Ctrl+\\" }),
+                    Some(if cfg!(target_os = "macos") {
+                        "⌘\\"
+                    } else {
+                        "Ctrl+\\"
+                    }),
                     PaletteAction::ToggleSidebar,
                 ),
                 (
@@ -583,7 +635,11 @@ impl RustZone {
                     "Settings",
                     "Themes, font, keyring, cache",
                     "App",
-                    Some(if cfg!(target_os = "macos") { "⌘," } else { "Ctrl+," }),
+                    Some(if cfg!(target_os = "macos") {
+                        "⌘,"
+                    } else {
+                        "Ctrl+,"
+                    }),
                     PaletteAction::Settings,
                 ),
                 (
@@ -629,9 +685,9 @@ impl RustZone {
                             shortcut: *shortcut,
                         },
                     ));
-                } else if let Some((sc, title_matches)) = fuzzy_match(title, q).or_else(|| {
-                    fuzzy_match(sub, q).map(|(s, _)| (s - 15, Vec::new()))
-                }) {
+                } else if let Some((sc, title_matches)) = fuzzy_match(title, q)
+                    .or_else(|| fuzzy_match(sub, q).map(|(s, _)| (s - 15, Vec::new())))
+                {
                     scored.push((
                         sc + 8,
                         1,
@@ -652,7 +708,11 @@ impl RustZone {
             for c in &self.courses {
                 let title = c.title();
                 let label = c.label();
-                let pinned_bonus = if self.state.is_course_pinned(c.id) { 6 } else { 0 };
+                let pinned_bonus = if self.state.is_course_pinned(c.id) {
+                    6
+                } else {
+                    0
+                };
                 if q.is_empty() {
                     scored.push((
                         pinned_bonus,
@@ -670,9 +730,9 @@ impl RustZone {
                             shortcut: Some("Tab ▸"),
                         },
                     ));
-                } else if let Some((sc, title_matches)) = fuzzy_match(title, q).or_else(|| {
-                    fuzzy_match(label, q).map(|(s, _)| (s - 10, Vec::new()))
-                }) {
+                } else if let Some((sc, title_matches)) = fuzzy_match(title, q)
+                    .or_else(|| fuzzy_match(label, q).map(|(s, _)| (s - 10, Vec::new())))
+                {
                     scored.push((
                         sc + 4 + pinned_bonus,
                         2,
@@ -733,10 +793,12 @@ impl RustZone {
                                 shortcut: None,
                             },
                         ));
-                    } else if let Some((sc, title_matches)) = fuzzy_match(&d.title, q).or_else(|| {
-                        let combined = format!("{} {cname}", d.title);
-                        fuzzy_match(&combined, q).map(|(s, _)| (s - 14, Vec::new()))
-                    }) {
+                    } else if let Some((sc, title_matches)) =
+                        fuzzy_match(&d.title, q).or_else(|| {
+                            let combined = format!("{} {cname}", d.title);
+                            fuzzy_match(&combined, q).map(|(s, _)| (s - 14, Vec::new()))
+                        })
+                    {
                         scored.push((
                             sc + 2,
                             3,
@@ -768,7 +830,7 @@ impl RustZone {
 
         if mode == '?' || (mode == '\0' && q.len() >= 3) {
             let limit = if mode == '?' { 24 } else { 8 };
-            for hit in self.full_text.search(q, None, limit) {
+            for hit in self.index_hits(q, limit) {
                 let cname = self
                     .courses
                     .iter()
@@ -848,62 +910,63 @@ impl RustZone {
             '\0'
         };
 
-        let scope_chip = |key: &'static str, label: &'static str, mode: char, prefix: &'static str| {
-            let is_active = active_mode == mode;
-            motion::interactive_row(
-                row()
-                    .key(key)
-                    .px(9.0)
-                    .py(3.5)
-                    .radius(r_sm())
-                    .continuous_corners()
-                    .fill(if is_active {
-                        tint(p.accent, 0x26)
-                    } else {
-                        Color::TRANSPARENT
-                    })
-                    .hover_fill(if is_active {
-                        tint(p.accent, 0x30)
-                    } else {
-                        tint(p.foreground, 0x10)
-                    })
-                    .cursor(Cursor::Pointer)
-                    .on_press_tx(move |s: &mut RustZone, tx: &mut rune::Tx| {
-                        let rest = s
-                            .palette_edit
-                            .text
-                            .trim_start()
-                            .trim_start_matches(['>', '@', '#', '?', '!', ':'])
-                            .trim_start()
-                            .to_owned();
-                        if mode == '?' && s.full_text.is_empty() && !s.full_text_indexing {
-                            s.rebuild_full_text_index(false);
-                        }
-                        s.palette_edit.text = if prefix.is_empty() {
-                            rest
-                        } else if rest.is_empty() {
-                            prefix.to_owned()
+        let scope_chip =
+            |key: &'static str, label: &'static str, mode: char, prefix: &'static str| {
+                let is_active = active_mode == mode;
+                motion::interactive_row(
+                    row()
+                        .key(key)
+                        .px(9.0)
+                        .py(3.5)
+                        .radius(r_sm())
+                        .continuous_corners()
+                        .fill(if is_active {
+                            tint(p.accent, 0x26)
                         } else {
-                            format!("{prefix}{rest}")
-                        };
-                        let end = s.palette_edit.text.len();
-                        s.palette_edit.focus = end;
-                        s.palette_edit.anchor = end;
-                        s.palette_selected = 0;
-                        s.sync_palette_theme_preview();
-                        tx.focus("palette/input", false);
-                    })
-                    .child(
-                        text(label)
-                            .font(font_ui(11.5, if is_active { 600.0 } else { 500.0 }))
-                            .color(if is_active {
-                                rgb(p.accent)
+                            Color::TRANSPARENT
+                        })
+                        .hover_fill(if is_active {
+                            tint(p.accent, 0x30)
+                        } else {
+                            tint(p.foreground, 0x10)
+                        })
+                        .cursor(Cursor::Pointer)
+                        .on_press_tx(move |s: &mut RustZone, tx: &mut rune::Tx| {
+                            let rest = s
+                                .palette_edit
+                                .text
+                                .trim_start()
+                                .trim_start_matches(['>', '@', '#', '?', '!', ':'])
+                                .trim_start()
+                                .to_owned();
+                            if mode == '?' && s.full_text.is_empty() && !s.full_text_indexing {
+                                s.rebuild_full_text_index(false);
+                            }
+                            s.palette_edit.text = if prefix.is_empty() {
+                                rest
+                            } else if rest.is_empty() {
+                                prefix.to_owned()
                             } else {
-                                rgb(p.muted)
-                            }),
-                    ),
-            )
-        };
+                                format!("{prefix}{rest}")
+                            };
+                            let end = s.palette_edit.text.len();
+                            s.palette_edit.focus = end;
+                            s.palette_edit.anchor = end;
+                            s.palette_selected = 0;
+                            s.sync_palette_theme_preview();
+                            tx.focus("palette/input", false);
+                        })
+                        .child(
+                            text(label)
+                                .font(font_ui(11.5, if is_active { 600.0 } else { 500.0 }))
+                                .color(if is_active {
+                                    rgb(p.accent)
+                                } else {
+                                    rgb(p.muted)
+                                }),
+                        ),
+                )
+            };
 
         let scope_bar = if let Some(scope) = self.palette_stack.last() {
             let scope_label = match scope {
@@ -992,60 +1055,62 @@ impl RustZone {
             } else {
                 "No matching items".to_owned()
             };
-            list = list.child(
-                col()
-                    .w_full()
-                    .py(32.0)
-                    .center()
-                    .child(caption(empty_msg)),
-            );
+            list = list.child(col().w_full().py(32.0).center().child(caption(empty_msg)));
         } else {
-            for (ix, item) in results.iter().enumerate() {
-                let active = ix == selected;
-                let act = item.action.clone();
-                let icon_name = if item.badge == "Recent" {
-                    "clock"
-                } else {
-                    match &item.action {
-                        PaletteAction::Course(_) => "book",
-                        PaletteAction::Topic(_, _)
-                        | PaletteAction::TopicAtPage(_, _, _)
-                        | PaletteAction::OpenNote(_, _) => "file_text",
-                        PaletteAction::RebuildFullTextIndex => "search",
-                        PaletteAction::Assignment(_, _) => "file_text",
-                        PaletteAction::Quiz(_, _) => "clipboard-check",
-                        PaletteAction::View(View::Deadlines) => "calendar",
-                        PaletteAction::View(View::Announcements) => "bell",
-                        PaletteAction::View(View::Grades) => "award",
-                        PaletteAction::View(_) => "layers",
-                        PaletteAction::Refresh => "refresh",
-                        PaletteAction::Settings => "settings",
-                        PaletteAction::BrowserLogin | PaletteAction::CookieModal => "key",
-                        PaletteAction::ToggleSidebar | PaletteAction::ResetLayouts => "sidebar",
-                        PaletteAction::PushScope(PaletteScope::Themes)
-                        | PaletteAction::ApplyTheme(_) => "palette",
-                        PaletteAction::PushScope(PaletteScope::Course { .. }) => "book",
-                        _ => "layers",
+            let entries = results.clone();
+            list = self.windowed_rows(
+                list,
+                "palette/results".into(),
+                (0..entries.len()).collect(),
+                48.,
+                |_, ix, _| format!("pal/row/{ix}"),
+                move |_, ix, _| {
+                    let p = palette();
+                    let item = &entries[ix];
+                    let active = ix == selected;
+                    let act = item.action.clone();
+                    let icon_name = if item.badge == "Recent" {
+                        "clock"
+                    } else {
+                        match &item.action {
+                            PaletteAction::Course(_) => "book",
+                            PaletteAction::Topic(_, _)
+                            | PaletteAction::TopicAtPage(_, _, _)
+                            | PaletteAction::OpenNote(_, _) => "file_text",
+                            PaletteAction::RebuildFullTextIndex => "search",
+                            PaletteAction::Assignment(_, _) => "file_text",
+                            PaletteAction::Quiz(_, _) => "clipboard-check",
+                            PaletteAction::View(View::Deadlines) => "calendar",
+                            PaletteAction::View(View::Announcements) => "bell",
+                            PaletteAction::View(View::Grades) => "award",
+                            PaletteAction::View(_) => "layers",
+                            PaletteAction::Refresh => "refresh",
+                            PaletteAction::Settings => "settings",
+                            PaletteAction::BrowserLogin | PaletteAction::CookieModal => "key",
+                            PaletteAction::ToggleSidebar | PaletteAction::ResetLayouts => "sidebar",
+                            PaletteAction::PushScope(PaletteScope::Themes)
+                            | PaletteAction::ApplyTheme(_) => "palette",
+                            PaletteAction::PushScope(PaletteScope::Course { .. }) => "book",
+                            _ => "layers",
+                        }
+                    };
+                    let mut title_el = text(item.title.as_str())
+                        .font(font_ui(13.0, if active { 600.0 } else { 500.0 }))
+                        .color(rgb(p.foreground))
+                        .help_when_truncated(item.title.as_str())
+                        .truncate();
+                    if !item.title_matches.is_empty() {
+                        let spans: Vec<Span> = item
+                            .title_matches
+                            .iter()
+                            .map(|&(s, e)| {
+                                let mut sp = Span::new(s, e);
+                                sp.color = Some(rgb(p.accent));
+                                sp
+                            })
+                            .collect();
+                        title_el = title_el.spans(spans);
                     }
-                };
-                let mut title_el = text(item.title.as_str())
-                    .font(font_ui(13.0, if active { 600.0 } else { 500.0 }))
-                    .color(rgb(p.foreground))
-                    .help_when_truncated(item.title.as_str())
-                    .truncate();
-                if !item.title_matches.is_empty() {
-                    let spans: Vec<Span> = item
-                        .title_matches
-                        .iter()
-                        .map(|&(s, e)| {
-                            let mut sp = Span::new(s, e);
-                            sp.color = Some(rgb(p.accent));
-                            sp
-                        })
-                        .collect();
-                    title_el = title_el.spans(spans);
-                }
-                list = list.child(
                     row()
                         .key(format!("pal/item/{ix}"))
                         .w_full()
@@ -1084,18 +1149,13 @@ impl RustZone {
                                     .shrink_by(0.0),
                                 )
                                 .child(
-                                    col()
-                                        .grow(1.0)
-                                        .min_w(0.0)
-                                        .gap(1.0)
-                                        .child(title_el)
-                                        .child(
-                                            text(item.subtitle.as_str())
-                                                .font(font_ui(11.5, 400.0))
-                                                .color(rgb(p.muted))
-                                                .truncate()
-                                                .help_when_truncated(item.subtitle.as_str()),
-                                        ),
+                                    col().grow(1.0).min_w(0.0).gap(1.0).child(title_el).child(
+                                        text(item.subtitle.as_str())
+                                            .font(font_ui(11.5, 400.0))
+                                            .color(rgb(p.muted))
+                                            .truncate()
+                                            .help_when_truncated(item.subtitle.as_str()),
+                                    ),
                                 ),
                         )
                         .child(
@@ -1114,9 +1174,9 @@ impl RustZone {
                                     el()
                                 })
                                 .child(if active { kbd("↵") } else { el() }),
-                        ),
-                );
-            }
+                        )
+                },
+            );
         }
 
         let footer = row()
@@ -1326,7 +1386,11 @@ impl RustZone {
         }
         for (i, name) in self.available_fonts.iter().enumerate() {
             if !BUILTIN_FONTS.contains(&Some(name.as_str()))
-                && (query.is_empty() || name.to_lowercase().contains(&query))
+                && (query.is_empty()
+                    || self.font_search_names.get(i).map_or_else(
+                        || name.to_lowercase().contains(&query),
+                        |name| name.contains(&query),
+                    ))
             {
                 choices.push(FontChoice::Installed(i));
             }
@@ -1900,11 +1964,13 @@ impl RustZone {
                                         } else {
                                             button("settings/motion-crisp", "Crisp")
                                         }
-                                        .on_press(|s: &mut RustZone| {
-                                            s.state.reduced_motion = false;
-                                            motion::set_reduced_motion(false);
-                                            s.state.save();
-                                        }),
+                                        .on_press(
+                                            |s: &mut RustZone| {
+                                                s.state.reduced_motion = false;
+                                                motion::set_reduced_motion(false);
+                                                s.state.save();
+                                            },
+                                        ),
                                     )
                                     .child(
                                         if self.state.reduced_motion {
@@ -1912,11 +1978,13 @@ impl RustZone {
                                         } else {
                                             button("settings/motion-instant", "Instant")
                                         }
-                                        .on_press(|s: &mut RustZone| {
-                                            s.state.reduced_motion = true;
-                                            motion::set_reduced_motion(true);
-                                            s.state.save();
-                                        }),
+                                        .on_press(
+                                            |s: &mut RustZone| {
+                                                s.state.reduced_motion = true;
+                                                motion::set_reduced_motion(true);
+                                                s.state.save();
+                                            },
+                                        ),
                                     ),
                             ),
                     )
@@ -2714,14 +2782,16 @@ impl RustZone {
                 );
         }
         header_actions = header_actions
-            .child(button_accent("note/save", "Save").on_press(|s: &mut RustZone| {
-                if s.note_editor.as_ref().is_some_and(|e| e.docked) {
-                    s.save_note_editor();
-                    s.push_toast("Note saved");
-                } else {
-                    s.save_and_close_note_editor();
-                }
-            }))
+            .child(
+                button_accent("note/save", "Save").on_press(|s: &mut RustZone| {
+                    if s.note_editor.as_ref().is_some_and(|e| e.docked) {
+                        s.save_note_editor();
+                        s.push_toast("Note saved");
+                    } else {
+                        s.save_and_close_note_editor();
+                    }
+                }),
+            )
             .child(
                 icon_button("note/close", "close", "Save & Close (Esc)")
                     .on_press(|s: &mut RustZone| s.save_and_close_note_editor()),
@@ -2739,8 +2809,7 @@ impl RustZone {
                 crate::note_editor::NoteLink::Page { index, label } => {
                     let target_ix = *index;
                     links_strip = links_strip.child(
-                        el()
-                            .key(format!("note/link/p/{ix}"))
+                        el().key(format!("note/link/p/{ix}"))
                             .px(8.0)
                             .py(3.0)
                             .radius(r_pill())
@@ -2760,8 +2829,7 @@ impl RustZone {
                 crate::note_editor::NoteLink::Timestamp { seconds, label } => {
                     let target_sec = *seconds;
                     links_strip = links_strip.child(
-                        el()
-                            .key(format!("note/link/t/{ix}"))
+                        el().key(format!("note/link/t/{ix}"))
                             .px(8.0)
                             .py(3.0)
                             .radius(r_pill())
@@ -2951,12 +3019,7 @@ impl RustZone {
             .w_full()
             .h(4.0)
             .fill(tint(p.foreground, 0x0e))
-            .child(
-                el().w(0.0)
-                    .h_full()
-                    .grow(progress_frac)
-                    .fill(rgb(p.green)),
-            )
+            .child(el().w(0.0).h_full().grow(progress_frac).fill(rgb(p.green)))
             .child(el().w(0.0).h_full().grow((1.0 - progress_frac).max(0.0)));
 
         let (body, footer) = match drill.current() {
@@ -3001,20 +3064,28 @@ impl RustZone {
                     let mut opts_col = col().w_full().gap(7.0);
                     for (o_ix, opt) in q.options.iter().enumerate() {
                         let picked = drill.picked_options.contains(&o_ix);
-                        let is_correct = opt.is_expected
-                            || (opt.selected && opt.correct_mark == Some(true));
+                        let is_correct =
+                            opt.is_expected || (opt.selected && opt.correct_mark == Some(true));
                         let (row_fill, row_border, box_color) = if revealed {
                             if is_correct {
                                 (tint(p.green, 0x18), tint(p.green, 0x66), rgb(p.green))
                             } else if picked {
                                 (tint(p.red, 0x18), tint(p.red, 0x66), rgb(p.red))
                             } else {
-                                (rgb(p.background), divider_subtle(), tint(p.foreground, 0x40))
+                                (
+                                    rgb(p.background),
+                                    divider_subtle(),
+                                    tint(p.foreground, 0x40),
+                                )
                             }
                         } else if picked {
                             (tint(p.accent, 0x18), tint(p.accent, 0x66), rgb(p.accent))
                         } else {
-                            (rgb(p.background), divider_subtle(), tint(p.foreground, 0x40))
+                            (
+                                rgb(p.background),
+                                divider_subtle(),
+                                tint(p.foreground, 0x40),
+                            )
                         };
 
                         let filled = picked || (revealed && is_correct);
@@ -3071,13 +3142,14 @@ impl RustZone {
                             })
                             .child(indicator)
                             .child(if let Some(doc) = &opt.label_doc {
-                                col().grow(1.0).min_w(0.0).child(
-                                    self.render_scoped_doc_blocks(
+                                col()
+                                    .grow(1.0)
+                                    .min_w(0.0)
+                                    .child(self.render_scoped_doc_blocks(
                                         doc,
                                         13.5,
                                         &format!("drill/optdoc/{seq}/{o_ix}"),
-                                    ),
-                                )
+                                    ))
                             } else {
                                 text(opt.label.as_str())
                                     .font(font_ui(
@@ -3219,9 +3291,7 @@ impl RustZone {
                                 .py(8.0)
                                 .cursor(Cursor::Grab)
                                 .drag_payload(DrillOrderDrag { pos })
-                                .drag_preview_label(
-                                    item.label.chars().take(60).collect::<String>(),
-                                )
+                                .drag_preview_label(item.label.chars().take(60).collect::<String>())
                                 .on_payload_drag_start(|s: &mut RustZone, _, _| {
                                     if let Some(d) = &mut s.flashcard_drill {
                                         d.order_picker = None;
@@ -3321,9 +3391,7 @@ impl RustZone {
                                         .min_w(0.0)
                                         .wrap(),
                                 );
-                            if !is_right
-                                && let Some(exp) = &item.expected_rank
-                            {
+                            if !is_right && let Some(exp) = &item.expected_rank {
                                 r = r.child(pill(format!("Position {exp}"), p.blue));
                             } else if is_right {
                                 r = r.child(icon("check", 14.0, rgb(p.green)).shrink_by(0.));
@@ -3387,9 +3455,11 @@ impl RustZone {
 
                 // Revealed answers & feedback
                 if revealed {
-                    let has_answer_key = q.options.iter().any(|o| {
-                        o.is_expected || (o.selected && o.correct_mark == Some(true))
-                    }) || !q.matches.is_empty()
+                    let has_answer_key = q
+                        .options
+                        .iter()
+                        .any(|o| o.is_expected || (o.selected && o.correct_mark == Some(true)))
+                        || !q.matches.is_empty()
                         || !q.order_items.is_empty()
                         || q.blanks.iter().any(|b| b.expected.is_some())
                         || !q.answers.is_empty();
@@ -3530,15 +3600,13 @@ impl RustZone {
                         .items_center()
                         .justify_between()
                         .gap(8.0)
-                        .child(
-                            button(format!("drill/skip/{seq}"), "Skip").on_press(
-                                |s: &mut RustZone| {
-                                    if let Some(d) = &mut s.flashcard_drill {
-                                        d.mark_review_again();
-                                    }
-                                },
-                            ),
-                        )
+                        .child(button(format!("drill/skip/{seq}"), "Skip").on_press(
+                            |s: &mut RustZone| {
+                                if let Some(d) = &mut s.flashcard_drill {
+                                    d.mark_review_again();
+                                }
+                            },
+                        ))
                         .child(
                             button_accent(
                                 format!("drill/check/{seq}"),
@@ -3570,29 +3638,26 @@ impl RustZone {
             }
             Some(crate::flashcards::DrillCard::Note(card)) => {
                 let revealed = drill.flipped;
-                let mut content = col()
-                    .w_full()
-                    .gap(14.0)
-                    .child(
-                        col()
-                            .w_full()
-                            .padding(16.0)
-                            .gap(6.0)
-                            .radius(r_md())
-                            .fill(rgb(p.background))
-                            .border(1.0, divider_subtle())
-                            .child(
-                                text("Question")
-                                    .font(font_ui(11.5, 700.0))
-                                    .color(rgb(p.accent)),
-                            )
-                            .child(
-                                text(card.front.as_str())
-                                    .font(font_ui(15.0, 550.0).lh(22.0))
-                                    .color(rgb(p.foreground))
-                                    .wrap(),
-                            ),
-                    );
+                let mut content = col().w_full().gap(14.0).child(
+                    col()
+                        .w_full()
+                        .padding(16.0)
+                        .gap(6.0)
+                        .radius(r_md())
+                        .fill(rgb(p.background))
+                        .border(1.0, divider_subtle())
+                        .child(
+                            text("Question")
+                                .font(font_ui(11.5, 700.0))
+                                .color(rgb(p.accent)),
+                        )
+                        .child(
+                            text(card.front.as_str())
+                                .font(font_ui(15.0, 550.0).lh(22.0))
+                                .color(rgb(p.foreground))
+                                .wrap(),
+                        ),
+                );
                 if revealed {
                     content = content.child(
                         col()
@@ -3622,20 +3687,22 @@ impl RustZone {
                         .justify_end()
                         .gap(8.0)
                         .child(
-                            button(format!("drill/again/{seq}"), "Review again")
-                                .on_press(|s: &mut RustZone| {
+                            button(format!("drill/again/{seq}"), "Review again").on_press(
+                                |s: &mut RustZone| {
                                     if let Some(d) = &mut s.flashcard_drill {
                                         d.mark_review_again();
                                     }
-                                }),
+                                },
+                            ),
                         )
                         .child(
-                            button_accent(format!("drill/got/{seq}"), "Got it")
-                                .on_press(|s: &mut RustZone| {
+                            button_accent(format!("drill/got/{seq}"), "Got it").on_press(
+                                |s: &mut RustZone| {
                                     if let Some(d) = &mut s.flashcard_drill {
                                         d.mark_got_it();
                                     }
-                                }),
+                                },
+                            ),
                         )
                 } else {
                     row()
@@ -3643,12 +3710,13 @@ impl RustZone {
                         .w_full()
                         .justify_end()
                         .child(
-                            button_accent(format!("drill/check/{seq}"), "Show answer")
-                                .on_press(|s: &mut RustZone| {
+                            button_accent(format!("drill/check/{seq}"), "Show answer").on_press(
+                                |s: &mut RustZone| {
                                     if let Some(d) = &mut s.flashcard_drill {
                                         d.flip();
                                     }
-                                }),
+                                },
+                            ),
                         )
                 };
                 (
@@ -3860,10 +3928,7 @@ impl RustZone {
                 format!("{m}+ / {m}- / {m}0"),
                 "Zoom PDF or adjust UI font size",
             ),
-            (
-                "Middle-click".into(),
-                "Open topic or course in browser",
-            ),
+            ("Middle-click".into(), "Open topic or course in browser"),
             (
                 "Right-click / press and hold".into(),
                 "Context actions for files and courses",
@@ -4074,8 +4139,14 @@ mod fuzzy_palette_tests {
             (Key::Down, 0),
             (Key::PageDown, 6),
             (Key::PageUp, 0),
-        ].into_iter().enumerate() {
-            rt.key(rune::KeyEvent { key, mods: Default::default() });
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            rt.key(rune::KeyEvent {
+                key,
+                mods: Default::default(),
+            });
             rt.frame(0.2 + i as f64 * 0.1);
             assert_eq!(rt.state.palette_selected, expected, "step {i}");
             assert_eq!(rt.state.palette_query(), ">");
@@ -4184,7 +4255,8 @@ mod fuzzy_palette_tests {
     #[test]
     fn ctrl_tab_mru_quick_flip_commits_on_ctrl_release() {
         let mut rt = crate::assignment_submission_tests::runtime();
-        rt.on_key = Some(|s, ev, tx| s.on_key(ev, tx));
+        // This bare runtime has no App-level key capture.
+        rt.on_key = Some(|s, ev, tx| s.on_key_preview(ev, tx) || s.on_key(ev, tx));
         rt.set_modifier_keys(true);
         rt.set_viewport((1200.0, 800.0), 1.0);
         rt.update(|s, _| {

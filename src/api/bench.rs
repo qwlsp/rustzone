@@ -256,7 +256,7 @@ pub(crate) fn reset_for_test() {
 
 #[cfg(test)]
 pub(crate) fn snapshot_for_test() -> (Vec<HttpEvent>, u64, u64, u64, u64) {
-    let rec = recorder().lock().unwrap();
+    let rec = recorder().lock().unwrap_or_else(|e| e.into_inner());
     (
         rec.events.clone(),
         rec.dns_hits,
@@ -305,7 +305,11 @@ mod suite {
                 slow_range_every,
                 slow_range_ms,
                 file_1m: Arc::new((0..1024 * 1024).map(|i| (i % 251) as u8).collect()),
-                file_4m: Arc::new((0..4 * 1024 * 1024).map(|i| ((i * 7) % 251) as u8).collect()),
+                file_4m: Arc::new(
+                    (0..4 * 1024 * 1024)
+                        .map(|i| ((i * 7) % 251) as u8)
+                        .collect(),
+                ),
                 range_hits: AtomicUsize::new(0),
                 requests_served: AtomicUsize::new(0),
                 connections_accepted: AtomicUsize::new(0),
@@ -436,8 +440,7 @@ mod suite {
                         data.len(),
                         slice.len()
                     );
-                    if writer.write_all(hdr.as_bytes()).is_err()
-                        || writer.write_all(slice).is_err()
+                    if writer.write_all(hdr.as_bytes()).is_err() || writer.write_all(slice).is_err()
                     {
                         break;
                     }
@@ -446,8 +449,7 @@ mod suite {
                         "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nETag: {etag}\r\nContent-Length: {}\r\nConnection: {conn_hdr}\r\n\r\n",
                         data.len()
                     );
-                    if writer.write_all(hdr.as_bytes()).is_err()
-                        || writer.write_all(data).is_err()
+                    if writer.write_all(hdr.as_bytes()).is_err() || writer.write_all(data).is_err()
                     {
                         break;
                     }
@@ -464,9 +466,7 @@ mod suite {
                         break;
                     }
                 } else {
-                    let etag_line = etag
-                        .map(|t| format!("ETag: {t}\r\n"))
-                        .unwrap_or_default();
+                    let etag_line = etag.map(|t| format!("ETag: {t}\r\n")).unwrap_or_default();
                     let hdr = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\n{etag_line}Content-Length: {}\r\nConnection: {conn_hdr}\r\n\r\n",
                         body.len()
@@ -563,7 +563,11 @@ mod suite {
             );
         }
         if path.contains("/d2l/lp/auth/xsrf-tokens") {
-            return (None, "application/json", r#"{"referrerToken":"tok-abc"}"#.into());
+            return (
+                None,
+                "application/json",
+                r#"{"referrerToken":"tok-abc"}"#.into(),
+            );
         }
         (None, "application/json", "{}".into())
     }
@@ -579,6 +583,75 @@ mod suite {
             cache,
             caches: Arc::new(Mutex::new(Default::default())),
         }
+    }
+
+    #[test]
+    fn transient_retry_preserves_range_and_validator() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/file", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            for status in ["503 Service Unavailable", "206 Partial Content"] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let headers = BufReader::new(&stream)
+                    .lines()
+                    .map(|line| line.unwrap())
+                    .take_while(|line| !line.is_empty())
+                    .map(|line| line.to_ascii_lowercase())
+                    .collect::<Vec<_>>();
+                assert!(headers.iter().any(|line| line == "range: bytes=5-9"));
+                assert!(headers.iter().any(|line| line == r#"if-range: "v1""#));
+                write!(stream,"HTTP/1.1 {status}\r\nConnection: close\r\nRetry-After: 0\r\nContent-Range: bytes 5-9/10\r\nContent-Length: 5\r\n\r\nabcde").unwrap();
+            }
+        });
+        let tmp = crate::cache::unique_temp_path(&std::env::temp_dir().join("rustzone-retry"));
+        let client = bench_client(&url, tmp.clone());
+        let (response, _) = client
+            .request_until(
+                &url,
+                true,
+                Some(("bytes=5-9", r#""v1""#)),
+                None,
+                None,
+                &|| false,
+            )
+            .unwrap();
+        assert_eq!(response.status().as_u16(), 206);
+        server.join().unwrap();
+        std::fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn cancellable_preview_can_save_and_refresh_under_its_own_lock() {
+        let server = MockServer::start(1, 5, 0);
+        let tmp = std::env::temp_dir().join(format!("rustzone-preview-{}", std::process::id()));
+        let client = bench_client(&server.origin, tmp.clone());
+        let target = tmp.join("resources/preview.html");
+        let gate = crate::api::lock_download_target(&target);
+        let _permit = gate.acquire_with_progress(&mut |_, _| {});
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        for refresh in [false, true] {
+            if refresh {
+                std::fs::write(&target, "stale").unwrap();
+            }
+            client
+                .transfer_file(
+                    &format!("{}/folders_list", server.origin),
+                    &target,
+                    0o600,
+                    true,
+                    |_, _| {},
+                    Some(&cancel),
+                    false,
+                    None,
+                )
+                .unwrap();
+            assert!(
+                std::fs::read_to_string(&target)
+                    .unwrap()
+                    .contains("Coursework 1")
+            );
+        }
+        std::fs::remove_dir_all(tmp).unwrap();
     }
 
     #[test]
@@ -601,13 +674,20 @@ mod suite {
         let t0 = Instant::now();
         // Use request_until directly against loopback origin
         let p1: serde_json::Value = client
-            .json(&format!("{origin}/d2l/api/lp/1.49/enrollments/myenrollments/?orgUnitTypeId=3"))
+            .json(&format!(
+                "{origin}/d2l/api/lp/1.49/enrollments/myenrollments/?orgUnitTypeId=3"
+            ))
             .unwrap();
         let p2: serde_json::Value = client
-            .json(&format!("{origin}/d2l/api/lp/1.49/enrollments/myenrollments/?orgUnitTypeId=3&bookmark=p2"))
+            .json(&format!(
+                "{origin}/d2l/api/lp/1.49/enrollments/myenrollments/?orgUnitTypeId=3&bookmark=p2"
+            ))
             .unwrap();
         let courses_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        assert!(p1["Items"].as_array().unwrap().len() == 8 && p2["Items"].as_array().unwrap().len() == 8);
+        assert!(
+            p1["Items"].as_array().unwrap().len() == 8
+                && p2["Items"].as_array().unwrap().len() == 8
+        );
         eprintln!("[1] Enrollments (2 pages): {courses_ms:.1} ms");
 
         // 2. Cold vs Warm ETag/304 across 12 courses x 3 resources (36 requests, 8 background workers)
@@ -641,7 +721,7 @@ mod suite {
                                 .map(str::to_owned);
                             Ok(Some((resp.body_mut().read_json()?, etag)))
                         });
-                        let mut g = d.0.lock().unwrap();
+                        let mut g = d.0.lock().unwrap_or_else(|e| e.into_inner());
                         *g += 1;
                         if *g == total_jobs {
                             d.1.notify_one();
@@ -649,27 +729,44 @@ mod suite {
                     });
                 }
             }
-            let mut g = done.0.lock().unwrap();
+            let mut g = done.0.lock().unwrap_or_else(|e| e.into_inner());
             while *g < total_jobs {
                 g = done.1.wait(g).unwrap();
             }
             let ms = t0.elapsed().as_secs_f64() * 1000.0;
             let (evs, _, _, _, _) = snapshot_for_test();
             let hits = evs.iter().filter(|e| e.status == 304).count();
-            eprintln!("[2] 12-course metadata ({pass}, 8 workers): {ms:.1} ms ({} reqs, {hits} 304s)", evs.len());
+            eprintln!(
+                "[2] 12-course metadata ({pass}, 8 workers): {ms:.1} ms ({} reqs, {hits} 304s)",
+                evs.len()
+            );
         }
 
         // 3. Ranged download 1 MiB & 4 MiB (with slow-tail 350 ms injection!)
         for (label, path, expected_len) in [
             ("1 MiB ranged (hedged)", "/bench/file-1m", 1024 * 1024u64),
-            ("4 MiB ranged (hedged)", "/bench/file-4m", 4 * 1024 * 1024u64),
-            ("1 MiB whole fallback", "/bench/file-1m?no-range=1", 1024 * 1024u64),
+            (
+                "4 MiB ranged (hedged)",
+                "/bench/file-4m",
+                4 * 1024 * 1024u64,
+            ),
+            (
+                "1 MiB whole fallback",
+                "/bench/file-1m?no-range=1",
+                1024 * 1024u64,
+            ),
         ] {
             reset_for_test();
             let target = tmp.join(format!("dl-{}.bin", label.replace(' ', "_")));
             let t0 = Instant::now();
             client
-                .download_url_to_with_progress(&format!("{origin}{path}"), &target, 0o600, false, |_, _| {})
+                .download_url_to_with_progress(
+                    &format!("{origin}{path}"),
+                    &target,
+                    0o600,
+                    false,
+                    |_, _| {},
+                )
                 .unwrap();
             let ms = t0.elapsed().as_secs_f64() * 1000.0;
             let sz = std::fs::metadata(&target).unwrap().len();
@@ -697,6 +794,7 @@ mod suite {
                 false,
                 |_, _| {},
                 Some(&cancel_bg),
+                true,
                 None,
             );
         });
@@ -704,7 +802,10 @@ mod suite {
         let tc = Instant::now();
         cancel.store(true, Ordering::Release);
         let _ = h.join();
-        eprintln!("[4] Prefetch cancellation latency: {:.1} ms", tc.elapsed().as_secs_f64() * 1000.0);
+        eprintln!(
+            "[4] Prefetch cancellation latency: {:.1} ms",
+            tc.elapsed().as_secs_f64() * 1000.0
+        );
 
         // 5. Connection reuse summary
         let reqs = server.cfg.requests_served.load(Ordering::Relaxed);

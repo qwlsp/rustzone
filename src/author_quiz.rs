@@ -805,7 +805,7 @@ pub fn has_rich_markup(text: &str) -> bool {
         })
 }
 
-fn render_inline_md(input: &str, inline_local_images: bool) -> String {
+fn render_inline_md(input: &str, _inline_local_images: bool) -> String {
     let mut out = String::with_capacity(input.len() + 16);
     let bytes = input.as_bytes();
     let mut i = 0;
@@ -831,7 +831,7 @@ fn render_inline_md(input: &str, inline_local_images: bool) -> String {
                 let raw_src = input[url_start..url_start + close_paren].trim();
                 let src = raw_src;
                 out.push_str("<img src=\"");
-                out.push_str(&html_escape(&src));
+                out.push_str(&html_escape(src));
                 out.push_str("\" alt=\"");
                 out.push_str(&html_escape(alt));
                 out.push_str("\" style=\"max-width:100%;height:auto;\">");
@@ -869,7 +869,7 @@ fn render_inline_md(input: &str, inline_local_images: bool) -> String {
             out.push_str("<strong>");
             out.push_str(&render_inline_md(
                 &input[i + 2..i + 2 + end],
-                inline_local_images,
+                _inline_local_images,
             ));
             out.push_str("</strong>");
             i += end + 4;
@@ -885,7 +885,7 @@ fn render_inline_md(input: &str, inline_local_images: bool) -> String {
             out.push_str("<em>");
             out.push_str(&render_inline_md(
                 &input[i + 1..i + 1 + end],
-                inline_local_images,
+                _inline_local_images,
             ));
             out.push_str("</em>");
             i += end + 2;

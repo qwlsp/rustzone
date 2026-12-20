@@ -48,7 +48,7 @@ pub enum InstallOutcome {
     ManualAction(String),
 }
 
-#[derive(Deserialize)]
+#[derive(serde::Serialize, Deserialize)]
 struct GhRelease {
     tag_name: String,
     html_url: String,
@@ -60,7 +60,7 @@ struct GhRelease {
     assets: Vec<GhAsset>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, serde::Serialize, Deserialize)]
 struct GhAsset {
     name: String,
     browser_download_url: String,
@@ -140,9 +140,9 @@ fn select_asset_for_arch<'a>(assets: &'a [GhAsset], os: &str, arch: &str) -> Opt
             .iter()
             .find(|a| compatible(&a.name, arch) && a.name.to_ascii_lowercase().ends_with(".dmg")),
         "android" => select_android_asset(assets, arch),
-        _ => assets
-            .iter()
-            .find(|a| compatible(&a.name, arch) && a.name.to_ascii_lowercase().ends_with(".tar.gz")),
+        _ => assets.iter().find(|a| {
+            compatible(&a.name, arch) && a.name.to_ascii_lowercase().ends_with(".tar.gz")
+        }),
     }
 }
 
@@ -192,24 +192,51 @@ pub fn updates_managed_by_package() -> bool {
 }
 
 /// Queries GitHub Releases for a newer version of RustZone and selects the matching platform asset.
-pub fn check_for_update() -> Result<UpdateCheckResult> {
+pub fn check_for_update(manual: bool) -> Result<UpdateCheckResult> {
     ensure!(!updates_managed_by_package(), "{PACKAGE_UPDATE_MESSAGE}");
-    let mut resp = updater_agent()
+    let path = crate::cache::cache_dir().join("latest-release.json");
+    let cached = crate::cache::read_json::<(i64, Option<String>, GhRelease)>(&path);
+    let now = crate::api::now_unix_secs();
+    if !manual
+        && let Some((checked, _, release)) = &cached
+        && (0..43200).contains(&now.saturating_sub(*checked))
+    {
+        return select_release(release);
+    }
+    let mut req = updater_agent()
         .get(RELEASES_API_URL)
-        .header("Accept", "application/vnd.github+json")
+        .header("Accept", "application/vnd.github+json");
+    if let Some((_, Some(tag), _)) = &cached {
+        req = req.header("If-None-Match", tag);
+    }
+    let mut resp = req
         .config()
         .timeout_global(Some(Duration::from_secs(10)))
         .build()
         .call()
         .context("Could not reach GitHub Releases")?;
+    let (etag, release) = if resp.status().as_u16() == 304 {
+        let (_, etag, release) = cached.context("Missing cached release")?;
+        (etag, release)
+    } else {
+        let tag = resp
+            .headers()
+            .get("etag")
+            .and_then(|h| h.to_str().ok())
+            .map(str::to_owned);
+        let release = resp
+            .body_mut()
+            .with_config()
+            .limit(256 * 1024)
+            .read_json()
+            .context("Invalid release metadata from GitHub")?;
+        (tag, release)
+    };
+    let _ = crate::cache::write_json_atomic(&path, &(now, etag, &release));
+    select_release(&release)
+}
 
-    let release: GhRelease = resp
-        .body_mut()
-        .with_config()
-        .limit(256 * 1024)
-        .read_json()
-        .context("Invalid release metadata from GitHub")?;
-
+fn select_release(release: &GhRelease) -> Result<UpdateCheckResult> {
     if release.draft || release.prerelease {
         return Ok(UpdateCheckResult::UpToDate);
     }
@@ -231,8 +258,8 @@ pub fn check_for_update() -> Result<UpdateCheckResult> {
 
     Ok(UpdateCheckResult::Available(UpdateInfo {
         version,
-        tag: release.tag_name,
-        html_url: release.html_url,
+        tag: release.tag_name.clone(),
+        html_url: release.html_url.clone(),
         asset_name: asset.name.clone(),
         asset_url: asset.browser_download_url.clone(),
         asset_size: asset.size,
@@ -277,6 +304,7 @@ fn download_asset(
     );
     let mut resp = updater_agent()
         .get(&info.asset_url)
+        .header("Accept-Encoding", "identity")
         .config()
         .timeout_global(None)
         .build()

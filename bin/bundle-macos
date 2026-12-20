@@ -10,12 +10,14 @@ fi
 
 BUILD=1
 MAKE_DMG=0
+UNIVERSAL=0
 for arg in "$@"; do
   case "$arg" in
     --skip-build) BUILD=0 ;;
     --dmg) MAKE_DMG=1 ;;
+    --universal) UNIVERSAL=1 ;;
     *)
-      echo "usage: bin/bundle-macos [--skip-build] [--dmg]" >&2
+      echo "usage: bin/bundle-macos [--skip-build] [--dmg] [--universal]" >&2
       exit 1
       ;;
   esac
@@ -25,11 +27,19 @@ VERSION="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
 VERSION="${VERSION:-0.3.1}"
 ARCH="$(uname -m)"
 
-if [[ "$BUILD" -eq 1 ]]; then
+BIN="target/release/rustzone"
+if [[ "$UNIVERSAL" -eq 1 ]]; then
+  ARCH=universal
+  BIN=target/release/rustzone-universal
+  if [[ "$BUILD" -eq 1 ]]; then
+    cargo build --release --locked --target aarch64-apple-darwin --target x86_64-apple-darwin
+    mkdir -p target/release
+    lipo -create target/{aarch64,x86_64}-apple-darwin/release/rustzone -output "$BIN"
+  fi
+  lipo -verify_arch arm64 x86_64 "$BIN"
+elif [[ "$BUILD" -eq 1 ]]; then
   cargo build --release --locked
 fi
-
-BIN="target/release/rustzone"
 if [[ ! -f "$BIN" ]]; then
   echo "error: release binary not found at $BIN" >&2
   exit 1

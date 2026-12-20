@@ -553,7 +553,7 @@ pub fn assessment_loading_state(
         .w_full()
         .h_full()
         .a11y_hidden()
-        .looping(rune::LoopSpec::rotation(1.15));
+        .animate_if_enabled(rune::LoopSpec::rotation(1.15));
     let mut circle = el()
         .key(format!("{key}/circle"))
         .w_full()
@@ -731,7 +731,7 @@ pub fn loading_state(key: impl Into<String>, label: impl Into<String>) -> El {
         .child(
             icon("loader", 26.0, rgb(p.accent))
                 .key(k)
-                .looping(rune::LoopSpec::rotation(0.85)),
+                .animate_if_enabled(rune::LoopSpec::rotation(0.85)),
         );
     if !label.is_empty() {
         c = c.child(caption(label));
@@ -774,7 +774,11 @@ pub fn stale_loading_bar(key: impl Into<String>, fraction: Option<f32>) -> El {
         track.child(
             el().key(format!("{k}/fill"))
                 .h_full()
-                .w_frac(if clamped <= 0.0 { 0.0 } else { clamped.max(0.02) })
+                .w_frac(if clamped <= 0.0 {
+                    0.0
+                } else {
+                    clamped.max(0.02)
+                })
                 .fill(rgb(p.accent))
                 .motion(motion::smooth()),
         )
@@ -784,7 +788,7 @@ pub fn stale_loading_bar(key: impl Into<String>, fraction: Option<f32>) -> El {
                 .h_full()
                 .w(140.0)
                 .fill(tint(p.accent, 0xdd))
-                .looping(rune::LoopSpec::slide(1.15, [-140.0, 0.0], [520.0, 0.0])),
+                .animate_if_enabled(rune::LoopSpec::slide(1.15, [-140.0, 0.0], [520.0, 0.0])),
         )
     }
 }
@@ -896,7 +900,7 @@ fn progress_bar_colored(
                             (1.0, Color::TRANSPARENT),
                         ],
                     )
-                    .looping(rune::LoopSpec::slide(1.35, [-80.0, 0.0], [340.0, 0.0])),
+                    .animate_if_enabled(rune::LoopSpec::slide(1.35, [-80.0, 0.0], [340.0, 0.0])),
             );
         }
         track.child(fill)
@@ -916,7 +920,7 @@ fn progress_bar_colored(
                         (1.0, Color::TRANSPARENT),
                     ],
                 )
-                .looping(rune::LoopSpec::slide(1.2, [-116.0, 0.0], [340.0, 0.0])),
+                .animate_if_enabled(rune::LoopSpec::slide(1.2, [-116.0, 0.0], [340.0, 0.0])),
         )
     }
 }
@@ -968,7 +972,7 @@ pub fn progress_card(
                         .child(
                             icon("loader", if compact { 12.5 } else { 14.5 }, rgb(accent))
                                 .key(format!("{k}/spin"))
-                                .looping(rune::LoopSpec::rotation(0.9)),
+                                .animate_if_enabled(rune::LoopSpec::rotation(0.9)),
                         ),
                 )
                 .child(
@@ -1293,3 +1297,5 @@ mod assessment_circle_tests {
         }
     }
 }
+
+use crate::motion::MotionExt as _;

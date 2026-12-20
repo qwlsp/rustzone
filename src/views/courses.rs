@@ -977,7 +977,7 @@ impl RustZone {
                 .due_date
                 .as_deref()
                 .map(format_iso_short)
-                .and_then(|s| (s.len() >= 16).then(|| s[11..16].to_owned()))
+                .and_then(|s| s.get(11..16).map(str::to_owned))
                 .unwrap_or_else(|| due_txt.clone());
             let cd = d
                 .due_date
@@ -1358,7 +1358,7 @@ impl RustZone {
         let derived: Arc<crate::DashboardDerived> = {
             let cached = self.dashboard_cache.borrow();
             if let Some(d) = cached.as_ref()
-                && d.rev == self.data_rev
+                && d.rev == self.feed_rev
                 && d.minute == minute_bucket
                 && d.files_tab == self.dashboard_files_tab
                 && d.content_filter == self.dashboard_filter
@@ -1451,7 +1451,9 @@ impl RustZone {
                                 .as_deref()
                                 .and_then(crate::api::parse_iso_unix);
                             match ts {
-                                Some(time) => (0u8, std::cmp::Reverse(time), i64::MAX, t.title.as_str()),
+                                Some(time) => {
+                                    (0u8, std::cmp::Reverse(time), i64::MAX, t.title.as_str())
+                                }
                                 None => (1, std::cmp::Reverse(0), i64::MAX, t.title.as_str()),
                             }
                         }
@@ -1543,7 +1545,14 @@ impl RustZone {
                     .collect();
 
                 let fresh = Arc::new(crate::DashboardDerived {
-                    rev: self.data_rev,
+                    rev: self.feed_rev,
+                    years: {
+                        let mut years: Vec<u32> =
+                            self.courses.iter().filter_map(Course::year).collect();
+                        years.sort_unstable_by(|a, b| b.cmp(a));
+                        years.dedup();
+                        years
+                    },
                     minute: minute_bucket,
                     files_tab: self.dashboard_files_tab,
                     content_filter: self.dashboard_filter.clone(),
@@ -1564,10 +1573,7 @@ impl RustZone {
         let recent_news = &derived.recent_news;
 
         // ── Courses section ──────────────────────────────────────────────────
-        let mut years: Vec<u32> = self.courses.iter().filter_map(Course::year).collect();
-        years.sort_unstable();
-        years.dedup();
-        years.reverse();
+        let years = &derived.years;
 
         let bg_luma = (((p.background >> 16) & 0xff) as f32 * 0.299)
             + (((p.background >> 8) & 0xff) as f32 * 0.587)
@@ -1715,7 +1721,7 @@ impl RustZone {
                             }),
                     ),
             ));
-            for y in years {
+            for &y in years {
                 let active = self.year == Some(y);
                 bar = bar.child(motion::interactive(
                     el().key(format!("year/{y}"))

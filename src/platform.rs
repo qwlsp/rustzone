@@ -111,7 +111,7 @@ pub fn open_target(target: impl AsRef<OsStr>) -> std::io::Result<()> {
             let initialized =
                 unsafe { CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32) } >= 0;
             // SW_SHOWNORMAL = 1
-            let _ = unsafe {
+            let result = unsafe {
                 ShellExecuteW(
                     std::ptr::null_mut(),
                     op.as_ptr(),
@@ -126,12 +126,24 @@ pub fn open_target(target: impl AsRef<OsStr>) -> std::io::Result<()> {
                     CoUninitialize();
                 }
             }
+            if result as usize <= 32 {
+                eprintln!(
+                    "Windows could not open the target (ShellExecuteW code {})",
+                    result as usize
+                );
+            }
         });
         Ok(())
     }
     #[cfg(all(not(target_os = "android"), not(target_os = "windows")))]
     {
         let mut command = Command::new(open_command_name());
+        #[cfg(target_os = "linux")]
+        let target = if target.as_ref().as_encoded_bytes().starts_with(b"-") {
+            std::path::Path::new(".").join(target.as_ref())
+        } else {
+            std::path::PathBuf::from(target.as_ref())
+        };
         #[cfg(target_os = "macos")]
         command.arg("--");
         reap(
@@ -250,8 +262,7 @@ pub fn copy_file_to_clipboard(path: &Path) -> anyhow::Result<()> {
 
     #[cfg(target_os = "android")]
     {
-        let _ = abs;
-        anyhow::bail!("Copying local files to the clipboard is not supported on Android")
+        crate::android_bridge::copy_local_file(&abs)
     }
 
     #[cfg(target_os = "macos")]
@@ -416,11 +427,7 @@ fn wait_with_timeout(
     not(target_os = "android"),
     not(target_os = "windows")
 ))]
-fn output_with_timeout(
-    cmd: &str,
-    args: &[&str],
-    timeout: std::time::Duration,
-) -> Option<Vec<u8>> {
+fn output_with_timeout(cmd: &str, args: &[&str], timeout: std::time::Duration) -> Option<Vec<u8>> {
     use std::io::Read as _;
     let mut child = Command::new(cmd)
         .args(args)
@@ -453,7 +460,9 @@ pub fn paste_files_from_clipboard() -> Vec<PathBuf> {
 
     #[cfg(target_os = "android")]
     {
-        let _ = push_path;
+        for p in crate::android_bridge::paste_local_files().unwrap_or_default() {
+            push_path(&mut out, p);
+        }
         return out;
     }
 
@@ -956,10 +965,8 @@ mod mac_notifications {
                 _notification: &UNNotification,
                 completion: &block2::DynBlock<dyn Fn(UNNotificationPresentationOptions)>,
             ) {
-                completion.call((
-                    UNNotificationPresentationOptions::Banner
-                        | UNNotificationPresentationOptions::List,
-                ));
+                completion.call((UNNotificationPresentationOptions::Banner
+                    | UNNotificationPresentationOptions::List,));
             }
         }
     );

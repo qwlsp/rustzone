@@ -9,6 +9,8 @@ const BLOCK: usize = 512;
 pub struct Archive<R: Read> {
     reader: R,
     pending_skip: u64,
+    headers_left: usize,
+    bytes_left: u64,
     global_pax_path: Option<String>,
     global_pax_size: Option<u64>,
 }
@@ -26,6 +28,8 @@ impl<R: Read> Archive<R> {
         Self {
             reader,
             pending_skip: 0,
+            headers_left: 16384,
+            bytes_left: 1024 * 1024 * 1024,
             global_pax_path: None,
             global_pax_size: None,
         }
@@ -45,8 +49,21 @@ impl<R: Read> Archive<R> {
                 return Ok(None);
             }
             verify_checksum(&header)?;
+            self.headers_left = self
+                .headers_left
+                .checked_sub(1)
+                .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "Too many tar headers"))?;
             let raw_size = parse_size(&header[124..136])?;
             let typeflag = header[156];
+            if raw_size > 1024 * 1024 * 1024 {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidData,
+                    "Oversized tar entry",
+                ));
+            }
+            if matches!(typeflag, b'L' | b'K' | b'x' | b'g') {
+                self.charge(raw_size)?;
+            }
             let padded = pad_to_block(raw_size);
 
             match typeflag {
@@ -90,6 +107,7 @@ impl<R: Read> Archive<R> {
                         .take()
                         .or(self.global_pax_size)
                         .unwrap_or(raw_size);
+                    self.charge(size)?;
                     let entry_padded = pad_to_block(size);
                     self.pending_skip = entry_padded;
                     return Ok(Some(Entry {
@@ -112,17 +130,36 @@ impl<R: Read> Archive<R> {
             if rel.as_os_str().is_empty() {
                 continue;
             }
-            let target = dst.join(&rel);
+            let mut target = dst.to_owned();
+            for component in rel.components() {
+                target.push(component);
+                if target.is_symlink() {
+                    return Err(io::Error::new(
+                        ErrorKind::InvalidData,
+                        "Symlink in extraction path",
+                    ));
+                }
+            }
             if entry.is_dir() {
                 fs::create_dir_all(&target)?;
             } else if entry.is_file() {
                 if let Some(parent) = target.parent() {
                     fs::create_dir_all(parent)?;
                 }
-                let mut out = fs::File::create(&target)?;
+                let mut out = fs::File::create_new(&target)?;
                 io::copy(&mut entry, &mut out)?;
+                if entry.remaining != 0 {
+                    return Err(io::ErrorKind::UnexpectedEof.into());
+                }
             }
         }
+        Ok(())
+    }
+
+    fn charge(&mut self, size: u64) -> io::Result<()> {
+        self.bytes_left = self.bytes_left.checked_sub(size).ok_or_else(|| {
+            io::Error::new(ErrorKind::InvalidData, "Tar expansion limit exceeded")
+        })?;
         Ok(())
     }
 
@@ -146,8 +183,7 @@ impl<R: Read> Entry<'_, R> {
     }
 
     pub fn is_dir(&self) -> bool {
-        self.typeflag == b'5'
-            || (self.typeflag == 0 && self.path.to_string_lossy().ends_with('/'))
+        self.typeflag == b'5' || (self.typeflag == 0 && self.path.to_string_lossy().ends_with('/'))
     }
 
     pub fn is_file(&self) -> bool {
@@ -274,7 +310,7 @@ fn parse_size(field: &[u8]) -> io::Result<u64> {
         let mut val = 0u64;
         for &b in &field[1..] {
             val = val
-                .checked_shl(8)
+                .checked_mul(256)
                 .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "Tar size overflow"))?
                 | u64::from(b);
         }
@@ -313,7 +349,7 @@ fn parse_pax(data: &[u8]) -> (Option<String>, Option<u64>) {
         else {
             break;
         };
-        if len == 0 || pos + len > data.len() {
+        if len <= sp + 1 || len > data.len() - pos {
             break;
         }
         let rec = &data[pos + sp + 1..pos + len];
@@ -374,6 +410,20 @@ mod tests {
         out
     }
 
+    #[test]
+    fn rejects_tar_overflow_and_limits_before_reading_data() {
+        let mut size = [0xff; 12];
+        size[0] = 0x80;
+        assert!(parse_size(&size).is_err());
+        assert_eq!(parse_pax(b"1 a=b"), (None, None));
+        let raw = make_tar_entry("item", b"abc");
+        let mut ar = Archive::new(raw.as_slice());
+        ar.bytes_left = 2;
+        assert!(ar.next_entry().is_err());
+        let mut ar = Archive::new(raw.as_slice());
+        ar.headers_left = 0;
+        assert!(ar.next_entry().is_err());
+    }
     #[test]
     fn reads_multiple_entries() {
         let mut raw = make_tar_entry("dir/hello.txt", b"hello world");
