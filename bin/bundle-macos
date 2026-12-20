@@ -36,7 +36,7 @@ if [[ "$UNIVERSAL" -eq 1 ]]; then
     mkdir -p target/release
     lipo -create target/{aarch64,x86_64}-apple-darwin/release/rustzone -output "$BIN"
   fi
-  lipo -verify_arch arm64 x86_64 "$BIN"
+  lipo "$BIN" -verify_arch arm64 x86_64
 elif [[ "$BUILD" -eq 1 ]]; then
   cargo build --release --locked
 fi
