@@ -1781,7 +1781,14 @@ impl RustZone {
                     self.state.theme_override.is_none(),
                     None,
                 ));
-                for entry in self.available_themes.iter().filter(|e| e.builtin) {
+                let fallback_themes;
+                let theme_entries: &[theme::ThemeEntry] = if self.available_themes.is_empty() {
+                    fallback_themes = theme::builtin_theme_entries();
+                    &fallback_themes
+                } else {
+                    &self.available_themes
+                };
+                for entry in theme_entries.iter().filter(|e| e.builtin) {
                     let active = self.state.theme_override.as_deref() == Some(entry.name.as_str());
                     builtin_tiles.push(render_theme_tile(
                         format!("theme/{}", entry.name),

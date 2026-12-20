@@ -783,7 +783,15 @@ impl RustZone {
                     self.state.theme_override.is_none(),
                     None,
                 ));
-                for entry in self.available_themes.iter().filter(|e| e.builtin).take(8) {
+                let fallback_themes;
+                let theme_entries: &[crate::theme::ThemeEntry] = if self.available_themes.is_empty()
+                {
+                    fallback_themes = crate::theme::builtin_theme_entries();
+                    &fallback_themes
+                } else {
+                    &self.available_themes
+                };
+                for entry in theme_entries.iter().filter(|e| e.builtin).take(8) {
                     let active = self.state.theme_override.as_deref() == Some(entry.name.as_str());
                     tiles.push(render_swatch(
                         format!("ob-theme/{}", entry.name),

@@ -2295,6 +2295,9 @@ impl RustZone {
         let cookie = self.cookie_file.clone();
         let waker = self.waker.clone();
         let image_cache = self.image_cache.take();
+        let available_themes = std::mem::take(&mut self.available_themes);
+        let available_fonts = std::mem::take(&mut self.available_fonts);
+        let keyring_available = self.keyring_available;
         self.reader_gen.fetch_add(1, Ordering::Relaxed);
         self.clear_inline_previews();
         let preferences = cache::AppState {
@@ -2319,8 +2322,20 @@ impl RustZone {
             preferences,
         );
         self.image_cache = image_cache;
+        self.available_themes = available_themes;
+        self.available_fonts = available_fonts;
+        self.keyring_available = keyring_available;
+        self.onboarding_remember_creds = keyring_available;
         self.started_data_load = true;
         self.waker = waker;
+        if self.available_themes.is_empty() {
+            self.spawn_bulk(|tx, w| {
+                let _ = tx.send_blocking(AppMsg::StartupThemes(theme::available_themes()));
+                if let Some(w) = w {
+                    w();
+                }
+            });
+        }
         #[cfg(target_os = "android")]
         if let Some(w) = self.waker.clone() {
             android_bridge::register_trim(self.tx_msg.clone(), w);

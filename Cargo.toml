@@ -70,7 +70,7 @@ reqwest = { version = "0.12", default-features = false, features = ["native-tls-
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "0.21"
 ureq = { version = "3", default-features = false, features = ["rustls"] }
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 rune = { git = "https://github.com/anomalyco/rune", rev = "29ae84f4eb1dff7ffb27ec4bc4f7e371614b82d2", default-features = false, features = ["ogg-audio"] }
