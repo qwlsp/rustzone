@@ -356,9 +356,8 @@ impl RustZone {
         let Some(client) = self.fetches.startup_client.take() else {
             return;
         };
-        // Start only as many jobs as can run immediately. The remaining jobs
-        // will use the updated enrollment list when the main refresh starts.
-        let mut available = 3;
+        // Saturate warmed connections immediately while `courses()` is in flight.
+        let mut available = BACKGROUND_WORKERS;
         'resources: for kind in [News, Content, Grades] {
             for c in &self.visible_courses_cache {
                 if !self.fetches.fresh.contains(&(c.id, kind))

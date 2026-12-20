@@ -180,27 +180,41 @@ pub extern "system" fn Java_io_github_qwlp_rustzone_RustZoneBridge_nativeInit<'l
     cache_dir: JString<'local>,
     downloads_dir: JString<'local>,
 ) {
-    let Ok(vm) = env.get_java_vm() else {
-        return;
-    };
-    let Ok(bridge_obj) = env.new_global_ref(bridge_instance) else {
-        return;
-    };
-    let files = java_text(&mut env, &files_dir);
-    let cache = java_text(&mut env, &cache_dir);
-    let downloads = java_text(&mut env, &downloads_dir);
-    if files.is_empty() || cache.is_empty() || downloads.is_empty() {
-        return;
-    }
-    if let Ok(mut guard) = bridge_slot().lock() {
-        *guard = Some(BridgeState {
-            vm,
-            bridge_obj,
-            files_dir: PathBuf::from(files),
-            cache_dir: PathBuf::from(cache),
-            downloads_dir: PathBuf::from(downloads),
-        });
-    }
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let Ok(vm) = env.get_java_vm() else {
+            return;
+        };
+        let Ok(bridge_obj) = env.new_global_ref(bridge_instance) else {
+            return;
+        };
+        let files = java_text(&mut env, &files_dir);
+        let cache = java_text(&mut env, &cache_dir);
+        let downloads = java_text(&mut env, &downloads_dir);
+        if files.is_empty() || cache.is_empty() || downloads.is_empty() {
+            return;
+        }
+        if let Ok(mut guard) = bridge_slot().lock() {
+            *guard = Some(BridgeState {
+                vm,
+                bridge_obj,
+                files_dir: PathBuf::from(files),
+                cache_dir: PathBuf::from(cache),
+                downloads_dir: PathBuf::from(downloads),
+            });
+        }
+    }));
+}
+
+/// Called from Kotlin `RustZoneActivity.onStop()` so pending debounced state/cache writes
+/// are flushed before Android's LMKD can kill the backgrounded process.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_qwlp_rustzone_RustZoneBridge_nativeFlushWrites<'local>(
+    _env: JNIEnv<'local>,
+    _class: JClass<'local>,
+) {
+    let _ = std::panic::catch_unwind(|| {
+        crate::cache::flush_writes();
+    });
 }
 
 /// Called from Kotlin when `WebLoginActivity` finishes with either a cookie header or an error/cancellation.
@@ -213,22 +227,24 @@ pub extern "system" fn Java_io_github_qwlp_rustzone_RustZoneBridge_nativeOnWebLo
     cookie_header: JString<'local>,
     error_message: JString<'local>,
 ) {
-    let cookie = java_text(&mut env, &cookie_header);
-    let error = java_text(&mut env, &error_message);
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let cookie = java_text(&mut env, &cookie_header);
+        let error = java_text(&mut env, &error_message);
 
-    let tx = login_waiter_slot().lock().ok().and_then(|mut g| g.take());
-    if let Some(tx) = tx {
-        if !cookie.trim().is_empty() {
-            let _ = tx.send(Ok(cookie));
-        } else {
-            let msg = if error.trim().is_empty() {
-                "Sign-in was cancelled.".to_owned()
+        let tx = login_waiter_slot().lock().ok().and_then(|mut g| g.take());
+        if let Some(tx) = tx {
+            if !cookie.trim().is_empty() {
+                let _ = tx.send(Ok(cookie));
             } else {
-                error
-            };
-            let _ = tx.send(Err(msg));
+                let msg = if error.trim().is_empty() {
+                    "Sign-in was cancelled.".to_owned()
+                } else {
+                    error
+                };
+                let _ = tx.send(Err(msg));
+            }
         }
-    }
+    }));
 }
 
 /// Called from Kotlin when silent offscreen WebView re-auth completes.
@@ -241,22 +257,24 @@ pub extern "system" fn Java_io_github_qwlp_rustzone_RustZoneBridge_nativeOnSilen
     status: JString<'local>,
     cookie_header: JString<'local>,
 ) {
-    let status_str = java_text(&mut env, &status);
-    let cookie = java_text(&mut env, &cookie_header);
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let status_str = java_text(&mut env, &status);
+        let cookie = java_text(&mut env, &cookie_header);
 
-    let outcome = match status_str.as_str() {
-        "ok" if !cookie.trim().is_empty() => SilentLoginOutcome::Cookie(cookie),
-        "invalid_credentials" => SilentLoginOutcome::InvalidCredentials,
-        _ => SilentLoginOutcome::NeedsInteractive,
-    };
+        let outcome = match status_str.as_str() {
+            "ok" if !cookie.trim().is_empty() => SilentLoginOutcome::Cookie(cookie),
+            "invalid_credentials" => SilentLoginOutcome::InvalidCredentials,
+            _ => SilentLoginOutcome::NeedsInteractive,
+        };
 
-    let tx = silent_login_waiter_slot()
-        .lock()
-        .ok()
-        .and_then(|mut g| g.take());
-    if let Some(tx) = tx {
-        let _ = tx.send(outcome);
-    }
+        let tx = silent_login_waiter_slot()
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take());
+        if let Some(tx) = tx {
+            let _ = tx.send(outcome);
+        }
+    }));
 }
 
 pub fn files_dir() -> PathBuf {
@@ -296,7 +314,7 @@ fn with_bridge<T>(f: impl FnOnce(&mut JNIEnv<'_>, &JObject<'_>) -> Result<T>) ->
     // SAFETY: `vm_ptr` comes from the live process-wide `JavaVM` stored in `BRIDGE`.
     let vm = unsafe { JavaVM::from_raw(vm_ptr) }.context("Failed to acquire JavaVM handle")?;
     let mut env = vm
-        .attach_current_thread()
+        .attach_current_thread_permanently()
         .context("Failed to attach thread to Android JVM")?;
     let result = env.with_local_frame(32, |env| f(env, bridge_ref.as_obj()));
     if env.exception_check().unwrap_or(false) {

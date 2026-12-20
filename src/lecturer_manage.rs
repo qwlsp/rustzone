@@ -1074,9 +1074,14 @@ impl RustZone {
             return;
         }
         self.run_lecturer_management(false, move |c, id| {
+            let (folder, entries) = std::thread::scope(|s| {
+                let folder_h = s.spawn(|| c.managed_detail(id, Kind::Assignment, folder_id));
+                let entries = c.teaching_submissions(id, folder_id);
+                (folder_h.join().unwrap(), entries)
+            });
             Ok(ManageData::Submissions {
-                folder: c.managed_detail(id, Kind::Assignment, folder_id)?,
-                entries: c.teaching_submissions(id, folder_id)?,
+                folder: folder?,
+                entries: entries?,
             })
         });
     }

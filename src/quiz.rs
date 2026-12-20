@@ -679,13 +679,20 @@ impl Client {
         let ai = match attempt_id {
             Some(id) => id,
             None => {
-                // 1. Try quiz_start_process_auto.d2l directly first (works if already in progress).
+                // Skip the redundant quiz_start_process_auto.d2l probe when we already have
+                // a fresh start_form (which quiz_summary only populates when no attempt is in progress).
                 let proc_url = format!(
                     "/d2l/lms/quizzing/user/attempt/quiz_start_process_auto.d2l?ou={course_id}&isprv=&qi={quiz_id}&dnb=0&cfql=0&fromQB=0&inProgress=0&cft=&d2l_body_type=3"
                 );
-                let proc_html = self.get_text(&proc_url).unwrap_or_default();
-                let mut found = extract_goto_attempt_id(&proc_html)
-                    .or_else(|| extract_attempt_ids(&proc_html).last().copied());
+                let fresh_form = start_form.and_then(StartForm::fresh);
+                let mut found = if fresh_form.is_some() {
+                    None
+                } else {
+                    // 1. Try quiz_start_process_auto.d2l directly first (works if already in progress).
+                    let proc_html = self.get_text(&proc_url).unwrap_or_default();
+                    extract_goto_attempt_id(&proc_html)
+                        .or_else(|| extract_attempt_ids(&proc_html).last().copied())
+                };
 
                 // 2. If no attempt exists yet, POST the quiz_summary.d2l Start Quiz form
                 //    (multipart/form-data + Brightspace hitCode + xsrf) to create the attempt.
@@ -694,9 +701,7 @@ impl Client {
                         "/d2l/lms/quizzing/user/quiz_summary.d2l?qi={quiz_id}&ou={course_id}"
                     );
                     progress("Opening quiz start form…", 1, 6);
-                    let summary = start_form
-                        .and_then(StartForm::fresh)
-                        .map_or_else(|| self.get_text(&summary_path), Ok);
+                    let summary = fresh_form.map_or_else(|| self.get_text(&summary_path), Ok);
                     if let Ok(summary_html) = summary {
                         let mut fields: HashMap<String, Vec<String>> = HashMap::new();
                         let hidden = extract_hidden_inputs(&summary_html);

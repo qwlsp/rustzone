@@ -696,7 +696,16 @@ fn pid_is_alive(pid: u32) -> bool {
 
     #[cfg(not(target_os = "macos"))]
     {
-        Path::new(&format!("/proc/{pid}")).exists()
+        // Treat zombie ('Z') processes in /proc as already dead so cleanup doesn't sleep 1.5s.
+        match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Ok(stat) => {
+                let state = stat
+                    .rsplit_once(')')
+                    .and_then(|(_, rest)| rest.trim_start().as_bytes().first().copied());
+                !matches!(state, Some(b'Z') | Some(b'X'))
+            }
+            Err(_) => false,
+        }
     }
 }
 
@@ -1344,12 +1353,7 @@ fn monitor_cdp_for_cookies(
         .http_status_as_error(false)
         .build()
         .into();
-    let verify_agent: ureq::Agent = crate::api::network::agent_config_builder()
-        .timeout_global(Some(Duration::from_secs(5)))
-        .max_redirects(0)
-        .http_status_as_error(false)
-        .build()
-        .into();
+    let verify_agent = crate::api::network::shared_agent();
 
     let version_url = format!("http://127.0.0.1:{port}/json/version");
     let list_url = format!("http://127.0.0.1:{port}/json/list");
@@ -1880,13 +1884,7 @@ fn build_learningzone_cookie_header(cookies: &[CdpCookie]) -> Option<String> {
 
 #[cfg(target_os = "android")]
 fn verify_cookie_live(cookie_header: &str) -> bool {
-    let agent: ureq::Agent = crate::api::network::agent_config_builder()
-        .timeout_global(Some(Duration::from_secs(5)))
-        .max_redirects(0)
-        .http_status_as_error(false)
-        .build()
-        .into();
-    verify_cookie_live_with(&agent, cookie_header)
+    verify_cookie_live_with(crate::api::network::shared_agent(), cookie_header)
 }
 
 /// Verifies a candidate Cookie header against Brightspace's authenticated LP API.

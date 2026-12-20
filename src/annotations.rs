@@ -50,15 +50,24 @@ impl AnnotationStore {
     }
 
     pub fn save(&self) {
-        let _ = cache::write_json_atomic(&Self::path(), self);
+        if cfg!(test) {
+            return;
+        }
+        cache::save_snapshot(Self::path(), self.clone());
     }
 
     fn key(course_id: u64, topic_id: u64) -> String {
         format!("{course_id}-{topic_id}")
     }
 
+    /// Zero-allocation lookup using a stack-formatted key buffer.
     pub fn get(&self, course_id: u64, topic_id: u64) -> Option<&TopicAnnotations> {
-        self.topics.get(&Self::key(course_id, topic_id))
+        let mut buf = [0u8; 48];
+        let mut cur = std::io::Cursor::new(&mut buf[..]);
+        let _ = write!(cur, "{course_id}-{topic_id}");
+        let len = cur.position() as usize;
+        let key = std::str::from_utf8(&buf[..len]).ok()?;
+        self.topics.get(key)
     }
 
     pub fn is_bookmarked(&self, course_id: u64, topic_id: u64, page_ix: usize) -> bool {
@@ -153,8 +162,8 @@ impl AnnotationStore {
                 topic_ids.push(tid);
             }
         }
-        for (cid, tid, _) in cache::list_notes() {
-            if cid == course_id && !topic_ids.contains(&tid) {
+        for (tid, _) in cache::list_notes_for_course(course_id) {
+            if !topic_ids.contains(&tid) {
                 topic_ids.push(tid);
             }
         }

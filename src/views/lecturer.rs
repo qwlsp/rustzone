@@ -225,7 +225,7 @@ pub(super) fn dropdown_trigger(
                     } else {
                         std::f32::consts::FRAC_PI_2
                     })
-                    .motion(motion::SNAPPY),
+                    .motion(motion::snappy()),
             ),
     )
 }
@@ -281,7 +281,7 @@ pub(super) fn compact_dropdown_trigger(
                     } else {
                         std::f32::consts::FRAC_PI_2
                     })
-                    .motion(motion::SNAPPY),
+                    .motion(motion::snappy()),
             ),
     )
 }
@@ -346,7 +346,7 @@ pub(super) fn title_dropdown(
                 } else {
                     std::f32::consts::FRAC_PI_2
                 })
-                .motion(motion::SNAPPY),
+                .motion(motion::snappy()),
             ),
     )
 }
@@ -415,7 +415,7 @@ pub(super) fn segmented_item(
             } else {
                 tint(p.foreground, 0x0c)
             })
-            .motion(motion::SNAPPY)
+            .motion(motion::snappy())
             .cursor(Cursor::Pointer)
             .child(icon(icon_name, 14.0, fg))
             .child(

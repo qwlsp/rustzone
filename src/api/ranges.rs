@@ -7,8 +7,8 @@ use std::sync::mpsc;
 use std::time::Instant;
 use ureq::{Body, http::Response};
 
-const BLOCK: u64 = 48 * 1024;
-pub(super) const PROBE: &str = "bytes=0-49151";
+const BLOCK: u64 = 128 * 1024;
+pub(super) const PROBE: &str = "bytes=0-131071";
 const MAX_STREAMS: usize = if cfg!(target_os = "android") { 6 } else { 16 };
 const FOREGROUND_WORKERS: usize = if cfg!(target_os = "android") { 8 } else { 24 };
 const HEDGE_WORKERS: usize = if cfg!(target_os = "android") { 2 } else { 6 };
@@ -554,7 +554,7 @@ mod transfer_tests {
 
     #[test]
     fn dynamic_chunks_cover_uneven_files() {
-        for size in [BLOCK + 1, 64 * 1024, 883281, 17 * MAX_PIECE + 13] {
+        for size in [BLOCK + 1, BLOCK + 16 * 1024, 883281, 17 * MAX_PIECE + 13] {
             run(size, None, move |range, tag| {
                 assert_eq!(tag, "\"v1\"");
                 Ok(piece(size, range))
@@ -661,7 +661,8 @@ mod transfer_tests {
         let (release, wait) = mpsc::channel();
         let wait = Mutex::new(wait);
         let result = run(BLOCK * 4, None, move |range, _| {
-            if range.starts_with("bytes=49152-") && first.swap(false, Ordering::AcqRel) {
+            let first_tail = format!("bytes={BLOCK}-");
+            if range.starts_with(&first_tail) && first.swap(false, Ordering::AcqRel) {
                 wait.lock()
                     .unwrap()
                     .recv_timeout(Duration::from_secs(5))

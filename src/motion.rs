@@ -13,13 +13,13 @@ pub fn reduced_motion() -> bool {
 }
 
 /// Crisp, zero-overshoot spring for interactive controls, active tabs, and selection indicators.
-pub const SNAPPY: Spring = Spring::new(0.14, 0.0);
+const SNAPPY: Spring = Spring::new(0.14, 0.0);
 
 /// Fast, zero-overshoot spring for layout panels, sidebars, and drawers.
-pub const SMOOTH: Spring = Spring::new(0.18, 0.0);
+const SMOOTH: Spring = Spring::new(0.18, 0.0);
 
 /// Tight pop spring for modals, command palette, and toast notifications.
-pub const POP: Spring = Spring::new(0.18, 0.04);
+const POP: Spring = Spring::new(0.18, 0.04);
 
 pub fn snappy() -> Spring {
     if reduced_motion() {

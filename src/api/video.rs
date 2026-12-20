@@ -130,20 +130,33 @@ impl Client {
 }
 
 #[cfg(target_os = "linux")]
+const VIDEO_CHUNK: u64 = 1024 * 1024;
+#[cfg(target_os = "linux")]
+const VIDEO_CACHE_CHUNKS: usize = 12;
+
+#[cfg(target_os = "linux")]
 pub struct Stream {
     client: Client,
     url: String,
     pub length: u64,
     topic: Option<Topic>,
-    reader: ureq::BodyReader<'static>,
-    position: u64,
+    cache: Vec<(u64, Vec<u8>)>,
+    prefetch: Option<(u64, std::sync::mpsc::Receiver<Result<Vec<u8>>>)>,
 }
 
 #[cfg(target_os = "linux")]
 impl Stream {
-    fn open(client: &Client, url: &str, offset: u64) -> Result<(u64, ureq::BodyReader<'static>)> {
-        let (response, _) =
-            client.file_request(url, Some((&format!("bytes={offset}-"), "")), None)?;
+    /// Fetches a bounded `[start, end_inclusive]` byte range so the HTTP/1.1
+    /// connection always completes cleanly and returns to the keep-alive pool
+    /// (avoiding TCP+TLS teardown on every seek or MP4 `moov` probe).
+    fn fetch_chunk_raw(
+        client: &Client,
+        url: &str,
+        start: u64,
+        end_inclusive: u64,
+    ) -> Result<(u64, Vec<u8>)> {
+        let range_hdr = format!("bytes={start}-{end_inclusive}");
+        let (response, _) = client.file_request(url, Some((&range_hdr, "")), None)?;
         ensure!(
             response.status() == 206,
             "Video server does not support seeking"
@@ -155,39 +168,98 @@ impl Stream {
             .and_then(|s| s.split_once('/'))
             .context("Missing video size")?;
         let length = size.parse::<u64>()?;
+        let expected_end = end_inclusive.min(length.saturating_sub(1));
         ensure!(
-            offset < length
+            start < length
                 && length <= i64::MAX as u64
-                && range == format!("bytes {offset}-{}", length - 1),
+                && range == format!("bytes {start}-{expected_end}"),
             "Invalid video range"
         );
-        Ok((length, response.into_body().into_reader()))
+        let expected_len = (expected_end - start + 1) as usize;
+        let mut data = Vec::with_capacity(expected_len);
+        response
+            .into_body()
+            .into_reader()
+            .read_to_end(&mut data)?;
+        ensure!(data.len() == expected_len, "Video chunk truncated");
+        Ok((length, data))
     }
 
-    pub fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<usize> {
-        if offset == self.length {
-            return Ok(0);
-        }
-        // A long pause can leave the previous HTTP connection idle or the signed URL expired.
-        if offset == self.position
-            && let Ok(n @ 1..) = self.reader.read(buf)
-        {
-            self.position += n as u64;
-            return Ok(n);
-        }
-        let (len, reader) = match Self::open(&self.client, &self.url, offset) {
+    fn fetch_chunk(&mut self, chunk_start: u64) -> Result<Vec<u8>> {
+        let end = (chunk_start + VIDEO_CHUNK - 1).min(self.length - 1);
+        let (len, data) = match Self::fetch_chunk_raw(&self.client, &self.url, chunk_start, end) {
             Err(_) if self.topic.is_some() => {
                 self.url = self.client.video_url(self.topic.as_ref().unwrap())?;
-                Self::open(&self.client, &self.url, offset)?
+                Self::fetch_chunk_raw(&self.client, &self.url, chunk_start, end)?
             }
             result => result?,
         };
         ensure!(len == self.length, "Video changed");
-        self.reader = reader;
-        self.position = offset;
-        let n = self.reader.read(buf)?;
-        ensure!(n > 0, "Video stream interrupted");
-        self.position += n as u64;
+        Ok(data)
+    }
+
+    fn insert_cache(&mut self, chunk_start: u64, data: Vec<u8>) {
+        if let Some(pos) = self.cache.iter().position(|(s, _)| *s == chunk_start) {
+            self.cache.remove(pos);
+        }
+        if self.cache.len() >= VIDEO_CACHE_CHUNKS {
+            self.cache.remove(0);
+        }
+        self.cache.push((chunk_start, data));
+    }
+
+    fn maybe_prefetch(&mut self, next_start: u64) {
+        if next_start >= self.length
+            || self.cache.iter().any(|(s, _)| *s == next_start)
+            || self.prefetch.as_ref().is_some_and(|(s, _)| *s == next_start)
+        {
+            return;
+        }
+        let client = self.client.clone();
+        let url = self.url.clone();
+        let end = (next_start + VIDEO_CHUNK - 1).min(self.length - 1);
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            let res = Self::fetch_chunk_raw(&client, &url, next_start, end).map(|(_, data)| data);
+            let _ = tx.send(res);
+        });
+        self.prefetch = Some((next_start, rx));
+    }
+
+    pub fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<usize> {
+        if offset >= self.length || buf.is_empty() {
+            return Ok(0);
+        }
+        let chunk_start = (offset / VIDEO_CHUNK) * VIDEO_CHUNK;
+        let in_chunk = (offset - chunk_start) as usize;
+
+        if let Some(pos) = self.cache.iter().position(|(s, _)| *s == chunk_start) {
+            let entry = self.cache.remove(pos);
+            let n = (entry.1.len().saturating_sub(in_chunk)).min(buf.len());
+            buf[..n].copy_from_slice(&entry.1[in_chunk..in_chunk + n]);
+            self.cache.push(entry);
+            self.maybe_prefetch(chunk_start + VIDEO_CHUNK);
+            return Ok(n);
+        }
+
+        let data = if let Some((pref_start, rx)) = self.prefetch.take() {
+            if pref_start == chunk_start {
+                match rx.recv() {
+                    Ok(Ok(data)) => data,
+                    _ => self.fetch_chunk(chunk_start)?,
+                }
+            } else {
+                // Seek jumped past the prefetched chunk; fetch directly.
+                self.fetch_chunk(chunk_start)?
+            }
+        } else {
+            self.fetch_chunk(chunk_start)?
+        };
+
+        let n = (data.len().saturating_sub(in_chunk)).min(buf.len());
+        buf[..n].copy_from_slice(&data[in_chunk..in_chunk + n]);
+        self.insert_cache(chunk_start, data);
+        self.maybe_prefetch(chunk_start + VIDEO_CHUNK);
         Ok(n)
     }
 }
@@ -210,15 +282,18 @@ impl Client {
         };
         #[cfg(target_os = "linux")]
         {
-            let (length, reader) = Stream::open(self, &url, 0)?;
-            Ok(Stream {
+            let (length, first_chunk) = Stream::fetch_chunk_raw(self, &url, 0, VIDEO_CHUNK - 1)?;
+            let mut stream = Stream {
                 client: self.clone(),
                 url,
                 length,
-                reader,
-                position: 0,
                 topic: topic.hosted_video().then(|| topic.clone()),
-            })
+                cache: Vec::with_capacity(VIDEO_CACHE_CHUNKS),
+                prefetch: None,
+            };
+            stream.insert_cache(0, first_chunk);
+            stream.maybe_prefetch(VIDEO_CHUNK);
+            Ok(stream)
         }
         #[cfg(not(target_os = "linux"))]
         Ok(url)

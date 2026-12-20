@@ -11,6 +11,14 @@ use std::{
 const MAX_TEXT_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_PAGE_CHARS: usize = 32_000;
 const MAX_PAGES_PER_DOC: usize = 120;
+#[cfg(target_os = "android")]
+const MAX_INDEXED_DOCS: usize = 64;
+#[cfg(not(target_os = "android"))]
+const MAX_INDEXED_DOCS: usize = 256;
+#[cfg(target_os = "android")]
+const MAX_INDEX_TEXT_BYTES: usize = 4 * 1024 * 1024;
+#[cfg(not(target_os = "android"))]
+const MAX_INDEX_TEXT_BYTES: usize = 24 * 1024 * 1024;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct IndexedDoc {
@@ -49,11 +57,113 @@ impl FullTextIndex {
     }
 
     pub fn load() -> Self {
-        cache::read_json(&Self::path()).unwrap_or_default()
+        let mut idx: Self = cache::read_json(&Self::path()).unwrap_or_default();
+        idx.enforce_limits();
+        idx
     }
 
     pub fn save(&self) {
-        let _ = cache::write_json_atomic(&Self::path(), self);
+        if cfg!(test) {
+            return;
+        }
+        cache::save_snapshot(Self::path(), self.clone());
+    }
+
+    pub fn clear(&mut self) {
+        self.docs.clear();
+        self.docs.shrink_to_fit();
+    }
+
+    pub fn is_up_to_date(
+        &self,
+        course_id: u64,
+        topic_id: u64,
+        title: &str,
+        byte_len: u64,
+        modified_secs: u64,
+    ) -> bool {
+        self.docs
+            .get(&(course_id, topic_id, false))
+            .is_some_and(|e| {
+                e.byte_len == byte_len && e.modified_secs == modified_secs && e.title == title
+            })
+    }
+
+    pub fn existing_file_meta(&self) -> HashMap<(u64, u64), (u64, u64, String)> {
+        self.docs
+            .iter()
+            .filter(|(_, d)| !d.is_note)
+            .map(|(&(cid, tid, _), d)| ((cid, tid), (d.byte_len, d.modified_secs, d.title.clone())))
+            .collect()
+    }
+
+    pub fn extract_file_doc(
+        course_id: u64,
+        topic_id: u64,
+        title: &str,
+        kind: &str,
+        path: &Path,
+        existing: Option<&(u64, u64, String)>,
+    ) -> Option<IndexedDoc> {
+        let meta = fs::metadata(path).ok()?;
+        let byte_len = meta.len();
+        let modified_secs = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        if let Some((old_len, old_mod, old_title)) = existing
+            && *old_len == byte_len
+            && *old_mod == modified_secs
+            && old_title == title
+        {
+            return None;
+        }
+        let pages = extract_file_pages(path, kind)?;
+        if pages.iter().all(|p| p.trim().is_empty()) {
+            return None;
+        }
+        Some(IndexedDoc {
+            course_id,
+            topic_id,
+            title: title.to_owned(),
+            kind: kind.to_owned(),
+            is_note: false,
+            modified_secs,
+            byte_len,
+            pages,
+        })
+    }
+
+    pub fn upsert_doc(&mut self, doc: IndexedDoc) {
+        let key = (doc.course_id, doc.topic_id, doc.is_note);
+        self.docs.insert(key, doc);
+        self.enforce_limits();
+    }
+
+    fn total_text_bytes(&self) -> usize {
+        self.docs
+            .values()
+            .map(|d| d.pages.iter().map(String::len).sum::<usize>())
+            .sum()
+    }
+
+    fn enforce_limits(&mut self) {
+        while self.docs.len() > MAX_INDEXED_DOCS || self.total_text_bytes() > MAX_INDEX_TEXT_BYTES {
+            // Evict oldest non-note document first so user notes stay indexed.
+            let victim = self
+                .docs
+                .iter()
+                .filter(|(_, d)| !d.is_note)
+                .min_by_key(|(_, d)| (d.modified_secs, d.topic_id))
+                .map(|(k, _)| *k)
+                .or_else(|| self.docs.keys().next().copied());
+            let Some(key) = victim else {
+                break;
+            };
+            self.docs.remove(&key);
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -132,6 +242,7 @@ impl FullTextIndex {
                 pages,
             },
         );
+        self.enforce_limits();
         true
     }
 
@@ -149,6 +260,7 @@ impl FullTextIndex {
         if tokens.is_empty() {
             return Vec::new();
         }
+        let ascii_query = q.is_ascii();
 
         let mut hits = Vec::new();
         for doc in self.docs.values() {
@@ -162,14 +274,37 @@ impl FullTextIndex {
                 if page_text.is_empty() {
                     continue;
                 }
-                let lower = page_text.to_lowercase();
-                if !tokens.iter().all(|tok| lower.contains(tok)) {
-                    continue;
-                }
-                let exact_pos = lower.find(&q);
-                let first_pos = exact_pos.or_else(|| lower.find(tokens[0])).unwrap_or(0);
+                let (exact_pos, first_pos, count) = if ascii_query {
+                    let hay = page_text.as_bytes();
+                    if !tokens
+                        .iter()
+                        .all(|tok| find_ascii_ci(hay, tok.as_bytes()).is_some())
+                    {
+                        continue;
+                    }
+                    let exact = find_ascii_ci(hay, q.as_bytes());
+                    let first = exact
+                        .or_else(|| find_ascii_ci(hay, tokens[0].as_bytes()))
+                        .unwrap_or(0);
+                    let cnt = count_ascii_ci(hay, tokens[0].as_bytes(), 10) as i32;
+                    (exact, first, cnt)
+                } else {
+                    let lower = page_text.to_lowercase();
+                    if !tokens.iter().all(|tok| lower.contains(tok)) {
+                        continue;
+                    }
+                    let exact = lower.find(&q);
+                    let lower_pos = exact.or_else(|| lower.find(tokens[0])).unwrap_or(0);
+                    let char_idx = lower[..lower_pos].chars().count();
+                    let orig_pos = page_text
+                        .char_indices()
+                        .nth(char_idx)
+                        .map(|(b, _)| b)
+                        .unwrap_or(0);
+                    let cnt = lower.matches(tokens[0]).count().min(10) as i32;
+                    (exact, orig_pos, cnt)
+                };
                 let mut score = if exact_pos.is_some() { 120 } else { 70 };
-                let count = lower.matches(tokens[0]).count().min(10) as i32;
                 score += count * 4;
                 if doc.is_note {
                     score += 10;
@@ -203,6 +338,53 @@ impl FullTextIndex {
         hits.truncate(limit);
         hits
     }
+}
+
+/// Zero-allocation case-insensitive ASCII substring search (`needle_lower` must be lowercase ASCII).
+fn find_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> Option<usize> {
+    let nlen = needle_lower.len();
+    if nlen == 0 {
+        return Some(0);
+    }
+    if nlen > haystack.len() {
+        return None;
+    }
+    let first = needle_lower[0];
+    let first_upper = first.to_ascii_uppercase();
+    let last_start = haystack.len() - nlen;
+    let mut i = 0;
+    while i <= last_start {
+        let b = haystack[i];
+        if (b == first || b == first_upper)
+            && haystack[i..i + nlen]
+                .iter()
+                .zip(needle_lower.iter())
+                .all(|(h, n)| h.to_ascii_lowercase() == *n)
+        {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn count_ascii_ci(haystack: &[u8], needle_lower: &[u8], max_count: usize) -> usize {
+    let nlen = needle_lower.len();
+    if nlen == 0 || nlen > haystack.len() {
+        return 0;
+    }
+    let mut count = 0;
+    let mut offset = 0;
+    while offset + nlen <= haystack.len() && count < max_count {
+        match find_ascii_ci(&haystack[offset..], needle_lower) {
+            Some(pos) => {
+                count += 1;
+                offset += pos + nlen;
+            }
+            None => break,
+        }
+    }
+    count
 }
 
 fn truncate_chars(s: &str, max_chars: usize) -> String {

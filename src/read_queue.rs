@@ -50,22 +50,37 @@ impl RustZone {
             return;
         }
         self.read_sending = true;
-        self.spawn_bg(move |tx, waker| {
-            let mut done = vec![];
+        self.spawn_bulk(move |tx, waker| {
+            let done = std::sync::Mutex::new(Vec::new());
             if client.whoami_user_id() == Some(user) {
-                for &(u, c, t) in &work {
-                    if let Err(e) = client.mark_file_read(c, t) {
-                        let message = format!("{e:#}");
-                        if !["HTTP 400", "HTTP 403", "HTTP 404"]
-                            .iter()
-                            .any(|code| message.contains(code))
-                        {
-                            break;
-                        }
+                let next = std::sync::atomic::AtomicUsize::new(0);
+                let stop = std::sync::atomic::AtomicBool::new(false);
+                let workers = work.len().min(4);
+                std::thread::scope(|scope| {
+                    for _ in 0..workers {
+                        scope.spawn(|| {
+                            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                                let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                let Some(&(u, c, t)) = work.get(idx) else {
+                                    break;
+                                };
+                                if let Err(e) = client.mark_file_read(c, t) {
+                                    let message = format!("{e:#}");
+                                    if !["HTTP 400", "HTTP 403", "HTTP 404"]
+                                        .iter()
+                                        .any(|code| message.contains(code))
+                                    {
+                                        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                                        break;
+                                    }
+                                }
+                                done.lock().unwrap().push((u, c, t));
+                            }
+                        });
                     }
-                    done.push((u, c, t));
-                }
+                });
             }
+            let done = done.into_inner().unwrap();
             let failed = done.len() != work.len();
             let _ = tx.send_blocking(AppMsg::ReadsSynced(done, failed));
             if let Some(w) = waker {

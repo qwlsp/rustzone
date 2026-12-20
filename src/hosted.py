@@ -6,10 +6,13 @@ from urllib.parse import urlsplit
 import gi
 gi.require_version("Gtk", "3.0")
 gi.require_version("WebKit2", "4.1")
+gi.require_version("Soup", "3.0")
 from gi.repository import GLib, Gtk, WebKit2, Soup
 
+GLib.set_prgname("rustzone")
 url, title, target, session, origin = json.load(sys.stdin)
 window = Gtk.Window(title="RustZone")
+window.set_icon_name("rustzone")
 window.set_default_size(1060, 760)
 window.connect("destroy", Gtk.main_quit)
 bar = Gtk.HeaderBar(title=title, show_close_button=True)

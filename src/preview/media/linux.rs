@@ -21,7 +21,10 @@ pub struct Player {
     error: Option<String>,
     rate: f32,
     cached_duration: Option<f64>,
+    cached_position: f64,
     cached_muted: AtomicBool,
+    preroll_done: bool,
+    pending_seek: Option<f64>,
 }
 
 impl Player {
@@ -65,9 +68,9 @@ impl Player {
                     .new_preroll(move |appsink| {
                         if let Ok(sample) = appsink.pull_preroll()
                             && let Some(px) = decode_frame(&sample)
-                            && let Ok(mut guard) = slot_preroll.lock()
                         {
-                            *guard = Some(px);
+                            let old = slot_preroll.lock().ok().and_then(|mut g| g.replace(px));
+                            drop(old);
                         }
                         if let Some(w) = &wake_preroll {
                             w();
@@ -77,9 +80,9 @@ impl Player {
                     .new_sample(move |appsink| {
                         if let Ok(sample) = appsink.pull_sample()
                             && let Some(px) = decode_frame(&sample)
-                            && let Ok(mut guard) = slot_sample.lock()
                         {
-                            *guard = Some(px);
+                            let old = slot_sample.lock().ok().and_then(|mut g| g.replace(px));
+                            drop(old);
                         }
                         if let Some(w) = &wake_sample {
                             w();
@@ -128,7 +131,10 @@ impl Player {
             error: None,
             rate: 1.,
             cached_duration: None,
+            cached_position: 0.,
             cached_muted: AtomicBool::new(false),
+            preroll_done: false,
+            pending_seek: None,
         };
         player.play();
         Ok(player)
@@ -149,9 +155,20 @@ impl Player {
                         self.ended = true;
                         changed = true;
                     }
-                    gst::MessageView::DurationChanged(_) | gst::MessageView::AsyncDone(_) => {
+                    gst::MessageView::DurationChanged(_) => {
                         if let Some(d) = self.pipeline.query_duration::<ClockTime>() {
                             self.cached_duration = Some(d.seconds_f64());
+                            changed = true;
+                        }
+                    }
+                    gst::MessageView::AsyncDone(_) => {
+                        self.preroll_done = true;
+                        if let Some(d) = self.pipeline.query_duration::<ClockTime>() {
+                            self.cached_duration = Some(d.seconds_f64());
+                            changed = true;
+                        }
+                        if let Some(target) = self.pending_seek.take() {
+                            self.seek_at(target, self.rate);
                             changed = true;
                         }
                     }
@@ -163,6 +180,13 @@ impl Player {
             && let Some(d) = self.pipeline.query_duration::<ClockTime>()
         {
             self.cached_duration = Some(d.seconds_f64());
+        }
+        if let Some(pos) = self.pipeline.query_position::<ClockTime>() {
+            let secs = pos.seconds_f64();
+            if (secs - self.cached_position).abs() >= 0.05 {
+                self.cached_position = secs;
+                changed = true;
+            }
         }
         if let Ok(mut slot) = self.latest_frame.try_lock()
             && let Some(frame) = slot.take()
@@ -193,9 +217,7 @@ impl Player {
         self.playing
     }
     pub fn time(&self) -> f64 {
-        self.pipeline
-            .query_position::<ClockTime>()
-            .map_or(0., |t| t.seconds_f64())
+        self.cached_position
     }
     pub fn duration(&self) -> Option<f64> {
         self.cached_duration.or_else(|| {
@@ -234,11 +256,21 @@ impl Player {
         self.seek_at(self.time(), rate);
     }
     fn seek_at(&mut self, seconds: f64, rate: f32) {
+        if !seconds.is_finite() {
+            return;
+        }
+        let seconds = seconds.max(0.0);
+        if !self.preroll_done {
+            self.pending_seek = Some(seconds);
+            self.rate = rate;
+            self.cached_position = seconds;
+            return;
+        }
         if self
             .pipeline
             .seek(
                 rate as f64,
-                gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE,
+                gst::SeekFlags::FLUSH | gst::SeekFlags::KEY_UNIT,
                 gst::SeekType::Set,
                 ClockTime::from_seconds_f64(seconds),
                 gst::SeekType::None,
@@ -247,6 +279,7 @@ impl Player {
             .is_ok()
         {
             self.rate = rate;
+            self.cached_position = seconds;
             self.ended = false;
         }
     }

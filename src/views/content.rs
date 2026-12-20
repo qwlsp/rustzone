@@ -742,7 +742,12 @@ impl RustZone {
                     };
                     let k = kind.clone();
                     let mut meter = crate::DownloadMeter::default();
-                    match c.download_with_progress(&topic, |dl, total| {
+                    let cancel = std::sync::atomic::AtomicBool::new(false);
+                    match c.download_with_progress_cancel(&topic, Some(&cancel), |dl, total| {
+                        if gen_counter.load(Ordering::Relaxed) != my_gen {
+                            cancel.store(true, Ordering::Release);
+                            return;
+                        }
                         let detail = meter.detail(dl, total);
                         let frac = total
                             .filter(|&t| t > 0)
@@ -808,7 +813,9 @@ impl RustZone {
                             gen_counter.load(Ordering::Relaxed) == my_gen
                         })?;
                     let doc = source.open()?;
-                    let (total, aspects) = doc.aspects()?;
+                    let aspects_res = doc.aspects();
+                    preview::release_thread_pdf();
+                    let (total, aspects) = aspects_res?;
                     anyhow::ensure!(total > 0, "Empty document");
                     Ok(ContentPreview::Pages {
                         revision: rev.clone(),
@@ -2954,7 +2961,7 @@ impl RustZone {
                             let busy = *loading_more;
                             let counter = label.clone();
                             let scroll = col()
-                                .key("scroll/content-preview")
+                                .key(format!("scroll/content-preview/{tid}"))
                                 .w_full()
                                 .grow(1.0)
                                 .min_h(0.0)

@@ -238,21 +238,56 @@ impl crate::api::Client {
         let defs = self
             .json::<Vec<Value>>(&format!("{root}?objectType=Dropbox&objectId={folder}"))
             .unwrap_or_default();
+        self.rubric_reports_with_defs(course, &defs, feedback)
+    }
+
+    pub(crate) fn rubric_reports_with_defs(
+        &self,
+        course: u64,
+        defs: &[Value],
+        feedback: &Value,
+    ) -> Vec<Report> {
+        let assessments = list(&feedback["RubricAssessments"]);
+        if assessments.is_empty() {
+            return vec![];
+        }
+        let root = format!("/d2l/api/le/{}/{course}/rubrics/", self.le);
+        // Fetch any rubric definitions missing from the bulk response in parallel.
+        let missing: Vec<u64> = assessments
+            .iter()
+            .filter_map(|a| id(&a["RubricId"]))
+            .filter(|rid| !defs.iter().any(|v| id(&v["RubricId"]) == Some(*rid)))
+            .collect();
+        let extra: std::collections::HashMap<u64, Value> = if missing.is_empty() {
+            std::collections::HashMap::new()
+        } else {
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = missing
+                    .into_iter()
+                    .map(|rid| {
+                        let url = format!("{root}{rid}");
+                        scope.spawn(move || {
+                            self.json::<Value>(&url)
+                                .ok()
+                                .filter(|v| id(&v["RubricId"]) == Some(rid))
+                                .map(|v| (rid, v))
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .filter_map(|h| h.join().ok().flatten())
+                    .collect()
+            })
+        };
         assessments
             .iter()
             .filter_map(|a| {
                 let rid = id(&a["RubricId"])?;
-                let single;
-                let def = if let Some(d) = defs.iter().find(|v| id(&v["RubricId"]) == Some(rid)) {
-                    d
-                } else {
-                    single = self
-                        .json::<Value>(&format!("{root}{rid}"))
-                        .ok()
-                        .filter(|v| id(&v["RubricId"]) == Some(rid))
-                        .unwrap_or_default();
-                    &single
-                };
+                let def = defs
+                    .iter()
+                    .find(|v| id(&v["RubricId"]) == Some(rid))
+                    .or_else(|| extra.get(&rid))?;
                 (def["Visibility"] != 2).then(|| Report::build(def, a))
             })
             .collect()

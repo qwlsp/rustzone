@@ -193,7 +193,7 @@ fn reveal_path(path: &Path) -> std::io::Result<()> {
         if clean.is_dir() {
             return open_target(&clean);
         }
-        Command::new("explorer.exe")
+        let child = Command::new("explorer.exe")
             .raw_arg(format!(
                 "/select,\"{}\"",
                 clean.to_string_lossy().replace('/', "\\")
@@ -202,6 +202,7 @@ fn reveal_path(path: &Path) -> std::io::Result<()> {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()?;
+        reap(child);
         Ok(())
     }
 
@@ -357,6 +358,9 @@ pub fn copy_file_to_clipboard(path: &Path) -> anyhow::Result<()> {
             if program == "wl-copy" && std::env::var_os("WAYLAND_DISPLAY").is_none() {
                 continue;
             }
+            if program == "xclip" && std::env::var_os("DISPLAY").is_none() {
+                continue;
+            }
             let Ok(mut child) = Command::new(program)
                 .args(args)
                 .stdin(Stdio::piped())
@@ -370,12 +374,70 @@ pub fn copy_file_to_clipboard(path: &Path) -> anyhow::Result<()> {
                 .stdin
                 .take()
                 .is_some_and(|mut input| input.write_all(payload.as_bytes()).is_ok());
-            if child.wait().is_ok_and(|s| s.success()) && wrote {
+            if wait_with_timeout(&mut child, std::time::Duration::from_secs(3))
+                .is_some_and(|s| s.success())
+                && wrote
+            {
                 return Ok(());
             }
         }
         anyhow::bail!("Could not copy file using wl-copy or xclip")
     }
+}
+
+#[cfg(all(
+    not(target_os = "macos"),
+    not(target_os = "android"),
+    not(target_os = "windows")
+))]
+fn wait_with_timeout(
+    child: &mut std::process::Child,
+    timeout: std::time::Duration,
+) -> Option<std::process::ExitStatus> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Some(status),
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+#[cfg(all(
+    not(target_os = "macos"),
+    not(target_os = "android"),
+    not(target_os = "windows")
+))]
+fn output_with_timeout(
+    cmd: &str,
+    args: &[&str],
+    timeout: std::time::Duration,
+) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+    let mut child = Command::new(cmd)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout.read_to_end(&mut buf);
+        buf
+    });
+    let status = wait_with_timeout(&mut child, timeout)?;
+    let bytes = reader.join().ok()?;
+    status.success().then_some(bytes)
 }
 
 /// Reads copied file paths from the OS clipboard (`text/uri-list` / `gnome-copied-files` /
@@ -456,12 +518,12 @@ pub fn paste_files_from_clipboard() -> Vec<PathBuf> {
         not(target_os = "windows")
     ))]
     {
+        let timeout = std::time::Duration::from_secs(3);
         let mut candidates: Vec<(&str, &[&str])> = Vec::new();
         if std::env::var_os("WAYLAND_DISPLAY").is_some()
-            && let Ok(types) = Command::new("wl-paste").arg("--list-types").output()
-            && types.status.success()
+            && let Some(types_bytes) = output_with_timeout("wl-paste", &["--list-types"], timeout)
         {
-            let types = String::from_utf8_lossy(&types.stdout);
+            let types = String::from_utf8_lossy(&types_bytes);
             let args: &[&str] = if types.lines().any(|t| t == "text/uri-list") {
                 &["--no-newline", "--type", "text/uri-list"]
             } else if types.lines().any(|t| t == "x-special/gnome-copied-files") {
@@ -475,21 +537,23 @@ pub fn paste_files_from_clipboard() -> Vec<PathBuf> {
                 "xclip",
                 &["-o", "-selection", "clipboard", "-t", "text/uri-list"],
             ));
+            candidates.push((
+                "xclip",
+                &[
+                    "-o",
+                    "-selection",
+                    "clipboard",
+                    "-t",
+                    "x-special/gnome-copied-files",
+                ],
+            ));
             candidates.push(("xclip", &["-o", "-selection", "clipboard"]));
         }
         for (cmd, args) in candidates {
-            let Ok(output) = Command::new(cmd)
-                .args(args)
-                .stdin(Stdio::null())
-                .stderr(Stdio::null())
-                .output()
-            else {
+            let Some(stdout) = output_with_timeout(cmd, args, timeout) else {
                 continue;
             };
-            if !output.status.success() {
-                continue;
-            }
-            let text = String::from_utf8_lossy(&output.stdout);
+            let text = String::from_utf8_lossy(&stdout);
             for raw_line in text.lines() {
                 let line = raw_line.trim();
                 if line.is_empty() || line.starts_with('#') || line == "copy" || line == "cut" {
@@ -674,7 +738,7 @@ pub fn send_desktop_notification(title: &str, body: &str) {
     ))]
     {
         if let Ok(child) = Command::new("notify-send")
-            .args(["-a", "RustZone", "-i", "rustzone", title, body])
+            .args(["-a", "RustZone", "-i", "rustzone", "--", title, body])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -892,7 +956,10 @@ mod mac_notifications {
                 _notification: &UNNotification,
                 completion: &block2::DynBlock<dyn Fn(UNNotificationPresentationOptions)>,
             ) {
-                completion.call((UNNotificationPresentationOptions::Banner,));
+                completion.call((
+                    UNNotificationPresentationOptions::Banner
+                        | UNNotificationPresentationOptions::List,
+                ));
             }
         }
     );

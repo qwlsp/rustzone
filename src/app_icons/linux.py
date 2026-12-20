@@ -6,6 +6,8 @@ gi.require_version("Gtk", "3.0")
 from gi.repository import Gio, Gtk, GLib
 
 theme = Gtk.IconTheme.get_default()
+if theme is None:
+    raise SystemExit(0)
 for ext in os.environ["RUSTZONE_EXTENSIONS"].split():
     try:
         if ext == "link":

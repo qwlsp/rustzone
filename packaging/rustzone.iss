@@ -41,7 +41,7 @@ Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 [Icons]
 Name: "{group}\RustZone"; Filename: "{app}\rustzone.exe"; AppUserModelID: "RustZone"
 Name: "{group}\{cm:UninstallProgram,RustZone}"; Filename: "{uninstallexe}"
-Name: "{autodesktop}\RustZone"; Filename: "{app}\rustzone.exe"; Tasks: desktopicon
+Name: "{autodesktop}\RustZone"; Filename: "{app}\rustzone.exe"; AppUserModelID: "RustZone"; Tasks: desktopicon
 
 [Run]
 Filename: "{app}\rustzone.exe"; Description: "{cm:LaunchProgram,RustZone}"; Flags: nowait postinstall skipifsilent runasoriginaluser

@@ -216,7 +216,7 @@ struct Writer {
 }
 static WRITER: std::sync::OnceLock<Writer> = std::sync::OnceLock::new();
 
-fn save_snapshot(path: PathBuf, value: impl Serialize + Send + 'static) {
+pub(crate) fn save_snapshot(path: PathBuf, value: impl Serialize + Send + 'static) {
     queue_write(path.clone(), move || {
         if let Err(e) = write_json_atomic(&path, &value) {
             eprintln!("Could not save {}: {e}", path.display());
@@ -988,6 +988,32 @@ pub fn save_topic_note(course_id: u64, topic_id: u64, content: &str) -> Result<(
     Ok(())
 }
 
+pub fn list_notes_for_course(course_id: u64) -> Vec<(u64, String)> {
+    let mut out = Vec::new();
+    let Ok(entries) = fs::read_dir(notes_dir()) else {
+        return out;
+    };
+    let prefix = format!("{course_id}-");
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let Some(rest) = stem.strip_prefix(&prefix) else {
+            continue;
+        };
+        if let Ok(tid) = rest.parse::<u64>()
+            && let Ok(text) = fs::read_to_string(&path)
+        {
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                out.push((tid, trimmed.to_owned()));
+            }
+        }
+    }
+    out
+}
+
 pub fn list_notes() -> Vec<(u64, u64, String)> {
     let mut out = Vec::new();
     let Ok(entries) = fs::read_dir(notes_dir()) else {
@@ -1165,11 +1191,23 @@ fn default_media_rate() -> f32 {
 
 /// Computes a lightweight `(byte_len, sha256_hex_prefix)` fingerprint for a cached file
 /// so RustZone can detect when a lecturer silently replaces a slide deck or PDF.
+/// Streams the file in fixed 64 KiB chunks so large PDFs/videos never spike RAM.
 pub fn file_fingerprint(path: &Path) -> Option<(u64, String)> {
     use sha2::{Digest, Sha256};
-    let bytes = fs::read(path).ok()?;
-    let len = bytes.len() as u64;
-    let digest = Sha256::digest(&bytes);
+    use std::io::Read as _;
+    let mut file = fs::File::open(path).ok()?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut len = 0u64;
+    loop {
+        let n = file.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        len += n as u64;
+        hasher.update(&buf[..n]);
+    }
+    let digest = hasher.finalize();
     let mut hex = String::with_capacity(16);
     for b in &digest[..8] {
         use std::fmt::Write as _;
@@ -1190,7 +1228,7 @@ pub struct AppState {
     pub reader_prose_font: bool,
     #[serde(default)]
     pub scroll_order: Vec<u64>,
-    pub page_scroll: HashMap<u64, usize>,
+    pub page_scroll: Shared<HashMap<u64, usize>>,
     pub course_view_mode: CourseViewMode,
     pub course_sort: CourseSort,
     pub resource_view_mode: ResourceViewMode,
@@ -1211,7 +1249,7 @@ pub struct AppState {
     pub text_size_version: u8,
     pub completed_topics: Shared<HashSet<u64>>,
     pub read_user: Option<u64>,
-    pub pending_reads: HashSet<(u64, u64, u64)>,
+    pub pending_reads: Shared<HashSet<(u64, u64, u64)>>,
     pub read_notifications: Shared<HashSet<String>>,
     pub notifications_seen: i64,
     pub grade_updates: Shared<HashMap<String, i64>>,
@@ -1249,13 +1287,13 @@ pub struct AppState {
     #[serde(default = "default_files_col_date")]
     pub files_col_date: f32,
     #[serde(default)]
-    pub media_positions: HashMap<u64, f64>,
+    pub media_positions: Shared<HashMap<u64, f64>>,
     #[serde(default = "default_media_rate")]
     pub media_playback_rate: f32,
     #[serde(default)]
-    pub file_fingerprints: HashMap<u64, (u64, String)>,
+    pub file_fingerprints: Shared<HashMap<u64, (u64, String)>>,
     #[serde(default)]
-    pub updated_files: HashSet<u64>,
+    pub updated_files: Shared<HashSet<u64>>,
 }
 
 impl Default for AppState {
@@ -1268,7 +1306,7 @@ impl Default for AppState {
             reader_font_size: crate::theme::DEFAULT_TEXT_SIZE,
             reader_prose_font: true,
             scroll_order: vec![],
-            page_scroll: HashMap::new(),
+            page_scroll: Default::default(),
             course_view_mode: CourseViewMode::Grid,
             course_sort: CourseSort::Year,
             resource_view_mode: ResourceViewMode::List,
@@ -1285,7 +1323,7 @@ impl Default for AppState {
             text_size_version: 2,
             completed_topics: Default::default(),
             read_user: None,
-            pending_reads: HashSet::new(),
+            pending_reads: Default::default(),
             read_notifications: Default::default(),
             notifications_seen: 0,
             grade_updates: Default::default(),
@@ -1308,10 +1346,10 @@ impl Default for AppState {
             files_col_folder: 0.0,
             files_col_type: default_files_col_type(),
             files_col_date: default_files_col_date(),
-            media_positions: HashMap::new(),
+            media_positions: Default::default(),
             media_playback_rate: default_media_rate(),
-            file_fingerprints: HashMap::new(),
-            updated_files: HashSet::new(),
+            file_fingerprints: Default::default(),
+            updated_files: Default::default(),
         }
     }
 }
@@ -1444,6 +1482,25 @@ impl AppState {
                 self.read_notifications.remove(&k);
             }
         }
+        trim_ids(&mut self.updated_files, 2000);
+        if self.file_fingerprints.len() > 2000 {
+            let mut ids: Vec<u64> = self.file_fingerprints.keys().copied().collect();
+            ids.sort_unstable();
+            let cutoff = ids[ids.len() - 1800];
+            self.file_fingerprints.retain(|id, _| *id >= cutoff);
+        }
+        if self.media_positions.len() > 500 {
+            let mut ids: Vec<u64> = self.media_positions.keys().copied().collect();
+            ids.sort_unstable();
+            let cutoff = ids[ids.len() - 450];
+            self.media_positions.retain(|id, _| *id >= cutoff);
+        }
+        if self.pending_reads.len() > 5000 {
+            let mut entries: Vec<_> = self.pending_reads.iter().copied().collect();
+            entries.sort_unstable();
+            let keep = entries.split_off(entries.len() - 4500);
+            *self.pending_reads = keep.into_iter().collect();
+        }
     }
     pub fn save(&mut self) {
         if self.transient || cfg!(test) {
@@ -1528,17 +1585,14 @@ impl AppState {
         } else {
             self.page_scroll.remove(&topic_id);
         }
-        if self.page_scroll.len() > 200 {
-            // Keep state compact by clearing oldest overflow lazily.
-            if let Some(&first_key) = self.page_scroll.keys().min_by_key(|id| {
-                self.scroll_order
-                    .iter()
-                    .position(|v| v == *id)
-                    .map(|i| i + 1)
-                    .unwrap_or(0)
-            }) {
-                self.page_scroll.remove(&first_key);
-                self.scroll_order.retain(|&id| id != first_key);
+        while self.page_scroll.len() > 200 {
+            if !self.scroll_order.is_empty() {
+                let oldest = self.scroll_order.remove(0);
+                self.page_scroll.remove(&oldest);
+            } else if let Some(&any_key) = self.page_scroll.keys().next() {
+                self.page_scroll.remove(&any_key);
+            } else {
+                break;
             }
         }
         self.save();

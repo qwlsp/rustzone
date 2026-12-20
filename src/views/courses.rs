@@ -340,7 +340,7 @@ impl RustZone {
                     .w_frac(frac)
                     .radius(2.0)
                     .fill(rgb(p.accent))
-                    .motion(motion::SMOOTH),
+                    .motion(motion::smooth()),
             );
 
         let quick_tab_btn = |key_suffix: &str, ic: &str, hint: &str, tab: CourseTab| {
@@ -504,7 +504,7 @@ impl RustZone {
                         .w_frac(frac)
                         .radius(2.0)
                         .fill(rgb(p.accent))
-                        .motion(motion::SMOOTH),
+                        .motion(motion::smooth()),
                 );
 
             col()
@@ -522,7 +522,7 @@ impl RustZone {
                 .border(1.0, divider_subtle())
                 .hover_fill(rgb(p.raised))
                 .hover_border(tint(p.accent, 0x66))
-                .motion(motion::SNAPPY)
+                .motion(motion::snappy())
                 .cursor(Cursor::Pointer)
                 .on_hover_change(move |s: &mut RustZone, inside, tx: &mut rune::Tx| {
                     s.course_interest(id, inside, tx)
@@ -904,7 +904,7 @@ impl RustZone {
                             .fill(cell_fill)
                             .hover_fill(cell_hover)
                             .border(if is_selected { 1.5 } else { 1.0 }, cell_border)
-                            .motion(motion::SNAPPY)
+                            .motion(motion::snappy())
                             .cursor(Cursor::Pointer)
                             .help(tip)
                             .on_press(move |s: &mut RustZone| {
@@ -1696,7 +1696,7 @@ impl RustZone {
                             tint(p.foreground, 0x16)
                         },
                     )
-                    .motion(motion::SNAPPY)
+                    .motion(motion::snappy())
                     .cursor(Cursor::Pointer)
                     .on_press(|s: &mut RustZone| {
                         s.year = None;
@@ -1732,7 +1732,7 @@ impl RustZone {
                                 tint(p.foreground, 0x16)
                             },
                         )
-                        .motion(motion::SNAPPY)
+                        .motion(motion::snappy())
                         .cursor(Cursor::Pointer)
                         .on_press(move |s: &mut RustZone| {
                             s.year = Some(y);
@@ -1981,7 +1981,7 @@ impl RustZone {
                 } else {
                     tint(p.foreground, 0x12)
                 })
-                .motion(motion::SNAPPY)
+                .motion(motion::snappy())
                 .cursor(Cursor::Pointer)
                 .on_press(move |s: &mut RustZone| {
                     if s.dashboard_files_tab != ix {

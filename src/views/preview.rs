@@ -97,9 +97,11 @@ impl RustZone {
                 .annotations
                 .get(course_id, tid)
                 .map_or(0, |a| a.bookmarks.len() + a.highlights.len());
-            zoom_tools = zoom_tools
-                .child(zoom_capsule)
-                .child(
+            let can_extract_text = !(cfg!(target_os = "android")
+                && matches!(prev.document, Some(crate::preview::PageDocument::Pdf(_))));
+            zoom_tools = zoom_tools.child(zoom_capsule);
+            if can_extract_text {
+                zoom_tools = zoom_tools.child(
                     button(
                         "preview/text-mode",
                         if prev.text_mode { "Pages" } else { "Text" },
@@ -108,15 +110,17 @@ impl RustZone {
                         s.toggle_preview_text();
                     }),
                 );
+            }
             if course_id != 0 {
+                let bm_tip = if is_bookmarked {
+                    format!("Remove page bookmark ({}B)", crate::platform::MOD_PREFIX)
+                } else {
+                    format!("Bookmark page ({}B)", crate::platform::MOD_PREFIX)
+                };
                 zoom_tools = zoom_tools.child(
                     icon_control(
                         "preview/bookmark",
-                        if is_bookmarked {
-                            "Remove page bookmark (Ctrl+B)"
-                        } else {
-                            "Bookmark page (Ctrl+B)"
-                        },
+                        &bm_tip,
                         icon(
                             "book",
                             16.0,
@@ -406,7 +410,7 @@ impl RustZone {
                 .fill(rgb(p.sidebar))
                 .border_sides([0.0, 0.0, 1.0, 0.0], divider_color())
                 .window_drag()
-                .motion(motion::SNAPPY)
+                .motion(motion::snappy())
                 .child(
                     row()
                         .items_center()
@@ -1354,7 +1358,7 @@ impl RustZone {
                             tint(p.foreground, 0x16)
                         },
                     )
-                    .motion(motion::SNAPPY)
+                    .motion(motion::snappy())
                     .cursor(Cursor::Pointer)
                     .on_press(move |s: &mut RustZone| {
                         s.select_sheet(ix);
@@ -1579,11 +1583,11 @@ pub(super) fn source_view(
     is_mobile: bool,
 ) -> El {
     let p = palette();
-    let size = crate::ui::fs(if is_mobile { 12.5 } else { 14.0 });
+    let size = if is_mobile { 12.5 } else { 14.0 };
     let lang = crate::syntax::lang_for_path(title).or_else(|| {
         crate::syntax::lang_for_path(&format!("file.{}", kind.to_ascii_lowercase()))
     });
-    let spans = source.highlighted_spans(lang, std::rc::Rc::as_ptr(&p) as usize);
+    let spans = source.highlighted_spans(lang, (p.muted, p.green, p.yellow, p.accent, p.blue));
     let wrap = source.wrap.unwrap_or(is_mobile);
     let mut code = text(source.text.as_str())
         .key("preview/source-code")

@@ -117,7 +117,7 @@ fn primary_cta(key: &str, label: &str, trailing_icon: Option<&str>) -> El {
         .continuous_corners()
         .fill(rgb(p.accent))
         .hover_fill(tint(p.accent, 0xe8))
-        .motion(motion::SNAPPY)
+        .motion(motion::snappy())
         .cursor(Cursor::Pointer)
         .child(text(label).font(font_ui(13.5, 600.0)).color(fg));
     if let Some(ic) = trailing_icon {
@@ -134,7 +134,7 @@ fn quiet_link(key: &str, label: &str) -> El {
             .py(6.0)
             .radius(r_pill())
             .hover_fill(tint(p.foreground, 0x0e))
-            .motion(motion::SNAPPY)
+            .motion(motion::snappy())
             .cursor(Cursor::Pointer)
             .child(text(label).font(font_ui(12.0, 500.0)).color(rgb(p.muted))),
     )
@@ -151,7 +151,7 @@ fn quiet_icon_link(key: &str, icon_name: &str, label: &str) -> El {
             .gap(5.0)
             .radius(r_pill())
             .hover_fill(tint(p.foreground, 0x0e))
-            .motion(motion::SNAPPY)
+            .motion(motion::snappy())
             .cursor(Cursor::Pointer)
             .child(icon(icon_name, 12.5, rgb(p.muted)))
             .child(text(label).font(font_ui(12.0, 500.0)).color(rgb(p.muted))),
@@ -223,7 +223,7 @@ impl RustZone {
                     .h(4.0)
                     .radius(2.0)
                     .fill(bar_fill)
-                    .motion(motion::SMOOTH)
+                    .motion(motion::smooth())
                     .cursor(Cursor::Pointer)
                     .on_press(move |s: &mut RustZone| s.onboarding_step = ix),
             );
@@ -690,7 +690,7 @@ impl RustZone {
                         .continuous_corners()
                         .fill(rgb(color))
                         .border(1.0, tint(p.foreground, 0x26))
-                        .motion(motion::SMOOTH)
+                        .motion(motion::smooth())
                         .looping(LoopSpec::sequence(
                             Sequence::new(CHIP_BREATHE).delay(delay).repeating(),
                         ))
@@ -860,7 +860,7 @@ impl RustZone {
             .min_h(0.0)
             .scroll(crate::ui::scroll_spec())
             .transition(step_transition())
-            .transition_motion(motion::POP, motion::SNAPPY)
+            .transition_motion(motion::pop(), motion::snappy())
             .child(
                 col()
                     .w_full()

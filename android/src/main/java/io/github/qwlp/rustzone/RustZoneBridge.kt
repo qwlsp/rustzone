@@ -74,6 +74,8 @@ class RustZoneBridge private constructor(private val appContext: Context) {
                             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                         }
                         pendingApk = target
+                        appContext.getSharedPreferences("rustzone_updater", Context.MODE_PRIVATE)
+                            .edit().putString("pending_apk", target).apply()
                         context.startActivity(settingsIntent)
                         return true
                     }
@@ -206,7 +208,7 @@ class RustZoneBridge private constructor(private val appContext: Context) {
     }
 
     fun cancelLogin() {
-        activityRef.get()?.runOnUiThread {
+        android.os.Handler(android.os.Looper.getMainLooper()).post {
             WebAuthAutomation.cancelSilent()
             activityRef.get()?.cancelWebLogin()
         }
@@ -253,9 +255,18 @@ class RustZoneBridge private constructor(private val appContext: Context) {
         fun currentUiZoom(): Float = uiZoom
 
         fun resumeInstaller(activity: RustZoneActivity) {
-            val path = pendingApk ?: return
+            val prefs = activity.applicationContext.getSharedPreferences(
+                "rustzone_updater",
+                Context.MODE_PRIVATE,
+            )
+            val path = pendingApk ?: prefs.getString("pending_apk", null) ?: return
             pendingApk = null
+            prefs.edit().remove("pending_apk").apply()
             if (activity.packageManager.canRequestPackageInstalls()) instance?.openTarget(path)
+        }
+
+        fun flushWrites() {
+            io.execute { nativeFlushWrites() }
         }
 
         fun trim() {
@@ -267,6 +278,7 @@ class RustZoneBridge private constructor(private val appContext: Context) {
             nativeSystemThemeChanged()
         }
 
+        @JvmStatic external fun nativeFlushWrites()
         @JvmStatic external fun nativeTrimMemory()
         @JvmStatic external fun nativeSystemThemeChanged()
         private const val NOTIFICATION_CHANNEL_ID = "rustzone_updates"

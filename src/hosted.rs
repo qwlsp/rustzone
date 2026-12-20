@@ -160,6 +160,8 @@ fn webkit(url: &str, title: &str, target: &str, session: Option<&str>) -> bool {
     let Ok(mut child) = Command::new("python3")
         .args(["-I", "-c", include_str!("hosted.py")])
         .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .spawn()
     else {
         return false;

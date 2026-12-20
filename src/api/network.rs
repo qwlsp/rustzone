@@ -130,12 +130,17 @@ pub(crate) fn agent_config_builder() -> ureq::config::ConfigBuilder<ureq::typest
 }
 
 pub(super) fn agent() -> ureq::Agent {
+    let (max_idle, max_idle_per_host) = if cfg!(target_os = "android") {
+        (16, 8)
+    } else {
+        (64, 36)
+    };
     let config = agent_config_builder()
         .timeout_global(Some(Duration::from_secs(45)))
         .timeout_resolve(Some(Duration::from_secs(10)))
         .timeout_connect(Some(Duration::from_secs(10)))
-        .max_idle_connections(48)
-        .max_idle_connections_per_host(24)
+        .max_idle_connections(max_idle)
+        .max_idle_connections_per_host(max_idle_per_host)
         .max_idle_age(Duration::from_secs(55))
         .max_redirects(0)
         .http_status_as_error(false)

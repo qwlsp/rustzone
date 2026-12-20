@@ -58,7 +58,20 @@ pub fn audio(kind: &str) -> bool {
     matches!(kind, "MP3" | "M4A" | "OGG" | "WAV" | "FLAC")
 }
 pub fn supported(kind: &str) -> bool {
-    audio(kind) || matches!(kind, "MP4" | "WEBM" | "MOV" | "M4V")
+    // rune-media currently has no Android backend; return false on Android so audio/video
+    // delegates cleanly to Android's native ACTION_VIEW media player instead of failing inline.
+    if cfg!(target_os = "android") {
+        return false;
+    }
+    if audio(kind) {
+        return true;
+    }
+    if cfg!(target_os = "linux") {
+        matches!(kind, "MP4" | "WEBM" | "MOV" | "M4V")
+    } else {
+        // AVFoundation (macOS) and Media Foundation (Windows) do not natively decode WebM video.
+        matches!(kind, "MP4" | "MOV" | "M4V")
+    }
 }
 
 fn clock(seconds: f64) -> String {

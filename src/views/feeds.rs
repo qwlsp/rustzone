@@ -1087,7 +1087,7 @@ impl RustZone {
                         tint(p.foreground, 0x16)
                     },
                 )
-                .motion(motion::SNAPPY)
+                .motion(motion::snappy())
                 .cursor(Cursor::Pointer)
                 .on_press(move |s: &mut RustZone| s.deadline_filter = target);
             if !is_mobile {
@@ -1373,7 +1373,7 @@ impl RustZone {
                             } else {
                                 0.0
                             })
-                            .motion(motion::SNAPPY),
+                            .motion(motion::snappy()),
                     )
                     .child(icon("clock", 13.5, rgb(p.muted)))
                     .child(
@@ -1422,7 +1422,7 @@ impl RustZone {
                             } else {
                                 0.0
                             })
-                            .motion(motion::SNAPPY),
+                            .motion(motion::snappy()),
                     )
                     .child(icon("layers", 13.5, rgb(p.muted)))
                     .child(

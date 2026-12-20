@@ -41,7 +41,7 @@ pub(crate) fn is_source(kind: &str) -> bool {
     )
 }
 
-type HighlightCache = Option<(Option<&'static str>, usize, Vec<rune::Span>)>;
+type HighlightCache = Option<(Option<&'static str>, (u32, u32, u32, u32, u32), Vec<rune::Span>)>;
 
 pub struct Source {
     pub text: String,
@@ -51,19 +51,23 @@ pub struct Source {
 }
 
 impl Source {
-    pub fn highlighted_spans(&self, lang: Option<&'static str>, palette_key: usize) -> Vec<rune::Span> {
+    pub fn highlighted_spans(
+        &self,
+        lang: Option<&'static str>,
+        colors: (u32, u32, u32, u32, u32),
+    ) -> Vec<rune::Span> {
         let mut cache = self
             .highlight_cache
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if let Some((cached_lang, cached_pal, spans)) = cache.as_ref()
+        if let Some((cached_lang, cached_colors, spans)) = cache.as_ref()
             && *cached_lang == lang
-            && *cached_pal == palette_key
+            && (*cached_colors == colors || crate::theme::is_transitioning())
         {
             return spans.clone();
         }
         let spans = crate::syntax::highlight(lang, &self.text);
-        *cache = Some((lang, palette_key, spans.clone()));
+        *cache = Some((lang, colors, spans.clone()));
         spans
     }
 }

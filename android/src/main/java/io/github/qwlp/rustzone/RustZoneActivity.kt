@@ -79,6 +79,11 @@ class RustZoneActivity : RuneActivity() {
         configureHighRefreshRate()
     }
 
+    override fun onStop() {
+        super.onStop()
+        RustZoneBridge.flushWrites()
+    }
+
     override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
         super.onConfigurationChanged(newConfig)
         configureCutoutAndSystemBars()

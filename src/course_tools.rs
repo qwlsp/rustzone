@@ -71,8 +71,39 @@ impl Tool {
             anyhow::ensure!(client.is_lecturer(c), "Teaching access required");
         }
         let path = self.path(client, c);
+        // For Members, run groups/ in parallel with selfEnrollmentAvailable, whoami, and classlist.
+        let mut members_extra: Option<(Vec<Value>, Option<u64>, Vec<Value>)> = None;
         let data: Value = if let Thread(_, _, id) = self {
             client.json(&format!("{path}?threadId={id}"))?
+        } else if matches!(self, Members(_)) {
+            let available_path = format!(
+                "/d2l/api/lp/{}/{c}/groups/selfEnrollmentAvailable",
+                client.lp
+            );
+            let root = format!("/d2l/api/le/{}/{c}/classlist/", client.le);
+            let paged = format!("{root}paged/");
+            let (groups, avail, me, people) = std::thread::scope(|s| {
+                let avail_h = s.spawn(|| {
+                    crate::lecturer_manage::collect_pages(&available_path, &available_path, |p| {
+                        client.json(p)
+                    })
+                    .unwrap_or_default()
+                });
+                let me_h = s.spawn(|| client.whoami_user_id());
+                let people_h = s.spawn(|| {
+                    crate::lecturer_manage::collect_pages(&paged, &root, |p| client.json(p))
+                        .unwrap_or_default()
+                });
+                let groups = client.json::<Value>(&path);
+                (
+                    groups,
+                    avail_h.join().unwrap_or_default(),
+                    me_h.join().ok().flatten(),
+                    people_h.join().unwrap_or_default(),
+                )
+            });
+            members_extra = Some((avail, me, people));
+            groups?
         } else {
             client.json(&path)?
         };
@@ -135,30 +166,7 @@ impl Tool {
             rows.sort_by_key(|r| r["PostId"].as_u64());
         }
         if let Members(category) = self {
-            let available_path = format!(
-                "/d2l/api/lp/{}/{c}/groups/selfEnrollmentAvailable",
-                client.lp
-            );
-            let root = format!("/d2l/api/le/{}/{c}/classlist/", client.le);
-            let paged = format!("{root}paged/");
-            let (available, me, people) = std::thread::scope(|s| {
-                let avail_h = s.spawn(|| {
-                    crate::lecturer_manage::collect_pages(&available_path, &available_path, |p| {
-                        client.json(p)
-                    })
-                    .unwrap_or_default()
-                });
-                let me_h = s.spawn(|| client.whoami_user_id());
-                let people = crate::lecturer_manage::collect_pages(&paged, &root, |p| {
-                    client.json(p)
-                })
-                .unwrap_or_default();
-                (
-                    avail_h.join().unwrap_or_default(),
-                    me_h.join().ok().flatten(),
-                    people,
-                )
-            });
+            let (available, me, people) = members_extra.unwrap_or_default();
             let names_by_id: std::collections::HashMap<_, _> = people
                 .iter()
                 .filter_map(|p| {
@@ -507,7 +515,7 @@ impl RustZone {
                             .border(1., tint(color, 0x27))
                             .hover_fill(tint(color, 0x18))
                             .press_fill(tint(color, 0x24))
-                            .motion(motion::SNAPPY)
+                            .motion(motion::snappy())
                             .child(
                                 el().size(size, size)
                                     .radius(size * 0.33)
@@ -798,7 +806,7 @@ fn tool_row(key: String, glyph: &str, name: &str, detail: &str, target: Tool) ->
             .py(14.)
             .cursor(Cursor::Pointer)
             .hover_fill(rgb(p.raised))
-            .motion(motion::SNAPPY)
+            .motion(motion::snappy())
             .child(
                 el().size(36., 36.)
                     .radius(r_sm())

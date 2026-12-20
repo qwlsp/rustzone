@@ -109,10 +109,12 @@ pub struct QuizSession {
     pub started_at: Option<Instant>,
     pub timer: Option<QuizTimer>,
     pub last_timer_display_secs: Option<i64>,
+    pub timer_label: rune::LiveText,
+    pub pending_text_save: Option<(Instant, Option<usize>)>,
     pub error: Option<String>,
 }
 
-fn quiz_timer_badge(timer: QuizTimer, compact: bool) -> El {
+fn quiz_timer_badge(timer: QuizTimer, live: &rune::LiveText, compact: bool) -> El {
     let p = palette();
     let remaining = timer.remaining_secs(Instant::now());
     let label = format_quiz_countdown(remaining);
@@ -166,7 +168,8 @@ fn quiz_timer_badge(timer: QuizTimer, compact: bool) -> El {
         .child(
             text(label)
                 .font(font_mono(if compact { 11.5 } else { 12.0 }, 600.0))
-                .color(text_color),
+                .color(text_color)
+                .live_text(live),
         )
 }
 
@@ -221,7 +224,7 @@ impl RustZone {
         let mut right_bar = row().items_center().gap(10.0);
         if qs.page_data.is_some() && !qs.submitted {
             if let Some(timer) = qs.timer {
-                right_bar = right_bar.child(quiz_timer_badge(timer, false));
+                right_bar = right_bar.child(quiz_timer_badge(timer, &qs.timer_label, false));
             }
             let pct = if total > 0 {
                 (answered as f32 / total as f32).clamp(0.0, 1.0)
@@ -245,7 +248,7 @@ impl RustZone {
                                         .w_frac(pct)
                                         .radius(3.0)
                                         .fill(rgb(p.accent))
-                                        .motion(motion::SMOOTH),
+                                        .motion(motion::smooth()),
                                 ),
                         ),
                 )
@@ -327,7 +330,7 @@ impl RustZone {
                                     .w_frac(pct)
                                     .radius(3.0)
                                     .fill(rgb(p.accent))
-                                    .motion(motion::SMOOTH),
+                                    .motion(motion::smooth()),
                             ),
                     )
                     .child(if !self.quiz_failed.is_empty() {
@@ -338,7 +341,8 @@ impl RustZone {
                         pill("Saved", p.green)
                     });
                 if let Some(timer) = qs.timer {
-                    status_group = status_group.child(quiz_timer_badge(timer, true));
+                    status_group =
+                        status_group.child(quiz_timer_badge(timer, &qs.timer_label, true));
                 }
                 bar = bar.child(
                     row()
@@ -402,7 +406,7 @@ impl RustZone {
                 .fill(rgb(p.sidebar))
                 .border_sides([0.0, 0.0, 1.0, 0.0], divider_color())
                 .window_drag()
-                .motion(motion::SNAPPY)
+                .motion(motion::snappy())
                 .child(
                     row()
                         .items_center()
@@ -702,7 +706,7 @@ impl RustZone {
                 .border(1., divider_color())
                 .box_shadow(modal_shadow())
                 .transition(motion::modal_transition())
-                .transition_motion(motion::POP, motion::SNAPPY)
+                .transition_motion(motion::pop(), motion::snappy())
                 .child(
                     row()
                         .w_full()
@@ -1160,7 +1164,7 @@ impl RustZone {
                     .continuous_corners()
                     .fill(fill)
                     .border(if active || flagged { 1.5 } else { 1.0 }, border)
-                    .motion(motion::SNAPPY)
+                    .motion(motion::snappy())
                     .cursor(Cursor::Pointer)
                     .help(if q.is_retake || data.retake_incorrect_only {
                         format!("Question {num} (retake)")
@@ -1293,7 +1297,7 @@ impl RustZone {
                     } else {
                         Color::TRANSPARENT
                     })
-                    .motion(motion::SNAPPY)
+                    .motion(motion::snappy())
                     .on_press(move |s: &mut RustZone| {
                         if let Some(quiz) = &mut s.quiz {
                             quiz.focused_question = q_ix;
@@ -1322,7 +1326,7 @@ impl RustZone {
                                             } else {
                                                 rgb(p.raised)
                                             })
-                                            .motion(motion::SNAPPY)
+                                            .motion(motion::snappy())
                                             .child(
                                                 text(format!("{}", q.number))
                                                     .font(font_ui(12.0, 700.0))
@@ -1447,7 +1451,7 @@ impl RustZone {
                                     Color::TRANSPARENT
                                 })
                                 .center()
-                                .motion(motion::SNAPPY)
+                                .motion(motion::snappy())
                                 .child(if selected {
                                     icon("check", 11.0, contrast_text(p.accent))
                                 } else {
@@ -1482,7 +1486,7 @@ impl RustZone {
                                     } else {
                                         rgb(p.raised)
                                     })
-                                    .motion(motion::SNAPPY)
+                                    .motion(motion::snappy())
                                     .cursor(Cursor::Pointer)
                                     .on_press(move |s: &mut RustZone| {
                                         s.select_quiz_option(q_ix, val_sel.clone());
@@ -1663,7 +1667,7 @@ impl RustZone {
                                             divider_subtle()
                                         },
                                     )
-                                    .motion(motion::SNAPPY)
+                                    .motion(motion::snappy())
                                     .on_payload_hover(move |s: &mut RustZone, hover, _| {
                                         let Some(q) = &mut s.quiz else { return };
                                         if hover.left() {
@@ -1802,7 +1806,7 @@ impl RustZone {
                                                     &mut s.quiz_text_edit[q_ix][i]
                                                 })
                                                 .on_input_change(move |s: &mut RustZone, _| {
-                                                    s.save_active_quiz_page(Some(q_ix));
+                                                    s.schedule_quiz_text_save(q_ix);
                                                 })
                                                 .on_submit(move |_: &mut RustZone, tx| {
                                                     if let Some(next) = &next_key {
@@ -1874,7 +1878,7 @@ impl RustZone {
                                     .placeholder("Type your answer…", rgb(p.muted))
                                     .on_edit(move |s: &mut RustZone| &mut s.quiz_text_edit[q_ix][i])
                                     .on_input_change(move |s: &mut RustZone, _| {
-                                        s.save_active_quiz_page(Some(q_ix));
+                                        s.schedule_quiz_text_save(q_ix);
                                     });
                                 if field.multiline {
                                     ti = ti.min_h(110.0);

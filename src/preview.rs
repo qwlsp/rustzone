@@ -1070,13 +1070,25 @@ mod tests {
 }
 
 #[cfg(not(target_os = "android"))]
+thread_local! {
+    static OPEN_PDF: std::cell::RefCell<Option<(PathBuf, MuDocument)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Drops any cached `MuDocument` held on the current worker thread (used by long-lived pools
+/// like `INSPECTOR_POOL` so they don't permanently retain open PDFs across views).
+pub(crate) fn release_thread_pdf() {
+    #[cfg(not(target_os = "android"))]
+    OPEN_PDF.with(|slot| {
+        slot.borrow_mut().take();
+    });
+}
+
+#[cfg(not(target_os = "android"))]
 fn with_pdf<T>(pdf_path: &Path, read: impl FnOnce(&MuDocument) -> Result<T>) -> Result<T> {
     // Initialize the context first so the thread-local document drops before it.
     init_pdf_worker()?;
-    thread_local! {
-        static OPEN: std::cell::RefCell<Option<(PathBuf,MuDocument)>>=const {std::cell::RefCell::new(None)};
-    }
-    OPEN.with(|slot| {
+    OPEN_PDF.with(|slot| {
         let mut slot = slot.borrow_mut();
         if slot.as_ref().is_none_or(|(path, _)| path != pdf_path) {
             let doc =

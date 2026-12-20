@@ -97,10 +97,7 @@ impl Client {
                 }
             })
             .collect::<String>();
-        let course_info: Value = self.json(&format!("/d2l/api/lp/{}/courses/{course}", self.lp))?;
-        let content_path = course_info["Path"]
-            .as_str()
-            .context("Missing course content folder")?;
+        let content_path = self.course_content_path(course)?;
         let nonce = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
             .as_nanos();

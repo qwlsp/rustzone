@@ -726,7 +726,7 @@ impl RustZone {
                 .fill(rgb(p.sidebar))
                 .border_sides([0.0, 0.0, 1.0, 0.0], divider_color())
                 .window_drag()
-                .motion(motion::SNAPPY)
+                .motion(motion::snappy())
                 .child(
                     row()
                         .items_center()
@@ -833,7 +833,7 @@ impl RustZone {
                             .fill(rgb(p.sidebar))
                             .border_sides([0.0, 0.0, 0.0, 1.0], divider_color())
                             .transition(motion::side_panel_transition())
-                            .transition_motion(motion::SMOOTH, motion::SNAPPY)
+                            .transition_motion(motion::smooth(), motion::snappy())
                             .scroll(scroll_spec())
                             .child(headings),
                     );
@@ -863,7 +863,7 @@ impl RustZone {
                             .min_h(0.0)
                             .fill(rgb(p.sidebar))
                             .transition(motion::side_panel_transition())
-                            .transition_motion(motion::SMOOTH, motion::SNAPPY)
+                            .transition_motion(motion::smooth(), motion::snappy())
                             .scroll(scroll_spec())
                             .child(headings),
                     );

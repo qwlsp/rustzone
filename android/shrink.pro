@@ -6,5 +6,7 @@
 -keep class io.github.qwlp.rustzone.RustZoneBridge { *; }
 -keep class io.github.qwlp.rustzone.RustZoneBridge$* { *; }
 -keep class io.github.qwlp.rustzone.PdfRendererHelper { *; }
+-keep class io.github.qwlp.rustzone.CredentialStore { *; }
+-keep class io.github.qwlp.rustzone.WebAuthAutomation { *; }
 -keep class dev.rune.** { *; }
 -dontwarn org.jetbrains.annotations.**

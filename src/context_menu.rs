@@ -615,7 +615,8 @@ mod tests {
                         );
                         for e in &elements {
                             if e.key.as_deref().is_some_and(|key| {
-                                key.starts_with("download/") || key == "notification/message"
+                                (key.starts_with("download/") && !key.ends_with("/shimmer"))
+                                    || key == "notification/message"
                             }) {
                                 let [cx, cy, cw, ch] = e.rect;
                                 assert!(

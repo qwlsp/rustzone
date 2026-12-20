@@ -399,44 +399,56 @@ fn query_font(generic: &str, fallback: &str) -> String {
 }
 
 /// Detects Omarchy's active font size in logical pixels (`pt * 4/3`) from Alacritty,
-/// Ghostty, or Kitty configs, falling back to 16.0px (12pt).
+/// Ghostty, or Kitty configs, falling back to 16.0px (12pt). Cached once per process and
+/// only runs when Omarchy is installed so non-Omarchy Linux desktops aren't affected.
 #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
 pub fn detect_omarchy_font_size() -> f32 {
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    let config = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| home.join(".config"));
+    static CACHED: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *CACHED.get_or_init(|| {
+        if !theme_source_path().is_file() {
+            return 16.0;
+        }
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let config = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| home.join(".config"));
 
-    let candidates: &[(&str, &str)] = &[
-        ("alacritty/alacritty.toml", "size"),
-        ("ghostty/config", "font-size"),
-        ("kitty/kitty.conf", "font_size"),
-    ];
-    for (rel, key) in candidates {
-        if let Ok(text) = fs::read_to_string(config.join(rel)) {
-            for line in text.lines() {
-                let line = line.trim();
-                if line.starts_with('#') {
-                    continue;
-                }
-                let val_str = if let Some(rest) = line.strip_prefix(key) {
-                    let rest = rest.trim();
-                    rest.strip_prefix('=').unwrap_or(rest).trim()
-                } else {
-                    continue;
-                };
-                if let Ok(pt) = val_str.parse::<f32>()
-                    && (7.0..=28.0).contains(&pt)
-                {
-                    return (pt * 4.0 / 3.0).round().clamp(13.0, 22.0);
+        let candidates: &[(&str, &str)] = &[
+            ("alacritty/alacritty.toml", "size"),
+            ("ghostty/config", "font-size"),
+            ("kitty/kitty.conf", "font_size"),
+        ];
+        for (rel, key) in candidates {
+            if let Ok(text) = fs::read_to_string(config.join(rel)) {
+                for line in text.lines() {
+                    let line = line.trim();
+                    if line.starts_with('#') {
+                        continue;
+                    }
+                    let val_str = if let Some(rest) = line.strip_prefix(key) {
+                        let rest = rest.trim();
+                        rest.strip_prefix('=')
+                            .unwrap_or(rest)
+                            .split('#')
+                            .next()
+                            .unwrap_or("")
+                            .trim()
+                    } else {
+                        continue;
+                    };
+                    if let Ok(pt) = val_str.parse::<f32>()
+                        && (7.0..=28.0).contains(&pt)
+                    {
+                        return (pt * 4.0 / 3.0).round().clamp(13.0, 22.0);
+                    }
                 }
             }
         }
-    }
-    16.0
+        16.0
+    })
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -481,9 +493,22 @@ fn find_theme_colors_path(name: &str) -> Option<PathBuf> {
 fn parse_colors_toml(text: &str) -> HashMap<String, u32> {
     text.lines()
         .filter_map(|line| {
+            let line = line.trim();
+            if line.starts_with('#') {
+                return None;
+            }
             let (key, value) = line.split_once('=')?;
-            let hex = value.trim().trim_matches('"').strip_prefix('#')?;
-            Some((key.trim().to_owned(), u32::from_str_radix(hex, 16).ok()?))
+            let val = value.trim();
+            let quoted = if let Some(rest) = val.strip_prefix('"') {
+                rest.split('"').next()?
+            } else if let Some(rest) = val.strip_prefix('\'') {
+                rest.split('\'').next()?
+            } else {
+                val.split('#').next()?.trim()
+            };
+            let hex = quoted.trim().strip_prefix('#')?;
+            let hex6 = if hex.len() == 8 { &hex[..6] } else { hex };
+            Some((key.trim().to_owned(), u32::from_str_radix(hex6, 16).ok()?))
         })
         .collect()
 }

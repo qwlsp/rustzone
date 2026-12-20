@@ -1381,15 +1381,15 @@ impl RustZone {
             data_rev: 1,
             feed_index: Default::default(),
             dashboard_cache: std::cell::RefCell::new(None),
-            full_text: full_text::FullTextIndex::load(),
+            full_text: full_text::FullTextIndex::default(),
             full_text_indexing: false,
             what_if_open: false,
             what_if_target: 70.0,
             what_if_overrides: HashMap::new(),
             what_if_edits: HashMap::new(),
-            annotations: annotations::AnnotationStore::load(),
+            annotations: annotations::AnnotationStore::default(),
             annotations_drawer_open: false,
-            lecturer_snippets: lecturer_snippets::SnippetStore::load(),
+            lecturer_snippets: lecturer_snippets::SnippetStore::default(),
             snippet_form_open: false,
             snippet_label_edit: TextEdit::default(),
             snippet_body_edit: TextEdit::default(),
@@ -1459,6 +1459,9 @@ impl RustZone {
             let _ = self
                 .tx_msg
                 .try_send(AppMsg::Ui(Box::new(move |s| apply(s, paths))));
+            if let Some(w) = &self.waker {
+                w();
+            }
         }
         #[cfg(not(target_os = "macos"))]
         self.bulk_result(platform::paste_files_from_clipboard, apply);
@@ -1721,6 +1724,27 @@ impl RustZone {
                     w();
                 }
             });
+            self.spawn_bulk(|tx, w| {
+                let _s = crate::prof_span!("study_stores::load");
+                let annotations = annotations::AnnotationStore::load();
+                let snippets = lecturer_snippets::SnippetStore::load();
+                let full_text = full_text::FullTextIndex::load();
+                let _ = tx.send_blocking(AppMsg::Ui(Box::new(move |s| {
+                    if s.annotations.topics.is_empty() && !annotations.topics.is_empty() {
+                        s.annotations = annotations;
+                    }
+                    if !snippets.items.is_empty() {
+                        s.lecturer_snippets = snippets;
+                    }
+                    if s.full_text.is_empty() && !full_text.is_empty() {
+                        s.full_text = full_text;
+                        s.bump_data_rev();
+                    }
+                })));
+                if let Some(w) = w {
+                    w();
+                }
+            });
             #[cfg(target_os = "linux")]
             self.spawn_bulk(|tx, w| {
                 let available = {
@@ -1780,7 +1804,7 @@ impl RustZone {
         if manual {
             self.update_status = Some("Checking for updates…".into());
         }
-        self.spawn_bg(move |tx, waker| {
+        self.spawn_bulk(move |tx, waker| {
             let result = updater::check_for_update().map_err(|e| format!("{e:#}"));
             let _ = tx.send_blocking(AppMsg::UpdateChecked { manual, result });
             if let Some(w) = waker {
@@ -3456,6 +3480,10 @@ impl RustZone {
         }
         if let Some(prev) = &self.doc_preview {
             prev.active_render_gen.store(0, Ordering::Relaxed);
+            #[cfg(target_os = "android")]
+            if let Some(preview::PageDocument::Pdf(path)) = &prev.document {
+                android_bridge::close_pdf(path);
+            }
         }
         self.page_worker = None;
         if archive_parent.is_none()
@@ -4306,16 +4334,24 @@ impl RustZone {
     }
 
     /// Rebuilds/updates the local cross-document full-text index in the background.
+    /// Runs filesystem probing and document extraction completely off the UI thread
+    /// on `spawn_bulk` so interactive API requests on `spawn_bg` are never starved.
     pub fn rebuild_full_text_index(&mut self, notify: bool) {
         if self.full_text_indexing {
             return;
         }
         self.full_text_indexing = true;
-        let mut index = self.full_text.clone();
+        let existing_meta = self.full_text.existing_file_meta();
         let manifest = self.downloads.clone();
-        let mut work: Vec<(u64, u64, String, String, PathBuf)> = Vec::new();
-        let mut topic_titles: HashMap<(u64, u64), String> = HashMap::new();
-        for (&cid, toc) in &self.content_cache {
+        let tocs: Vec<(u64, Arc<Toc>)> = self
+            .content_cache
+            .iter()
+            .map(|(&cid, toc)| (cid, Arc::clone(toc)))
+            .collect();
+
+        self.spawn_bulk(move |tx, waker| {
+            let mut work: Vec<(u64, u64, String, String, PathBuf)> = Vec::new();
+            let mut topic_titles: HashMap<(u64, u64), String> = HashMap::new();
             fn collect_files(
                 cid: u64,
                 mods: &[Module],
@@ -4333,30 +4369,50 @@ impl RustZone {
                     collect_files(cid, &m.modules, manifest, work, titles);
                 }
             }
-            collect_files(cid, &toc.modules, &manifest, &mut work, &mut topic_titles);
-        }
+            for (cid, toc) in &tocs {
+                collect_files(*cid, &toc.modules, &manifest, &mut work, &mut topic_titles);
+            }
 
-        self.spawn_bg(move |tx, waker| {
-            let mut updated = 0usize;
+            let mut new_docs = Vec::new();
             for (cid, tid, title, kind, path) in &work {
-                if index.index_file(*cid, *tid, title, kind, path) {
-                    updated += 1;
+                if let Some(doc) = full_text::FullTextIndex::extract_file_doc(
+                    *cid,
+                    *tid,
+                    title,
+                    kind,
+                    path,
+                    existing_meta.get(&(*cid, *tid)),
+                ) {
+                    new_docs.push(doc);
                 }
             }
-            for (cid, tid, body) in cache::list_notes() {
-                let title = topic_titles
-                    .get(&(cid, tid))
-                    .cloned()
-                    .unwrap_or_else(|| format!("Topic {tid}"));
-                index.upsert_note(cid, tid, &title, &body);
-            }
-            index.save();
-            let total = index.len();
+            let notes: Vec<(u64, u64, String, String)> = cache::list_notes()
+                .into_iter()
+                .map(|(cid, tid, body)| {
+                    let title = topic_titles
+                        .get(&(cid, tid))
+                        .cloned()
+                        .unwrap_or_else(|| format!("Topic {tid}"));
+                    (cid, tid, title, body)
+                })
+                .collect();
+            let updated = new_docs.len();
             let _ = tx.send_blocking(AppMsg::Ui(Box::new(move |s| {
-                s.full_text = index;
+                let mut changed = !new_docs.is_empty();
+                for doc in new_docs {
+                    s.full_text.upsert_doc(doc);
+                }
+                for (cid, tid, title, body) in notes {
+                    s.full_text.upsert_note(cid, tid, &title, &body);
+                    changed = true;
+                }
+                if changed {
+                    s.full_text.save();
+                }
                 s.full_text_indexing = false;
                 s.bump_data_rev();
                 if notify {
+                    let total = s.full_text.len();
                     s.push_toast(format!(
                         "Search index ready ({total} documents, {updated} newly indexed)"
                     ));
@@ -4412,20 +4468,39 @@ impl RustZone {
             return;
         };
         let cid = course.id;
-        let mut cards = Vec::new();
-        for (ncid, tid, body) in cache::list_notes() {
-            if ncid == cid {
-                let ttitle = self
-                    .course_topic(cid, tid)
-                    .map(|t| t.title.clone())
+        let title = course.title().to_owned();
+        let mut topic_titles = HashMap::new();
+        if let Some(toc) = self.content_cache.get(&cid) {
+            fn gather(mods: &[Module], map: &mut HashMap<u64, String>) {
+                for m in mods {
+                    for t in &m.topics {
+                        map.insert(t.topic_id, t.title.clone());
+                    }
+                    gather(&m.modules, map);
+                }
+            }
+            gather(&toc.modules, &mut topic_titles);
+        }
+        self.spawn_bulk(move |tx, waker| {
+            let mut cards = Vec::new();
+            for (tid, body) in cache::list_notes_for_course(cid) {
+                let ttitle = topic_titles
+                    .get(&tid)
+                    .cloned()
                     .unwrap_or_else(|| format!("Topic {tid}"));
                 cards.extend(flashcards::from_markdown_note(&ttitle, &body));
             }
-        }
-        match flashcards::FlashcardDrill::new(format!("{} Notes", course.title()), cards) {
-            Some(drill) => self.flashcard_drill = Some(drill),
-            None => self.push_toast("No Q:/A: or ## Heading flashcards found in this course's notes"),
-        }
+            let drill = flashcards::FlashcardDrill::new(format!("{title} Notes"), cards);
+            let _ = tx.send_blocking(AppMsg::Ui(Box::new(move |s| match drill {
+                Some(d) => s.flashcard_drill = Some(d),
+                None => s.push_toast(
+                    "No Q:/A: or ## Heading flashcards found in this course's notes",
+                ),
+            })));
+            if let Some(w) = waker {
+                w();
+            }
+        });
     }
 
     /// Exports flashcards from the current course's notes to an Anki-ready TSV file.
@@ -4436,27 +4511,37 @@ impl RustZone {
         };
         let cid = course.id;
         let title = course.title().to_owned();
-        let mut cards = Vec::new();
-        for (ncid, tid, body) in cache::list_notes() {
-            if ncid == cid {
-                let ttitle = self
-                    .course_topic(cid, tid)
-                    .map(|t| t.title.clone())
+        let mut topic_titles = HashMap::new();
+        if let Some(toc) = self.content_cache.get(&cid) {
+            fn gather(mods: &[Module], map: &mut HashMap<u64, String>) {
+                for m in mods {
+                    for t in &m.topics {
+                        map.insert(t.topic_id, t.title.clone());
+                    }
+                    gather(&m.modules, map);
+                }
+            }
+            gather(&toc.modules, &mut topic_titles);
+        }
+        self.spawn_bulk(move |tx, waker| {
+            let mut cards = Vec::new();
+            for (tid, body) in cache::list_notes_for_course(cid) {
+                let ttitle = topic_titles
+                    .get(&tid)
+                    .cloned()
                     .unwrap_or_else(|| format!("Topic {tid}"));
                 cards.extend(flashcards::from_markdown_note(&ttitle, &body));
             }
-        }
-        if cards.is_empty() {
-            self.push_toast("No Q:/A: or ## Heading flashcards found in this course's notes");
-            return;
-        }
-        self.spawn_bg(move |tx, waker| {
-            let msg = match flashcards::export_anki_tsv(&title, &cards) {
-                Ok(path) => {
-                    let _ = crate::platform::show_in_folder(&path);
-                    format!("Exported {} flashcards to {}", cards.len(), path.display())
+            let msg = if cards.is_empty() {
+                "No Q:/A: or ## Heading flashcards found in this course's notes".to_owned()
+            } else {
+                match flashcards::export_anki_tsv(&title, &cards) {
+                    Ok(path) => {
+                        let _ = crate::platform::show_in_folder(&path);
+                        format!("Exported {} flashcards to {}", cards.len(), path.display())
+                    }
+                    Err(e) => format!("Flashcard export failed: {e}"),
                 }
-                Err(e) => format!("Flashcard export failed: {e}"),
             };
             let _ = tx.send_blocking(AppMsg::Ui(Box::new(move |s| s.push_toast(msg))));
             if let Some(w) = waker {
@@ -4469,6 +4554,10 @@ impl RustZone {
         self.save_current_media_position();
         if let Some(prev) = &self.doc_preview {
             prev.active_render_gen.store(0, Ordering::Relaxed);
+            #[cfg(target_os = "android")]
+            if let Some(preview::PageDocument::Pdf(path)) = &prev.document {
+                android_bridge::close_pdf(path);
+            }
         }
         self.page_worker = None;
         #[cfg(target_os = "android")]
@@ -5061,6 +5150,8 @@ impl RustZone {
             started_at: None,
             timer: None,
             last_timer_display_secs: None,
+            timer_label: rune::LiveText::new(String::new()),
+            pending_text_save: None,
             error: None,
         });
         if has_cached {
@@ -5254,6 +5345,31 @@ impl RustZone {
         }
     }
 
+    pub fn schedule_quiz_text_save(&mut self, q_ix: usize) {
+        if let Some(qs) = &mut self.quiz {
+            // Sync just this question's text inputs in-place (no full QuizPageData clone)
+            // while debouncing the network save by 400ms.
+            if let Some(q) = qs
+                .page_data
+                .as_mut()
+                .and_then(|d| d.questions.get_mut(q_ix))
+                && let Some(edits) = self.quiz_text_edit.get(q_ix)
+            {
+                for (input, edit) in q.inputs.iter_mut().zip(edits) {
+                    if input.value != edit.text {
+                        input.value.clone_from(&edit.text);
+                        q.saved = false;
+                    }
+                }
+                if self.client.is_none() {
+                    self.quiz_failed.insert(q_ix);
+                    return;
+                }
+            }
+            qs.pending_text_save = Some((Instant::now(), Some(q_ix)));
+        }
+    }
+
     pub fn toggle_quiz_flag(&mut self, q_ix: usize) {
         if let Some(qs) = &mut self.quiz
             && let Some(data) = &mut qs.page_data
@@ -5307,6 +5423,7 @@ impl RustZone {
     pub fn save_active_quiz_page(&mut self, question_ix: Option<usize>) {
         self.sync_quiz_inputs();
         let Some(qs) = &mut self.quiz else { return };
+        qs.pending_text_save = None;
         if qs.loading || qs.submitting || qs.submitted {
             return;
         }
@@ -6120,7 +6237,7 @@ impl RustZone {
                 .continuous_corners()
                 .fill(rgb(p.panel))
                 .border(1.0, tint(p.accent, 0x80))
-                .motion(motion::SNAPPY)
+                .motion(motion::snappy())
                 .child(icon("search", 13.5, rgb(p.muted)))
                 .child(
                     text_input(&self.search_edit, font_ui(12.5, 400.0))
@@ -6388,7 +6505,7 @@ impl RustZone {
                                     .w_frac(pct)
                                     .radius(2.0)
                                     .fill(rgb(p.accent))
-                                    .motion(motion::SMOOTH),
+                                    .motion(motion::smooth()),
                             ),
                     )
             } else {
@@ -6531,7 +6648,7 @@ impl RustZone {
                     .gap(2.5)
                     .radius(pill_h * 0.5)
                     .continuous_corners()
-                    .motion(motion::SNAPPY)
+                    .motion(motion::snappy())
                     .cursor(Cursor::Pointer)
                     .on_press(move |s: &mut RustZone| s.set_view(target))
                     .child(icon(icon_name, 17.5, fg))
@@ -6577,7 +6694,7 @@ impl RustZone {
             .shadow(10.0, 28.0, glass_shadow)
             .clip_rounded(bar_h * 0.5)
             .transition(motion::toast_transition())
-            .transition_motion(motion::POP, motion::SNAPPY)
+            .transition_motion(motion::pop(), motion::snappy())
             .child(
                 el().key("mnav/active-pill")
                     .absolute(pill_x, pad)
@@ -6740,7 +6857,7 @@ impl RustZone {
                 } else {
                     tint(p.foreground, 0x0d)
                 })
-                .motion(motion::SNAPPY)
+                .motion(motion::snappy())
                 .cursor(Cursor::Pointer)
                 .on_press(move |s: &mut RustZone| s.set_course_tab(target))
                 .child(icon(icon_name, 16.5, fg))
@@ -7260,7 +7377,7 @@ impl RustZone {
             .w_full()
             .h_full()
             .fill(rgb(p.background))
-            .motion(motion::SMOOTH);
+            .motion(motion::smooth());
         if !(is_mobile && has_subview) && !subview_has_own_bar {
             root =
                 root.child(self.header(is_mobile, safe_top, safe_left, safe_right, chrome_insets));
@@ -8029,6 +8146,8 @@ fn build_app_spec() -> AppSpec<RustZone> {
                         total_limit_secs: Some(35 * 60),
                     }),
                     last_timer_display_secs: None,
+                    timer_label: rune::LiveText::new(String::new()),
+                    pending_text_save: None,
                     error: None,
                 });
             }),
@@ -8079,6 +8198,8 @@ fn is_tiling_linux_desktop() -> bool {
 
 pub fn main_desktop() -> anyhow::Result<()> {
     prof::init();
+    #[cfg(target_os = "linux")]
+    rune::set_app_id("rustzone");
     let app = {
         let _startup_span = crate::prof_span!("main_desktop::startup");
         {

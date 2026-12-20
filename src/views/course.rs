@@ -295,7 +295,7 @@ impl RustZone {
                                         .w_frac(pct)
                                         .radius(2.0)
                                         .fill(rgb(p.accent))
-                                        .motion(motion::SMOOTH),
+                                        .motion(motion::smooth()),
                                 ),
                         ),
                 )
@@ -613,7 +613,7 @@ impl RustZone {
                     } else {
                         rgb(p.raised)
                     })
-                    .motion(motion::SNAPPY)
+                    .motion(motion::snappy())
                     .cursor(Cursor::Pointer)
                     .help(hint)
                     .on_press(move |s: &mut RustZone| {
@@ -2406,7 +2406,7 @@ impl RustZone {
                             } else {
                                 0.0
                             })
-                            .motion(motion::SNAPPY),
+                            .motion(motion::snappy()),
                     )
                     .child(
                         text(title)

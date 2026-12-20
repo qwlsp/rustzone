@@ -189,5 +189,12 @@ APPLESCRIPT
   fi
 
   hdiutil convert "$RW_DMG" -format UDZO -imagekey zlib-level=9 -o "$DMG"
+  if [[ "$SIGN_ID" != "-" ]]; then
+    codesign --force --timestamp --sign "$SIGN_ID" "$DMG"
+  fi
+  if [[ -n "${APPLE_NOTARY_PROFILE:-}" ]]; then
+    xcrun notarytool submit "$DMG" --keychain-profile "$APPLE_NOTARY_PROFILE" --wait
+    xcrun stapler staple "$DMG"
+  fi
   echo "Created styled $DMG"
 fi

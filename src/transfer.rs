@@ -150,7 +150,7 @@ impl RustZone {
             .border(1.0, tint(p.accent, 0x55))
             .box_shadow(modal_shadow())
             .transition(motion::toast_transition())
-            .transition_motion(motion::POP, motion::SNAPPY);
+            .transition_motion(motion::pop(), motion::snappy());
         if let Some((id, download)) = self.transfers.active.last_key_value() {
             let direction = if download.uploading {
                 "upload"

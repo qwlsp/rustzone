@@ -175,7 +175,17 @@ pub fn updates_managed_by_package() -> bool {
         let status = unsafe { GetCurrentPackageFullName(&mut length, std::ptr::null_mut()) };
         status != APPMODEL_ERROR_NO_PACKAGE
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "linux")]
+    {
+        std::env::current_exe().ok().is_some_and(|exe| {
+            let s = exe.to_string_lossy();
+            s.starts_with("/usr/bin/")
+                || s.starts_with("/usr/local/bin/")
+                || s.starts_with("/app/bin/")
+                || s.starts_with("/snap/")
+        })
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     {
         false
     }
@@ -426,14 +436,22 @@ fn install_windows(
         let file = wide(file.as_os_str());
         let params = wide("/SILENT /CLOSEAPPLICATIONS /RELAUNCH".as_ref());
         let result = unsafe {
-            windows_sys::Win32::UI::Shell::ShellExecuteW(
+            let com_hr = windows_sys::Win32::System::Com::CoInitializeEx(
+                std::ptr::null(),
+                windows_sys::Win32::System::Com::COINIT_APARTMENTTHREADED as u32,
+            );
+            let res = windows_sys::Win32::UI::Shell::ShellExecuteW(
                 std::ptr::null_mut(),
                 op.as_ptr(),
                 file.as_ptr(),
                 params.as_ptr(),
                 std::ptr::null(),
                 1,
-            )
+            );
+            if com_hr == 0 || com_hr == 1 {
+                windows_sys::Win32::System::Com::CoUninitialize();
+            }
+            res
         };
         ensure!(
             result as isize > 32,

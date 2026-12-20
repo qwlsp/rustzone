@@ -1629,7 +1629,7 @@ impl RustZone {
                     } else {
                         tint(p.foreground, 0x12)
                     })
-                    .motion(motion::SNAPPY)
+                    .motion(motion::snappy())
                     .cursor(Cursor::Pointer)
                     .on_press(move |s: &mut RustZone| s.settings_tab = ix)
                     .child(icon(ic, 12.5, fg))
@@ -3271,7 +3271,7 @@ impl RustZone {
                                         divider_subtle()
                                     },
                                 )
-                                .motion(motion::SNAPPY)
+                                .motion(motion::snappy())
                                 .on_payload_hover(move |s: &mut RustZone, hover, _| {
                                     let Some(d) = &mut s.flashcard_drill else {
                                         return;

@@ -182,6 +182,50 @@ fn html_escape(s: &str) -> String {
 }
 
 impl Client {
+    /// Streaming PUT for large multipart lesson replacements (avoids buffering 128 MiB in RAM
+    /// and disables the 45s global timeout so slower uplinks don't abort mid-upload).
+    pub(crate) fn author_put_stream(
+        &self,
+        course: u64,
+        path: &str,
+        content_type: &str,
+        reader: &mut dyn std::io::Read,
+    ) -> Result<()> {
+        let token = self.oauth_token()?;
+        let csrf = self.csrf_token()?;
+        let url = format!("{BASE}{path}");
+        let response = self
+            .agent
+            .put(&url)
+            .header("Authorization", &format!("Bearer {token}"))
+            .header("Cookie", &self.cookie)
+            .header("X-Csrf-Token", csrf.as_str())
+            .header("Origin", crate::instance::origin())
+            .header("Referer", &format!("{BASE}/d2l/home/{course}"))
+            .header("Content-Type", content_type)
+            .config()
+            .timeout_global(None)
+            .timeout_per_write(Some(std::time::Duration::from_secs(30)))
+            .timeout_recv_response(Some(std::time::Duration::from_secs(60)))
+            .build()
+            .send(ureq::SendBody::from_reader(reader))
+            .context("Upload connection failed. Check LearningZone before retrying.")?;
+        if matches!(response.status().as_u16(), 401 | 403) {
+            self.invalidate_oauth_token(&token);
+        }
+        self.check_session_status(response.status().as_u16(), &csrf);
+        let status = response.status().as_u16();
+        crate::api::drain(response);
+        match status {
+            200..=299 => Ok(()),
+            401 | 302 | 303 => {
+                bail!("Your LearningZone session expired. Sign in again before publishing.")
+            }
+            403 => bail!("You do not have permission to modify this course."),
+            _ => bail!("Upload failed (HTTP {status})."),
+        }
+    }
+
     // Mutations are never retried automatically: a timeout can occur after the
     // server commits. Redirects are disabled by the shared agent configuration.
     pub(crate) fn author_request(

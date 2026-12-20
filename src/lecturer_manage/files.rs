@@ -37,7 +37,8 @@ impl Client {
         ));
         std::fs::create_dir(&dir)?;
         crate::api::private_dir(&dir)?;
-        let (mut saved, mut failed) = (0, 0);
+        let mut saved = 0usize;
+        let mut download_jobs: Vec<(String, std::path::PathBuf)> = Vec::new();
         for entry in entries {
             for sub in &entry.submissions {
                 let prefix = format!(
@@ -56,17 +57,36 @@ impl Client {
                         file.file_id,
                         crate::cache::sanitize_name(&file.file_name, "file", 100)
                     ));
-                    if self
-                        .download_url_to_with_progress(&url, &target, 0o600, false, |_, _| {})
-                        .is_ok()
-                    {
-                        saved += 1
-                    } else {
-                        failed += 1
-                    }
+                    download_jobs.push((url, target));
                 }
             }
         }
+        let saved_atomic = std::sync::atomic::AtomicUsize::new(saved);
+        let failed_atomic = std::sync::atomic::AtomicUsize::new(0);
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let workers = download_jobs.len().min(6);
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| {
+                    loop {
+                        let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some((url, target)) = download_jobs.get(idx) else {
+                            break;
+                        };
+                        if self
+                            .download_url_to_with_progress(url, target, 0o600, false, |_, _| {})
+                            .is_ok()
+                        {
+                            saved_atomic.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        } else {
+                            failed_atomic.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    }
+                });
+            }
+        });
+        let saved = saved_atomic.load(std::sync::atomic::Ordering::Relaxed);
+        let failed = failed_atomic.load(std::sync::atomic::Ordering::Relaxed);
         Ok(format!(
             "Saved {saved} files to {}. {failed} failed.",
             dir.display()
@@ -155,19 +175,42 @@ impl RustZone {
         let Some(path) = m.replacement.take() else {
             return;
         };
-        self.run_lecturer_management(true,move|client,course|{
+        self.run_lecturer_management(true, move |client, course| {
+            use std::io::Read as _;
             client.require_teaching(course)?;
-            let name=path.file_name().and_then(|v|v.to_str()).context("Invalid file name")?;
-            ensure!(!name.contains(['"','\\','\r','\n']),"Rename this file before uploading.");
-            let nonce=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos();
-            let boundary=format!("RustZone{nonce}");
-            let mut body=format!("--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{name}\"\r\nContent-Type: application/octet-stream\r\n\r\n").into_bytes();
-            let file=std::fs::File::open(&path)?;
-            ensure!(file.metadata()?.len()<=128*1024*1024,"The replacement file exceeds 128 MiB.");
-            std::io::copy(&mut &file,&mut body)?;
-            body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
-            client.author_request(course,"PUT",&format!("/d2l/api/le/{}/{course}/content/topics/{id}/file",client.le),&format!("multipart/form-data; boundary={boundary}"),body)?;
-            crate::lecturer_files::discard(path);Ok(ManageData::ContentAction("Lesson file replaced.".into()))
+            let name = path
+                .file_name()
+                .and_then(|v| v.to_str())
+                .context("Invalid file name")?;
+            ensure!(
+                !name.contains(['"', '\\', '\r', '\n']),
+                "Rename this file before uploading."
+            );
+            let nonce = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos();
+            let boundary = format!("RustZone{nonce}");
+            let header = format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{name}\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+            )
+            .into_bytes();
+            let trailer = format!("\r\n--{boundary}--\r\n").into_bytes();
+            let file = std::fs::File::open(&path)?;
+            ensure!(
+                file.metadata()?.len() <= 128 * 1024 * 1024,
+                "The replacement file exceeds 128 MiB."
+            );
+            let mut stream = std::io::Cursor::new(header)
+                .chain(std::io::BufReader::new(file))
+                .chain(std::io::Cursor::new(trailer));
+            client.author_put_stream(
+                course,
+                &format!("/d2l/api/le/{}/{course}/content/topics/{id}/file", client.le),
+                &format!("multipart/form-data; boundary={boundary}"),
+                &mut stream,
+            )?;
+            crate::lecturer_files::discard(path);
+            Ok(ManageData::ContentAction("Lesson file replaced.".into()))
         });
     }
 }

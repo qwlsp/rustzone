@@ -200,22 +200,6 @@ impl RustZone {
         self.poll_hover_interest(tx);
 
         changed |= self.app_icons.poll();
-        if self.view == View::Course
-            && self.course_tab == CourseTab::Activity
-            && let Some(cid) = self.course.as_ref().map(|c| c.id)
-            && let Some(posts) = self.activity_cache.get(&cid)
-        {
-            let missing: Vec<PathBuf> = posts
-                .iter()
-                .filter_map(|p| p.author_image.as_ref())
-                .filter(|path| !self.decoded_images.contains_key(*path) && path.is_file())
-                .cloned()
-                .collect();
-            for path in missing {
-                self.ensure_avatar_loaded(path);
-                changed = true;
-            }
-        }
         // Re-render as soon as async ImageCache decodes finish (thumbnails, avatars, inline images)
         if !self.pending_image_decodes.is_empty() {
             let before = self.pending_image_decodes.len();
@@ -261,7 +245,7 @@ impl RustZone {
                 let prev_stamp = self.theme_stamp.clone();
                 let ui_font = self.state.ui_font_override.clone();
                 let ui_size = self.state.ui_font_size;
-                self.spawn_bg(move |tx, waker| {
+                self.spawn_bulk(move |tx, waker| {
                     let stamp = theme::ThemeStamp::current(&theme::theme_source_path());
                     if stamp != prev_stamp {
                         let loaded = theme::Theme::load_with_overrides(
@@ -285,6 +269,7 @@ impl RustZone {
             }
         }
 
+        let mut rows_dirty = false;
         while let Ok(msg) = self.rx_msg.try_recv() {
             let _msg_span = crate::prof_span!("AppMsg::dispatch");
             changed = true;
@@ -353,6 +338,8 @@ impl RustZone {
                     self.content_index.borrow_mut().take();
                     *self.palette_cache.borrow_mut() = Default::default();
                     self.app_icons.clear();
+                    self.full_text.clear();
+                    self.what_if_edits.clear();
                     let keep_course = self.course.as_ref().map(|c| c.id);
                     let visible_ids: HashSet<u64> =
                         self.visible_courses_cache.iter().map(|c| c.id).collect();
@@ -409,10 +396,7 @@ impl RustZone {
                         manifest.save();
                     }
                     self.downloads = manifest;
-                    self.rebuild_rows();
-                    if self.full_text.is_empty() && !self.content_cache.is_empty() {
-                        self.rebuild_full_text_index(false);
-                    }
+                    rows_dirty = true;
                 }
                 AppMsg::StartupHydrated(h) => {
                     let _s = crate::prof_span!("AppMsg::StartupHydrated");
@@ -464,7 +448,7 @@ impl RustZone {
                             self.toc = self.content_cache.get(&cid).cloned();
                             self.load_module_banners();
                         }
-                        self.rebuild_rows();
+                        rows_dirty = true;
                         if let Some(posts) = self.activity_cache.get(&cid) {
                             let avatar_paths: Vec<PathBuf> = posts
                                 .iter()
@@ -474,12 +458,6 @@ impl RustZone {
                                 self.ensure_avatar_loaded(p);
                             }
                         }
-                    }
-                    if self.full_text.is_empty()
-                        && !self.downloads.loading
-                        && !self.content_cache.is_empty()
-                    {
-                        self.rebuild_full_text_index(false);
                     }
                     #[cfg(target_os = "android")]
                     android_bridge::purge_heap();
@@ -602,7 +580,7 @@ impl RustZone {
                     self.grades_cache.insert(id, grades);
                     self.bump_data_rev();
                     if self.course.as_ref().is_some_and(|c| c.id == id) {
-                        self.rebuild_rows();
+                        rows_dirty = true;
                     }
                 }
                 AppMsg::DeadlinesLoaded(id, update) => {
@@ -615,7 +593,7 @@ impl RustZone {
                     self.deadlines_cache.insert(id, deadlines);
                     self.bump_data_rev();
                     if self.course.as_ref().is_some_and(|c| c.id == id) {
-                        self.rebuild_rows();
+                        rows_dirty = true;
                     }
                 }
                 AppMsg::AuthFinished {
@@ -881,6 +859,7 @@ impl RustZone {
                         && let Some(prev) = &mut self.doc_preview
                     {
                         let mut pending_toast: Option<String> = None;
+                        let mut pending_fingerprint: Option<(u64, PathBuf)> = None;
                         if !local_path.as_os_str().is_empty() {
                             if prev.archive_parent.is_none() {
                                 let rev = cache::topic_revision(&prev.topic);
@@ -937,26 +916,11 @@ impl RustZone {
                                     Err(e) => error = Some(e.to_string()),
                                 }
                             }
-                            // Silent file-change detection when opening a cached file
-                            let tid = prev.topic.topic_id;
-                            if let Some(fp) = cache::file_fingerprint(&local_path) {
-                                let changed = self
-                                    .state
-                                    .file_fingerprints
-                                    .get(&tid)
-                                    .is_some_and(|old| old != &fp);
-                                if changed {
-                                    self.state.updated_files.insert(tid);
-                                    pending_toast = Some(
-                                        "This file was updated since it was last cached".into(),
-                                    );
-                                }
-                                if self.state.file_fingerprints.get(&tid) != Some(&fp) {
-                                    self.state.file_fingerprints.insert(tid, fp);
-                                    self.state.save();
-                                }
-                            }
+                            // Silent file-change detection off the UI thread (streaming 64 KiB SHA-256)
+                            let fp_tid = prev.topic.topic_id;
+                            let fp_path = local_path.clone();
                             prev.local_path = Some(local_path);
+                            pending_fingerprint = Some((fp_tid, fp_path));
                         }
                         prev.document = document;
                         prev.office = office;
@@ -987,10 +951,36 @@ impl RustZone {
                         {
                             self.jump_preview_to_page(page_ix, Some(tx));
                         }
+                        if let Some((tid, fp_path)) = pending_fingerprint {
+                            self.spawn_bulk(move |tx, waker| {
+                                if let Some(fp) = cache::file_fingerprint(&fp_path) {
+                                    let _ = tx.send_blocking(AppMsg::Ui(Box::new(move |s| {
+                                        let changed = s
+                                            .state
+                                            .file_fingerprints
+                                            .get(&tid)
+                                            .is_some_and(|old| old != &fp);
+                                        if changed {
+                                            s.state.updated_files.insert(tid);
+                                            s.push_toast(
+                                                "This file was updated since it was last cached",
+                                            );
+                                        }
+                                        if s.state.file_fingerprints.get(&tid) != Some(&fp) {
+                                            s.state.file_fingerprints.insert(tid, fp);
+                                            s.state.save();
+                                        }
+                                    })));
+                                    if let Some(w) = waker {
+                                        w();
+                                    }
+                                }
+                            });
+                        }
                         if let Some(msg) = pending_toast {
                             self.push_toast(msg);
                         }
-                        self.rebuild_rows();
+                        rows_dirty = true;
                     }
                 }
                 AppMsg::DocPreviewLayoutsReady { nav, layouts } => {
@@ -1116,7 +1106,7 @@ impl RustZone {
                 } => {
                     if path.is_file() {
                         self.downloads.record(topic_id, path, rev);
-                        self.rebuild_rows();
+                        rows_dirty = true;
                     }
                 }
                 AppMsg::ContentPreviewReady { topic_id, preview } => {
@@ -1685,24 +1675,43 @@ impl RustZone {
                             })
                             .map(|q| q.quiz_id)
                             .collect();
-                        for lane in ids.chunks(ids.len().div_ceil(2).max(1)) {
-                            let lane = lane.to_vec();
+                        if !ids.is_empty() {
                             let client = client.clone();
-                            self.spawn_bg(move |tx, waker| {
-                                for id in lane {
-                                    let started = std::time::Instant::now();
-                                    if let Ok(Some(mut history)) =
-                                        client.quiz_history(course_id, id)
-                                    {
-                                        history.fetched = started;
-                                        let _ = tx.send_blocking(AppMsg::QuizHistoryLoaded(
-                                            course_id, id, history,
-                                        ));
-                                        if let Some(w) = &waker {
-                                            w();
-                                        }
+                            self.spawn_bulk(move |tx, waker| {
+                                let next = std::sync::atomic::AtomicUsize::new(0);
+                                let workers = ids.len().min(4);
+                                std::thread::scope(|scope| {
+                                    for _ in 0..workers {
+                                        let tx = tx.clone();
+                                        let waker = waker.clone();
+                                        let client = &client;
+                                        let ids = &ids;
+                                        let next = &next;
+                                        scope.spawn(move || {
+                                            loop {
+                                                let idx = next.fetch_add(
+                                                    1,
+                                                    std::sync::atomic::Ordering::Relaxed,
+                                                );
+                                                let Some(&id) = ids.get(idx) else { break };
+                                                let started = std::time::Instant::now();
+                                                if let Ok(Some(mut history)) =
+                                                    client.quiz_history(course_id, id)
+                                                {
+                                                    history.fetched = started;
+                                                    let _ = tx.send_blocking(
+                                                        AppMsg::QuizHistoryLoaded(
+                                                            course_id, id, history,
+                                                        ),
+                                                    );
+                                                    if let Some(w) = &waker {
+                                                        w();
+                                                    }
+                                                }
+                                            }
+                                        });
                                     }
-                                }
+                                });
                             });
                         }
                     }
@@ -1791,7 +1800,7 @@ impl RustZone {
                             if !reveal {
                                 self.record_file_read(topic_id);
                             }
-                            self.rebuild_rows();
+                            rows_dirty = true;
                             if reveal {
                                 match platform::show_in_folder(&path) {
                                     Ok(()) => self.push_toast(format!("Showing {title}")),
@@ -1832,7 +1841,7 @@ impl RustZone {
                         }
                     }
                     self.downloads.save();
-                    self.rebuild_rows();
+                    rows_dirty = true;
                     match result {
                         Ok(bytes) => self.push_toast(format!(
                             "Cleared {} of cached files and previews",
@@ -1850,7 +1859,7 @@ impl RustZone {
                         self.downloads.record_unsaved(id, path, revision);
                     }
                     self.downloads.save();
-                    self.rebuild_rows();
+                    rows_dirty = true;
                     if failed == 0 {
                         self.push_toast(format!("Downloaded {count} files"));
                     } else {
@@ -1883,7 +1892,7 @@ impl RustZone {
                     }
                     self.downloads.save();
                     self.course_sync = None;
-                    self.rebuild_rows();
+                    rows_dirty = true;
                     self.push_toast(if cancelled {
                         format!("Sync cancelled after {completed} files")
                     } else {
@@ -2057,12 +2066,30 @@ impl RustZone {
                 }
             }
         }
+        if rows_dirty {
+            self.rebuild_rows();
+        }
         if changed {
             self.resume_pending_assignment();
             self.resume_pending_preview();
         }
         if let Some((_, at)) = &self.toast {
             tx.wake_after(Duration::from_secs(4).saturating_sub(at.elapsed()));
+        }
+        let quiz_save_due = self.quiz.as_mut().and_then(|qs| {
+            let (at, q_ix) = qs.pending_text_save?;
+            let debounce = Duration::from_millis(400);
+            if at.elapsed() >= debounce {
+                qs.pending_text_save = None;
+                Some(q_ix)
+            } else {
+                tx.wake_after(debounce - at.elapsed());
+                None
+            }
+        });
+        if let Some(q_ix) = quiz_save_due {
+            self.save_active_quiz_page(q_ix);
+            changed = true;
         }
         if let Some(qs) = &mut self.quiz
             && qs.page_data.is_some()
@@ -2072,8 +2099,17 @@ impl RustZone {
             let now = Instant::now();
             let displayed = timer.remaining_secs(now).max(0);
             if qs.last_timer_display_secs != Some(displayed) {
+                let prev = qs.last_timer_display_secs;
                 qs.last_timer_display_secs = Some(displayed);
-                changed = true;
+                qs.timer_label.set(crate::views::quiz::format_quiz_countdown(displayed));
+                let warn = timer
+                    .total_limit_secs
+                    .map(|limit| (limit / 5).clamp(60, 300))
+                    .unwrap_or(300);
+                let bucket = |s: i64| if s <= 0 { 0 } else if s <= 60 { 1 } else if s <= warn { 2 } else { 3 };
+                if prev.is_none_or(|p| bucket(p) != bucket(displayed)) {
+                    changed = true;
+                }
             }
             if let Some(delay) = timer.next_tick_delay(now) {
                 tx.wake_after(delay);

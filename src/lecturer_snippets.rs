@@ -49,7 +49,10 @@ impl SnippetStore {
     }
 
     pub fn save(&self) {
-        let _ = cache::write_json_atomic(&Self::path(), self);
+        if cfg!(test) {
+            return;
+        }
+        cache::save_snapshot(Self::path(), self.clone());
     }
 
     pub fn add(&mut self, label: String, body: String) -> bool {

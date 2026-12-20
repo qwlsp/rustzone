@@ -880,9 +880,9 @@ impl DeadlineUpdate {
             let queue = Mutex::new(gaps.into_iter());
             std::thread::scope(|scope| {
                 let (tx, rx) = std::sync::mpsc::channel();
-                // Keep two requests in flight without waiting for the slower
-                // member of a pair before starting the next lookup.
-                for _ in 0..count.min(2) {
+                // Keep up to four requests in flight without waiting for the slower
+                // member before starting the next lookup.
+                for _ in 0..count.min(4) {
                     let tx = tx.clone();
                     let queue = &queue;
                     scope.spawn(move || {
@@ -1411,6 +1411,8 @@ struct ClientCaches {
     token_lock: Arc<Mutex<()>>,
     whoami_id: Option<u64>,
     quiz_lists: HashMap<u64, (std::time::Instant, Arc<str>)>,
+    quiz_list_locks: HashMap<u64, Arc<Mutex<()>>>,
+    course_paths: HashMap<u64, String>,
     lecturer_courses: std::collections::HashSet<u64>,
     actors: std::collections::HashMap<String, (String, Option<PathBuf>)>,
 }
@@ -1898,7 +1900,44 @@ impl Client {
             .map(|(_, text)| Arc::clone(text))
     }
 
+    pub(crate) fn course_content_path(&self, course: u64) -> Result<String> {
+        if let Some(path) = self
+            .caches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .course_paths
+            .get(&course)
+            .cloned()
+        {
+            return Ok(path);
+        }
+        let info: serde_json::Value =
+            self.json(&format!("/d2l/api/lp/{}/courses/{course}", self.lp))?;
+        let path = info["Path"]
+            .as_str()
+            .context("Missing course content folder")?
+            .to_owned();
+        self.caches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .course_paths
+            .insert(course, path.clone());
+        Ok(path)
+    }
+
     pub(crate) fn quiz_list<T: DeserializeOwned>(&self, id: u64) -> Result<T> {
+        if let Some(text) = self.cached_quiz_list(id) {
+            return Ok(serde_json::from_str(&text)?);
+        }
+        let lock = self
+            .caches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .quiz_list_locks
+            .entry(id)
+            .or_default()
+            .clone();
+        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(text) = self.cached_quiz_list(id) {
             return Ok(serde_json::from_str(&text)?);
         }
@@ -2037,7 +2076,7 @@ impl Client {
             .clone();
         let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((token, at)) = slot.as_ref()
-            && at.elapsed() < Duration::from_secs(60)
+            && at.elapsed() < Duration::from_secs(1200)
         {
             return Ok(token.clone());
         }
@@ -2530,7 +2569,7 @@ impl Client {
             "/d2l/api/le/{}/{course_id}/dropbox/folders/{folder_id}",
             self.le
         );
-        let (folder, (submissions_json, fallback, rubrics), history, list) =
+        let (folder, (submissions_json, fallback), rubric_defs, history, list) =
             std::thread::scope(|scope| {
                 let subs = scope.spawn(|| {
                     let subs = self.json::<Vec<serde_json::Value>>(&format!(
@@ -2551,11 +2590,14 @@ impl Client {
                     } else {
                         None
                     };
-                    let rubrics = embedded
-                        .or_else(|| fallback.as_ref().map(|(_, fb)| fb))
-                        .map(|fb| self.rubric_reports(course_id, folder_id, fb))
-                        .unwrap_or_default();
-                    (subs, fallback, rubrics)
+                    (subs, fallback)
+                });
+                let rubric_defs = scope.spawn(|| {
+                    self.json::<Vec<serde_json::Value>>(&format!(
+                        "/d2l/api/le/{}/{course_id}/rubrics/?objectType=Dropbox&objectId={folder_id}",
+                        self.le
+                    ))
+                    .unwrap_or_default()
                 });
                 let history = scope.spawn(|| {
                     self.get_text(&format!(
@@ -2580,10 +2622,20 @@ impl Client {
                 (
                     self.json::<serde_json::Value>(&root),
                     subs.join().unwrap(),
+                    rubric_defs.join().unwrap(),
                     history.join().unwrap(),
                     list.join().unwrap(),
                 )
             });
+        let rubrics = submissions_json
+            .as_ref()
+            .ok()
+            .and_then(|s| s.first())
+            .and_then(|s| s.get("Feedback"))
+            .filter(|v| !v.is_null())
+            .or_else(|| fallback.as_ref().map(|(_, fb)| fb))
+            .map(|fb| self.rubric_reports_with_defs(course_id, &rubric_defs, fb))
+            .unwrap_or_default();
         let folder = folder?;
         let name = folder
             .get("Name")
@@ -3149,6 +3201,15 @@ impl Client {
     pub fn download_with_progress(
         &self,
         topic: &Topic,
+        on_progress: impl FnMut(u64, Option<u64>),
+    ) -> Result<PathBuf> {
+        self.download_with_progress_cancel(topic, None, on_progress)
+    }
+
+    pub fn download_with_progress_cancel(
+        &self,
+        topic: &Topic,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
         mut on_progress: impl FnMut(u64, Option<u64>),
     ) -> Result<PathBuf> {
         ensure!(topic.file(), "This resource should open in your browser.");
@@ -3202,7 +3263,7 @@ impl Client {
                     0o600,
                     matches!(topic.kind().as_str(), "HTML" | "HTM"),
                     report,
-                    None,
+                    cancel,
                     tag.as_deref(),
                 )?;
                 crate::cache::touch_download(&self.cache, &target);
@@ -3219,7 +3280,20 @@ impl Client {
                 report(m.len(), Some(m.len()));
             }
         } else {
-            self.download_to_with_progress(topic, &target, 0o600, report)?;
+            let source = if topic.hosted_video() {
+                self.video_url(topic)?
+            } else {
+                topic.url.clone()
+            };
+            self.transfer_file(
+                &source,
+                &target,
+                0o600,
+                matches!(topic.kind().as_str(), "HTML" | "HTM"),
+                report,
+                cancel,
+                None,
+            )?;
             crate::cache::touch_download(&self.cache, &target);
         }
         Ok(target)
@@ -3440,8 +3514,10 @@ impl Client {
             })?;
         }
         let started = std::time::Instant::now();
+        // Skip the range probe for HTML topics so gzip/brotli compression stays enabled in 1 RTT.
+        let initial_range = (!allow_html).then_some((ranges::PROBE, ""));
         let (mut response, mut resolved) =
-            self.file_request(url.as_str(), Some((ranges::PROBE, "")), validator)?;
+            self.file_request(url.as_str(), initial_range, validator)?;
         if response.status() == 304 && target.is_file() {
             if let Ok(meta) = fs::metadata(target) {
                 on_progress(meta.len(), Some(meta.len()));
