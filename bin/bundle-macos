@@ -137,9 +137,8 @@ echo "Bundled $APP (v${VERSION}, ${ARCH}, signed with '${SIGN_ID}')"
 
 if [[ "$MAKE_DMG" -eq 1 ]]; then
   DMG="target/release/RustZone-${VERSION}-${ARCH}.dmg"
-  RW_DMG="$TMP_DIR/RustZone-rw.dmg"
   VOL_NAME="RustZone ${VERSION}"
-  rm -f "$DMG" "$RW_DMG"
+  rm -f "$DMG"
   STAGING="$TMP_DIR/dmg-staging"
   mkdir -p "$STAGING/.background"
   cp -R "$APP" "$STAGING/"
@@ -160,7 +159,24 @@ if [[ "$MAKE_DMG" -eq 1 ]]; then
     cp "$APP/Contents/Resources/RustZone.icns" "$STAGING/.VolumeIcon.icns"
   fi
 
-  hdiutil create -volname "$VOL_NAME" -srcfolder "$STAGING" -ov -format UDRW -fs HFS+ "$RW_DMG"
+  # A failed create can leave the image busy. Use a fresh path for each retry.
+  for attempt in 1 2 3 4; do
+    RW_DMG="$TMP_DIR/RustZone-rw-$attempt.dmg"
+    if LC_ALL=C hdiutil create -volname "$VOL_NAME" -srcfolder "$STAGING" \
+        -format UDRW -fs HFS+ "$RW_DMG" 2>"$TMP_DIR/create.log"; then
+      cat "$TMP_DIR/create.log" >&2
+      break
+    else
+      status=$?
+    fi
+    cat "$TMP_DIR/create.log" >&2
+    if [[ "$attempt" -eq 4 ]] || ! grep -Fq 'Resource busy' "$TMP_DIR/create.log"; then
+      exit "$status"
+    fi
+    delay=$((attempt * 5))
+    echo "DMG creation busy, retrying in ${delay}s..." >&2
+    sleep "$delay"
+  done
 
   MOUNT_POINT="$TMP_DIR/dmg-mount"
   ATTACH_OUT="$(hdiutil attach -mountpoint "$MOUNT_POINT" -readwrite -noverify -noautoopen "$RW_DMG" 2>&1 || true)"
