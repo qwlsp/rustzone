@@ -1538,7 +1538,7 @@ impl Client {
     pub fn connect_reusing(cookie_file: &Path, previous: Option<Self>) -> Result<Self> {
         let raw = fs::read_to_string(cookie_file).with_context(|| {
             if cfg!(target_os = "android") {
-                "Sign in to DMU LearningZone to load your courses.".to_owned()
+                crate::ANDROID_SESSION_MISSING.to_owned()
             } else {
                 format!(
                     "Cannot read session file {}. Click the key icon to paste your LearningZone cookie, or use --cookie PATH.",

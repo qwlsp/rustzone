@@ -87,8 +87,11 @@ pub use note_editor::NoteEditor;
 
 static CLI_OPTIONS: OnceLock<Mutex<Option<cli::CliOptions>>> = OnceLock::new();
 
+const ANDROID_SESSION_MISSING: &str = "Sign in to DMU LearningZone to load your courses.";
+
 fn looks_like_auth_error(error: &str) -> bool {
-    error.contains("expired")
+    error == ANDROID_SESSION_MISSING
+        || error.contains("expired")
         || error.contains("sign-in")
         || error.contains("Cannot read session file")
         || error.contains("denied access")
@@ -8323,6 +8326,75 @@ mod assignment_submission_tests {
         assert_eq!(parent.zip.as_ref().unwrap().files, 1);
         s.navigate_back();
         assert!(s.doc_preview.is_none());
+    }
+
+    #[test]
+    fn missing_session_requests_recovery_on_mobile_and_desktop() {
+        assert!(looks_like_auth_error(ANDROID_SESSION_MISSING));
+        assert!(looks_like_auth_error("Cannot read session file /example"));
+        assert!(looks_like_auth_error("Your LearningZone session expired."));
+        assert!(!looks_like_auth_error("Network unreachable"));
+    }
+
+    #[test]
+    fn cancelled_silent_login_does_not_launch_a_followup_browser() {
+        for outcome in [
+            auth::LoginOutcome::MfaRequired,
+            auth::LoginOutcome::NeedsInteractive("startup timed out".into()),
+        ] {
+            let mut rt = runtime();
+            let s = &mut rt.state;
+            s.auth_in_progress = true;
+            s.has_saved_credentials = true;
+            s.auth_cancel = Some(Arc::new(std::sync::atomic::AtomicBool::new(false)));
+            s.cancel_browser_login();
+            s.tx_msg
+                .try_send(AppMsg::AuthFinished {
+                    silent: true,
+                    from_credentials_form: false,
+                    saved_username: None,
+                    result: Ok(auth::LoginReport {
+                        outcome,
+                        credentials_saved: false,
+                        keyring_warning: None,
+                    }),
+                })
+                .unwrap();
+            rt.update(|s, tx| {
+                s.poll(0.1, tx);
+            });
+            assert!(!rt.state.auth_in_progress);
+            assert!(rt.state.auth_cancel.is_none());
+            assert!(rt.state.status_message.is_none());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn refresh_can_recheck_an_unavailable_keyring() {
+        let mut rt = runtime();
+        let s = &mut rt.state;
+        s.silent_reauth_tried = true;
+        s.has_saved_credentials = false;
+        s.auth_in_progress = true;
+        s.tx_msg
+            .try_send(AppMsg::AuthFinished {
+                silent: true,
+                from_credentials_form: false,
+                saved_username: None,
+                result: Ok(auth::LoginReport {
+                    outcome: auth::LoginOutcome::NeedsInteractive(auth::KEYRING_UNAVAILABLE.into()),
+                    credentials_saved: false,
+                    keyring_warning: None,
+                }),
+            })
+            .unwrap();
+        rt.update(|s, tx| {
+            s.poll(0.1, tx);
+        });
+        assert!(!rt.state.silent_reauth_tried);
+        assert!(!rt.state.auth_in_progress);
+        assert!(rt.state.error.as_deref().unwrap().contains("refresh"));
     }
 
     #[test]

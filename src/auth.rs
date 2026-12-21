@@ -380,6 +380,26 @@ pub fn load_credentials() -> Option<SavedCredentials> {
     }
 }
 
+pub(crate) const KEYRING_UNAVAILABLE: &str = "saved credentials unavailable in keyring";
+
+// Secret Service can start after the desktop. Only retry a quick miss while
+// restoring an existing session, never a password submission or a slow prompt.
+pub(crate) fn probe_saved_credentials(
+    restoring: bool,
+    mut lookup: impl FnMut() -> bool,
+    wait: impl FnOnce(Duration),
+) -> bool {
+    let start = Instant::now();
+    if lookup() {
+        return true;
+    }
+    if !restoring || start.elapsed() >= Duration::from_secs(1) {
+        return false;
+    }
+    wait(Duration::from_secs(2));
+    lookup()
+}
+
 pub fn has_saved_credentials() -> bool {
     #[cfg(target_os = "macos")]
     {
@@ -914,8 +934,23 @@ enum MonitorResult {
     RetryableStartupExit(std::process::ExitStatus),
 }
 
-fn should_retry_browser_startup(exit_code: Option<i32>, windows: bool) -> bool {
-    exit_code == Some(CHROMIUM_EXIT_PROFILE_IN_USE) || (windows && exit_code == Some(0))
+fn should_retry_browser_startup(exit_code: Option<i32>, allow_handoff: bool) -> bool {
+    exit_code == Some(CHROMIUM_EXIT_PROFILE_IN_USE) || (allow_handoff && exit_code == Some(0))
+}
+
+// Chromium can relaunch or delegate to another process. Allow the new process
+// to start listening and tolerate short gaps between page targets.
+fn browser_gone(
+    missing_since: &mut Option<Instant>,
+    launcher_exited: bool,
+    responding: bool,
+    now: Instant,
+) -> bool {
+    if !launcher_exited || responding {
+        *missing_since = None;
+        return false;
+    }
+    now.duration_since(*missing_since.get_or_insert(now)) >= Duration::from_secs(2)
 }
 
 #[cfg(not(target_os = "android"))]
@@ -1226,7 +1261,7 @@ pub fn browser_login_with_options(
                         "headless browser exited during startup ({status})"
                     ))
                 } else {
-                    // On Windows, Chromium can hand off the launch to an existing browser
+                    // On Windows and macOS, Chromium can hand off the launch to an existing browser
                     // for this profile and exit successfully, leaving our debug port unopened.
                     // An isolated profile also avoids an explicit profile-in-use error.
                     let nonce = std::time::SystemTime::now()
@@ -1402,12 +1437,26 @@ fn monitor_cdp_for_cookies(
     let version_url = format!("http://127.0.0.1:{port}/json/version");
     let list_url = format!("http://127.0.0.1:{port}/json/list");
     let start = Instant::now();
+    let mut missing_since = None;
     let ws_url = loop {
         if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             return Ok(MonitorResult::Outcome(LoginOutcome::Cancelled));
         }
-        if let Some(status) = child.try_wait()? {
-            if should_retry_browser_startup(status.code(), cfg!(target_os = "windows")) {
+        if let Ok(mut resp) = agent.get(&version_url).call()
+            && resp.status().as_u16() == 200
+            && let Ok(ver) = resp.body_mut().read_json::<CdpVersion>()
+        {
+            break ver.ws_url;
+        }
+        if let Some(status) = child.try_wait()?
+            && (status.code() != Some(0)
+                || browser_gone(&mut missing_since, true, false, Instant::now())
+                || start.elapsed() > Duration::from_secs(12))
+        {
+            if should_retry_browser_startup(
+                status.code(),
+                cfg!(any(target_os = "windows", target_os = "macos")),
+            ) {
                 return Ok(MonitorResult::RetryableStartupExit(status));
             }
             if silent {
@@ -1425,15 +1474,10 @@ fn monitor_cdp_for_cookies(
             }
             bail!("Timed out waiting for the sign-in browser to start.");
         }
-        if let Ok(mut resp) = agent.get(&version_url).call()
-            && resp.status().as_u16() == 200
-            && let Ok(ver) = resp.body_mut().read_json::<CdpVersion>()
-        {
-            break ver.ws_url;
-        }
         std::thread::sleep(Duration::from_millis(50));
     };
 
+    missing_since = None;
     let mut ws = CdpSocket::connect(&ws_url)?;
     let timeout = if silent {
         Duration::from_secs(45)
@@ -1484,14 +1528,6 @@ fn monitor_cdp_for_cookies(
             let _ = ws.close_browser(&mut req_id);
             return Ok(MonitorResult::Outcome(LoginOutcome::Cancelled));
         }
-        if child.try_wait()?.is_some() {
-            if silent {
-                return Ok(MonitorResult::Outcome(LoginOutcome::NeedsInteractive(
-                    "headless browser closed unexpectedly".into(),
-                )));
-            }
-            bail!("Sign-in window was closed before login finished.");
-        }
         if poll_start.elapsed() > timeout {
             if silent {
                 return Ok(MonitorResult::Outcome(LoginOutcome::NeedsInteractive(
@@ -1526,6 +1562,19 @@ fn monitor_cdp_for_cookies(
             .and_then(|mut r| r.body_mut().read_json::<Vec<CdpTarget>>().ok())
             .and_then(pick_auth_page);
 
+        if browser_gone(
+            &mut missing_since,
+            child.try_wait()?.is_some(),
+            active_page.is_some(),
+            Instant::now(),
+        ) {
+            if silent {
+                return Ok(MonitorResult::Outcome(LoginOutcome::NeedsInteractive(
+                    "headless browser closed unexpectedly".into(),
+                )));
+            }
+            bail!("Sign-in window was closed before login finished.");
+        }
         let on_auth_bounce = active_page
             .as_ref()
             .is_some_and(|p| is_auth_bounce_url(&p.url));
@@ -1664,9 +1713,7 @@ fn handle_page_step(
                     .idp_seen_without_creds_at
                     .get_or_insert_with(Instant::now);
                 if first.elapsed() > Duration::from_millis(1800) {
-                    return PageAction::NeedsInteractive(
-                        "saved credentials unavailable in keyring".into(),
-                    );
+                    return PageAction::NeedsInteractive(KEYRING_UNAVAILABLE.into());
                 }
             }
             return PageAction::Continue;
@@ -2316,13 +2363,47 @@ mod tests {
     use super::*;
 
     #[test]
-    fn retries_clean_browser_startup_exit_only_on_windows() {
+    fn keyring_probe_only_retries_a_miss_during_restore() {
+        let mut attempts = 0;
+        assert!(probe_saved_credentials(
+            true,
+            || {
+                attempts += 1;
+                attempts == 2
+            },
+            |_| {}
+        ));
+        assert_eq!(attempts, 2);
+        assert!(!probe_saved_credentials(false, || false, |_| panic!()));
+        assert!(probe_saved_credentials(true, || true, |_| panic!()));
+        assert!(!probe_saved_credentials(true, || false, |_| {}));
+    }
+
+    #[test]
+    fn launcher_exit_only_ends_login_after_sustained_page_loss() {
+        let mut missing = None;
+        let now = Instant::now();
+        let later = now + Duration::from_secs(3);
+        assert!(!browser_gone(&mut missing, true, false, now));
+        assert!(!browser_gone(&mut missing, true, true, later));
+        assert!(!browser_gone(&mut missing, true, false, later));
+        assert!(browser_gone(
+            &mut missing,
+            true,
+            false,
+            later + Duration::from_secs(2)
+        ));
+        assert!(!browser_gone(&mut missing, false, false, later));
+    }
+
+    #[test]
+    fn retries_clean_startup_exit_on_handoff_platforms() {
         assert!(should_retry_browser_startup(Some(0), true));
         assert!(!should_retry_browser_startup(Some(0), false));
-        for windows in [true, false] {
-            assert!(should_retry_browser_startup(Some(21), windows));
-            assert!(!should_retry_browser_startup(Some(1), windows));
-            assert!(!should_retry_browser_startup(None, windows));
+        for handoff in [true, false] {
+            assert!(should_retry_browser_startup(Some(21), handoff));
+            assert!(!should_retry_browser_startup(Some(1), handoff));
+            assert!(!should_retry_browser_startup(None, handoff));
         }
     }
 

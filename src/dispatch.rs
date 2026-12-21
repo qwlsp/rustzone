@@ -636,8 +636,25 @@ impl RustZone {
                     result,
                 } => {
                     self.auth_in_progress = false;
-                    self.auth_cancel = None;
+                    let cancelled = self
+                        .auth_cancel
+                        .take()
+                        .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed));
                     self.status_message = None;
+                    // Cancel can arrive after a silent result was queued. Never open
+                    // another window in that case. Honor a completed sign-in.
+                    let result = result.map(|mut report| {
+                        if cancelled
+                            && matches!(
+                                report.outcome,
+                                auth::LoginOutcome::MfaRequired
+                                    | auth::LoginOutcome::NeedsInteractive(_)
+                            )
+                        {
+                            report.outcome = auth::LoginOutcome::Cancelled;
+                        }
+                        report
+                    });
                     match result {
                         Ok(report) => match report.outcome {
                             auth::LoginOutcome::SignedIn => {
@@ -740,6 +757,16 @@ impl RustZone {
                                         );
                                         self.status_message =
                                             Some(format!("Auto sign-in needs browser ({reason})…"));
+                                    } else if cfg!(target_os = "linux")
+                                        && !self.has_saved_credentials
+                                        && reason == auth::KEYRING_UNAVAILABLE
+                                    {
+                                        // A later Refresh can retry once the keyring is unlocked.
+                                        self.has_saved_credentials = false;
+                                        self.silent_reauth_tried = false;
+                                        self.error = Some(
+                                            "Saved sign-in unavailable. Unlock your keyring and refresh, or sign in.".into(),
+                                        );
                                     } else if self.has_saved_credentials {
                                         self.start_browser_login(false);
                                         self.status_message =
@@ -2033,6 +2060,9 @@ impl RustZone {
                         self.error = None;
                         self.start_browser_login(true);
                     } else {
+                        if !can_reauth {
+                            self.silent_reauth_tried = false;
+                        }
                         self.error = Some(original_error);
                     }
                 }
@@ -2056,8 +2086,16 @@ impl RustZone {
                             // CookieManager.getInstance() never cold-loads Chromium on the main thread.
                             self.checking_reauth = true;
                             let orig = e;
+                            let cookie = self.cookie_file.clone();
                             self.spawn_bg(move |tx, waker| {
-                                let saved_credentials = auth::has_saved_credentials();
+                                let saved_credentials = auth::probe_saved_credentials(
+                                    cfg!(target_os = "linux")
+                                        && instance::dmu()
+                                        && cookie.is_file()
+                                        && auth::keyring_available(),
+                                    auth::has_saved_credentials,
+                                    std::thread::sleep,
+                                );
                                 let can_reauth = saved_credentials || auth::has_saved_profile();
                                 let _ = tx.send_blocking(AppMsg::SilentReauthCheckResult {
                                     saved_credentials,
