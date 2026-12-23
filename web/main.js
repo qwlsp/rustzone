@@ -354,3 +354,39 @@
     }).observe(document.body);
   }
 })();
+
+// Let visitors inspect the original screenshots without leaving the page.
+(() => {
+  const viewer = document.querySelector(".viewer");
+  const zoom = viewer.querySelector(".viewer-image");
+  const preview = zoom.querySelector("img");
+
+  for (const frame of document.querySelectorAll(".shot, .card-shot")) {
+    const image = frame.querySelector("img");
+    const expand = document.createElement("button");
+    expand.className = "expand-shot";
+    expand.setAttribute("aria-label", "Enlarge " + image.alt);
+    expand.addEventListener("click", () => {
+      viewer.querySelector("#viewer-title").textContent = image.alt;
+      preview.src = image.src;
+      zoom.setAttribute("aria-pressed", "false");
+      viewer.showModal();
+    });
+    frame.append(expand);
+  }
+
+  zoom.addEventListener("click", (event) => {
+    const enlarge = zoom.getAttribute("aria-pressed") !== "true";
+    const rect = preview.getBoundingClientRect();
+    const x = event.detail ? (event.clientX - rect.left) / rect.width : 0.5;
+    const y = event.detail ? (event.clientY - rect.top) / rect.height : 0.5;
+    zoom.setAttribute("aria-pressed", String(enlarge));
+    if (enlarge) {
+      zoom.scrollLeft = x * preview.width - zoom.clientWidth / 2;
+      zoom.scrollTop = y * preview.height - zoom.clientHeight / 2;
+    }
+  });
+  viewer.addEventListener("click", (event) => {
+    if (event.target === viewer) viewer.close();
+  });
+})();
