@@ -8,7 +8,7 @@
   <meta property="og:title" content="RustZone | LearningZone, finally fast">
   <meta property="og:description" content="A native Brightspace client for students and lecturers, written in Rust.">
   <meta property="og:image" content="assets/desktop.webp">
-  <meta name="theme-color" content="#000000">
+  <meta name="theme-color" content="#101010">
   <link rel="icon" href="assets/logo.svg" type="image/svg+xml">
   <link rel="preconnect" href="https://rsms.me">
   <link rel="stylesheet" href="https://rsms.me/inter/inter.css">
@@ -79,11 +79,23 @@
 
         <!-- Things to throw around. They hover here until you scroll, then gravity takes over. -->
         <div class="tiles" aria-hidden="true">
-          <span class="tile" data-k="logo"><span class="tile-card obj-app"><img src="assets/logo.svg" alt=""></span></span>
-          <span class="tile" data-k="ctrl"><span class="tile-card key">Ctrl</span></span>
-          <span class="tile" data-k="k"><span class="tile-card key">K</span></span>
-          <span class="tile" data-k="grade" data-shape="circle"><span class="tile-card sticker"><b>A+</b><small>89/100</small></span></span>
+          <span class="tile" data-k="coffee">
+            <span class="tile-card receipt">
+              <b>CAMPUS CAFÉ</b>
+              <span>Espresso ×4</span>
+              <span>Sleep &nbsp; 0h</span>
+              <small>03:42 AM</small>
+            </span>
+          </span>
+          <span class="tile" data-k="draft">
+            <span class="tile-card draft"><b>PDF</b><span>final_FINAL_v7.pdf</span></span>
+          </span>
+          <span class="tile" data-k="battery">
+            <span class="tile-card battery"><b>1%</b><span>Social battery</span></span>
+          </span>
           <span class="tile" data-k="note"><span class="tile-card note">CW1 due<br>Friday!!<br><s>panic</s> ok</span></span>
+          <span class="tile" data-k="group"><span class="tile-card note note-group"><span>Group work<br>Me, myself<br>&amp; I</span></span></span>
+          <span class="tile" data-k="alarm"><span class="tile-card note note-alarm"><span>9am lecture<br><s>set alarm</s><br>watch replay</span></span></span>
         </div>
       </div>
     </section>
@@ -91,18 +103,8 @@
     <!-- FILE TYPES -->
     <section class="section formats">
       <p class="eyebrow">Built-in viewers</p>
-      <h2>Every file opens right here.<br><span class="dim">Search it, copy from it, done.</span></h2>
-      <ul class="chips">
-        <li style="--c:#ff5b5b">PDF</li>
-        <li style="--c:#5aa8ff">DOCX</li>
-        <li style="--c:#ff9d3c">PPTX</li>
-        <li style="--c:#3ddc6b">XLSX</li>
-        <li style="--c:#3ddc6b">ODS</li>
-        <li style="--c:#e6bf1e">HTML</li>
-        <li style="--c:#c792ff">Code</li>
-        <li style="--c:#9aa0a6">ZIP</li>
-        <li style="--c:#ff6fae">Video</li>
-      </ul>
+      <h2>Open course files in RustZone.</h2>
+      <p class="lead">Read PDFs, Word documents and slides. View spreadsheets, HTML and code, browse ZIP archives or watch videos.</p>
     </section>
 
     <!-- FEATURES -->
@@ -115,42 +117,42 @@
             <h3><kbd>Ctrl</kbd><kbd>K</kbd> Jump anywhere</h3>
             <p>One search box for every course, file, deadline, command and theme. It even searches inside documents.</p>
           </div>
-          <div class="card-shot"><img src="assets/features/palette.webp" alt="Quick Jump search palette" loading="lazy"></div>
+          <div class="card-shot shot-palette"><img src="assets/features/palette.png" alt="Quick Jump search palette" loading="lazy"></div>
         </article>
         <article class="card card-tall" data-solid>
           <div class="card-text">
             <h3>Nothing slips by</h3>
             <p>Announcements, new content and grades land in one feed, with desktop notifications.</p>
           </div>
-          <div class="card-shot card-shot-tall"><img src="assets/features/notifications.webp" alt="Notifications panel" loading="lazy"></div>
+          <div class="card-shot shot-notifications"><img src="assets/features/notifications.png" alt="Notifications panel" loading="lazy"></div>
         </article>
-        <article class="card" data-solid>
+        <article class="card card-quiz" data-solid>
           <div class="card-text">
             <h3>Take quizzes</h3>
             <p>Timer, autosave and flagged questions, without the page reloading on you.</p>
           </div>
           <div class="card-shot"><img src="assets/features/quiz.webp" alt="Quiz in progress" loading="lazy"></div>
         </article>
-        <article class="card card-wide" data-solid>
+        <article class="card card-rubric" data-solid>
           <div class="card-text">
             <h3>See exactly where the marks went</h3>
             <p>Rubrics, scores and feedback for every assignment, laid out so you can actually read them.</p>
           </div>
           <div class="card-shot"><img src="assets/features/rubric.webp" alt="Assignment rubric with scores" loading="lazy"></div>
         </article>
-        <article class="card card-wide" data-solid>
+        <article class="card card-report" data-solid>
           <div class="card-text">
             <h3>Submit and check Turnitin</h3>
             <p>Hand in work, see your submission history, due dates and similarity score on one page.</p>
           </div>
           <div class="card-shot"><img src="assets/features/report.webp" alt="Assignment submission with Turnitin score" loading="lazy"></div>
         </article>
-        <article class="card" data-solid>
+        <article class="card card-settings" data-solid>
           <div class="card-text">
             <h3>Make it yours</h3>
             <p>A dozen themes, your own fonts and zoom from 50% to 250%.</p>
           </div>
-          <div class="card-shot"><img src="assets/features/settings.webp" alt="Appearance settings with themes" loading="lazy"></div>
+          <div class="card-shot shot-settings"><img src="assets/features/settings.png" alt="Appearance settings with themes" loading="lazy"></div>
         </article>
       </div>
 
@@ -215,6 +217,14 @@
       </nav>
     </div>
   </footer>
+
+  <dialog class="viewer" aria-labelledby="viewer-title">
+    <form method="dialog">
+      <span id="viewer-title"></span>
+      <button class="btn" autofocus>Close</button>
+    </form>
+    <button class="viewer-image" aria-label="Full resolution" aria-pressed="false"><img alt=""></button>
+  </dialog>
 
   <script src="vendor/matter.min.js" defer></script>
   <script src="main.js" defer></script>
