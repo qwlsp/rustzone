@@ -1,0 +1,222 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>RustZone | LearningZone, finally fast</title>
+  <meta name="description" content="RustZone is a fast, native Brightspace and DMU LearningZone client for students and lecturers. Built in Rust for Linux, macOS, Windows and Android.">
+  <meta property="og:title" content="RustZone | LearningZone, finally fast">
+  <meta property="og:description" content="A native Brightspace client for students and lecturers, written in Rust.">
+  <meta property="og:image" content="assets/desktop.webp">
+  <meta name="theme-color" content="#000000">
+  <link rel="icon" href="assets/logo.svg" type="image/svg+xml">
+  <link rel="preconnect" href="https://rsms.me">
+  <link rel="stylesheet" href="https://rsms.me/inter/inter.css">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Caveat:wght@600&display=swap">
+  <link rel="stylesheet" href="style.css">
+  <script>document.documentElement.classList.add("js")</script>
+</head>
+<body>
+  <nav class="nav">
+    <div class="nav-inner">
+      <a class="brand" href="#" aria-label="RustZone home">
+        <img src="assets/logo.svg" alt="" width="28" height="28">
+        <span>Rust<b>Zone</b></span>
+      </a>
+      <div class="nav-links">
+        <a href="#features">Features</a>
+        <a href="#lecturers">Lecturers</a>
+        <a href="#download">Download</a>
+        <a class="nav-gh" href="https://github.com/qwlsp/rustzone" target="_blank" rel="noopener">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M12 .5a11.5 11.5 0 0 0-3.64 22.41c.58.1.79-.25.79-.56v-2c-3.2.7-3.88-1.37-3.88-1.37-.53-1.33-1.28-1.69-1.28-1.69-1.05-.71.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.77 2.7 1.26 3.36.96.1-.75.4-1.26.73-1.55-2.55-.29-5.24-1.28-5.24-5.69 0-1.26.45-2.28 1.18-3.09-.12-.29-.51-1.46.11-3.05 0 0 .97-.31 3.17 1.18a11 11 0 0 1 5.77 0c2.2-1.49 3.17-1.18 3.17-1.18.62 1.59.23 2.76.11 3.05.74.81 1.18 1.83 1.18 3.09 0 4.42-2.7 5.39-5.26 5.68.41.36.78 1.06.78 2.14v3.17c0 .31.21.67.8.56A11.5 11.5 0 0 0 12 .5Z"/></svg>
+          <span>Star on GitHub</span>
+        </a>
+      </div>
+    </div>
+  </nav>
+
+  <main>
+    <!-- HERO -->
+    <section class="hero">
+      <div class="hero-copy">
+        <h1 data-rise><span>LearningZone,</span> <span>finally</span> <span>fast.</span></h1>
+        <p data-rise style="--d:90ms">A native Brightspace client for students and lecturers, written in Rust. Courses, deadlines, grades and every file type, <strong>without a browser tab in sight</strong>.</p>
+        <div class="dl" data-rise style="--d:180ms">
+          <a class="btn btn-main" href="https://github.com/qwlsp/rustzone/releases/latest" data-download>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 15V3"/><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m7 10 5 5 5-5"/></svg>
+            <span data-download-label>Download RustZone</span>
+          </a>
+          <a class="btn" href="https://aur.archlinux.org/packages/rustzone-bin" target="_blank" rel="noopener">
+            <span class="mono">yay -S rustzone-bin</span>
+          </a>
+        </div>
+        <p class="platforms" data-rise style="--d:260ms">Free and open source. Linux, macOS, Windows and Android.</p>
+      </div>
+
+      <div class="hero-stage">
+        <figure class="shot shot-desktop" data-solid>
+          <img src="assets/desktop.webp" alt="RustZone dashboard with courses, files and calendar" width="1440" height="940">
+        </figure>
+        <figure class="shot shot-phone" data-solid>
+          <div class="phone">
+            <i class="phone-btn phone-btn-action"></i><i class="phone-btn phone-btn-vol1"></i><i class="phone-btn phone-btn-vol2"></i><i class="phone-btn phone-btn-power"></i>
+            <div class="phone-screen">
+              <div class="status">
+                <span class="status-time">9:41</span>
+                <span class="island"></span>
+                <span class="status-icons">
+                  <svg viewBox="0 0 18 12"><rect x="0" y="8" width="3" height="4" rx="1"/><rect x="5" y="5.5" width="3" height="6.5" rx="1"/><rect x="10" y="3" width="3" height="9" rx="1"/><rect x="15" y="0" width="3" height="12" rx="1"/></svg>
+                  <svg viewBox="0 0 16 12"><path d="M8 2.2c2.3 0 4.4.9 6 2.4l1.3-1.3A10.3 10.3 0 0 0 8 .3C5.2.3 2.6 1.4.7 3.3L2 4.6a8.4 8.4 0 0 1 6-2.4Zm0 3.7c1.3 0 2.5.5 3.4 1.3l1.3-1.3A6.6 6.6 0 0 0 8 4C6.2 4 4.6 4.7 3.3 5.9l1.3 1.3c.9-.8 2.1-1.3 3.4-1.3Zm0 3.6c-.5 0-1 .2-1.3.6L8 11.4l1.3-1.3c-.3-.4-.8-.6-1.3-.6Z"/></svg>
+                  <svg viewBox="0 0 27 12"><rect x=".5" y=".5" width="23" height="11" rx="3.5" fill="none" stroke="currentColor" opacity=".4"/><rect x="2" y="2" width="17" height="8" rx="2"/><path d="M25 4v4c.8-.3 1.3-1.1 1.3-2S25.8 4.3 25 4Z" opacity=".4"/></svg>
+                </span>
+              </div>
+              <img src="assets/phone.webp" alt="RustZone on Android" width="390" height="800">
+              <span class="home-bar"></span>
+            </div>
+          </div>
+        </figure>
+
+        <!-- Things to throw around. They hover here until you scroll, then gravity takes over. -->
+        <div class="tiles" aria-hidden="true">
+          <span class="tile" data-k="logo"><span class="tile-card obj-app"><img src="assets/logo.svg" alt=""></span></span>
+          <span class="tile" data-k="ctrl"><span class="tile-card key">Ctrl</span></span>
+          <span class="tile" data-k="k"><span class="tile-card key">K</span></span>
+          <span class="tile" data-k="grade" data-shape="circle"><span class="tile-card sticker"><b>A+</b><small>89/100</small></span></span>
+          <span class="tile" data-k="note"><span class="tile-card note">CW1 due<br>Friday!!<br><s>panic</s> ok</span></span>
+        </div>
+      </div>
+    </section>
+
+    <!-- FILE TYPES -->
+    <section class="section formats">
+      <p class="eyebrow">Built-in viewers</p>
+      <h2>Every file opens right here.<br><span class="dim">Search it, copy from it, done.</span></h2>
+      <ul class="chips">
+        <li style="--c:#ff5b5b">PDF</li>
+        <li style="--c:#5aa8ff">DOCX</li>
+        <li style="--c:#ff9d3c">PPTX</li>
+        <li style="--c:#3ddc6b">XLSX</li>
+        <li style="--c:#3ddc6b">ODS</li>
+        <li style="--c:#e6bf1e">HTML</li>
+        <li style="--c:#c792ff">Code</li>
+        <li style="--c:#9aa0a6">ZIP</li>
+        <li style="--c:#ff6fae">Video</li>
+      </ul>
+    </section>
+
+    <!-- FEATURES -->
+    <section class="section" id="features">
+      <p class="eyebrow">For students</p>
+      <h2>Everything LearningZone does.<br><span class="dim">None of the waiting.</span></h2>
+      <div class="bento">
+        <article class="card card-wide" data-solid>
+          <div class="card-text">
+            <h3><kbd>Ctrl</kbd><kbd>K</kbd> Jump anywhere</h3>
+            <p>One search box for every course, file, deadline, command and theme. It even searches inside documents.</p>
+          </div>
+          <div class="card-shot"><img src="assets/features/palette.webp" alt="Quick Jump search palette" loading="lazy"></div>
+        </article>
+        <article class="card card-tall" data-solid>
+          <div class="card-text">
+            <h3>Nothing slips by</h3>
+            <p>Announcements, new content and grades land in one feed, with desktop notifications.</p>
+          </div>
+          <div class="card-shot card-shot-tall"><img src="assets/features/notifications.webp" alt="Notifications panel" loading="lazy"></div>
+        </article>
+        <article class="card" data-solid>
+          <div class="card-text">
+            <h3>Take quizzes</h3>
+            <p>Timer, autosave and flagged questions, without the page reloading on you.</p>
+          </div>
+          <div class="card-shot"><img src="assets/features/quiz.webp" alt="Quiz in progress" loading="lazy"></div>
+        </article>
+        <article class="card card-wide" data-solid>
+          <div class="card-text">
+            <h3>See exactly where the marks went</h3>
+            <p>Rubrics, scores and feedback for every assignment, laid out so you can actually read them.</p>
+          </div>
+          <div class="card-shot"><img src="assets/features/rubric.webp" alt="Assignment rubric with scores" loading="lazy"></div>
+        </article>
+        <article class="card card-wide" data-solid>
+          <div class="card-text">
+            <h3>Submit and check Turnitin</h3>
+            <p>Hand in work, see your submission history, due dates and similarity score on one page.</p>
+          </div>
+          <div class="card-shot"><img src="assets/features/report.webp" alt="Assignment submission with Turnitin score" loading="lazy"></div>
+        </article>
+        <article class="card" data-solid>
+          <div class="card-text">
+            <h3>Make it yours</h3>
+            <p>A dozen themes, your own fonts and zoom from 50% to 250%.</p>
+          </div>
+          <div class="card-shot"><img src="assets/features/settings.webp" alt="Appearance settings with themes" loading="lazy"></div>
+        </article>
+      </div>
+
+      <div class="mini-grid">
+        <div class="mini">
+          <svg viewBox="0 0 24 24" style="--c:#3ddc6b"><path d="M12 15V3"/><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m7 10 5 5 5-5"/></svg>
+          <div><h4>Works offline</h4><p>Sync whole courses before the train.</p></div>
+        </div>
+        <div class="mini">
+          <svg viewBox="0 0 24 24" style="--c:#5aa8ff"><path d="M8 2v3"/><path d="M16 2v3"/><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M3 9h18"/></svg>
+          <div><h4>Deadlines in your calendar</h4><p>Export everything to <code>.ics</code>.</p></div>
+        </div>
+        <div class="mini">
+          <svg viewBox="0 0 24 24" style="--c:#e6bf1e"><path d="M6 22a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h8a2.4 2.4 0 0 1 1.704.706l3.588 3.588A2.4 2.4 0 0 1 20 8v12a2 2 0 0 1-2 2z"/><path d="M14 2v5a1 1 0 0 0 1 1h5"/><path d="M10 9H8"/><path d="M16 13H8"/><path d="M16 17H8"/></svg>
+          <div><h4>Notes per topic</h4><p>Markdown notes next to every lecture.</p></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- LECTURERS -->
+    <section class="section split" id="lecturers">
+      <div class="split-copy">
+        <p class="eyebrow">For lecturers</p>
+        <h2>Teach from the same app.</h2>
+        <p class="lead">Lecturer tools switch on automatically on courses where you teach.</p>
+        <ul class="ticks">
+          <li>Write lessons, announcements, assignments and quizzes</li>
+          <li>Upload resources, set visibility and release conditions</li>
+          <li>Grade with scores, feedback, rubrics and attachments</li>
+          <li>Search the classlist and export the gradebook to CSV</li>
+        </ul>
+      </div>
+      <figure class="shot shot-lecturer" data-solid>
+        <img src="assets/lecturer.webp" alt="RustZone lecturer workspace" width="1273" height="680" loading="lazy">
+      </figure>
+    </section>
+
+    <!-- CTA -->
+    <section class="section cta" id="download">
+      <div class="cta-box" data-solid>
+        <img src="assets/logo.svg" alt="" width="72" height="72">
+        <h2>Stop waiting on LearningZone.</h2>
+        <p class="lead">Free, open source and under ten seconds to install.</p>
+        <div class="dl dl-center">
+          <a class="btn btn-main" href="https://github.com/qwlsp/rustzone/releases/latest" data-download>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 15V3"/><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m7 10 5 5 5-5"/></svg>
+            <span data-download-label>Download RustZone</span>
+          </a>
+          <a class="btn" href="https://github.com/qwlsp/rustzone/releases" target="_blank" rel="noopener">All platforms</a>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <div class="footer-inner">
+      <span>RustZone. Not affiliated with D2L or De Montfort University.</span>
+      <nav>
+        <a href="https://github.com/qwlsp/rustzone" target="_blank" rel="noopener">GitHub</a>
+        <a href="https://github.com/qwlsp/rustzone/blob/main/PRIVACY.md" target="_blank" rel="noopener">Privacy</a>
+        <a href="https://github.com/qwlsp/rustzone/blob/main/LICENSE" target="_blank" rel="noopener">License</a>
+      </nav>
+    </div>
+  </footer>
+
+  <script src="vendor/matter.min.js" defer></script>
+  <script src="main.js" defer></script>
+</body>
+</html>

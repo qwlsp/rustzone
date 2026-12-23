@@ -1,0 +1,49 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <!-- Pure solid black squircle -->
+  <rect x="44" y="44" width="936" height="936" rx="212" fill="#000000"/>
+
+  <!-- R (bold geometric sans, matching D2L proportions) -->
+  <path fill="#ffffff" fill-rule="evenodd" d="
+    M 164 336
+    H 310
+    C 374 336 416 376 416 436
+    C 416 482 390 516 346 530
+    L 424 688
+    H 348
+    L 278 538
+    H 230
+    V 688
+    H 164
+    Z
+    M 230 396
+    V 480
+    H 306
+    C 334 480 350 462 350 438
+    C 350 414 334 396 306 396
+    Z
+  "/>
+
+  <!-- Superscript 2 -->
+  <path fill="none" stroke="#ffffff" stroke-width="38" stroke-linecap="butt" stroke-linejoin="round" d="
+    M 458 402
+    C 458 368 484 352 516 352
+    C 548 352 570 370 570 398
+    C 570 424 552 442 516 466
+    L 462 504
+    H 586
+  "/>
+
+  <!-- Signature D2L vivid green underline bar -->
+  <rect x="448" y="566" width="138" height="36" rx="3" fill="#34e82a"/>
+
+  <!-- L -->
+  <path fill="#ffffff" d="
+    M 642 336
+    H 708
+    V 624
+    H 858
+    V 688
+    H 642
+    Z
+  "/>
+</svg>
