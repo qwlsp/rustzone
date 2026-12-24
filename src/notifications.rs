@@ -63,6 +63,32 @@ fn visit_visible_topics<'a>(
     }
     true
 }
+/// Drops the "Subject:" label and greeting that hide the point of a post.
+pub(crate) fn post_preview(title: &str) -> &str {
+    let mut rest = title;
+    if let Some((label, body)) = rest.split_once(':')
+        && label.eq_ignore_ascii_case("subject")
+    {
+        rest = body.trim_start();
+    }
+    if let Some((intro, body)) = rest.split_once(',') {
+        let mut words = intro.split_whitespace();
+        let greeting = words.next().is_some_and(|w| {
+            ["dear", "hi", "hello"]
+                .iter()
+                .any(|g| w.eq_ignore_ascii_case(g))
+        });
+        let group = words.next().is_some_and(|w| {
+            ["all", "students", "everyone"]
+                .iter()
+                .any(|g| w.eq_ignore_ascii_case(g))
+        });
+        if greeting && group && words.next().is_none() {
+            rest = body.trim_start();
+        }
+    }
+    if rest.is_empty() { title } else { rest }
+}
 fn fingerprint(g: &GradeValue) -> u64 {
     let mut h = DefaultHasher::new();
     g.display_score().hash(&mut h);
@@ -237,7 +263,7 @@ impl RustZone {
                     title: g.grade_object_name.clone(),
                     score: Some(g.display_score().replace(" %", "%")).filter(|s| s != "—"),
                     kind: if time == 0 { "Grade" } else { "Grade updated" },
-                    glyph: "award",
+                    glyph: "grade",
                     target: Some((CourseTab::Grades, format!("cgrade/{cid}/{ix}"))),
                     time,
                     news: None,
@@ -448,7 +474,6 @@ impl RustZone {
         let p = palette();
         let is_mobile = width < 600.0;
         let notices = self.notices();
-        let unread_total = notices.iter().filter(|n| self.unread_notice(n)).count();
         let grade_total = notices
             .iter()
             .filter(|n| matches!(n.target, Some((CourseTab::Grades, _))))
@@ -457,8 +482,13 @@ impl RustZone {
         if self.notification_grades {
             items.retain(|n| matches!(n.target, Some((CourseTab::Grades, _))));
         }
+        // Upcoming deadlines lead; everything else stays newest first.
+        items.sort_by_key(|n| n.reminder.is_none());
+        let unread_total = items.iter().filter(|n| self.unread_notice(n)).count();
+        // Theme `muted` can be too faint for small text, so derive it from the foreground.
+        let secondary = tint(p.foreground, 0x99);
 
-        let mut rows = col().w_full();
+        let mut rows = col().w_full().px(6.).pb(8.);
         if items.is_empty() {
             rows = rows.child(
                 col()
@@ -474,21 +504,28 @@ impl RustZone {
                     })),
             );
         }
-        let now = api::format_iso_short(&api::utc_iso(api::now_unix_secs()));
-        for (ix, n) in items.iter().take(self.notification_limit).enumerate() {
+        let now_secs = api::now_unix_secs();
+        let now = api::format_iso_short(&api::utc_iso(now_secs));
+        let yesterday = api::format_iso_short(&api::utc_iso(now_secs - 86_400));
+        let mut section = "";
+        for n in items.iter().take(self.notification_limit) {
             let unread = self.unread_notice(n);
             let color = match n.glyph {
-                "award" => p.green,
+                "grade" => p.green,
                 "news" => p.purple,
                 _ => p.blue,
             };
             let reminder = n.reminder.clone();
             let (time_label, time_full, time_color) = if let Some(r) = &reminder {
-                (r.when.clone(), format!("{} ({})", n.kind, r.when), p.accent)
+                (
+                    r.when.clone(),
+                    format!("{} ({})", n.kind, r.when),
+                    rgb(p.accent),
+                )
             } else if n.time > 0 {
                 let iso = api::utc_iso(n.time);
                 let full = api::format_iso_short(&iso);
-                let date = if now.get(..10) == full.get(..10) {
+                let date = if [now.get(..10), yesterday.get(..10)].contains(&full.get(..10)) {
                     full.get(11..16).unwrap_or(&full).to_owned()
                 } else if now.get(..4) == full.get(..4) {
                     crate::views::feeds::format_compact_due(&iso)
@@ -499,10 +536,32 @@ impl RustZone {
                 } else {
                     full.get(..10).unwrap_or(&full).to_owned()
                 };
-                (date, full, p.muted)
+                (date, full, secondary)
             } else {
-                (String::new(), String::new(), p.muted)
+                (String::new(), String::new(), secondary)
             };
+            let group = if reminder.is_some() {
+                "Due soon"
+            } else if n.time > 0 && time_full.get(..10) == now.get(..10) {
+                "Today"
+            } else if n.time > 0 && time_full.get(..10) == yesterday.get(..10) {
+                "Yesterday"
+            } else if n.time > now_secs - 7 * 86_400 {
+                "Last 7 days"
+            } else {
+                "Earlier"
+            };
+            if group != section {
+                section = group;
+                rows = rows.child(
+                    text(group)
+                        .px(10.)
+                        .pt(12.)
+                        .pb(4.)
+                        .font(font_ui(11., 600.))
+                        .color(secondary),
+                );
+            }
 
             let cid = n.cid;
             let news = n.news;
@@ -511,52 +570,52 @@ impl RustZone {
             let key = n.key.clone();
             let title = n.title.split_whitespace().collect::<Vec<_>>().join(" ");
             let preview = if n.glyph == "discussion" {
-                title
-                    .split_once(',')
-                    .filter(|(intro, body)| {
-                        intro.eq_ignore_ascii_case("dear students") && !body.trim().is_empty()
-                    })
-                    .map_or(title.as_str(), |(_, body)| body.trim())
+                post_preview(&title)
             } else {
                 &title
             };
 
-            let mut headline = row().w_full().items_center().gap(8.).child(
+            let mut headline = row().w_full().items_start().gap(10.).child(
                 text(preview.to_owned())
                     .grow(1.)
                     .min_w(0.)
-                    .truncate()
+                    .max_lines(2)
                     .help_when_truncated(preview.to_owned())
-                    .font(font_ui(13., if unread { 600. } else { 500. }))
-                    .color(rgb(p.foreground)),
+                    .font(font_ui(13., if unread { 600. } else { 400. }))
+                    .color(if unread {
+                        rgb(p.foreground)
+                    } else {
+                        tint(p.foreground, 0xd8)
+                    }),
             );
             if let Some(score) = &n.score {
                 headline = headline.child(pill(score.clone(), color).shrink_by(0.));
-            } else if !time_label.is_empty() {
-                let mut t = text(time_label.as_str())
-                    .font(crate::ui::font_mono(11., 500.))
-                    .color(rgb(time_color))
-                    .shrink_by(0.);
-                if !time_full.is_empty() {
-                    t = t.help(time_full);
-                }
-                headline = headline.child(t);
+            }
+            if unread {
+                headline = headline.child(
+                    el().size(7., 7.)
+                        .mt(6.)
+                        .radius(3.5)
+                        .shrink_by(0.)
+                        .fill(rgb(p.accent)),
+                );
             }
 
-            let mut subline = row().w_full().items_center().gap(8.).child(
+            let mut subline = row().w_full().items_center().gap(12.).child(
                 text(n.course.to_owned())
                     .font(font_ui(11.5, 400.))
-                    .color(rgb(p.muted))
+                    .color(secondary)
                     .grow(1.)
                     .min_w(0.)
                     .truncate(),
             );
-            if n.score.is_some() && !time_label.is_empty() {
+            if !time_label.is_empty() {
                 subline = subline.child(
                     text(time_label)
-                        .font(crate::ui::font_mono(10.5, 500.))
-                        .color(rgb(time_color))
-                        .shrink_by(0.),
+                        .font(font_ui(11.5, 400.))
+                        .color(time_color)
+                        .shrink_by(0.)
+                        .help(time_full),
                 );
             }
 
@@ -570,41 +629,34 @@ impl RustZone {
                 n.score.as_deref().unwrap_or_default()
             );
 
-            let mut item_row = row()
+            let item_row = row()
                 .key(format!("notifications/{}", n.key))
                 .role("button")
                 .label(&hint)
                 .w_full()
-                .items_center()
-                .gap(10.)
-                .px(12.)
-                .py(9.5)
+                .items_start()
+                .gap(12.)
+                .px(10.)
+                .py(9.)
+                .radius(r_md())
+                .continuous_corners()
                 .cursor(Cursor::Pointer)
-                .fill(if unread {
-                    tint(p.accent, 0x0c)
-                } else {
-                    Color::TRANSPARENT
-                })
                 .hover_fill(tint(p.foreground, 0x0e))
-                .child(el().size(6., 6.).radius(3.).shrink_by(0.).fill(if unread {
-                    rgb(p.accent)
-                } else {
-                    Color::TRANSPARENT
-                }))
                 .child(
-                    el().size(28., 28.)
-                        .radius(8.)
+                    el().size(30., 30.)
+                        .mt(2.)
+                        .radius(r_md())
                         .shrink_by(0.)
                         .center()
-                        .fill(tint(color, 0x1a))
+                        .fill(tint(color, 0x18))
                         .help(n.kind)
-                        .child(icon(n.glyph, 14., rgb(color))),
+                        .child(icon(n.glyph, 15., rgb(color))),
                 )
                 .child(
                     col()
                         .min_w(0.)
                         .grow(1.)
-                        .gap(2.)
+                        .gap(4.)
                         .child(headline)
                         .child(subline),
                 )
@@ -655,9 +707,6 @@ impl RustZone {
                         s.read_announcement(title.clone(), html, format!("/d2l/home/{cid}"));
                     }
                 });
-            if ix > 0 {
-                item_row = item_row.border_sides([1., 0., 0., 0.], divider_subtle());
-            }
             rows = rows.child(crate::motion::interactive_row(item_row));
         }
 
@@ -665,12 +714,8 @@ impl RustZone {
             let remaining = items.len() - self.notification_limit;
             let hint = format!("Show {} older notifications", remaining.min(12));
             rows = rows.child(
-                row()
-                    .w_full()
-                    .justify_center()
-                    .py(10.)
-                    .border_sides([1., 0., 0., 0.], divider_subtle())
-                    .child(crate::motion::interactive_row(
+                row().w_full().justify_center().pt(10.).pb(4.).child(
+                    crate::motion::interactive_row(
                         row()
                             .key("notifications/more")
                             .role("button")
@@ -690,12 +735,13 @@ impl RustZone {
                                     .color(rgb(p.foreground)),
                             )
                             .on_press(|s: &mut RustZone| s.notification_limit += 12),
-                    )),
+                    ),
+                ),
             );
         }
 
-        let max_card_h = (height - top - if is_mobile { 16. } else { 24. }).clamp(220., 540.);
-        let max_list_h = (max_card_h - 86.).clamp(80., 460.);
+        let max_card_h = (height - top - if is_mobile { 16. } else { 24. }).clamp(220., 600.);
+        let max_list_h = (max_card_h - 96.).clamp(80., 504.);
 
         let scroll_list = col()
             .key(if self.notification_grades {
@@ -711,58 +757,59 @@ impl RustZone {
             .scroll_margin(20.0)
             .child(rows);
 
-        let filter_tab = |key: &'static str, label: String, active: bool, to_grades: bool| {
-            crate::motion::interactive_row(
-                row()
-                    .key(key)
-                    .role("tab")
-                    .px(10.)
-                    .py(4.5)
-                    .radius(r_sm())
-                    .continuous_corners()
-                    .cursor(Cursor::Pointer)
-                    .fill(if active {
-                        tint(p.accent, 0x24)
-                    } else {
-                        Color::TRANSPARENT
-                    })
-                    .hover_fill(if active {
-                        tint(p.accent, 0x2e)
-                    } else {
-                        tint(p.foreground, 0x10)
-                    })
-                    .on_press(move |s: &mut RustZone| {
-                        s.notification_grades = to_grades;
-                        s.notification_limit = 30;
-                        if to_grades && !s.offline {
-                            s.fetch_all_grades();
-                        }
-                    })
-                    .child(
-                        text(label)
-                            .font(font_ui(12., if active { 600. } else { 500. }))
-                            .color(if active { rgb(p.accent) } else { rgb(p.muted) }),
-                    ),
-            )
-        };
+        let filter_tab =
+            |key: &'static str, label: &str, count: usize, active: bool, to_grades: bool| {
+                crate::motion::interactive_row(
+                    row()
+                        .key(key)
+                        .role("tab")
+                        .items_center()
+                        .gap(7.)
+                        .px(10.)
+                        .py(5.)
+                        .radius(r_sm())
+                        .continuous_corners()
+                        .cursor(Cursor::Pointer)
+                        .fill(if active {
+                            tint(p.foreground, 0x16)
+                        } else {
+                            Color::TRANSPARENT
+                        })
+                        .hover_fill(if active {
+                            tint(p.foreground, 0x1c)
+                        } else {
+                            tint(p.foreground, 0x10)
+                        })
+                        .on_press(move |s: &mut RustZone| {
+                            s.notification_grades = to_grades;
+                            s.notification_limit = 30;
+                            if to_grades && !s.offline {
+                                s.fetch_all_grades();
+                            }
+                        })
+                        .child(
+                            text(label)
+                                .font(font_ui(12., if active { 600. } else { 500. }))
+                                .color(if active { rgb(p.foreground) } else { secondary }),
+                        )
+                        .child(
+                            text(count.to_string())
+                                .font(font_ui(11., 400.))
+                                .color(secondary),
+                        ),
+                )
+            };
 
-        let mut header_left = row().items_center().gap(8.).grow(1.).min_w(0.).child(
+        let mut header_left = row().items_center().gap(10.).grow(1.).min_w(0.).child(
             text("Notifications")
-                .font(font_ui(14., 650.))
+                .font(font_ui(15., 650.))
                 .color(rgb(p.foreground)),
         );
         if unread_total > 0 {
             header_left = header_left.child(
-                row()
-                    .px(6.)
-                    .py(1.5)
-                    .radius(99.)
-                    .fill(tint(p.accent, 0x24))
-                    .child(
-                        text(unread_total.to_string())
-                            .font(crate::ui::font_mono(10.5, 650.))
-                            .color(rgb(p.accent)),
-                    ),
+                text(format!("{unread_total} new"))
+                    .font(font_ui(11.5, 500.))
+                    .color(rgb(p.accent)),
             );
         }
 
@@ -772,7 +819,8 @@ impl RustZone {
             .child(
                 row()
                     .w_full()
-                    .px(14.)
+                    .pl(16.)
+                    .pr(10.)
                     .pt(10.)
                     .pb(6.)
                     .gap(6.)
@@ -819,13 +867,15 @@ impl RustZone {
                     .items_center()
                     .child(filter_tab(
                         "notifications/all",
-                        format!("All ({})", notices.len()),
+                        "All",
+                        notices.len(),
                         !self.notification_grades,
                         false,
                     ))
                     .child(filter_tab(
                         "notifications/grades",
-                        format!("Grades ({grade_total})"),
+                        "Grades",
+                        grade_total,
                         self.notification_grades,
                         true,
                     )),
@@ -835,7 +885,7 @@ impl RustZone {
         let card_w = if is_mobile {
             (width - 16.).clamp(240., 480.)
         } else {
-            (width - right - 10.).clamp(280., 404.)
+            (width - right - 10.).clamp(280., 424.)
         };
 
         let (rim_top, rim_bot) = crate::ui::rim_colors();
@@ -886,6 +936,21 @@ impl RustZone {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn post_previews_skip_boilerplate() {
+        assert_eq!(post_preview("Subject: Practice Test 1"), "Practice Test 1");
+        assert_eq!(
+            post_preview("Dear all, I have a request"),
+            "I have a request"
+        );
+        assert_eq!(post_preview("Subject: Hi everyone, hello"), "hello");
+        assert_eq!(post_preview("Dear all,"), "Dear all,");
+        assert_eq!(
+            post_preview("All labs, both groups"),
+            "All labs, both groups"
+        );
+    }
 
     #[test]
     fn reminder_window_and_read_state() {

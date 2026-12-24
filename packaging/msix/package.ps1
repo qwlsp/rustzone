@@ -22,7 +22,7 @@ $stage = Join-Path ([System.IO.Path]::GetTempPath()) "rustzone-msix-$([guid]::Ne
 try {
     New-Item -ItemType Directory -Path (Join-Path $stage 'Assets') | Out-Null
     $manifest.Save((Join-Path $stage 'AppxManifest.xml'))
-    Copy-Item -LiteralPath (Join-Path $release 'rustzone.exe'), (Join-Path $root 'LICENSE') -Destination $stage
+    Copy-Item -LiteralPath (Join-Path $release 'rustzone.exe'), (Join-Path $root 'LICENSE'), (Join-Path $root 'THIRD_PARTY_NOTICES.md') -Destination $stage
     Copy-Item (Join-Path $PSScriptRoot 'logo-*.png') -Destination (Join-Path $stage 'Assets')
     $output = Join-Path $release "RustZone-$version-x86_64.msix"
     & $makeAppx.FullName pack /o /d $stage /p $output

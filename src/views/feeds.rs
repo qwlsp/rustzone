@@ -811,7 +811,7 @@ impl RustZone {
         } else if is_done {
             el().label("Submitted")
                 .help("Submitted")
-                .child(icon("check", 15.0, rgb(p.green)))
+                .child(icon("grade", 17.0, rgb(p.green)))
         } else {
             match left {
                 Some(left) if left > 0 => words(
@@ -2100,7 +2100,7 @@ impl RustZone {
                     .py(56.0)
                     .center()
                     .gap(8.0)
-                    .child(icon("award", 28.0, rgb(p.muted)))
+                    .child(icon("grade", 28.0, rgb(p.muted)))
                     .child(caption(if !q.is_empty() {
                         "No matching grades"
                     } else if loading {

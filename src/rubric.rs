@@ -358,7 +358,7 @@ pub(crate) fn report_view(
         .w_full()
         .items_center()
         .gap(10.)
-        .child(icon("award", 21., rgb(p.accent)))
+        .child(icon("grade", 21., rgb(p.accent)))
         .child(
             label(&report.name, 17., 650., p.foreground)
                 .min_w(0.)

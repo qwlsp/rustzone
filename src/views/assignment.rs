@@ -152,7 +152,7 @@ fn summary(detail: &crate::api::AssignmentDetail, now: i64) -> El {
         line = line.child(tile("clock", "Deadline", value, color));
     }
     if let Some(score) = &detail.score {
-        line = line.child(tile("award", "Grade", score.clone(), p.accent));
+        line = line.child(tile("grade", "Grade", score.clone(), p.accent));
     }
     line
 }
@@ -297,7 +297,7 @@ impl RustZone {
             if let Some(score) = &detail.score
                 && !side_by_side
             {
-                meta = meta.child(fact("award", format!("Grade {score}")));
+                meta = meta.child(fact("grade", format!("Grade {score}")));
             }
             if let Some(date) = &detail.feedback_date
                 && !has_feedback

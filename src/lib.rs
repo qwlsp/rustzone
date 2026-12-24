@@ -1097,6 +1097,8 @@ pub struct RustZone {
     pub palette_open: bool,
     pub palette_edit: TextEdit,
     pub palette_selected: usize,
+    /// Where the mouse last was over the results, to tell moving from resting.
+    pub(crate) palette_pointer: Option<(f32, f32)>,
     pub palette_stack: Vec<PaletteScope>,
     pub palette_theme_restore: Option<theme::Theme>,
     pub alt_pressed_at: Option<Instant>,
@@ -1134,8 +1136,11 @@ pub struct RustZone {
     deadline_month_offset: i32,
     deadline_day: Option<(i32, u32, u32)>,
     pub show_other_deadlines: bool,
-    pub show_course_done_deadlines: bool,
-    pub show_course_submitted: bool,
+    /// Course work tab beside the activity feed: 0 open, 1 done, 2 past.
+    pub course_work_tab: usize,
+    pub course_work_all: bool,
+    /// Long activity posts shown in full, by row key.
+    pub expanded_posts: HashSet<String>,
 
     pub note_editor: Option<NoteEditor>,
     pub note_edit: TextEdit,
@@ -1380,6 +1385,7 @@ impl RustZone {
             palette_open: false,
             palette_edit: TextEdit::default(),
             palette_selected: 0,
+            palette_pointer: None,
             palette_stack: Vec::new(),
             palette_theme_restore: None,
             alt_pressed_at: None,
@@ -1417,8 +1423,9 @@ impl RustZone {
             show_other_deadlines: false,
             course_grade_sort: Default::default(),
             expanded_grade: None,
-            show_course_done_deadlines: false,
-            show_course_submitted: false,
+            course_work_tab: 0,
+            course_work_all: false,
+            expanded_posts: HashSet::new(),
             note_editor: None,
             note_edit: TextEdit::default(),
             assignment_comment_edit: TextEdit::default(),
@@ -3102,7 +3109,9 @@ impl RustZone {
         self.course_tools.reset();
         self.course_month_offset = 0;
         self.course_calendar_day = None;
-        self.show_course_submitted = false;
+        self.course_work_tab = 0;
+        self.course_work_all = false;
+        self.expanded_posts.clear();
         let id = course.id;
         self.record_mru(MruEntry {
             target: MruTarget::Course(id),
@@ -5194,7 +5203,7 @@ impl RustZone {
                 .child(nav_pill(
                     "nav/grades",
                     "Grades",
-                    "award",
+                    "grade",
                     self.view == View::Grades,
                     View::Grades,
                 ))
@@ -5266,10 +5275,7 @@ impl RustZone {
         } else if is_mobile {
             icon_button("topbar/palette-trigger", "search", "Search").on_press_tx(
                 |s: &mut RustZone, tx: &mut Tx| {
-                    s.palette_open = true;
-                    s.palette_edit.clear();
-                    s.palette_selected = 0;
-                    tx.focus("palette/input", false);
+                    s.open_palette(tx);
                 },
             )
         } else {
@@ -5287,10 +5293,7 @@ impl RustZone {
                     .hover_fill(tint(p.foreground, 0x10))
                     .cursor(Cursor::Pointer)
                     .on_press_tx(|s: &mut RustZone, tx: &mut Tx| {
-                        s.palette_open = true;
-                        s.palette_edit.clear();
-                        s.palette_selected = 0;
-                        tx.focus("palette/input", false);
+                        s.open_palette(tx);
                     })
                     .child(icon("search", 13.5, rgb(p.muted)))
                     .child(
@@ -5733,7 +5736,7 @@ impl RustZone {
                     .child(tab(
                         "mnav/grades",
                         "Grades",
-                        "award",
+                        "grade",
                         self.view == View::Grades,
                         View::Grades,
                     )),
@@ -5808,7 +5811,7 @@ impl RustZone {
                     "clipboard-check",
                     CourseTab::Quizzes,
                 ),
-                ("cmnav/grades", "Grades", "award", CourseTab::Grades),
+                ("cmnav/grades", "Grades", "grade", CourseTab::Grades),
                 ("cmnav/tools", "Tools", "grid", CourseTab::Tools),
             ]
         };
@@ -6772,6 +6775,189 @@ impl RustZone {
     }
 }
 
+fn demo_scene_palette(s: &mut RustZone) {
+    demo_scene_grades(s);
+    s.palette_open = true;
+}
+
+fn demo_scene_palette_search(s: &mut RustZone) {
+    demo_scene_palette(s);
+    s.palette_edit.text = "pro".into();
+    (s.palette_edit.focus, s.palette_edit.anchor) = (3, 3);
+}
+
+fn demo_scene_course_quizzes(s: &mut RustZone) {
+    demo_scene_populate(s);
+    use quiz::QuizAvailability::*;
+    let day = |days: i64| Some(api::utc_iso(api::now_unix_secs() + days * 86_400));
+    let quiz = |quiz_id, name: &str, availability, end_date, limit, scores: &[u32], ongoing| {
+        let mut records: Vec<_> = scores
+            .iter()
+            .enumerate()
+            .map(|(ix, score)| quiz::QuizAttemptRecord {
+                attempt_id: ix as u64 + 1,
+                label: format!("Attempt {}", ix + 1),
+                score: format!("{score}/100  {score}%"),
+                in_progress: false,
+            })
+            .collect();
+        if ongoing {
+            records.push(quiz::QuizAttemptRecord {
+                attempt_id: 99,
+                label: "Attempt".into(),
+                score: String::new(),
+                in_progress: true,
+            });
+        }
+        let best = scores.iter().max().map(|v| format!("{v}/100  {v}%"));
+        quiz::QuizListItem {
+            history: (!records.is_empty()).then(|| quiz::QuizHistory::from_records(&records, best)),
+            grade_item_id: None,
+            course_id: 101,
+            quiz_id,
+            name: name.into(),
+            start_date: day(3),
+            end_date,
+            due_date: None,
+            time_limit_minutes: Some(40),
+            attempts_allowed: limit,
+            unlimited_attempts: limit.is_none(),
+            requires_password: quiz_id == 13,
+            availability,
+        }
+    };
+    let practice = [
+        55, 76, 79, 87, 100, 0, 0, 0, 0, 96, 100, 92, 100, 84, 90, 97,
+    ];
+    s.course_quizzes.insert(
+        101,
+        vec![
+            quiz(
+                11,
+                "Mock Phase Test 1",
+                Open,
+                None,
+                Some(3),
+                &[71, 97],
+                true,
+            ),
+            quiz(
+                12,
+                "Practice Phase Test 1",
+                Open,
+                day(15),
+                None,
+                &practice,
+                false,
+            ),
+            quiz(13, "Phase Test 1", NotYetOpen, day(4), Some(1), &[], false),
+            quiz(
+                14,
+                "Induction Quiz",
+                Closed,
+                day(-60),
+                Some(2),
+                &[35, 62],
+                false,
+            ),
+        ],
+    );
+    if let Some(c) = s.courses.first().cloned() {
+        s.open_course(c);
+        s.set_course_tab(CourseTab::Quizzes);
+    }
+}
+
+fn demo_scene_course_grades(s: &mut RustZone) {
+    demo_scene_course_quizzes(s);
+    s.grades_cache.insert(
+        101,
+        serde_json::from_value(serde_json::json!([
+            {"GradeObjectName":"Phase Test 1","GradeObjectIdentifier":"1","DisplayedGrade":"82.5 %","PointsNumerator":33,"PointsDenominator":40,"WeightedNumerator":16.5,"WeightedDenominator":20,"ReleasedDate":"2026-11-14T10:00:00Z","LastModified":"2026-11-14T10:00:00Z"},
+            {"GradeObjectName":"Coursework 1: Memory Allocator","GradeObjectIdentifier":"2","DisplayedGrade":"68 %","PointsNumerator":34,"PointsDenominator":50,"WeightedNumerator":20.4,"WeightedDenominator":30,"ReleasedDate":"2026-12-19T15:30:00Z","LastModified":"2026-12-19T15:30:00Z","Comments":{"Text":"Clear design and good tests. Coalescing misses the case where both neighbours are free, so fragmentation grows over long runs."}},
+            {"GradeObjectName":"Lab participation","GradeObjectIdentifier":"3","DisplayedGrade":"Pass"},
+            {"GradeObjectName":"Group presentation","GradeObjectIdentifier":"4","DisplayedGrade":"38 %","PointsNumerator":19,"PointsDenominator":50,"WeightedNumerator":3.8,"WeightedDenominator":10,"LastModified":"2026-12-02T15:30:00Z"},
+            {"GradeObjectName":"Final exam","GradeObjectIdentifier":"5"}
+        ]))
+        .unwrap_or_default(),
+    );
+    s.set_course_tab(CourseTab::Grades);
+    s.bump_data_rev();
+}
+
+fn demo_scene_activity(s: &mut RustZone) {
+    demo_scene_deadlines(s);
+    s.set_view(View::Courses);
+    let file = |name: &str, kind: &str| api::ActivityAttachment {
+        name: name.into(),
+        url: String::new(),
+        kind: kind.into(),
+    };
+    let long = "Dear all,\n\nPhase Test 1 is now open for practice in the Quizzes tab. It covers stacks, queues and complexity, and you can attempt it as many times as you like before the real test.\n\nPlease work through the week 3 and week 4 lab sheets first, because several questions build directly on the code you wrote there. If you missed either session, the recordings are in Content under Lecture Materials.\n\nThe real test takes place in your normal lab slot. Arrive ten minutes early, bring your student card, and make sure you can sign in to the lab machines beforehand.\n\nIf you have a support plan with extra time, email me by Friday so that I can book a separate room for you.\n\nGood luck,\nMartin";
+    let posts = [
+        (
+            "Martin Webb",
+            long,
+            vec![
+                file("Practice guide.pdf", "PDF"),
+                file("Lab 3 starter code.zip", "ZIP"),
+            ],
+        ),
+        (
+            "Priya Nair",
+            "One quick update. The exam will be two hours long, not three.",
+            vec![],
+        ),
+        (
+            "Martin Webb",
+            "Slides for this week are up.",
+            vec![file(
+                "Week 5 - Semaphores and the Bridge Problem.pptx",
+                "PPTX",
+            )],
+        ),
+        (
+            "Priya Nair",
+            "I have an urgent request: please fill in the module survey before the end of the week. It takes about five minutes and it decides what we change next term.",
+            vec![file("Module survey", "Link")],
+        ),
+        (
+            "Martin Webb",
+            "No lab on Thursday. Use the time to finish the coursework.",
+            vec![],
+        ),
+    ];
+    s.activity_cache.insert(
+        101,
+        (0..20)
+            .map(|i| {
+                let (author, text, attachments) = posts[i % posts.len()].clone();
+                ActivityPost {
+                    id: i.to_string(),
+                    author: author.into(),
+                    author_image: None,
+                    published: Some(api::utc_iso(api::now_unix_secs() - i as i64 * 50_000)),
+                    html: String::new(),
+                    text: text.into(),
+                    attachments,
+                }
+            })
+            .collect(),
+    );
+    if let Some(c) = s.courses.first().cloned() {
+        s.open_course(c);
+        s.set_course_tab(CourseTab::Activity);
+        s.news_cache.insert(
+            101,
+            serde_json::from_value(serde_json::json!([
+                {"Id": 1, "Title": "Welcome", "StartDate": "2026-01-25T09:00:00Z"},
+                {"Id": 2, "Title": "Labs move to Gateway House from next week", "StartDate": "2026-01-19T09:00:00Z"}
+            ]))
+            .unwrap_or_default(),
+        );
+    }
+}
+
 fn demo_scene_populate(s: &mut RustZone) {
     s.is_demo_scene = true;
     s.state.transient = true;
@@ -7482,11 +7668,16 @@ fn build_app_spec() -> AppSpec<RustZone> {
                     flow: Default::default(),
                 });
             }),
+            ("activity", demo_scene_activity),
+            ("course-quizzes", demo_scene_course_quizzes),
+            ("palette", demo_scene_palette),
+            ("palette-search", demo_scene_palette_search),
+            ("course-grades", demo_scene_course_grades),
             ("notifications", |s| {
                 demo_scene_populate(s);
                 s.activity_cache.insert(101, (0..10).map(|i| ActivityPost {
                     id: i.to_string(), author: "Course team".into(), author_image: None,
-                    published: Some(api::utc_iso(api::now_unix_secs() - i * 3600)),
+                    published: Some(api::utc_iso(api::now_unix_secs() - i * i * 9000)),
                     text: ["This week’s lab covers threads and scheduling. Bring your notes from Tuesday.", "The practice exam is available in Quizzes.", "Updated reading list"][i as usize % 3].into(),
                     html: String::new(), attachments: vec![],
                 }).collect());
@@ -8552,6 +8743,33 @@ mod assignment_submission_tests {
     }
 
     #[test]
+    fn long_activity_posts_expand_and_reset_with_the_course() {
+        for width in [412.0, 1280.0] {
+            let mut rt = runtime();
+            rt.set_viewport((width, 740.), 1.);
+            rt.update(|s, tx| {
+                s.assignment = None;
+                demo_scene_activity(s);
+                s.bump_data_rev();
+                tx.instant();
+            });
+            rt.frame(0.1);
+            rt.frame(0.8);
+            // The second post is short, so only the first one folds.
+            assert!(rt.presented("activity-more/1").is_none());
+            rt.click("activity-more/0");
+            rt.frame(1.0);
+            rt.frame(1.8);
+            assert!(rt.state.expanded_posts.contains("activity/0"));
+            rt.update(|s, _| {
+                let course = s.courses[1].clone();
+                s.open_course(course);
+            });
+            assert!(rt.state.expanded_posts.is_empty());
+        }
+    }
+
+    #[test]
     fn activity_calendar_browses_independently() {
         for width in [412.0, 1280.0] {
             let mut rt = runtime();
@@ -8591,7 +8809,7 @@ mod assignment_submission_tests {
                 rt.frame(time + 0.8);
                 assert_eq!(rt.state.course_calendar_day, Some((year, month, day)));
                 assert_eq!(rt.state.cal_selected_day, None);
-                assert_eq!(rt.presented("course-dl/active/0").is_some(), day == 15);
+                assert_eq!(rt.presented("course-dl/day/0").is_some(), day == 15);
             }
         }
     }

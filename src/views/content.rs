@@ -1718,7 +1718,7 @@ impl RustZone {
             ));
         }
         if let Some(score) = &detail.score {
-            badges = badges.child(badge("award", &format!("Grade {score}"), p.accent));
+            badges = badges.child(badge("grade", &format!("Grade {score}"), p.accent));
         }
         if let Some(date) = &detail.feedback_date
             && !has_feedback
@@ -2350,7 +2350,7 @@ impl RustZone {
                     .py(4.0)
                     .radius(r_sm())
                     .fill(tint(p.accent, 0x20))
-                    .child(icon("award", 12.5, rgb(p.accent)))
+                    .child(icon("grade", 12.5, rgb(p.accent)))
                     .child(
                         text(format!("Grade {grade}"))
                             .font(font_ui(11.5, 600.0))

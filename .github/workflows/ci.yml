@@ -62,6 +62,7 @@ jobs:
           install -m644 -t "$STAGE" packaging/rustzone-sync.service packaging/rustzone-sync.timer
           install -m644 packaging/rustzone.svg "$STAGE/rustzone.svg"
           install -m644 LICENSE "$STAGE/LICENSE"
+          install -m644 THIRD_PARTY_NOTICES.md "$STAGE/THIRD_PARTY_NOTICES.md"
           tar -C target/release -czf "target/release/rustzone-${VERSION}-x86_64.tar.gz" "rustzone-${VERSION}"
           ls -lh target/release/rustzone "target/release/rustzone-${VERSION}-x86_64.tar.gz"
 
@@ -149,6 +150,7 @@ jobs:
           New-Item -ItemType Directory -Path $stage | Out-Null
           Copy-Item "target/release/rustzone.exe" "$stage/rustzone.exe"
           Copy-Item "LICENSE" "$stage/LICENSE"
+          Copy-Item "THIRD_PARTY_NOTICES.md" "$stage/THIRD_PARTY_NOTICES.md"
           $zipPath = "target/release/RustZone-$version-x86_64-portable.zip"
           if (Test-Path $zipPath) { Remove-Item -Force $zipPath }
           Compress-Archive -Path "$stage/*" -DestinationPath $zipPath

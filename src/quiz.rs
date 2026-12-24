@@ -26,6 +26,23 @@ pub struct QuizHistory {
     pub grade: Option<String>,
 }
 
+/// The percentage in "57/59  96.61%", or the one "57/59" works out to.
+pub(crate) fn score_percent(score: &str) -> Option<f32> {
+    let score = score.trim();
+    let percent = if let Some(percent) = score.strip_suffix('%') {
+        percent
+            .split_whitespace()
+            .next_back()?
+            .parse::<f32>()
+            .ok()?
+    } else {
+        let (earned, total) = score.split_once('/')?;
+        let total = total.trim().parse::<f32>().ok().filter(|t| *t > 0.)?;
+        earned.trim().parse::<f32>().ok()? / total * 100.
+    };
+    percent.is_finite().then_some(percent)
+}
+
 impl QuizHistory {
     pub fn from_records(records: &[QuizAttemptRecord], grade: Option<String>) -> Self {
         let latest = records

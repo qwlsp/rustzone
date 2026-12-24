@@ -1219,7 +1219,7 @@ impl RustZone {
         let grading_card = section_card(
             "lecturer/marking/grading-card",
             "Assessment & feedback",
-            "award",
+            "grade",
             col()
                 .w_full()
                 .gap(16.0)

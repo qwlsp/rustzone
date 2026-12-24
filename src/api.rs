@@ -558,6 +558,35 @@ pub(crate) fn unique_posts(mut posts: Vec<ActivityPost>) -> Vec<ActivityPost> {
     posts
 }
 
+/// Cuts the blank bars off a photo that was padded to a square, so it can fill a round
+/// avatar. `None` when there is nothing to cut: bars must sit on both opposite sides while
+/// the picture reaches the other two, which leaves logos and plain backdrops alone.
+fn trim_photo_bars(photo: &image::DynamicImage) -> Option<image::DynamicImage> {
+    let pixels = photo.to_rgba8();
+    let (w, h) = pixels.dimensions();
+    let blank = |x, y| {
+        let [r, g, b, a] = pixels.get_pixel(x, y).0;
+        a < 16 || (r >= 238 && g >= 238 && b >= 238)
+    };
+    let blank_row = |y: &u32| (0..w).all(|x| blank(x, *y));
+    let blank_col = |x: &u32| (0..h).all(|y| blank(*x, y));
+    let top = (0..h).take_while(blank_row).count() as u32;
+    if top == h {
+        return None;
+    }
+    let bottom = (0..h).rev().take_while(blank_row).count() as u32;
+    let left = (0..w).take_while(blank_col).count() as u32;
+    let right = (0..w).rev().take_while(blank_col).count() as u32;
+    // One more line per side drops the soft edge that compression leaves.
+    if top > 1 && bottom > 1 && left.max(right) <= 1 && h > top + bottom + 2 {
+        Some(photo.crop_imm(0, top + 1, w, h - top - bottom - 2))
+    } else if left > 1 && right > 1 && top.max(bottom) <= 1 && w > left + right + 2 {
+        Some(photo.crop_imm(left + 1, 0, w - left - right - 2, h))
+    } else {
+        None
+    }
+}
+
 fn actor_profile(value: &serde_json::Value) -> (String, Option<String>) {
     fn related<'a>(value: &'a serde_json::Value, relation: &str) -> Option<&'a serde_json::Value> {
         value.get("entities")?.as_array()?.iter().find(|entity| {
@@ -2900,7 +2929,7 @@ impl Client {
         let hash = crate::cache::assignment_file_id(actor_url);
         let user = self.whoami_user_id();
         let file = self.cache.join("meta").join(format!(
-            "actor-v2-{}-{:x}.json",
+            "actor-v3-{}-{:x}.json",
             user.unwrap_or_default(),
             hash
         ));
@@ -2947,7 +2976,7 @@ impl Client {
         let hash = crate::cache::assignment_file_id(source);
         let directory = self.cache.join("avatars");
         private_dir(&directory)?;
-        let target = directory.join(format!("{:x}.image", hash));
+        let target = directory.join(format!("{:x}-trimmed.image", hash));
         let lock = lock_download_target(&target);
         let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         if target.is_file() {
@@ -2977,6 +3006,13 @@ impl Client {
             ensure!(written <= limit, "Profile image exceeded size limit");
             writer.flush()?;
             drop(writer);
+            if let Some(trimmed) = image::ImageReader::open(&temporary)
+                .ok()
+                .and_then(|reader| reader.with_guessed_format().ok()?.decode().ok())
+                .and_then(|photo| trim_photo_bars(&photo))
+            {
+                trimmed.save_with_format(&temporary, image::ImageFormat::Png)?;
+            }
             crate::cache::rename_replacing(&temporary, &target)?;
             Ok(())
         })();
@@ -4880,6 +4916,38 @@ mod tests {
             actor_profile(&serde_json::json!({})),
             ("Course Update".into(), None)
         );
+    }
+
+    #[test]
+    fn padded_profile_photos_lose_their_bars() {
+        use image::{DynamicImage, Rgba, RgbaImage};
+        let photo = |x: std::ops::Range<u32>, y: std::ops::Range<u32>| {
+            DynamicImage::ImageRgba8(RgbaImage::from_fn(300, 300, |px, py| {
+                if x.contains(&px) && y.contains(&py) {
+                    Rgba([40, 60, 90, 255])
+                } else {
+                    Rgba([255, 255, 255, 255])
+                }
+            }))
+        };
+        let size = |img: Option<DynamicImage>| img.map(|i| (i.width(), i.height()));
+        assert_eq!(
+            size(trim_photo_bars(&photo(0..300, 32..273))),
+            Some((300, 239))
+        );
+        assert_eq!(
+            size(trim_photo_bars(&photo(40..260, 0..300))),
+            Some((218, 300))
+        );
+        // Full photos, portraits on white, centered logos and blank images stay whole.
+        for (x, y) in [
+            (0..300, 0..300),
+            (0..300, 40..300),
+            (60..240, 60..240),
+            (0..0, 0..0),
+        ] {
+            assert_eq!(size(trim_photo_bars(&photo(x, y))), None);
+        }
     }
 
     #[test]

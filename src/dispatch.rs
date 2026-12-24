@@ -81,6 +81,7 @@ impl RustZone {
             self.palette_selected = 0;
             self.sync_palette_theme_preview();
             tx.scroll_to_instant("scroll/palette", 0.0, 0.0);
+            self.reveal_palette_filter(tx);
             changed = true;
         }
         if self.course_search.previous != self.course_search.edit.text {

@@ -24,31 +24,71 @@ pub(crate) enum GradeSort {
     Feedback,
 }
 
-fn grade_sort_control(sort: GradeSort, comments: usize, mobile: bool) -> El {
+/// One button that steps through the orders, where a row of them would not fit.
+fn grade_sort_button(sort: GradeSort, comments: usize) -> El {
+    use GradeSort::*;
+    let p = palette();
+    let (label, next) = match sort {
+        Course => (None, Highest),
+        Highest => (Some("Highest"), Lowest),
+        Lowest if comments > 0 => (Some("Lowest"), Feedback),
+        Lowest => (Some("Lowest"), Course),
+        Feedback => (Some("Feedback"), Course),
+    };
+    motion::interactive(
+        row()
+            .key("grades/sort")
+            .role("button")
+            .focusable(true)
+            .label(format!(
+                "Sorted by {}. Change order",
+                label.unwrap_or("course")
+            ))
+            .items_center()
+            .gap(7.)
+            .h(44.)
+            .px(14.)
+            .radius(r_md())
+            .continuous_corners()
+            .fill(tint(p.foreground, 0x0a))
+            .hover_fill(tint(p.foreground, 0x14))
+            .border(1., divider_subtle())
+            .cursor(Cursor::Pointer)
+            .on_press(move |s: &mut RustZone| s.course_grade_sort = next)
+            .child(icon("sort", 15., rgb(p.foreground)))
+            .children(label.map(|label| {
+                text(label)
+                    .font(font_ui(12., 600.))
+                    .color(rgb(p.foreground))
+            })),
+    )
+}
+
+fn grade_sort_control(sort: GradeSort, comments: usize) -> El {
     use GradeSort::*;
     let p = palette();
     let segment = |mode| {
         let active = mode == sort;
         let fg = if active {
-            crate::ui::contrast_text(p.accent)
+            rgb(p.foreground)
         } else {
-            tint(p.foreground, 0xd0)
+            tint(p.foreground, 0x99)
         };
         let (label, hint, glyph) = match mode {
             Course => (
-                "Course order",
+                "Course",
                 "Show grades in course order",
                 icon("list", 14., fg),
             ),
             Highest => (
                 "Highest",
                 "Highest scores first",
-                icon("arrow", 14., fg).icon_rotation(std::f32::consts::FRAC_PI_2),
+                icon("arrow", 14., fg).icon_rotation(-std::f32::consts::FRAC_PI_2),
             ),
             Lowest => (
                 "Lowest",
                 "Lowest scores first",
-                icon("arrow", 14., fg).icon_rotation(-std::f32::consts::FRAC_PI_2),
+                icon("arrow", 14., fg).icon_rotation(std::f32::consts::FRAC_PI_2),
             ),
             Feedback => (
                 "Feedback",
@@ -66,35 +106,27 @@ fn grade_sort_control(sort: GradeSort, comments: usize, mobile: bool) -> El {
             .items_center()
             .justify_center()
             .gap(6.)
-            .px(if mobile { 5. } else { 11. })
-            .min_h(if mobile { 44. } else { 32. })
+            .px(11.)
+            .min_h(32.)
             .radius(r_sm())
             .continuous_corners()
             .fill(if active {
-                rgb(p.accent)
+                tint(p.foreground, 0x16)
             } else {
                 rune::Color::TRANSPARENT
             })
-            .hover_fill(if active { rgb(p.accent) } else { rgb(p.raised) })
+            .hover_fill(tint(p.foreground, if active { 0x1c } else { 0x10 }))
             .on_press(move |s: &mut RustZone| s.course_grade_sort = mode);
-        if mobile {
-            item = item.w(0.).min_w(0.).grow(1.);
+        item = item.child(glyph.shrink_by(0.));
+        if active {
+            item = item.child(
+                text(label)
+                    .font(font_ui(12., 600.))
+                    .color(fg)
+                    .min_w(0.)
+                    .truncate(),
+            );
         }
-        if !mobile || comments > 0 {
-            item = item.child(glyph.shrink_by(0.));
-        }
-        let label = if mobile && comments == 0 && mode == Course {
-            "Course"
-        } else {
-            label
-        };
-        item = item.child(
-            text(label)
-                .font(font_ui(12., if active { 650. } else { 500. }))
-                .color(fg)
-                .min_w(0.)
-                .wrap(),
-        );
         if mode == Feedback {
             item = item.child(
                 row()
@@ -113,32 +145,13 @@ fn grade_sort_control(sort: GradeSort, comments: usize, mobile: bool) -> El {
         motion::interactive(item)
     };
     let strip = || row().items_center().gap(3.);
-    let group = if mobile && comments > 0 {
-        col()
-            .w_full()
-            .gap(3.)
-            .child(
-                strip()
-                    .w_full()
-                    .child(segment(Course))
-                    .child(segment(Feedback)),
-            )
-            .child(
-                strip()
-                    .w_full()
-                    .child(segment(Highest))
-                    .child(segment(Lowest)),
-            )
-    } else {
-        let mut line = strip()
-            .child(segment(Course))
-            .child(segment(Highest))
-            .child(segment(Lowest));
-        if comments > 0 {
-            line = line.child(segment(Feedback));
-        }
-        if mobile { line.w_full() } else { line }
-    };
+    let mut group = strip()
+        .child(segment(Course))
+        .child(segment(Highest))
+        .child(segment(Lowest));
+    if comments > 0 {
+        group = group.child(segment(Feedback));
+    }
     group
         .key("grades/sort")
         .padding(4.)
@@ -161,6 +174,79 @@ fn quiz_score_parts(grade: &str) -> (&str, Option<&str>) {
     (grade, None)
 }
 
+/// Readable small print. Theme `muted` can be too faint, so derive it from the foreground.
+fn small(label: impl Into<String>) -> El {
+    text(label.into())
+        .font(font_ui(12., 400.))
+        .color(tint(palette().foreground, 0x99))
+}
+
+fn percent_color(percent: f64) -> u32 {
+    let p = palette();
+    match percent {
+        v if v >= 70. => p.green,
+        v if v >= 40. => p.yellow,
+        _ => p.red,
+    }
+}
+
+fn percent_label(percent: f64) -> String {
+    let label = format!("{percent:.1}");
+    format!("{}%", label.strip_suffix(".0").unwrap_or(&label))
+}
+
+fn score_meter(fraction: f64, color: u32) -> El {
+    let filled = fraction.clamp(0., 1.) as f32;
+    row()
+        .w_full()
+        .h(6.)
+        .radius(3.)
+        .clip_rounded(3.)
+        .fill(tint(palette().foreground, 0x14))
+        .child(el().w_frac(filled).h_full().radius(3.).fill(rgb(color)))
+}
+
+/// An icon, a number and one or two words. The full story is in the tooltip.
+fn stat_tile(glyph: &'static str, value: String, label: &str, detail: String) -> El {
+    let p = palette();
+    row()
+        .w(0.)
+        .grow(1.)
+        .min_w(0.)
+        .px(14.)
+        .py(12.)
+        .gap(12.)
+        .items_center()
+        .radius(r_lg())
+        .continuous_corners()
+        .fill(rgb(p.panel))
+        .border(1., divider_subtle())
+        .label(format!("{label}: {value}. {detail}"))
+        .help(detail)
+        .child(
+            el().size(32., 32.)
+                .center()
+                .shrink_by(0.)
+                .radius(r_md())
+                .continuous_corners()
+                .fill(tint(p.foreground, 0x0e))
+                .child(icon(glyph, 16., tint(p.foreground, 0xb0))),
+        )
+        .child(
+            col()
+                .w(0.)
+                .grow(1.)
+                .min_w(0.)
+                .child(
+                    text(value)
+                        .font(font_ui(18., 650.))
+                        .color(rgb(p.foreground))
+                        .truncate(),
+                )
+                .child(small(label).truncate()),
+        )
+}
+
 fn grade_columns([name, points, weight, score, feedback]: [El; 5]) -> El {
     row()
         .w_full()
@@ -172,6 +258,333 @@ fn grade_columns([name, points, weight, score, feedback]: [El; 5]) -> El {
         .child(weight.w(126.))
         .child(score.w(88.))
         .child(feedback.w(0.).min_w(0.).grow(1.))
+}
+
+/// The day alone, with the hour once it is close enough to matter.
+fn day_label(date: &str, now: i64) -> String {
+    let label = format_compact_due(date);
+    let near =
+        crate::api::parse_iso_unix(date).is_some_and(|at| (0..3 * 86_400).contains(&(at - now)));
+    match label.split_once(',') {
+        Some((day, _)) if !near => day.to_owned(),
+        _ => label,
+    }
+}
+
+/// A quiz on a phone: its name, what happens next and the score.
+fn quiz_phone_row(q: &crate::quiz::QuizListItem) -> El {
+    use crate::quiz::QuizAvailability::*;
+    let p = palette();
+    let now = now_unix_secs();
+    let id = q.quiz_id;
+    let history = q.history.as_ref();
+    let exhausted = !q.unlimited_attempts
+        && history
+            .zip(q.attempts_allowed)
+            .is_some_and(|(h, limit)| h.used >= limit as usize);
+    let dated = |label: &str, date: Option<&str>, plain: &str| {
+        date.map_or(plain.to_owned(), |d| {
+            format!("{label} {}", day_label(d, now))
+        })
+    };
+    let quiet = tint(p.foreground, 0x99);
+    let (status, color) = match q.availability {
+        Open if history.is_some_and(|h| h.ongoing) => ("In progress".into(), rgb(p.yellow)),
+        Open if exhausted => ("No attempts left".into(), quiet),
+        Open => (
+            dated("Closes", quiz_deadline(q, now).map(|(_, d)| d), "Open"),
+            quiet,
+        ),
+        NotYetOpen => (dated("Opens", q.start_date.as_deref(), "Upcoming"), quiet),
+        Closed => (dated("Closed", q.end_date.as_deref(), "Closed"), quiet),
+        Inactive => ("Unavailable".into(), quiet),
+        NoAttemptsLeft => ("No attempts left".into(), quiet),
+    };
+    let mut title = row().w_full().gap(7.).items_center().child(
+        text(q.name.clone())
+            .font(font_ui(14., 600.))
+            .color(rgb(p.foreground))
+            .min_w(0.)
+            .wrap(),
+    );
+    if q.requires_password {
+        title = title.child(icon("lock", 13., quiet).shrink_by(0.));
+    }
+    let mut line = row()
+        .w_full()
+        .items_center()
+        .gap(12.)
+        .px(14.)
+        .py(13.)
+        .child(
+            col()
+                .w(0.)
+                .grow(1.)
+                .min_w(0.)
+                .gap(4.)
+                .child(title)
+                .child(small(status).color(color)),
+        );
+    if let Some(grade) = history.and_then(|h| h.grade.as_deref()) {
+        let color =
+            crate::quiz::score_percent(grade).map_or(p.foreground, |v| percent_color(f64::from(v)));
+        line = line.child(
+            text(quiz_score_parts(grade).0.to_owned())
+                .key(format!("quiz-score/{id}"))
+                .font(font_ui(16., 700.))
+                .color(rgb(color))
+                .max_w(110.)
+                .wrap(),
+        );
+    }
+    line.child(icon("chevron", 14., tint(p.foreground, 0x88)).shrink_by(0.))
+}
+
+/// A grade on a phone: its name, the day it came out, the mark and one line of feedback.
+fn grade_phone_row(
+    grade: &crate::api::GradeValue,
+    comment: Option<&str>,
+    score: El,
+    key: String,
+    comment_open: bool,
+    details_open: bool,
+) -> El {
+    let p = palette();
+    let quiet = tint(p.foreground, 0x99);
+    let mut name = col().w(0.).grow(1.).min_w(0.).gap(4.).child(
+        text(grade.grade_object_name.as_str())
+            .font(font_ui(14., 600.))
+            .color(rgb(p.foreground))
+            .wrap(),
+    );
+    if let Some(date) = grade.released_date.as_deref().filter(|d| !d.is_empty()) {
+        // Release days are in the past, so the hour never matters.
+        name = name.child(small(day_label(date, i64::MAX / 2)));
+    }
+    let mut body = col().w_full().px(14.).py(13.).gap(6.).child(
+        row()
+            .w_full()
+            .items_center()
+            .gap(12.)
+            .child(name)
+            .child(score.max_w(110.))
+            .child(
+                icon("chevron", 14., tint(p.foreground, 0x88))
+                    .icon_rotation(if details_open {
+                        std::f32::consts::FRAC_PI_2
+                    } else {
+                        0.
+                    })
+                    .shrink_by(0.),
+            ),
+    );
+    if let Some(comment) = comment {
+        let line = text(comment.to_owned())
+            .font(font_ui(12.5, 400.))
+            .color(tint(p.foreground, 0xc0))
+            .w(0.)
+            .grow(1.)
+            .min_w(0.);
+        body = body.child(motion::interactive(
+            row()
+                .key(key.clone())
+                .role("button")
+                .label(if comment_open {
+                    "Show less feedback"
+                } else {
+                    "Show all feedback"
+                })
+                .w_full()
+                .min_h(32.)
+                .gap(7.)
+                .items_center()
+                .cursor(Cursor::Pointer)
+                .on_press(move |s: &mut RustZone| {
+                    if !s.expanded_posts.remove(&key) {
+                        s.expanded_posts.insert(key.clone());
+                    }
+                })
+                .child(icon("discussion", 13., quiet).shrink_by(0.))
+                .child(if comment_open {
+                    line.wrap()
+                } else {
+                    line.truncate()
+                }),
+        ));
+    }
+    body
+}
+
+/// The best mark known for a quiz, from its overall grade or its attempts.
+fn quiz_percent(quiz: &crate::quiz::QuizListItem) -> Option<f64> {
+    let history = quiz.history.as_ref()?;
+    history
+        .grade
+        .as_deref()
+        .and_then(crate::quiz::score_percent)
+        .map(f64::from)
+}
+
+/// The next date that ends a quiz, unless it has passed.
+fn quiz_deadline(quiz: &crate::quiz::QuizListItem, now: i64) -> Option<(i64, &str)> {
+    [quiz.due_date.as_deref(), quiz.end_date.as_deref()]
+        .into_iter()
+        .flatten()
+        .filter_map(|date| Some((crate::api::parse_iso_unix(date)?, date)))
+        .filter(|(at, _)| *at > now)
+        .min_by_key(|(at, _)| *at)
+}
+
+fn quiz_average(quizzes: &[crate::quiz::QuizListItem]) -> Option<f64> {
+    let marks: Vec<f64> = quizzes.iter().filter_map(quiz_percent).collect();
+    (!marks.is_empty()).then(|| marks.iter().sum::<f64>() / marks.len() as f64)
+}
+
+fn quiz_summary(quizzes: &[crate::quiz::QuizListItem]) -> El {
+    use crate::quiz::QuizAvailability::*;
+    let now = now_unix_secs();
+    let histories = || quizzes.iter().filter_map(|q| q.history.as_ref());
+    let open = quizzes.iter().filter(|q| q.availability == Open);
+    let upcoming = quizzes
+        .iter()
+        .filter(|q| q.availability == NotYetOpen)
+        .count();
+    let ongoing = histories().filter(|h| h.ongoing).count();
+    let tried = histories().filter(|h| h.used > 0).count();
+    let marked = quizzes.iter().filter_map(quiz_percent).count();
+    let (average, average_detail) = match quiz_average(quizzes) {
+        Some(average) => (percent_label(average), format!("Across {marked} marked")),
+        None => ("—".into(), "No marks yet".into()),
+    };
+    let next = open
+        .clone()
+        .filter_map(|q| Some((quiz_deadline(q, now)?, q)))
+        .min_by_key(|((at, _), _)| *at);
+    let (next, next_detail) = match next {
+        Some(((at, date), q)) => (
+            match at - now {
+                left @ 172_800.. => format!("{}d", left / 86_400),
+                left @ 3_600.. => format!("{}h", left / 3_600),
+                left => format!("{}m", (left / 60).max(1)),
+            },
+            format!("{} closes {}", q.name, format_compact_due(date)),
+        ),
+        None => ("—".into(), "No closing dates".into()),
+    };
+    let tiles = vec![
+        stat_tile("grade", average, "Average", average_detail),
+        stat_tile(
+            "refresh",
+            histories().map(|h| h.used).sum::<usize>().to_string(),
+            "Attempts",
+            format!("On {tried} of {} quizzes", quizzes.len()),
+        ),
+        stat_tile(
+            "clipboard-check",
+            open.count().to_string(),
+            "Open",
+            match (ongoing, upcoming) {
+                (0, 0) => "None in progress".into(),
+                (0, n) => format!("{n} opening later"),
+                (n, _) => format!("{n} in progress"),
+            },
+        ),
+        stat_tile("calendar", next, "Closes in", next_detail),
+    ];
+    let mut line = row().w_full().items_stretch().gap(12.);
+    for tile in tiles {
+        line = line.child(tile);
+    }
+    line
+}
+
+fn grade_summary(grades: &[crate::api::GradeValue], is_mobile: bool) -> Option<El> {
+    let p = palette();
+    let items = crate::grade_calc::build_items(grades, &Default::default());
+    let average = crate::grade_calc::summarize(&items).current_pct?;
+    let hero = col()
+        .key("grades/average")
+        .px(16.)
+        .py(12.)
+        .gap(8.)
+        .radius(r_lg())
+        .continuous_corners()
+        .fill(rgb(p.panel))
+        .border(1., divider_subtle())
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .gap(12.)
+                .child(
+                    text(percent_label(average))
+                        .font(font_ui(28., 700.))
+                        .color(rgb(p.foreground)),
+                )
+                .child(small("Average").w(0.).grow(1.).min_w(0.).truncate())
+                .child(
+                    if average >= 40. {
+                        pill("Passing", p.green)
+                    } else {
+                        pill("Below pass", p.red)
+                    }
+                    .help("The pass mark is 40%")
+                    .shrink_by(0.),
+                ),
+        )
+        .child(score_meter(average / 100., percent_color(average)));
+
+    let mut tiles = Vec::new();
+    if let Some(best) = items
+        .iter()
+        .filter(|i| i.actual_pct.is_some())
+        .max_by(|a, b| {
+            a.actual_pct
+                .partial_cmp(&b.actual_pct)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+    {
+        tiles.push(stat_tile(
+            "star",
+            percent_label(best.actual_pct.unwrap_or_default()),
+            "Highest",
+            best.name.clone(),
+        ));
+    }
+    let date = |g: &crate::api::GradeValue| {
+        g.last_modified
+            .as_deref()
+            .or(g.released_date.as_deref())
+            .and_then(crate::api::parse_iso_unix)
+    };
+    if let Some(latest) = grades
+        .iter()
+        .filter(|g| g.display_score() != "—" && date(g).is_some())
+        .max_by_key(|g| date(g))
+    {
+        tiles.push(stat_tile(
+            "clock",
+            latest.display_score().replace(" %", "%"),
+            "Latest",
+            latest.grade_object_name.clone(),
+        ));
+    }
+    Some(if is_mobile {
+        hero.w_full()
+    } else {
+        row()
+            .w_full()
+            .gap(12.)
+            .items_stretch()
+            .child(hero.w(0.).min_w(0.).grow(1.))
+            .child(col().w(0.).min_w(0.).grow(1.6).child({
+                let mut line = row().w_full().h_full().gap(12.).items_stretch();
+                for tile in tiles {
+                    line = line.child(tile.justify_center());
+                }
+                line
+            }))
+    })
 }
 
 fn grade_pair(n: Option<f64>, d: Option<f64>) -> Option<String> {
@@ -247,11 +660,43 @@ fn file_stripe(ix: usize) -> rune::Color {
     }
 }
 
+/// A panel in the column beside the activity feed.
+fn side_card() -> El {
+    col()
+        .w_full()
+        .radius(r_lg())
+        .continuous_corners()
+        .fill(rgb(palette().panel))
+        .border(1.0, divider_subtle())
+        .clip_rounded(r_lg())
+}
+
 fn activity_key(post: &crate::api::ActivityPost, ix: usize) -> String {
     if post.id.is_empty() {
         format!("activity/unknown/{ix}")
     } else {
         format!("activity/{}", post.id)
+    }
+}
+
+/// "Today, 14:05", "Yesterday, 09:30", "Dec 17, 14:05", with the year once it differs.
+fn post_date_label(local: &str, now: i64) -> String {
+    let Some((day, time)) = local.split_once(' ') else {
+        return local.to_owned();
+    };
+    let day_of = |secs| format_iso_short(&crate::api::utc_iso(secs));
+    let today = day_of(now);
+    if today.starts_with(day) {
+        format!("Today, {time}")
+    } else if day_of(now - 86_400).starts_with(day) {
+        format!("Yesterday, {time}")
+    } else {
+        let label = format_compact_due(day);
+        if today.get(..4) == day.get(..4) {
+            format!("{label}, {time}")
+        } else {
+            format!("{label} {}", day.get(..4).unwrap_or_default())
+        }
     }
 }
 
@@ -1500,30 +1945,48 @@ impl RustZone {
         panel.child(list)
     }
 
-    fn activity_row(&self, course_id: u64, ix: usize, is_mobile: bool, today_iso: &str) -> El {
-        let Some(posts) = self.activity_cache.get(&course_id) else {
-            return el();
-        };
-        let Some(post) = posts.get(ix) else {
+    fn activity_row(&self, course_id: u64, ix: usize, is_mobile: bool, today: i64) -> El {
+        let Some(post) = self
+            .activity_cache
+            .get(&course_id)
+            .and_then(|posts| posts.get(ix))
+        else {
             return el();
         };
         let p = palette();
-        let mut feed = col().key(activity_key(post, ix)).w_full().gap(14.0);
-        let previous = ix
-            .checked_sub(1)
-            .and_then(|prev| posts.get(prev))
-            .and_then(|p| p.published.as_deref())
-            .map(format_iso_short)
-            .unwrap_or_default();
-        let previous_day = previous.split(' ').next().unwrap_or_default();
-        let format_day_label = |iso_opt: Option<&str>, fallback: &str| -> String {
-            if fallback == today_iso {
-                return "TODAY".to_owned();
-            }
-            iso_opt
-                .map(format_compact_due)
-                .map(|s| s.split(',').next().unwrap_or(&s).trim().to_uppercase())
-                .unwrap_or_else(|| fallback.to_owned())
+        // Theme `muted` can be too faint for small text, so derive it from the foreground.
+        let secondary = tint(p.foreground, 0x99);
+        let key = activity_key(post, ix);
+
+        let av_size = 32.0;
+        let avatar = if let Some(path) = post.author_image.as_ref()
+            && let Some(img) = self.cached_image(path).filter(|i| i.size().is_some())
+        {
+            el().size(av_size, av_size)
+                .clip_rounded(av_size / 2.0)
+                .shrink_by(0.0)
+                .pixels_fit(img.pixels(), SurfaceFit::Fill)
+        } else {
+            let initials: String = post
+                .author
+                .split_whitespace()
+                .filter_map(|w| w.chars().next())
+                .take(2)
+                .collect::<String>()
+                .to_uppercase();
+            // A steady color per author makes the feed quicker to scan.
+            let colors = [p.accent, p.blue, p.green, p.purple];
+            let color = colors[post
+                .author
+                .bytes()
+                .fold(0usize, |h, b| h.wrapping_mul(31).wrapping_add(b.into()))
+                % colors.len()];
+            el().size(av_size, av_size)
+                .radius(av_size / 2.0)
+                .fill(tint(color, 0x26))
+                .center()
+                .shrink_by(0.0)
+                .child(text(initials).font(font_ui(11.0, 700.0)).color(rgb(color)))
         };
 
         let date = post
@@ -1531,67 +1994,16 @@ impl RustZone {
             .as_deref()
             .map(format_iso_short)
             .unwrap_or_default();
-        let day = date.split(' ').next().unwrap_or_default();
-        if !day.is_empty() && day != previous_day {
-            let pretty_day = format_day_label(post.published.as_deref(), day);
-            let is_today_grp = day == today_iso;
-            feed =
-                feed.child(
-                    row()
-                        .w_full()
-                        .pl(4.0)
-                        .pt(if ix == 0 { 0.0 } else { 6.0 })
-                        .items_center()
-                        .gap(8.0)
-                        .child(text(pretty_day).font(font_ui(11.0, 700.0)).color(
-                            if is_today_grp {
-                                rgb(p.accent)
-                            } else {
-                                rgb(p.muted)
-                            },
-                        )),
-                );
-        }
-
-        let initials: String = post
-            .author
-            .split_whitespace()
-            .filter_map(|w| w.chars().next())
-            .take(2)
-            .collect::<String>()
-            .to_uppercase();
-
-        let av_size = if is_mobile { 34.0 } else { 36.0 };
-        let avatar = if let Some(path) = post.author_image.as_ref()
-            && let Some(img) = self.cached_image(path).filter(|i| i.size().is_some())
+        let mut date_label = post_date_label(&date, today);
+        // Phones have no room for a name and a full date; older posts keep just the day.
+        if is_mobile
+            && !date_label.starts_with("Today")
+            && let Some((day, _)) = date_label.split_once(',')
         {
-            el().size(av_size, av_size)
-                .radius(r_pill())
-                .continuous_corners()
-                .clip_rounded(r_pill())
-                .shrink_by(0.0)
-                .pixels_fit(img.pixels(), SurfaceFit::Fill)
-        } else {
-            el().size(av_size, av_size)
-                .radius(r_pill())
-                .continuous_corners()
-                .fill(tint(p.accent, 0x26))
-                .center()
-                .shrink_by(0.0)
-                .child(
-                    text(initials)
-                        .font(font_ui(if is_mobile { 12.0 } else { 12.5 }, 700.0))
-                        .color(rgb(p.accent)),
-                )
-        };
-
-        let time_label = date
-            .split_once(' ')
-            .map(|(_, t)| t)
-            .unwrap_or(&date)
-            .to_owned();
+            date_label = day.to_owned();
+        }
         let read_title = format!("{} — {}", post.author, date);
-        let comment = icon_button(
+        let comment = crate::ui::quiet_icon_button(
             format!("activity/comment/{ix}"),
             "discussion",
             "Comments in Brightspace",
@@ -1604,24 +2016,8 @@ impl RustZone {
                 .map(|p| p.text.clone());
             s.activity_window(course_id, target.as_deref());
         });
-        if is_mobile {
-            let compact_body = post
-                .text
-                .split("\n\n")
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .collect::<Vec<_>>()
-                .join("\n\n");
-            let mut card = col()
-                .w_full()
-                .padding(14.0)
-                .gap(10.0)
-                .radius(r_lg())
-                .continuous_corners()
-                .fill(rgb(p.panel))
-                .border(1.0, divider_subtle())
-                .hover_fill(rgb(p.raised))
-                .cursor(Cursor::Pointer)
+        let read =
+            crate::ui::quiet_icon_button(format!("read-post/{ix}"), "book", "Open in reader")
                 .on_press(move |s: &mut RustZone| {
                     let html = s
                         .activity_cache
@@ -1630,149 +2026,32 @@ impl RustZone {
                         .map(|p| p.html.clone())
                         .unwrap_or_default();
                     s.read_announcement(read_title.clone(), html, format!("/d2l/home/{course_id}"));
-                })
-                .child(
-                    row()
-                        .w_full()
-                        .items_center()
-                        .justify_between()
-                        .gap(10.0)
-                        .child(
-                            row()
-                                .items_center()
-                                .gap(10.0)
-                                .grow(1.0)
-                                .min_w(0.0)
-                                .child(avatar)
-                                .child(
-                                    text(post.author.as_str())
-                                        .font(font_ui(14.0, 600.0))
-                                        .color(rgb(p.foreground))
-                                        .grow(1.0)
-                                        .min_w(0.0)
-                                        .truncate(),
-                                ),
-                        )
-                        .child(comment)
-                        .child(
-                            text(time_label)
-                                .font(font_ui(11.5, 500.0))
-                                .color(rgb(p.muted))
-                                .shrink_by(0.0),
-                        ),
-                );
-            if !compact_body.is_empty() {
-                card = card.child(
-                    text(compact_body)
-                        .w_full()
-                        .font(font_ui(13.5, 400.0).lh(20.0))
-                        .color(tint(p.foreground, 0xe0))
-                        .wrap(),
-                );
-            }
-            if !post.attachments.is_empty() {
-                let mut files = col().w_full().gap(6.0);
-                for (aix, att) in post.attachments.iter().enumerate() {
-                    let (ic, color) = kind_icon_and_color(&att.kind);
-                    let att_clone = att.clone();
-                    files = files.child(motion::interactive(
-                        row()
-                            .key(format!("post-att/{ix}/{aix}"))
-                            .w_full()
-                            .px(11.0)
-                            .py(8.5)
-                            .items_center()
-                            .gap(9.0)
-                            .radius(r_md())
-                            .continuous_corners()
-                            .fill(tint(p.accent, 0x16))
-                            .border(1.0, tint(p.accent, 0x30))
-                            .cursor(Cursor::Pointer)
-                            .on_press(move |s: &mut RustZone| {
-                                s.open_activity_attachment(att_clone.clone());
-                            })
-                            .child(icon(ic, 15.0, rgb(color)))
-                            .child(
-                                text(att.name.as_str())
-                                    .font(font_ui(12.5, 500.0))
-                                    .color(rgb(p.foreground))
-                                    .grow(1.0)
-                                    .min_w(0.0)
-                                    .truncate(),
-                            )
-                            .child(icon("open", 13.0, rgb(p.accent))),
-                    ));
-                }
-                card = card.child(files);
-            }
-            return feed.child(motion::interactive(card));
-        }
+                });
 
-        // Desktop: Clean elevated card with header actions, comfortable reading measure, and attachment rows
-        let mut card = col()
-            .w_full()
-            .padding(18.0)
-            .gap(12.0)
-            .radius(r_lg())
-            .continuous_corners()
-            .fill(rgb(p.panel))
-            .border(1.0, divider_subtle())
-            .child(
-                row()
-                    .w_full()
-                    .items_center()
-                    .justify_between()
-                    .gap(12.0)
-                    .child(
-                        row()
-                            .items_center()
-                            .gap(10.0)
-                            .grow(1.0)
-                            .min_w(0.0)
-                            .child(avatar)
-                            .child(
-                                col()
-                                    .grow(1.0)
-                                    .min_w(0.0)
-                                    .gap(1.0)
-                                    .child(
-                                        text(post.author.as_str())
-                                            .font(font_ui(14.0, 600.0))
-                                            .color(rgb(p.foreground))
-                                            .truncate(),
-                                    )
-                                    .child(caption(time_label)),
-                            ),
-                    )
-                    .child(comment)
-                    .child(motion::interactive(
-                        row()
-                            .key(format!("read-post/{ix}"))
-                            .px(10.0)
-                            .py(5.0)
-                            .items_center()
-                            .gap(6.0)
-                            .radius(r_sm())
-                            .fill(tint(p.foreground, 0x08))
-                            .hover_fill(tint(p.foreground, 0x14))
-                            .cursor(Cursor::Pointer)
-                            .on_press(move |s: &mut RustZone| {
-                                let html = s
-                                    .activity_cache
-                                    .get(&course_id)
-                                    .and_then(|list| list.get(ix))
-                                    .map(|p| p.html.clone())
-                                    .unwrap_or_default();
-                                s.read_announcement(
-                                    read_title.clone(),
-                                    html,
-                                    format!("/d2l/home/{course_id}"),
-                                );
-                            })
-                            .child(icon("book", 12.5, rgb(p.muted)))
-                            .child(text("Open").font(font_ui(11.5, 500.0)).color(rgb(p.muted))),
-                    )),
-            );
+        let mut body = col().grow(1.0).min_w(0.0).gap(6.0).child(
+            row()
+                .w_full()
+                .h(32.0)
+                .items_center()
+                .gap(8.0)
+                .child(
+                    text(post.author.as_str())
+                        .font(font_ui(13.5, 650.0))
+                        .color(rgb(p.foreground))
+                        .min_w(0.0)
+                        .truncate(),
+                )
+                .child(
+                    text(date_label)
+                        .font(font_ui(11.5, 400.0))
+                        .color(secondary)
+                        .shrink_by(0.0)
+                        .help(date),
+                )
+                .child(el().grow(1.0))
+                .child(comment)
+                .child(read),
+        );
 
         let paras: Vec<&str> = post
             .text
@@ -1780,60 +2059,99 @@ impl RustZone {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .collect();
-        if !paras.is_empty() {
-            let mut body_col = col().w_full().gap(9.0);
+        let long = post.text.chars().count() > if is_mobile { 220 } else { 360 }
+            || paras.iter().flat_map(|s| s.lines()).count() > 5;
+        let expanded = self.expanded_posts.contains(&key);
+        let body_text = |s: &str| {
+            text(s)
+                .w_full()
+                .max_w(860.0)
+                .font(font_ui(13.0, 400.0).lh(crate::ui::fs(13.0) * 1.5))
+                .color(tint(p.foreground, 0xe0))
+                .wrap()
+        };
+        if long && !expanded {
+            let flat = post.text.split_whitespace().collect::<Vec<_>>().join(" ");
+            body = body.child(body_text(crate::notifications::post_preview(&flat)).max_lines(3));
+        } else {
             for para in paras {
-                body_col = body_col.child(
-                    text(para)
-                        .w_full()
-                        .font(font_ui(13.5, 400.0).lh(21.5))
-                        .color(tint(p.foreground, 0xe8))
-                        .wrap()
-                        .selectable(true),
-                );
+                body = body.child(body_text(para).selectable(true));
             }
-            card = card.child(body_col);
+        }
+        if long {
+            let toggle = key.clone();
+            body = body.child(
+                row().child(motion::interactive(
+                    text(if expanded { "Show less" } else { "Show more" })
+                        .key(format!("activity-more/{ix}"))
+                        .role("button")
+                        .focusable(true)
+                        .py(2.0)
+                        .font(font_ui(12.0, 600.0))
+                        .color(rgb(p.accent))
+                        .cursor(Cursor::Pointer)
+                        .on_press(move |s: &mut RustZone| {
+                            if !s.expanded_posts.remove(&toggle) {
+                                s.expanded_posts.insert(toggle.clone());
+                            }
+                        }),
+                )),
+            );
         }
 
         if !post.attachments.is_empty() {
-            let mut files = col().w_full().gap(6.0);
+            let mut files = row().w_full().pt(2.0).gap(8.0).flex_wrap();
             for (aix, att) in post.attachments.iter().enumerate() {
                 let (ic, color) = kind_icon_and_color(&att.kind);
                 let att_clone = att.clone();
                 files = files.child(motion::interactive(
                     row()
                         .key(format!("post-att/{ix}/{aix}"))
-                        .w_full()
-                        .px(12.0)
-                        .py(9.0)
+                        .role("button")
+                        .label(&att.name)
+                        .min_w(0.0)
+                        .max_w(if is_mobile { 236.0 } else { 400.0 })
+                        .h(if is_mobile { 38.0 } else { 32.0 })
+                        .px(10.0)
                         .items_center()
-                        .gap(10.0)
+                        .gap(8.0)
                         .radius(r_md())
                         .continuous_corners()
-                        .fill(tint(p.accent, 0x12))
-                        .border(1.0, tint(p.accent, 0x2e))
-                        .hover_fill(tint(p.accent, 0x22))
+                        .fill(tint(p.foreground, 0x0a))
+                        .border(1.0, divider_subtle())
+                        .hover_fill(tint(p.foreground, 0x16))
                         .cursor(Cursor::Pointer)
-                        .help("Open attachment in app")
                         .on_press(move |s: &mut RustZone| {
                             s.open_activity_attachment(att_clone.clone());
                         })
-                        .child(icon(ic, 15.5, rgb(color)))
+                        .child(icon(ic, 15.0, rgb(color)).shrink_by(0.0))
                         .child(
                             text(att.name.as_str())
-                                .font(font_ui(13.0, 500.0))
+                                .font(font_ui(12.0, 500.0))
                                 .color(rgb(p.foreground))
-                                .grow(1.0)
                                 .min_w(0.0)
-                                .truncate(),
-                        )
-                        .child(icon("open", 13.5, rgb(p.accent))),
+                                .truncate()
+                                .help_when_truncated(att.name.clone()),
+                        ),
                 ));
             }
-            card = card.child(files);
+            body = body.child(files);
         }
 
-        feed.child(card)
+        let mut item = row()
+            .key(key)
+            .w_full()
+            .items_start()
+            .gap(12.0)
+            .px(if is_mobile { 12.0 } else { 16.0 })
+            .pt(10.0)
+            .pb(14.0)
+            .child(avatar)
+            .child(body);
+        if ix > 0 {
+            item = item.border_sides([1.0, 0.0, 0.0, 0.0], divider_subtle());
+        }
+        item
     }
 
     fn course_activity_view(&self, course_id: u64, is_mobile: bool) -> El {
@@ -1850,10 +2168,9 @@ impl RustZone {
             .flatten()
             .filter(|n| !n.is_hidden)
             .collect();
-        let (today_y, today_m, today_d) = today_local_ymd();
-        let today_iso = format!("{today_y:04}-{today_m:02}-{today_d:02}");
+        let now = now_unix_secs();
 
-        // Left column: Activity feed with human date headers and elevated post cards
+        // Left column: one compact panel of posts
         let mut feed = if is_mobile {
             col().w_full().min_w(0.0).gap(14.0)
         } else {
@@ -1919,10 +2236,15 @@ impl RustZone {
 
         if !posts.is_empty() {
             let mounted = self.windowed_rows(
-                col().w_full().gap(14.0),
+                col()
+                    .w_full()
+                    .radius(r_lg())
+                    .continuous_corners()
+                    .fill(rgb(p.panel))
+                    .border(1.0, divider_subtle()),
                 format!("course/posts/{course_id}"),
                 (0..posts.len()).collect(),
-                218.0,
+                130.0,
                 move |s, ix, _| {
                     s.activity_cache
                         .get(&course_id)
@@ -1930,7 +2252,7 @@ impl RustZone {
                         .map(|post| activity_key(post, ix))
                         .unwrap_or_else(|| format!("missing/{ix}"))
                 },
-                move |s, ix, _| s.activity_row(course_id, ix, is_mobile, &today_iso),
+                move |s, ix, _| s.activity_row(course_id, ix, is_mobile, now),
             );
             feed = feed.child(mounted);
         }
@@ -1938,35 +2260,21 @@ impl RustZone {
         // Course calendar and announcements
         let deadlines = self.course_calendar(course_id);
         let has_side = deadlines.is_some() || !news.is_empty();
-        let mut sidebar = col().w_full().gap(16.0);
+        let mut sidebar = col().w_full().gap(14.0);
 
         if let Some(card) = deadlines {
             sidebar = sidebar.child(card);
         }
 
         if !news.is_empty() {
-            let mut news_card = col()
-                .w_full()
-                .radius(r_lg())
-                .continuous_corners()
-                .fill(rgb(p.panel))
-                .border(1.0, divider_subtle())
-                .clip_rounded(r_lg())
-                .child(
-                    row()
-                        .w_full()
-                        .px(14.0)
-                        .py(12.0)
-                        .items_center()
-                        .gap(8.0)
-                        .border_sides([0.0, 0.0, 1.0, 0.0], divider_subtle())
-                        .child(icon("bell", 14.0, rgb(p.accent)))
-                        .child(
-                            text("Announcements")
-                                .font(font_ui(13.5, 700.0))
-                                .color(rgb(p.foreground)),
-                        ),
-                );
+            let mut news_card = side_card().child(
+                text("Announcements")
+                    .px(14.0)
+                    .pt(12.0)
+                    .pb(6.0)
+                    .font(font_ui(13.0, 650.0))
+                    .color(rgb(p.foreground)),
+            );
             for (ix, item) in news.into_iter().take(6).enumerate() {
                 let date = item
                     .start_date
@@ -1976,17 +2284,17 @@ impl RustZone {
                     .unwrap_or_default();
                 let item_id = item.id;
 
-                let mut item_row = row()
+                let item_row = row()
                     .key(format!("course-news/{ix}"))
+                    .role("button")
+                    .label(&item.title)
                     .w_full()
                     .px(14.0)
-                    .py(11.0)
+                    .py(8.0)
                     .items_center()
-                    .justify_between()
-                    .gap(10.0)
-                    .hover_fill(rgb(p.raised))
+                    .gap(12.0)
+                    .hover_fill(tint(p.foreground, 0x0e))
                     .cursor(Cursor::Pointer)
-                    .help("Read announcement")
                     .on_press(move |s: &mut RustZone| {
                         if let Some(n) = s
                             .news_cache
@@ -1999,28 +2307,38 @@ impl RustZone {
                         }
                     })
                     .child(
-                        col()
+                        text(item.title.as_str())
+                            .font(font_ui(12.5, 500.0))
+                            .color(rgb(p.foreground))
                             .grow(1.0)
                             .min_w(0.0)
-                            .gap(2.0)
-                            .child(
-                                text(item.title.as_str())
-                                    .font(font_ui(12.5, 600.0))
-                                    .color(rgb(p.foreground))
-                                    .truncate(),
-                            )
-                            .child(caption(date)),
+                            .truncate()
+                            .help_when_truncated(item.title.clone()),
                     )
-                    .child(icon("chevron", 13.0, rgb(p.muted)));
-                if ix > 0 {
-                    item_row = item_row.border_sides([1.0, 0.0, 0.0, 0.0], divider_subtle());
-                }
+                    .child(
+                        text(date)
+                            .font(font_ui(11.5, 400.0))
+                            .color(tint(p.foreground, 0x99))
+                            .shrink_by(0.0),
+                    );
                 news_card = news_card.child(motion::interactive(item_row));
             }
+            news_card = news_card.pb(6.0);
             sidebar = sidebar.child(news_card);
         }
 
-        let layout = if is_mobile {
+        let scroller = |key: &'static str, content: El| {
+            col()
+                .key(key)
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(scroll_spec())
+                .scroll_edge_fade(20.0)
+                .scroll_margin(24.0)
+                .child(content)
+        };
+        if is_mobile {
             let mut stacked = col()
                 .w_full()
                 .px(14.0)
@@ -2031,58 +2349,50 @@ impl RustZone {
             if has_side {
                 stacked = stacked.child(sidebar);
             }
-            stacked
-        } else if has_side {
-            let viewport_w = self.preview_display.lock().map(|d| d.0).unwrap_or(1080.0);
-            let avail_w = (viewport_w - 56.0 - 20.0).max(560.0);
-            let (left_w, _right_w, splitter) = crate::layout::two_pane_horizontal_splitter(
-                "split/activity",
-                crate::layout::SplitterStyle::Gap,
-                avail_w,
-                self.state.activity_split,
-                0.68,
-                340.0,
-                240.0,
-                |s| s.state.activity_split,
-                |s, r| s.state.activity_split = r,
-            );
-            row()
-                .w_full()
-                .px(28.0)
-                .pt(10.0)
-                .pb(104.0)
-                .items_stretch()
-                .gap(10.0)
-                .child(
-                    col()
-                        .w(left_w.round())
-                        .shrink_by(0.0)
-                        .min_w(0.0)
-                        .child(feed),
-                )
-                .child(splitter)
-                .child(col().grow(1.0).min_w(0.0).child(sidebar))
-        } else {
-            row()
-                .w_full()
-                .px(28.0)
-                .pt(10.0)
-                .pb(104.0)
-                .items_start()
-                .child(feed)
-        };
+            return self.attach_pull_to_refresh(scroller("scroll/activity", stacked));
+        }
+        let feed = row().w_full().pt(10.0).pb(104.0).items_start().child(feed);
+        if !has_side {
+            return self.attach_pull_to_refresh(scroller("scroll/activity", feed.px(28.0)));
+        }
 
-        self.attach_pull_to_refresh(
-            col()
-                .key("scroll/activity")
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .scroll(scroll_spec())
-                .scroll_edge_fade(20.0)
-                .scroll_margin(24.0)
-                .child(layout),
-        )
+        // Each side scrolls alone, so the calendar stays in view beside a long feed.
+        let viewport_w = self.preview_display.lock().map(|d| d.0).unwrap_or(1080.0);
+        let avail_w = (viewport_w - 56.0 - 20.0).max(560.0);
+        let (left_w, _right_w, splitter) = crate::layout::two_pane_horizontal_splitter(
+            "split/activity",
+            crate::layout::SplitterStyle::Gap,
+            avail_w,
+            self.state.activity_split,
+            0.68,
+            340.0,
+            240.0,
+            |s| s.state.activity_split,
+            |s, r| s.state.activity_split = r,
+        );
+        row()
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .px(28.0)
+            .items_stretch()
+            .gap(10.0)
+            .child(
+                col()
+                    .w(left_w.round())
+                    .h_full()
+                    .shrink_by(0.0)
+                    .min_w(0.0)
+                    .child(self.attach_pull_to_refresh(scroller("scroll/activity", feed))),
+            )
+            .child(splitter)
+            .child(
+                col()
+                    .grow(1.0)
+                    .h_full()
+                    .min_w(0.0)
+                    .child(scroller("scroll/activity-side", sidebar.pt(10.0).pb(104.0))),
+            )
     }
 
     fn course_calendar(&self, course_id: u64) -> Option<El> {
@@ -2098,6 +2408,8 @@ impl RustZone {
         if deadlines.is_empty() {
             return None;
         }
+        // Theme `muted` can be too faint for small text, so derive it from the foreground.
+        let secondary = tint(p.foreground, 0x99);
         let (y, m, _) = today_local_ymd();
         let (year, month) = super::courses::add_months(y, m, self.course_month_offset);
         let month_name = super::courses::month_name(month);
@@ -2108,16 +2420,15 @@ impl RustZone {
         let mut submitted_dls = Vec::new();
         let mut active_dls = Vec::new();
         let mut done_dls = Vec::new();
+        let mut day_dls = Vec::new();
         for &(_, ix) in index.deadlines.iter().filter(|(cid, _)| *cid == course_id) {
             let dl = &deadlines[ix];
-            if let Some(prefix) = &filter {
-                if dl
+            if let Some(prefix) = &filter
+                && dl
                     .calendar_date()
                     .is_some_and(|date| format_iso_short(date).starts_with(prefix))
-                {
-                    active_dls.push(dl);
-                }
-                continue;
+            {
+                day_dls.push(dl);
             }
             let (submitted, score) = self.deadline_status(course_id, dl);
             if submitted == Some(true) || score.is_some() {
@@ -2131,93 +2442,76 @@ impl RustZone {
         active_dls.sort_by_key(|d| d.due_date.is_none());
         done_dls.reverse();
 
-        let render_dl_item =
-            |key_prefix: &str, ix: usize, dl: &crate::api::Deadline, top_border: bool| {
-                let is_event = dl.kind == DeadlineKind::Event;
-                let is_assignment = dl.kind == DeadlineKind::Assignment;
-                let (submitted, score) = self.deadline_status(course_id, dl);
-                let is_sub = submitted == Some(true) || score.is_some();
-                let urgency = dl.urgency(now);
-                let due = dl
-                    .due_date
-                    .as_deref()
-                    .map(format_compact_due)
-                    .unwrap_or_else(|| {
-                        if !is_assignment {
-                            "Undated".into()
-                        } else if is_sub {
-                            "Submitted".into()
-                        } else if submitted == Some(false) {
-                            "Not submitted".into()
-                        } else if self
-                            .fetches
-                            .contains((course_id, crate::fetch::Resource::Deadlines))
-                        {
-                            "Checking submission…".into()
-                        } else {
-                            "Submission status unavailable".into()
-                        }
-                    });
-                let cd = dl
-                    .due_date
-                    .as_deref()
-                    .and_then(|iso| crate::views::feeds::format_relative_countdown(iso, now));
-                let dl_id = dl.id;
-
-                let status_el = if let Some(sc) = &score {
-                    let short_sc = sc.split(" (").next().unwrap_or(sc).to_owned();
-                    row()
-                        .px(7.0)
-                        .py(2.0)
-                        .items_center()
-                        .gap(4.0)
-                        .radius(r_pill())
-                        .fill(tint(p.green, 0x22))
-                        .help(sc.clone())
-                        .child(icon("award", 11.0, rgb(p.green)))
-                        .child(
-                            text(short_sc)
-                                .font(font_ui(11.0, 600.0))
-                                .color(rgb(p.green)),
-                        )
-                } else if is_sub {
-                    el().size(22.0, 22.0)
-                        .center()
-                        .radius(r_pill())
-                        .fill(tint(p.green, 0x20))
-                        .help("Submitted")
-                        .child(icon("check", 11.5, rgb(p.green)))
-                } else if urgency == DeadlineUrgency::Overdue {
-                    if submitted == Some(false) {
-                        el().size(22.0, 22.0)
-                            .center()
-                            .radius(r_pill())
-                            .fill(tint(p.red, 0x20))
-                            .help("Not submitted")
-                            .child(icon("close", 11.5, rgb(p.red)))
+        let render_dl_item = |key_prefix: &str, ix: usize, dl: &crate::api::Deadline| {
+            let is_event = dl.kind == DeadlineKind::Event;
+            let is_assignment = dl.kind == DeadlineKind::Assignment;
+            let (submitted, score) = self.deadline_status(course_id, dl);
+            let is_sub = submitted == Some(true) || score.is_some();
+            let urgency = dl.urgency(now);
+            let due = dl
+                .due_date
+                .as_deref()
+                .map(format_compact_due)
+                .unwrap_or_else(|| {
+                    if !is_assignment {
+                        "No due date".into()
+                    } else if is_sub {
+                        "Submitted".into()
+                    } else if submitted == Some(false) {
+                        "No due date".into()
+                    } else if self
+                        .fetches
+                        .contains((course_id, crate::fetch::Resource::Deadlines))
+                    {
+                        "Checking submission…".into()
                     } else {
-                        icon("clock", 12.5, rgb(p.muted))
+                        "Submission status unavailable".into()
                     }
-                } else if let Some(cd) = cd {
-                    let c = if urgency == DeadlineUrgency::DueSoon {
-                        p.yellow
-                    } else {
-                        p.blue
-                    };
-                    pill(cd, c)
-                } else {
-                    el()
-                };
+                });
+            let cd = dl
+                .due_date
+                .as_deref()
+                .and_then(|iso| crate::views::feeds::format_relative_countdown(iso, now));
+            let dl_id = dl.id;
 
-                let mut r = row()
+            let missed = !is_sub && urgency == DeadlineUrgency::Overdue && submitted == Some(false);
+            let status_el = if let Some(sc) = &score {
+                let short_sc = sc.split(" (").next().unwrap_or(sc).to_owned();
+                pill(short_sc, p.green).help(sc.clone())
+            } else if is_sub || missed {
+                el()
+            } else if urgency == DeadlineUrgency::Overdue {
+                icon("clock", 12.5, rgb(p.muted))
+            } else if let Some(cd) = cd {
+                let c = if urgency == DeadlineUrgency::DueSoon {
+                    p.yellow
+                } else {
+                    p.blue
+                };
+                pill(cd, c)
+            } else {
+                el()
+            };
+
+            // Finished work shows how it went; anything else shows what it is.
+            let (glyph, color, hint) = match dl.kind {
+                _ if is_sub => ("grade", p.green, "Submitted"),
+                _ if missed => ("missed", p.red, "Not submitted"),
+                DeadlineKind::Event => ("calendar", p.yellow, "Event"),
+                DeadlineKind::Assignment => ("file_text", p.blue, "Assignment"),
+                DeadlineKind::Quiz => ("clipboard-check", p.purple, "Quiz"),
+            };
+            motion::interactive(
+                row()
                     .key(format!("course-dl/{key_prefix}/{ix}"))
+                    .role("button")
+                    .label(&dl.title)
                     .w_full()
                     .px(14.0)
-                    .py(11.0)
+                    .py(8.0)
                     .items_center()
-                    .justify_between()
                     .gap(10.0)
-                    .hover_fill(rgb(p.raised))
+                    .hover_fill(tint(p.foreground, 0x0e))
                     .cursor(Cursor::Pointer)
                     .on_press(move |s: &mut RustZone| {
                         if is_event {
@@ -2229,229 +2523,239 @@ impl RustZone {
                         }
                     })
                     .child(
-                        row()
-                            .items_center()
-                            .gap(10.0)
+                        el().size(30.0, 30.0)
+                            .center()
+                            .radius(r_md())
+                            .continuous_corners()
+                            .shrink_by(0.0)
+                            .fill(tint(color, 0x18))
+                            .help(hint)
+                            .child(icon(glyph, 16.0, rgb(color))),
+                    )
+                    .child(
+                        col()
                             .grow(1.0)
                             .min_w(0.0)
-                            .child(icon(
-                                if is_event {
-                                    "calendar"
-                                } else if is_assignment {
-                                    "file_text"
-                                } else {
-                                    "clipboard-check"
-                                },
-                                14.0,
-                                rgb(p.muted),
-                            ))
+                            .gap(2.0)
                             .child(
-                                col()
-                                    .grow(1.0)
-                                    .min_w(0.0)
-                                    .gap(2.0)
-                                    .child(
-                                        text(dl.title.as_str())
-                                            .font(font_ui(12.5, 500.0))
-                                            .color(if is_sub {
-                                                tint(p.foreground, 0xc8)
-                                            } else {
-                                                rgb(p.foreground)
-                                            })
-                                            .wrap(),
-                                    )
-                                    .child(
-                                        text(due)
-                                            .font(font_ui(11.0, 400.0))
-                                            .color(rgb(p.muted))
-                                            .truncate(),
-                                    ),
-                            ),
-                    )
-                    .child(status_el.shrink_by(0.0));
-                if top_border {
-                    r = r.border_sides([1.0, 0.0, 0.0, 0.0], divider_subtle());
-                }
-                motion::interactive(r)
-            };
-
-        let mut dl_card = col()
-            .w_full()
-            .radius(r_lg())
-            .continuous_corners()
-            .fill(rgb(p.panel))
-            .border(1.0, divider_subtle())
-            .clip_rounded(r_lg())
-            .child(
-                col()
-                    .key("activity/calendar")
-                    .w_full()
-                    .padding(12.)
-                    .gap(10.)
-                    .child(
-                        row()
-                            .w_full()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                text(format!("{month_name} {year}"))
-                                    .font(font_ui(13., 700.))
-                                    .color(rgb(p.foreground)),
+                                text(dl.title.as_str())
+                                    .font(font_ui(12.5, 500.0))
+                                    .color(rgb(p.foreground))
+                                    .max_lines(2)
+                                    .help_when_truncated(dl.title.clone()),
                             )
                             .child(
-                                row()
-                                    .items_center()
-                                    .child(
-                                        icon_button(
-                                            "activity/cal-prev",
-                                            "chevron-left",
-                                            "Previous month",
-                                        )
-                                        .on_press(
-                                            |s: &mut RustZone| {
-                                                s.course_calendar_day = None;
-                                                s.course_month_offset -= 1;
-                                            },
-                                        ),
-                                    )
-                                    .child(
-                                        icon_button("activity/cal-next", "chevron", "Next month")
-                                            .on_press(|s: &mut RustZone| {
-                                                s.course_calendar_day = None;
-                                                s.course_month_offset += 1;
-                                            }),
-                                    ),
+                                text(due)
+                                    .font(font_ui(11.5, 400.0))
+                                    .color(secondary)
+                                    .truncate(),
                             ),
                     )
-                    .child(self.calendar_grid(
-                        now,
-                        year,
-                        month,
-                        crate::CalendarFor::Course(course_id),
-                    )),
+                    .child(status_el.shrink_by(0.0)),
             )
-            .child(
-                row()
-                    .w_full()
-                    .px(14.)
-                    .py(8.)
-                    .items_center()
-                    .gap(8.)
-                    .border_sides([1., 0., 1., 0.], divider_subtle())
-                    .child(
-                        text(match self.course_calendar_day {
-                            Some((_, _, d)) => format!("{d} {month_name}"),
-                            None if filter.is_some() => "This month".into(),
-                            None => "Open work".into(),
-                        })
-                        .font(font_ui(12.5, 600.))
-                        .color(rgb(p.foreground))
-                        .grow(1.),
-                    )
-                    .child(if filter.is_some() {
-                        icon_button("activity/cal-reset", "close", "Return to overview").on_press(
-                            |s: &mut RustZone| {
-                                s.course_month_offset = 0;
-                                s.course_calendar_day = None;
-                            },
-                        )
-                    } else {
-                        pill(active_dls.len().to_string(), p.accent)
-                    }),
-            );
+        };
 
-        if active_dls.is_empty() {
-            dl_card = dl_card.child(
-                row()
-                    .w_full()
-                    .px(14.0)
-                    .py(12.0)
-                    .items_center()
-                    .gap(8.0)
-                    .child(icon("check", 13.5, rgb(p.green)))
-                    .child(caption(if filter.is_some() {
-                        "Nothing due"
-                    } else {
-                        "No upcoming deadlines"
-                    })),
-            );
+        // What is left to do comes first, with finished and past work one tab away.
+        let lists = [
+            ("active", "Open", active_dls),
+            ("submitted", "Done", submitted_dls),
+            ("done", "Past", done_dls),
+        ];
+        let shown = if lists[self.course_work_tab].2.is_empty() {
+            0
         } else {
-            for (ix, dl) in active_dls.iter().enumerate() {
-                dl_card = dl_card.child(render_dl_item("active", ix, dl, ix > 0));
-            }
-        }
-
-        for (key, title, items, open, color) in [
-            (
-                "submitted",
-                "Submitted",
-                submitted_dls,
-                self.show_course_submitted,
-                p.green,
-            ),
-            (
-                "done",
-                "Past",
-                done_dls,
-                self.show_course_done_deadlines,
-                p.muted,
-            ),
-        ] {
-            if items.is_empty() {
+            self.course_work_tab
+        };
+        let mut tabs = row().w_full().px(8.0).pt(8.0).pb(4.0).gap(4.0).flex_wrap();
+        for (ix, (key, title, items)) in lists.iter().enumerate() {
+            if ix > 0 && items.is_empty() {
                 continue;
             }
-            dl_card = dl_card.child(motion::interactive(
+            let active = ix == shown;
+            tabs = tabs.child(motion::interactive(
                 row()
                     .key(format!("course-dl/toggle-{key}"))
-                    .role("button")
+                    .role("tab")
                     .focusable(true)
                     .label(format!("{title} ({})", items.len()))
-                    .w_full()
-                    .px(14.0)
-                    .py(10.0)
+                    .px(9.0)
+                    .py(5.0)
                     .items_center()
-                    .gap(7.0)
-                    .border_sides([1.0, 0.0, 0.0, 0.0], divider_subtle())
-                    .hover_fill(rgb(p.raised))
+                    .gap(6.0)
+                    .radius(r_sm())
+                    .continuous_corners()
+                    .fill(if active {
+                        tint(p.foreground, 0x16)
+                    } else {
+                        rune::Color::TRANSPARENT
+                    })
+                    .hover_fill(tint(p.foreground, if active { 0x1c } else { 0x10 }))
                     .cursor(Cursor::Pointer)
                     .on_press(move |s: &mut RustZone| {
-                        if key == "submitted" {
-                            s.show_course_submitted = !s.show_course_submitted;
-                        } else {
-                            s.show_course_done_deadlines = !s.show_course_done_deadlines;
-                        }
+                        s.course_work_tab = ix;
+                        s.course_work_all = false;
                     })
                     .child(
-                        icon("chevron", 12.5, rgb(p.muted))
-                            .icon_rotation(if open {
-                                std::f32::consts::FRAC_PI_2
-                            } else {
-                                0.0
-                            })
-                            .motion(motion::snappy()),
+                        text(*title)
+                            .font(font_ui(12.0, if active { 600.0 } else { 500.0 }))
+                            .color(if active { rgb(p.foreground) } else { secondary }),
                     )
                     .child(
-                        text(title)
-                            .font(font_ui(12.5, 600.))
-                            .color(rgb(p.foreground))
-                            .grow(1.),
-                    )
-                    .child(pill(items.len().to_string(), color)),
+                        text(items.len().to_string())
+                            .font(font_ui(11.0, 500.0))
+                            .color(if ix == 0 && !items.is_empty() {
+                                rgb(p.accent)
+                            } else {
+                                secondary
+                            }),
+                    ),
             ));
-            if open {
-                for (ix, dl) in items.iter().enumerate() {
-                    dl_card = dl_card.child(render_dl_item(key, ix, dl, true));
-                }
+        }
+        let mut work = side_card().child(tabs);
+        let (key, _, items) = &lists[shown];
+        if items.is_empty() {
+            work = work.child(
+                row()
+                    .w_full()
+                    .px(16.0)
+                    .pt(6.0)
+                    .pb(14.0)
+                    .items_center()
+                    .gap(8.0)
+                    .child(icon("check", 14.0, rgb(p.green)))
+                    .child(
+                        text("Nothing left to do")
+                            .font(font_ui(12.5, 400.0))
+                            .color(secondary),
+                    ),
+            );
+        } else {
+            // Finished lists run long and would push the calendar away.
+            let limit = if shown == 0 || self.course_work_all {
+                items.len()
+            } else {
+                5
+            };
+            for (ix, dl) in items.iter().take(limit).enumerate() {
+                work = work.child(render_dl_item(key, ix, dl));
+            }
+            if items.len() > limit {
+                work = work.child(motion::interactive(
+                    text(format!("Show all {}", items.len()))
+                        .key("course-dl/show-all")
+                        .role("button")
+                        .focusable(true)
+                        .px(14.0)
+                        .py(8.0)
+                        .font(font_ui(12.0, 600.0))
+                        .color(rgb(p.accent))
+                        .cursor(Cursor::Pointer)
+                        .on_press(|s: &mut RustZone| s.course_work_all = true),
+                ));
+            }
+            work = work.pb(6.0);
+        }
+
+        let mut header = row().w_full().h(34.0).pl(4.0).items_center().child(
+            text(format!("{month_name} {year}"))
+                .font(font_ui(13.0, 650.0))
+                .color(rgb(p.foreground))
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate(),
+        );
+        if filter.is_some() {
+            header = header.child(motion::interactive(
+                text("Today")
+                    .key("activity/cal-reset")
+                    .role("button")
+                    .label("Return to this month")
+                    .focusable(true)
+                    .px(8.0)
+                    .py(5.0)
+                    .radius(r_sm())
+                    .hover_fill(tint(p.foreground, 0x10))
+                    .font(font_ui(12.0, 600.0))
+                    .color(rgb(p.accent))
+                    .cursor(Cursor::Pointer)
+                    .on_press(|s: &mut RustZone| {
+                        s.course_month_offset = 0;
+                        s.course_calendar_day = None;
+                    }),
+            ));
+        }
+        let header = header
+            .child(
+                icon_button("activity/cal-prev", "chevron-left", "Previous month").on_press(
+                    |s: &mut RustZone| {
+                        s.course_calendar_day = None;
+                        s.course_month_offset -= 1;
+                    },
+                ),
+            )
+            .child(
+                icon_button("activity/cal-next", "chevron", "Next month").on_press(
+                    |s: &mut RustZone| {
+                        s.course_calendar_day = None;
+                        s.course_month_offset += 1;
+                    },
+                ),
+            );
+        let mut calendar = side_card().child(
+            col()
+                .key("activity/calendar")
+                .w_full()
+                .px(10.0)
+                .pt(8.0)
+                .pb(6.0)
+                .gap(6.0)
+                .child(header)
+                .child(self.calendar_grid(now, year, month, crate::CalendarFor::Course(course_id))),
+        );
+        // A picked day opens under the grid, so the calendar never moves.
+        if filter.is_some() {
+            let label = match self.course_calendar_day {
+                Some((_, _, d)) => format!("{d} {month_name}"),
+                None => format!("All of {month_name}"),
+            };
+            calendar = calendar.child(crate::ui::h_divider()).child(
+                row()
+                    .w_full()
+                    .px(14.0)
+                    .pt(10.0)
+                    .pb(if day_dls.is_empty() { 12.0 } else { 4.0 })
+                    .gap(8.0)
+                    .child(
+                        text(label)
+                            .font(font_ui(12.0, 600.0))
+                            .color(rgb(p.foreground))
+                            .grow(1.0),
+                    )
+                    .child(
+                        text(if day_dls.is_empty() {
+                            "Nothing due"
+                        } else {
+                            ""
+                        })
+                        .font(font_ui(12.0, 400.0))
+                        .color(secondary),
+                    ),
+            );
+            for (ix, dl) in day_dls.iter().enumerate() {
+                calendar = calendar.child(render_dl_item("day", ix, dl));
+            }
+            if !day_dls.is_empty() {
+                calendar = calendar.pb(6.0);
             }
         }
 
-        Some(dl_card)
+        Some(col().w_full().gap(14.0).child(work).child(calendar))
     }
 
     fn course_grades_list(&self, course_id: u64, is_mobile: bool) -> El {
         let p = palette();
         let mut list = col().w_full();
-        let mut layout = col().w_full().gap(18.);
+        let mut layout = col().w_full().gap(14.);
         let mut header = row().w_full().items_center().gap(10.).flex_wrap().child(
             text("Grades")
                 .font(font_ui(if is_mobile { 20. } else { 24. }, 700.))
@@ -2462,38 +2766,47 @@ impl RustZone {
                 let index = self.feed_index();
                 let infos = &index.grades[&course_id];
                 let comments = infos.iter().filter(|info| info.comment.is_some()).count();
-                header = header.child(pill(grades.len().to_string(), p.accent));
+                let marked = grades.iter().filter(|g| g.display_score() != "—").count();
+                let (earned, possible) = grades
+                    .iter()
+                    .filter_map(|g| Some((g.weighted_numerator?, g.weighted_denominator?)))
+                    .fold((0., 0.), |(n, d), (gn, gd)| (n + gn, d + gd));
+                let mut hint = format!("{marked} of {} marked", grades.len());
+                if let Some(pair) = grade_pair(Some(earned), Some(possible)) {
+                    hint.push_str(&format!(", {pair} weight earned"));
+                }
+                if !is_mobile {
+                    header = header.child(
+                        small(format!("{marked}/{}", grades.len()))
+                            .font(font_ui(14., 500.))
+                            .help(hint),
+                    );
+                }
                 let calc_active = self.what_if_open;
-                header =
-                    header.child(
-                        el().key("grades/what-if-toggle")
-                            .px(11.)
-                            .py(6.)
-                            .radius(r_pill())
-                            .fill(if calc_active {
-                                tint(p.accent, 0x22)
-                            } else {
-                                tint(p.foreground, 0x0a)
-                            })
-                            .border(
-                                1.,
-                                if calc_active {
-                                    tint(p.accent, 0x60)
-                                } else {
-                                    divider_subtle()
-                                },
-                            )
+                let color = if calc_active { p.accent } else { p.foreground };
+                let calculator =
+                    motion::interactive(
+                        row()
+                            .key("grades/what-if-toggle")
+                            .role("button")
+                            .focusable(true)
+                            .label("What-If calculator")
+                            .help("What-If calculator")
+                            .items_center()
+                            .gap(7.)
+                            .px(12.)
+                            .h(if is_mobile { 44. } else { 40. })
+                            .radius(r_md())
+                            .continuous_corners()
+                            .fill(tint(color, if calc_active { 0x20 } else { 0x0a }))
+                            .hover_fill(tint(color, if calc_active { 0x2a } else { 0x14 }))
+                            .border(1., divider_subtle())
                             .cursor(Cursor::Pointer)
                             .on_press(|s: &mut RustZone| s.what_if_open = !s.what_if_open)
-                            .child(
-                                text(if calc_active {
-                                    "Hide What-If"
-                                } else {
-                                    "What-If Calculator"
-                                })
-                                .font(font_ui(12., 600.))
-                                .color(rgb(if calc_active { p.accent } else { p.foreground })),
-                            ),
+                            .child(icon("question-calculator", 15., rgb(color)))
+                            .children(calc_active.then(|| {
+                                text("What-If").font(font_ui(12., 600.)).color(rgb(color))
+                            })),
                     );
                 let mut order: Vec<_> = (0..grades.len()).collect();
                 let sort = match self.course_grade_sort {
@@ -2513,11 +2826,17 @@ impl RustZone {
                         });
                     }
                 }
-                if grades.len() > 1 {
-                    if !is_mobile {
-                        header = header.child(el().grow(1.));
+                header = header.child(el().grow(1.));
+                if is_mobile {
+                    if grades.len() > 1 {
+                        header = header.child(grade_sort_button(sort, comments));
                     }
-                    header = header.child(grade_sort_control(sort, comments, is_mobile));
+                    header = header.child(calculator);
+                } else {
+                    header = header.child(calculator);
+                    if grades.len() > 1 {
+                        header = header.child(grade_sort_control(sort, comments));
+                    }
                 }
                 let mut table = col()
                     .w_full()
@@ -2553,7 +2872,7 @@ impl RustZone {
                     list,
                     format!("course/grades/{course_id}"),
                     order,
-                    if is_mobile { 128. } else { 66. },
+                    if is_mobile { 70. } else { 66. },
                     move |_, _, ix| format!("cgrade/{course_id}/{ix}"),
                     move |s, position, &ix| {
                         let Some(g) = s.grades_cache.get(&course_id).and_then(|v| v.get(ix)) else {
@@ -2568,79 +2887,75 @@ impl RustZone {
                             Some(_) => p.red,
                             None => p.foreground,
                         };
-                        let mut name = col().gap(4.).child(
-                            text(g.grade_object_name.as_str())
-                                .font(font_ui(14., 600.))
-                                .color(rgb(p.foreground))
-                                .wrap(),
-                        );
-                        if let Some(date) = g.released_date.as_deref().filter(|d| !d.is_empty()) {
-                            name = name.child(
-                                caption(format!(
-                                    "Released {}",
-                                    super::assignment::assignment_date(date)
-                                ))
-                                .wrap(),
-                            );
-                        }
-                        let points = grade_pair(g.points_numerator, g.points_denominator);
-                        let weight = grade_pair(g.weighted_numerator, g.weighted_denominator);
                         let score = col().key(format!("grades/score/{ix}")).child(
-                            text(g.display_score())
-                                .font(font_ui(16., 700.))
-                                .color(rgb(color))
-                                .wrap(),
+                            text(
+                                g.display_score()
+                                    .replace(" %", if is_mobile { "%" } else { " %" }),
+                            )
+                            .font(font_ui(16., 700.))
+                            .color(rgb(color))
+                            .wrap(),
                         );
-                        let mut feedback = col().gap(7.);
-                        if let Some(comment) = &info.comment {
-                            feedback = feedback.child(
-                                text(comment.clone())
-                                    .font(font_ui(13., 400.))
+                        let content = if is_mobile {
+                            let key = format!("grades/feedback/{course_id}/{ix}");
+                            let open = s.expanded_posts.contains(&key);
+                            grade_phone_row(
+                                g,
+                                info.comment.as_deref(),
+                                score,
+                                key,
+                                open,
+                                info.expanded(s, course_id, g),
+                            )
+                        } else {
+                            let mut name = col().gap(4.).child(
+                                text(g.grade_object_name.as_str())
+                                    .font(font_ui(14., 600.))
                                     .color(rgb(p.foreground))
                                     .wrap(),
                             );
-                        }
-                        use super::feeds::GradeTarget;
-                        let (label, glyph) = match info.target {
-                            GradeTarget::Assignment(_) => ("View assignment", "chevron"),
-                            GradeTarget::Quiz(_) => ("View quiz", "chevron"),
-                            GradeTarget::Details if info.expanded(s, course_id, g) => {
-                                ("Hide grade details", "chevron")
+                            if let Some(date) = g.released_date.as_deref().filter(|d| !d.is_empty())
+                            {
+                                name = name.child(
+                                    caption(format!(
+                                        "Released {}",
+                                        super::assignment::assignment_date(date)
+                                    ))
+                                    .wrap(),
+                                );
                             }
-                            GradeTarget::Details => ("View grade details", "chevron"),
-                        };
-                        feedback = feedback.child(
-                            row()
-                                .items_center()
-                                .gap(5.)
-                                .child(
-                                    text(label)
-                                        .font(font_ui(12., 550.))
-                                        .color(rgb(p.accent))
+                            let points = grade_pair(g.points_numerator, g.points_denominator);
+                            let weight = grade_pair(g.weighted_numerator, g.weighted_denominator);
+                            let mut feedback = col().gap(7.);
+                            if let Some(comment) = &info.comment {
+                                feedback = feedback.child(
+                                    text(comment.clone())
+                                        .font(font_ui(13., 400.))
+                                        .color(rgb(p.foreground))
                                         .wrap(),
-                                )
-                                .child(icon(glyph, 13., rgb(p.accent))),
-                        );
-                        let content = if is_mobile {
-                            let mut body = col().w_full().padding(14.).gap(10.).child(
-                                row()
-                                    .w_full()
-                                    .items_center()
-                                    .gap(10.)
-                                    .child(name.w(0.).grow(1.).min_w(0.))
-                                    .child(score.max_w(110.)),
-                            );
-                            if points.is_some() || weight.is_some() {
-                                let mut stats = row().w_full().gap(12.).flex_wrap();
-                                for (label, value) in [("Points", points), ("Weight", weight)] {
-                                    if let Some(value) = value {
-                                        stats = stats.child(caption(format!("{label}  {value}")));
-                                    }
-                                }
-                                body = body.child(stats);
+                                );
                             }
-                            body.child(feedback.w_full())
-                        } else {
+                            use super::feeds::GradeTarget;
+                            let (label, glyph) = match info.target {
+                                GradeTarget::Assignment(_) => ("View assignment", "chevron"),
+                                GradeTarget::Quiz(_) => ("View quiz", "chevron"),
+                                GradeTarget::Details if info.expanded(s, course_id, g) => {
+                                    ("Hide grade details", "chevron")
+                                }
+                                GradeTarget::Details => ("View grade details", "chevron"),
+                            };
+                            feedback = feedback.child(
+                                row()
+                                    .items_center()
+                                    .gap(5.)
+                                    .child(
+                                        text(label)
+                                            .font(font_ui(12., 550.))
+                                            .color(rgb(p.accent))
+                                            .wrap(),
+                                    )
+                                    .child(icon(glyph, 13., rgb(p.accent))),
+                            );
                             let cell = |value: Option<String>| {
                                 let mut cell = col();
                                 if let Some(value) = value {
@@ -2666,6 +2981,10 @@ impl RustZone {
                         info.interactive_row(s, course_id, g, item.child(content))
                     },
                 );
+                layout = layout.child(header);
+                if let Some(summary) = grade_summary(grades, is_mobile) {
+                    layout = layout.child(summary);
+                }
                 if self.what_if_open {
                     let overrides: std::collections::HashMap<String, f64> = self
                         .what_if_overrides
@@ -2706,7 +3025,7 @@ impl RustZone {
                             p.green,
                         ),
                         crate::grade_calc::TargetOutcome::NeededPct(n) => (
-                            "award",
+                            "grade",
                             format!(
                                 "Need {n:.1}% on remaining work for {:.0}%",
                                 self.what_if_target
@@ -2960,13 +3279,9 @@ impl RustZone {
                                 .child(target_bar),
                         )
                         .child(item_rows);
-                    layout = layout
-                        .child(header)
-                        .child(calc_card)
-                        .child(table.child(list));
-                } else {
-                    layout = layout.child(header).child(table.child(list));
+                    layout = layout.child(calc_card);
                 }
+                layout = layout.child(table.child(list));
             }
             _ => {
                 list = list.child(
@@ -2975,7 +3290,7 @@ impl RustZone {
                         .py(56.0)
                         .center()
                         .gap(8.0)
-                        .child(icon("award", 28.0, rgb(palette().muted)))
+                        .child(icon("grade", 28.0, rgb(palette().muted)))
                         .child(caption("No grades published for this course yet.")),
                 );
                 layout = layout.child(header).child(list);
@@ -3043,17 +3358,22 @@ impl RustZone {
                     .child(score.w(94.))
                     .child(action.w(84.))
             };
-            list = list.gap(18.).child(
-                row()
-                    .items_center()
-                    .gap(10.)
-                    .child(
-                        text("Quizzes")
-                            .font(font_ui(if is_mobile { 20. } else { 24. }, 700.))
-                            .color(rgb(p.foreground)),
-                    )
-                    .child(pill(items.len().to_string(), p.accent)),
+            let mut heading = row().w_full().items_center().gap(10.).child(
+                text("Quizzes")
+                    .font(font_ui(if is_mobile { 20. } else { 24. }, 700.))
+                    .color(rgb(p.foreground)),
             );
+            if !is_mobile {
+                heading = heading.child(small(items.len().to_string()).font(font_ui(14., 500.)));
+            } else if let Some(average) = quiz_average(items) {
+                heading = heading
+                    .child(el().grow(1.))
+                    .child(small(format!("Average {}", percent_label(average))));
+            }
+            list = list.gap(14.).child(heading);
+            if !is_mobile {
+                list = list.child(quiz_summary(items));
+            }
             for (title, quizzes) in [("Current quizzes", active), ("Past quizzes", past)] {
                 if quizzes.is_empty() {
                     continue;
@@ -3066,7 +3386,7 @@ impl RustZone {
                     )
                 };
                 let header = if is_mobile {
-                    label(title).px(14.)
+                    label(title.trim_end_matches(" quizzes")).px(14.)
                 } else {
                     columns(
                         label(title),
@@ -3088,7 +3408,7 @@ impl RustZone {
                     col().w_full(),
                     format!("course/{course_id}/{title}"),
                     quizzes,
-                    if is_mobile { 164. } else { 62. },
+                    if is_mobile { 66. } else { 62. },
                     |_, _, index| format!("course/quiz-row/{index}"),
                     move |s, _, &index| {
                         let Some(q) = s
@@ -3098,9 +3418,25 @@ impl RustZone {
                         else {
                             return el();
                         };
+                        let id = q.quiz_id;
+                        let shell = |body: El| {
+                            motion::interactive(
+                                col()
+                                    .key(format!("course-quiz/{id}"))
+                                    .w_full()
+                                    .border_sides([1., 0., 0., 0.], divider_subtle())
+                                    .hover_fill(rgb(palette().raised))
+                                    .cursor(Cursor::Pointer)
+                                    .help("View quiz details and attempts")
+                                    .on_press(move |s: &mut RustZone| s.open_quiz(course_id, id))
+                                    .child(body),
+                            )
+                        };
+                        if is_mobile {
+                            return shell(quiz_phone_row(q));
+                        }
                         let p = palette();
                         use crate::quiz::QuizAvailability::*;
-                        let id = q.quiz_id;
                         let history = q.history.as_ref();
                         let exhausted = !q.unlimited_attempts
                             && history
@@ -3136,14 +3472,10 @@ impl RustZone {
                                 "Attempts used and allowed"
                             })
                             .child(
-                                text(if is_mobile {
-                                    format!("Attempts  {count}")
-                                } else {
-                                    count
-                                })
-                                .font(font_ui(12.5, 500.))
-                                .color(tint(p.foreground, 0xc8))
-                                .wrap(),
+                                text(count)
+                                    .font(font_ui(12.5, 500.))
+                                    .color(tint(p.foreground, 0xc8))
+                                    .wrap(),
                             );
                         let mut name = col().gap(4.).child(
                             row()
@@ -3242,7 +3574,7 @@ impl RustZone {
                                 .items_center()
                                 .justify_center()
                                 .gap(5.)
-                                .h(if is_mobile { 44. } else { 34. })
+                                .h(34.)
                                 .px(8.)
                                 .radius(r_md())
                                 .hover_fill(tint(p.accent, 0x18))
@@ -3253,43 +3585,7 @@ impl RustZone {
                                 .child(text(label).font(font_ui(12.5, 600.)).color(rgb(p.accent)))
                                 .child(icon("chevron", 13., rgb(p.accent))),
                         );
-                        let body = if is_mobile {
-                            col()
-                                .w_full()
-                                .padding(14.)
-                                .gap(10.)
-                                .child(name.w_full())
-                                .child(
-                                    row()
-                                        .w_full()
-                                        .items_center()
-                                        .gap(10.)
-                                        .flex_wrap()
-                                        .child(status)
-                                        .child(attempts),
-                                )
-                                .child(
-                                    row()
-                                        .w_full()
-                                        .items_center()
-                                        .gap(10.)
-                                        .child(score.w(0.).grow(1.).min_w(0.))
-                                        .child(action),
-                                )
-                        } else {
-                            columns(name, status, attempts, score, action).py(12.)
-                        };
-                        motion::interactive(
-                            col()
-                                .key(format!("course-quiz/{id}"))
-                                .w_full()
-                                .border_sides([1., 0., 0., 0.], divider_subtle())
-                                .hover_fill(rgb(p.raised))
-                                .cursor(Cursor::Pointer)
-                                .help("View quiz details and attempts")
-                                .on_press(move |s: &mut RustZone| s.open_quiz(course_id, id))
-                                .child(body),
-                        )
+                        shell(columns(name, status, attempts, score, action).py(12.))
                     },
                 );
                 table = table.child(rows);
@@ -3336,6 +3632,15 @@ fn quiz_scores_keep_non_numeric_grades_intact() {
 }
 
 #[test]
+fn quiz_scores_become_percentages() {
+    use crate::quiz::score_percent;
+    assert_eq!(score_percent("57/59  96.61%"), Some(96.61));
+    assert_eq!(score_percent("15/20"), Some(75.));
+    assert_eq!(score_percent("Pending review"), None);
+    assert_eq!(score_percent("0/0"), None);
+}
+
+#[test]
 fn quiz_table_fits_and_reviews_only_finished_attempts() {
     use crate::quiz::{QuizAvailability, QuizHistory, QuizListItem, parse_submissions_html};
     let (records, _) = parse_submissions_html(
@@ -3378,12 +3683,19 @@ fn quiz_table_fits_and_reviews_only_finished_attempts() {
         });
         rt.frame(0.);
         rt.frame(0.8);
-        let count = rt.presented("quiz-count/11").unwrap().0;
-        let review = rt.presented("quiz-review/11").unwrap().0;
         let score = rt.presented("quiz-score/11").unwrap().0;
-        assert!(score[0] + score[2] <= review[0]);
-        assert!(review[0] + review[2] <= width);
-        assert!(count[0] + count[2] <= review[0] || count[1] + count[3] <= review[1]);
+        assert!(score[0] + score[2] <= width);
+        if width < 720. {
+            // Phones keep the row short; attempts and reviews are one tap away.
+            assert!(rt.presented("quiz-review/11").is_none());
+            assert!(rt.presented("quiz-count/11").is_none());
+        } else {
+            let count = rt.presented("quiz-count/11").unwrap().0;
+            let review = rt.presented("quiz-review/11").unwrap().0;
+            assert!(score[0] + score[2] <= review[0]);
+            assert!(review[0] + review[2] <= width);
+            assert!(count[0] + count[2] <= review[0]);
+        }
         rt.click("course-quiz/11");
         rt.frame(1.);
         assert_eq!(rt.state.quiz.as_ref().unwrap().quiz_id, 11);
@@ -3435,23 +3747,31 @@ fn grade_controls_fit_and_sort_without_changing_assignment_links() {
         }
         let (group, _) = rt.presented("grades/sort").unwrap();
         assert!(group[0] >= 0. && group[0] + group[2] <= width + 1.);
-        let mut buttons: Vec<[f32; 4]> = Vec::new();
-        for i in 0..4 {
-            let (r, _) = rt.presented(&format!("grades/sort/{i}")).unwrap();
-            assert!(r[0] >= group[0] && r[0] + r[2] <= group[0] + group[2] + 1.);
-            assert!(r[2] > 0. && r[3] >= if width < 720. { 44. } else { 32. });
-            for other in &buttons {
-                assert!(
-                    r[0] >= other[0] + other[2]
-                        || other[0] >= r[0] + r[2]
-                        || r[1] >= other[1] + other[3]
-                        || other[1] >= r[1] + r[3]
-                );
+        if width < 720. {
+            assert!(group[3] >= 44.);
+        } else {
+            let mut buttons: Vec<[f32; 4]> = Vec::new();
+            for i in 0..4 {
+                let (r, _) = rt.presented(&format!("grades/sort/{i}")).unwrap();
+                assert!(r[0] >= group[0] && r[0] + r[2] <= group[0] + group[2] + 1.);
+                assert!(r[2] > 0. && r[3] >= 32.);
+                for other in &buttons {
+                    assert!(
+                        r[0] >= other[0] + other[2]
+                            || other[0] >= r[0] + r[2]
+                            || r[1] >= other[1] + other[3]
+                            || other[1] >= r[1] + r[3]
+                    );
+                }
+                buttons.push(r);
             }
-            buttons.push(r);
         }
         for (mode, first) in [(1, 1), (2, 0), (3, 1)] {
-            rt.click(&format!("grades/sort/{mode}"));
+            if width < 720. {
+                rt.click("grades/sort");
+            } else {
+                rt.click(&format!("grades/sort/{mode}"));
+            }
             rt.frame(1. + mode as f64);
             rt.frame(1.8 + mode as f64);
             let y = |i: usize| rt.presented(&format!("cgrade/101/{i}")).unwrap().0[1];
@@ -3460,7 +3780,14 @@ fn grade_controls_fit_and_sort_without_changing_assignment_links() {
                 "{width} {mode}"
             );
         }
-        rt.click("cgrade/101/1");
+        if width < 720. {
+            // Reading the feedback stays on the page.
+            rt.click("grades/feedback/101/1");
+            rt.frame(4.9);
+            assert!(rt.state.expanded_posts.contains("grades/feedback/101/1"));
+            assert!(rt.state.assignment.is_none());
+        }
+        rt.click("grades/score/1");
         rt.frame(5.);
         assert_eq!(rt.state.assignment.as_ref().unwrap().folder_id, 42);
     }
@@ -3584,4 +3911,23 @@ fn standalone_phase_test_expands_and_graded_portfolio_wins() {
     rt.click("cgrade/101/1");
     rt.frame(1.2);
     assert_eq!(rt.state.assignment.as_ref().unwrap().folder_id, 88);
+}
+
+#[test]
+fn post_dates_read_naturally() {
+    let now = now_unix_secs();
+    let local = |secs| format_iso_short(&crate::api::utc_iso(secs));
+    let time = |s: &str| s.split_once(' ').unwrap().1.to_owned();
+    let today = local(now);
+    assert_eq!(
+        post_date_label(&today, now),
+        format!("Today, {}", time(&today))
+    );
+    let yesterday = local(now - 86_400);
+    assert_eq!(
+        post_date_label(&yesterday, now),
+        format!("Yesterday, {}", time(&yesterday))
+    );
+    assert_eq!(post_date_label("2001-02-03 04:05", now), "Feb 3 2001");
+    assert_eq!(post_date_label("", now), "");
 }

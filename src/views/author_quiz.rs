@@ -1934,7 +1934,7 @@ impl RustZone {
                 chip(
                     format!("quiz-builder/grading/{n}"),
                     label,
-                    "award",
+                    "grade",
                     e.get("grading") == value,
                 )
                 .on_press(move |s: &mut RustZone| {

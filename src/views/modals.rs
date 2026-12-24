@@ -183,42 +183,195 @@ fn is_word_boundary(chars: &[(usize, usize, char)], idx: usize) -> bool {
         || (prev.is_lowercase() && cur.is_uppercase())
 }
 
-fn collect_palette_topics(
-    cid: u64,
-    cname: &str,
-    modules: &[crate::api::Module],
+/// Whether every word of the query appears, in order, somewhere in the title. Allocates
+/// nothing, so the files that can't match (nearly all of them) cost next to nothing.
+fn could_match(title: &str, tokens: &[&str]) -> bool {
+    tokens.iter().all(|token| {
+        let mut chars = title.chars();
+        token
+            .chars()
+            .all(|want| chars.any(|have| have.eq_ignore_ascii_case(&want)))
+    })
+}
+
+/// Whether every word of the query is spelled out in one of the texts. Scattered letters
+/// don't count here: in a long description they turn up in anything.
+fn spelled_out(texts: &[&str], tokens: &[&str]) -> bool {
+    tokens.iter().all(|token| {
+        texts.iter().any(|text| {
+            text.as_bytes()
+                .windows(token.len())
+                .any(|part| part.eq_ignore_ascii_case(token.as_bytes()))
+        })
+    })
+}
+
+/// Matches the title first, then the title together with the text beside it.
+fn match_with_context(
+    title: &str,
+    context: &[&str],
     q: &str,
-    out: &mut Vec<(i32, u8, PaletteItem)>,
+    tokens: &[&str],
+    penalty: i32,
+) -> Option<(i32, Vec<(usize, usize)>)> {
+    if could_match(title, tokens)
+        && let Some((score, ranges)) = fuzzy_match(title, q)
+    {
+        // Letters picked one by one out of the middle of words are a coincidence:
+        // "pro" is not "exPoRt cOurse", while "dsa" is "Data Structures and Algorithms".
+        let starts_word = |at: usize| {
+            let mut before = title[..at].chars().rev();
+            let here = title[at..].chars().next();
+            before.next().is_none_or(|c| {
+                !c.is_alphanumeric()
+                    || (c.is_lowercase() && here.is_some_and(|here| here.is_uppercase()))
+            })
+        };
+        let stray = ranges.iter().filter(|(at, _)| !starts_word(*at)).count();
+        let letters: usize = tokens.iter().map(|token| token.len()).sum();
+        if stray <= (letters / 2).max(tokens.len()) {
+            return Some((score, ranges));
+        }
+    }
+    let mut texts = vec![title];
+    texts.extend_from_slice(context);
+    if !spelled_out(&texts, tokens) {
+        return None;
+    }
+    fuzzy_match(&texts.join(" "), q).map(|(score, _)| (score - penalty, Vec::new()))
+}
+
+/// The most results a search lists.
+const PALETTE_LIMIT: usize = 50;
+
+struct TopicHit<'a> {
+    score: i32,
+    title_matches: Vec<(usize, usize)>,
+    course: (u64, &'a str),
+    module: &'a str,
+    topic: &'a crate::api::Topic,
+}
+
+fn collect_palette_topics<'a>(
+    course: (u64, &'a str),
+    modules: &'a [crate::api::Module],
+    q: &str,
+    tokens: &[&str],
+    out: &mut Vec<TopicHit<'a>>,
 ) {
     for m in modules {
         for t in &m.topics {
-            let subtitle = format!("{cname} / {}", m.title);
-            let matched = if q.is_empty() {
+            let matched = if tokens.is_empty() {
                 Some((0, Vec::new()))
             } else {
-                fuzzy_match(&t.title, q).or_else(|| {
-                    let combined = format!("{} {subtitle}", t.title);
-                    fuzzy_match(&combined, q).map(|(sc, _)| (sc - 18, Vec::new()))
-                })
+                match_with_context(&t.title, &[course.1, &m.title], q, tokens, 18)
             };
             if let Some((score, title_matches)) = matched {
-                out.push((
+                out.push(TopicHit {
                     score,
-                    3,
-                    PaletteItem {
-                        title: t.title.clone(),
-                        subtitle,
-                        badge: t.kind(),
-                        action: PaletteAction::Topic(cid, t.topic_id),
-                        title_matches,
-                        shortcut: None,
-                    },
-                ));
+                    title_matches,
+                    course,
+                    module: &m.title,
+                    topic: t,
+                });
             }
         }
-        collect_palette_topics(cid, cname, &m.modules, q, out);
+        collect_palette_topics(course, &m.modules, q, tokens, out);
     }
 }
+
+/// Ranks the files and builds rows for the best of them only.
+fn push_palette_topics(mut hits: Vec<TopicHit>, out: &mut Vec<(i32, u8, PaletteItem)>) {
+    let order = |a: &TopicHit, b: &TopicHit| {
+        b.score
+            .cmp(&a.score)
+            .then_with(|| a.topic.title.len().cmp(&b.topic.title.len()))
+            .then_with(|| a.topic.title.cmp(&b.topic.title))
+    };
+    if hits.len() > PALETTE_LIMIT {
+        hits.select_nth_unstable_by(PALETTE_LIMIT, order);
+        hits.truncate(PALETTE_LIMIT);
+    }
+    for hit in hits {
+        out.push((
+            hit.score,
+            3,
+            PaletteItem {
+                title: hit.topic.title.clone(),
+                subtitle: format!("{} / {}", hit.course.1, hit.module),
+                badge: hit.topic.kind(),
+                action: PaletteAction::Topic(hit.course.0, hit.topic.topic_id),
+                title_matches: hit.title_matches,
+                shortcut: None,
+            },
+        ));
+    }
+}
+
+/// The icon and colour that tell one kind of result from another at a glance.
+fn palette_glyph(item: &PaletteItem) -> (&'static str, u32) {
+    let p = palette();
+    match &item.action {
+        PaletteAction::Course(_) | PaletteAction::PushScope(PaletteScope::Course { .. }) => {
+            ("book", p.green)
+        }
+        PaletteAction::Quiz(..) => ("clipboard-check", p.purple),
+        PaletteAction::Topic(..) if super::courses::names_a_test(&item.title) => {
+            ("clipboard-check", p.purple)
+        }
+        PaletteAction::Assignment(..) => ("file_text", p.accent),
+        PaletteAction::Topic(..) | PaletteAction::TopicAtPage(..) => ("file_text", p.blue),
+        PaletteAction::OpenNote(..) => ("edit", p.blue),
+        PaletteAction::View(View::Deadlines) => ("calendar", p.red),
+        PaletteAction::View(View::Announcements) => ("bell", p.purple),
+        PaletteAction::View(View::Grades) => ("grade", p.accent),
+        PaletteAction::View(_) => ("layers", p.green),
+        PaletteAction::PushScope(PaletteScope::Themes) | PaletteAction::ApplyTheme(_) => {
+            ("palette", p.accent)
+        }
+        PaletteAction::RebuildFullTextIndex => ("search", p.foreground),
+        PaletteAction::Refresh => ("refresh", p.foreground),
+        PaletteAction::Settings => ("settings", p.foreground),
+        PaletteAction::BrowserLogin | PaletteAction::CookieModal => ("key", p.foreground),
+        PaletteAction::ToggleSidebar | PaletteAction::ResetLayouts => ("sidebar", p.foreground),
+        _ => ("layers", p.foreground),
+    }
+}
+
+/// Headings for the list shown before anything is typed.
+const PALETTE_GROUPS: [&str; 4] = ["Recent", "Go to", "Courses", "Commands"];
+
+fn palette_group(item: &PaletteItem) -> usize {
+    match &item.action {
+        _ if item.badge == "Recent" => 0,
+        PaletteAction::View(_) => 1,
+        PaletteAction::Course(_) => 2,
+        _ => 3,
+    }
+}
+
+/// A line of the results list. Every line but a first heading is the same height, so the
+/// highlight's place follows from its index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PaletteLine {
+    Heading(usize),
+    Item(usize),
+}
+
+impl PaletteLine {
+    fn key(self) -> String {
+        match self {
+            Self::Heading(group) => format!("pal/heading/{group}"),
+            Self::Item(ix) => format!("pal/row/{ix}"),
+        }
+    }
+}
+
+const PALETTE_ROW: f32 = 44.0;
+/// The first heading has nothing above it to stand clear of.
+const PALETTE_FIRST_HEADING: f32 = 28.0;
+/// Whole rows the list shows at once, which is also how far Page Up and Down move.
+pub(crate) const PALETTE_PAGE: usize = 8;
 
 /// RAD-inspired duplicate-title disambiguation: when two items in the visible
 /// result list share the same title (e.g. "Lecture Slides.pdf" across modules
@@ -260,6 +413,67 @@ impl RustZone {
             );
         }
         cache.3.clone()
+    }
+
+    /// The list as drawn: grouped under headings until something is typed.
+    fn palette_lines(&self, results: &[PaletteItem]) -> Vec<PaletteLine> {
+        let grouped = self.palette_query().trim().is_empty() && self.palette_stack.is_empty();
+        let mut lines = Vec::with_capacity(results.len() + PALETTE_GROUPS.len());
+        let mut last = None;
+        for (ix, item) in results.iter().enumerate() {
+            let group = grouped.then(|| palette_group(item));
+            if group != last
+                && let Some(group) = group
+            {
+                lines.push(PaletteLine::Heading(group));
+            }
+            last = group;
+            lines.push(PaletteLine::Item(ix));
+        }
+        lines
+    }
+
+    /// Brings the selected row into view after the keyboard moved it.
+    pub(crate) fn reveal_palette_selection(&self, tx: &mut rune::Tx) {
+        if self.palette_selected == 0 {
+            // The first heading comes along.
+            tx.scroll_to_y("scroll/palette", 0.0);
+        } else {
+            // Short lists are built whole, so their rows answer to their own keys.
+            let results = self.palette_results();
+            let list = if self.palette_lines(&results).len() > 16 {
+                "row"
+            } else {
+                "item"
+            };
+            tx.scroll_into_view_in(
+                "scroll/palette",
+                format!("pal/{list}/{}", self.palette_selected),
+            );
+        }
+    }
+
+    /// Slides the filter in use into view, whether it was tapped or typed.
+    pub(crate) fn reveal_palette_filter(&self, tx: &mut rune::Tx) {
+        let filter = match self.palette_query().trim_start().chars().next() {
+            Some('@') => "courses",
+            Some('#') => "files",
+            Some('?') => "text",
+            Some('!') => "due",
+            Some('>') => "cmds",
+            Some(':') => "themes",
+            _ => "all",
+        };
+        tx.scroll_into_view_in("palette/filters", format!("pal/scope/{filter}"));
+    }
+
+    pub fn open_palette(&mut self, tx: &mut rune::Tx) {
+        self.palette_open = true;
+        self.palette_pointer = None;
+        self.palette_edit.clear();
+        self.palette_selected = 0;
+        self.palette_stack.clear();
+        tx.focus("palette/input", false);
     }
 
     pub fn close_palette(&mut self, tx: Option<&mut rune::Tx>) {
@@ -453,7 +667,16 @@ impl RustZone {
                 } => {
                     let mut scored: Vec<(i32, u8, PaletteItem)> = Vec::new();
                     if let Some(toc) = self.content_cache.get(cid) {
-                        collect_palette_topics(*cid, cname, &toc.modules, raw_q, &mut scored);
+                        let tokens: Vec<&str> = raw_q.split_whitespace().collect();
+                        let mut hits = Vec::new();
+                        collect_palette_topics(
+                            (*cid, cname),
+                            &toc.modules,
+                            raw_q,
+                            &tokens,
+                            &mut hits,
+                        );
+                        push_palette_topics(hits, &mut scored);
                     }
                     if let Some(dls) = self.deadlines_cache.get(cid) {
                         for d in dls {
@@ -503,7 +726,7 @@ impl RustZone {
                             .then_with(|| a.2.title.len().cmp(&b.2.title.len()))
                             .then_with(|| a.2.title.cmp(&b.2.title))
                     });
-                    scored.truncate(50);
+                    scored.truncate(PALETTE_LIMIT);
                     let mut out: Vec<PaletteItem> = scored.into_iter().map(|(_, _, i)| i).collect();
                     disambiguate_palette_items(&mut out);
                     return out;
@@ -529,6 +752,7 @@ impl RustZone {
         if mode == ':' {
             return self.build_theme_palette_items(q);
         }
+        let tokens: Vec<&str> = q.split_whitespace().collect();
         let mut scored: Vec<(i32, u8, PaletteItem)> = Vec::new();
 
         // When opened empty, surface Recently Opened Topics first for instant 1-tap return.
@@ -690,8 +914,8 @@ impl RustZone {
                             shortcut: *shortcut,
                         },
                     ));
-                } else if let Some((sc, title_matches)) = fuzzy_match(title, q)
-                    .or_else(|| fuzzy_match(sub, q).map(|(s, _)| (s - 15, Vec::new())))
+                } else if let Some((sc, title_matches)) =
+                    match_with_context(title, &[sub], q, &tokens, 15)
                 {
                     scored.push((
                         sc + 8,
@@ -735,8 +959,8 @@ impl RustZone {
                             shortcut: Some("Tab ▸"),
                         },
                     ));
-                } else if let Some((sc, title_matches)) = fuzzy_match(title, q)
-                    .or_else(|| fuzzy_match(label, q).map(|(s, _)| (s - 10, Vec::new())))
+                } else if let Some((sc, title_matches)) =
+                    match_with_context(title, &[label], q, &tokens, 10)
                 {
                     scored.push((
                         sc + 4 + pinned_bonus,
@@ -799,10 +1023,7 @@ impl RustZone {
                             },
                         ));
                     } else if let Some((sc, title_matches)) =
-                        fuzzy_match(&d.title, q).or_else(|| {
-                            let combined = format!("{} {cname}", d.title);
-                            fuzzy_match(&combined, q).map(|(s, _)| (s - 14, Vec::new()))
-                        })
+                        match_with_context(&d.title, &[&cname], q, &tokens, 14)
                     {
                         scored.push((
                             sc + 2,
@@ -822,15 +1043,18 @@ impl RustZone {
         }
 
         if mode == '#' || (mode == '\0' && !q.is_empty()) {
+            let mut hits = Vec::new();
             for (cid, toc) in &self.content_cache {
-                let cname = self
-                    .courses
-                    .iter()
-                    .find(|c| c.id == *cid)
-                    .map(|c| c.title().to_owned())
-                    .unwrap_or_default();
-                collect_palette_topics(*cid, &cname, &toc.modules, q, &mut scored);
+                let course = self.courses.iter().find(|c| c.id == *cid);
+                collect_palette_topics(
+                    (*cid, course.map_or("", |c| c.title())),
+                    &toc.modules,
+                    q,
+                    &tokens,
+                    &mut hits,
+                );
             }
+            push_palette_topics(hits, &mut scored);
         }
 
         if mode == '?' || (mode == '\0' && q.len() >= 3) {
@@ -886,7 +1110,9 @@ impl RustZone {
                     .then_with(|| a.2.title.len().cmp(&b.2.title.len()))
                     .then_with(|| a.2.title.cmp(&b.2.title))
             });
-            scored.truncate(50);
+            scored.truncate(PALETTE_LIMIT);
+        } else {
+            scored.sort_by_key(|(bonus, _, item)| (palette_group(item), -bonus));
         }
 
         let mut out: Vec<PaletteItem> = scored.into_iter().map(|(_, _, item)| item).collect();
@@ -899,6 +1125,7 @@ impl RustZone {
         let results = self.palette_results();
         let selected = self.palette_selected.min(results.len().saturating_sub(1));
         let raw_q = self.palette_query().trim();
+        let quiet = tint(p.foreground, 0x80);
         let active_mode = if raw_q.starts_with('>') {
             '>'
         } else if raw_q.starts_with('@') {
@@ -922,18 +1149,19 @@ impl RustZone {
                     row()
                         .key(key)
                         .px(9.0)
-                        .py(3.5)
+                        .py(4.0)
+                        .shrink_by(0.0)
                         .radius(r_sm())
                         .continuous_corners()
                         .fill(if is_active {
-                            tint(p.accent, 0x26)
+                            tint(p.accent, 0x22)
                         } else {
                             Color::TRANSPARENT
                         })
                         .hover_fill(if is_active {
-                            tint(p.accent, 0x30)
+                            tint(p.accent, 0x2c)
                         } else {
-                            tint(p.foreground, 0x10)
+                            tint(p.foreground, 0x0c)
                         })
                         .cursor(Cursor::Pointer)
                         .on_press_tx(move |s: &mut RustZone, tx: &mut rune::Tx| {
@@ -964,71 +1192,50 @@ impl RustZone {
                         .child(
                             text(label)
                                 .font(font_ui(11.5, if is_active { 600.0 } else { 500.0 }))
-                                .color(if is_active {
-                                    rgb(p.accent)
-                                } else {
-                                    rgb(p.muted)
-                                }),
+                                .color(if is_active { rgb(p.accent) } else { quiet }),
                         ),
                 )
             };
 
-        let scope_bar = if let Some(scope) = self.palette_stack.last() {
-            let scope_label = match scope {
-                PaletteScope::Course { title, .. } => title.clone(),
-                PaletteScope::Themes => "Themes".to_owned(),
-            };
-            row()
-                .w_full()
-                .px(12.0)
-                .py(6.0)
-                .gap(8.0)
-                .items_center()
-                .justify_between()
-                .child(
-                    row()
-                        .items_center()
-                        .gap(6.0)
-                        .min_w(0.0)
-                        .grow(1.0)
-                        .child(
-                            motion::interactive_row(
-                                row()
-                                    .key("pal/scope/pop")
-                                    .px(8.0)
-                                    .py(3.0)
-                                    .radius(r_sm())
-                                    .continuous_corners()
-                                    .fill(tint(p.foreground, 0x10))
-                                    .hover_fill(tint(p.foreground, 0x1a))
-                                    .cursor(Cursor::Pointer)
-                                    .on_press_tx(|s: &mut RustZone, tx: &mut rune::Tx| {
-                                        s.pop_palette_scope();
-                                        tx.focus("palette/input", false);
-                                    })
-                                    .child(
-                                        text("← Back")
-                                            .font(font_ui(11.5, 500.0))
-                                            .color(rgb(p.foreground)),
-                                    ),
-                            )
-                            .shrink_by(0.0),
-                        )
-                        .child(
-                            text(scope_label)
-                                .font(font_ui(11.5, 600.0))
-                                .color(rgb(p.accent))
-                                .truncate(),
-                        ),
-                )
-                .child(kbd("Esc"))
+        let scope_label = self.palette_stack.last().map(|scope| match scope {
+            PaletteScope::Course { title, .. } => title.clone(),
+            PaletteScope::Themes => "Themes".to_owned(),
+        });
+        let footer = row()
+            .key("palette/filters")
+            .w_full()
+            .px(8.0)
+            .py(7.0)
+            .gap(2.0)
+            .items_center()
+            .shrink_by(0.0)
+            // One line even on a phone, where it swipes sideways.
+            .scroll_x()
+            .scroll_edge_fade(28.0)
+            .scroll_margin(32.0);
+        let footer = if scope_label.is_some() {
+            footer.child(motion::interactive_row(
+                row()
+                    .key("pal/scope/pop")
+                    .role("button")
+                    .label("Back to everything")
+                    .px(9.0)
+                    .py(4.0)
+                    .gap(5.0)
+                    .items_center()
+                    .radius(r_sm())
+                    .continuous_corners()
+                    .hover_fill(tint(p.foreground, 0x0c))
+                    .cursor(Cursor::Pointer)
+                    .on_press_tx(|s: &mut RustZone, tx: &mut rune::Tx| {
+                        s.pop_palette_scope();
+                        tx.focus("palette/input", false);
+                    })
+                    .child(icon("back", 12.0, quiet))
+                    .child(text("Back").font(font_ui(11.5, 500.0)).color(quiet)),
+            ))
         } else {
-            row()
-                .w_full()
-                .px(12.0)
-                .py(6.0)
-                .gap(4.0)
-                .items_center()
+            footer
                 .child(scope_chip("pal/scope/all", "All", '\0', ""))
                 .child(scope_chip("pal/scope/courses", "Courses", '@', "@ "))
                 .child(scope_chip("pal/scope/files", "Files", '#', "# "))
@@ -1038,7 +1245,12 @@ impl RustZone {
                 .child(scope_chip("pal/scope/themes", "Themes", ':', ": "))
         };
 
-        let mut list = col().w_full().padding(6.0).gap(2.0);
+        let narrow = self
+            .preview_display
+            .lock()
+            .is_ok_and(|display| display.0 < 600.0);
+        let row_height = crate::ui::fs(PALETTE_ROW);
+        let mut list = col().w_full();
         if results.is_empty() {
             let empty_msg = if active_mode == '?' {
                 let inner = raw_q.trim_start_matches('?').trim();
@@ -1063,44 +1275,66 @@ impl RustZone {
             list = list.child(col().w_full().py(32.0).center().child(caption(empty_msg)));
         } else {
             let entries = results.clone();
-            list = self.windowed_rows(
-                list,
+            let lines = self.palette_lines(&results);
+            let grouped = matches!(lines.first(), Some(PaletteLine::Heading(_)));
+            let selected_line = lines
+                .iter()
+                .position(|line| *line == PaletteLine::Item(selected))
+                .unwrap_or(0);
+            let first_heading = crate::ui::fs(PALETTE_FIRST_HEADING);
+            let lifted = if grouped {
+                row_height - first_heading
+            } else {
+                0.0
+            };
+            // One highlight that glides between rows, under their text.
+            list = list.child(
+                el().key("pal/highlight")
+                    .absolute(0.0, selected_line as f32 * row_height - lifted)
+                    .w_full()
+                    .h(row_height)
+                    .radius(r_md())
+                    .continuous_corners()
+                    .fill(tint(p.accent, 0x14))
+                    .border(1.0, tint(p.accent, 0x38))
+                    .motion(motion::glide()),
+            );
+            let rows = self.windowed_rows(
+                col().w_full(),
                 "palette/results".into(),
-                (0..entries.len()).collect(),
-                48.,
-                |_, ix, _| format!("pal/row/{ix}"),
-                move |_, ix, _| {
+                lines,
+                row_height,
+                |_, _, line| line.key(),
+                move |_, line_ix, line| {
                     let p = palette();
+                    let quiet = tint(p.foreground, 0x80);
+                    let ix = match *line {
+                        PaletteLine::Item(ix) => ix,
+                        PaletteLine::Heading(group) => {
+                            return row()
+                                .key(line.key())
+                                .w_full()
+                                .h(if line_ix == 0 {
+                                    first_heading
+                                } else {
+                                    row_height
+                                })
+                                .px(12.0)
+                                .pb(7.0)
+                                .items_end()
+                                .child(
+                                    text(PALETTE_GROUPS[group])
+                                        .font(font_ui(11.5, 500.0))
+                                        .color(tint(p.foreground, 0x66)),
+                                );
+                        }
+                    };
                     let item = &entries[ix];
                     let active = ix == selected;
                     let act = item.action.clone();
-                    let icon_name = if item.badge == "Recent" {
-                        "clock"
-                    } else {
-                        match &item.action {
-                            PaletteAction::Course(_) => "book",
-                            PaletteAction::Topic(_, _)
-                            | PaletteAction::TopicAtPage(_, _, _)
-                            | PaletteAction::OpenNote(_, _) => "file_text",
-                            PaletteAction::RebuildFullTextIndex => "search",
-                            PaletteAction::Assignment(_, _) => "file_text",
-                            PaletteAction::Quiz(_, _) => "clipboard-check",
-                            PaletteAction::View(View::Deadlines) => "calendar",
-                            PaletteAction::View(View::Announcements) => "bell",
-                            PaletteAction::View(View::Grades) => "award",
-                            PaletteAction::View(_) => "layers",
-                            PaletteAction::Refresh => "refresh",
-                            PaletteAction::Settings => "settings",
-                            PaletteAction::BrowserLogin | PaletteAction::CookieModal => "key",
-                            PaletteAction::ToggleSidebar | PaletteAction::ResetLayouts => "sidebar",
-                            PaletteAction::PushScope(PaletteScope::Themes)
-                            | PaletteAction::ApplyTheme(_) => "palette",
-                            PaletteAction::PushScope(PaletteScope::Course { .. }) => "book",
-                            _ => "layers",
-                        }
-                    };
+                    let (icon_name, color) = palette_glyph(item);
                     let mut title_el = text(item.title.as_str())
-                        .font(font_ui(13.0, if active { 600.0 } else { 500.0 }))
+                        .font(font_ui(13.5, 500.0))
                         .color(rgb(p.foreground))
                         .help_when_truncated(item.title.as_str())
                         .truncate();
@@ -1116,145 +1350,135 @@ impl RustZone {
                             .collect();
                         title_el = title_el.spans(spans);
                     }
+                    let mut label = row()
+                        .w(0.0)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .items_center()
+                        .gap(10.0)
+                        .child(title_el.min_w(0.0));
+                    // What a command does is only worth reading once you're on it.
+                    let is_place = matches!(palette_group(item), 0 | 2)
+                        || matches!(
+                            item.action,
+                            PaletteAction::Topic(..)
+                                | PaletteAction::TopicAtPage(..)
+                                | PaletteAction::OpenNote(..)
+                                | PaletteAction::Assignment(..)
+                                | PaletteAction::Quiz(..)
+                        );
+                    // On a phone a long title leaves room for a letter or two; better none.
+                    let fits = !narrow || item.title.chars().count() < 20;
+                    if fits && !item.subtitle.is_empty() && (is_place || active) {
+                        label = label.child(
+                            text(item.subtitle.as_str())
+                                .font(font_ui(12.0, 400.0))
+                                .color(quiet)
+                                .w(0.0)
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .truncate()
+                                .help_when_truncated(item.subtitle.as_str()),
+                        );
+                    }
+                    let hint = match item.shortcut {
+                        Some(shortcut) if active => Some(shortcut),
+                        _ if grouped || item.badge == "Action" => None,
+                        _ => Some(item.badge.as_str()),
+                    };
                     row()
                         .key(format!("pal/item/{ix}"))
+                        .role("button")
+                        .label(format!("{}, {}", item.title, item.subtitle))
                         .w_full()
-                        .px(10.0)
-                        .py(6.5)
+                        .h(row_height)
+                        .px(12.0)
+                        .gap(12.0)
                         .items_center()
-                        .justify_between()
-                        .gap(10.0)
-                        .radius(r_sm())
-                        .continuous_corners()
-                        .fill(if active {
-                            tint(p.foreground, 0x14)
-                        } else {
-                            Color::TRANSPARENT
-                        })
                         .cursor(Cursor::Pointer)
-                        .on_hover_change(move |s: &mut RustZone, inside, _| {
-                            if inside && s.palette_selected != ix {
+                        // Only a mouse that moves selects. Rows also slide under a resting one,
+                        // when the palette opens or the keyboard scrolls it.
+                        .on_pointer_move_local(move |s: &mut RustZone, at, tx| {
+                            let now = Some((at.window_x, at.window_y));
+                            let moved = s.palette_pointer.is_some() && s.palette_pointer != now;
+                            s.palette_pointer = now;
+                            if moved && s.palette_selected != ix {
                                 s.palette_selected = ix;
                                 s.sync_palette_theme_preview();
+                            } else {
+                                tx.live_only();
                             }
                         })
                         .on_press(move |s: &mut RustZone| s.run_palette_action(act.clone()))
                         .child(
-                            row()
-                                .grow(1.0)
-                                .min_w(0.0)
-                                .items_center()
-                                .gap(10.0)
-                                .child(
-                                    icon(
-                                        icon_name,
-                                        14.0,
-                                        if active { rgb(p.accent) } else { rgb(p.muted) },
-                                    )
-                                    .shrink_by(0.0),
-                                )
-                                .child(
-                                    col().grow(1.0).min_w(0.0).gap(1.0).child(title_el).child(
-                                        text(item.subtitle.as_str())
-                                            .font(font_ui(11.5, 400.0))
-                                            .color(rgb(p.muted))
-                                            .truncate()
-                                            .help_when_truncated(item.subtitle.as_str()),
-                                    ),
-                                ),
-                        )
-                        .child(
-                            row()
-                                .items_center()
-                                .gap(6.0)
+                            el().size(28.0, 28.0)
+                                .center()
                                 .shrink_by(0.0)
-                                .child(
-                                    text(item.badge.as_str())
-                                        .font(font_mono(10.5, if active { 600.0 } else { 500.0 }))
-                                        .color(if active { rgb(p.accent) } else { rgb(p.muted) }),
-                                )
-                                .child(if let Some(sc) = item.shortcut {
-                                    kbd(sc)
-                                } else {
-                                    el()
-                                })
-                                .child(if active { kbd("↵") } else { el() }),
+                                .radius(r_sm())
+                                .continuous_corners()
+                                .fill(tint(color, if active { 0x30 } else { 0x1a }))
+                                .child(icon(icon_name, 15.0, rgb(color))),
+                        )
+                        .child(label)
+                        .children(hint.map(|hint| {
+                            text(hint)
+                                .font(font_ui(11.5, 400.0))
+                                .color(quiet)
+                                .shrink_by(0.0)
+                        }))
+                        .children(
+                            (active && !narrow)
+                                .then(|| kbd("↵").fill(tint(p.accent, 0x20)).shrink_by(0.0)),
                         )
                 },
             );
+            list = list.child(rows);
         }
-
-        let footer = row()
-            .w_full()
-            .px(12.0)
-            .py(7.0)
-            .items_center()
-            .justify_between()
-            .fill(rgb(p.sidebar))
-            .child(
-                row()
-                    .items_center()
-                    .gap(12.0)
-                    .child(
-                        row()
-                            .items_center()
-                            .gap(5.0)
-                            .child(kbd("↑↓"))
-                            .child(caption("Navigate")),
-                    )
-                    .child(
-                        row()
-                            .items_center()
-                            .gap(5.0)
-                            .child(kbd("↵"))
-                            .child(caption("Open")),
-                    ),
-            )
-            .child(if results.is_empty() {
-                el()
-            } else {
-                caption(format!("{} / {}", selected + 1, results.len()))
-            })
-            .child(
-                row()
-                    .items_center()
-                    .gap(5.0)
-                    .child(kbd("Esc"))
-                    .child(caption("Close")),
-            );
 
         let (rim_top, rim_bot) = crate::ui::rim_colors();
         let card = col()
             .key("modal/palette-card")
             .w_full()
-            .max_w(580.0)
+            .max_w(620.0)
             .radius(r_lg())
             .continuous_corners()
             .clip_rounded(r_lg())
             .fill(rgb(p.panel))
             .border_gradient(1.0, rim_top, rim_bot)
             .box_shadow(modal_shadow())
-            .transition(motion::modal_transition())
-            .transition_motion(motion::pop(), motion::snappy())
+            .transition(motion::palette_transition())
+            .transition_motion(motion::palette_enter(), motion::palette_exit())
             .child(
                 row()
                     .w_full()
-                    .px(14.0)
-                    .py(11.0)
+                    .px(18.0)
+                    .h(54.0)
+                    .shrink_by(0.0)
                     .items_center()
-                    .gap(10.0)
-                    .child(icon("search", 15.0, rgb(p.accent)))
+                    .gap(12.0)
+                    .child(icon("search", 17.0, rgb(p.accent)).shrink_by(0.0))
+                    .children(scope_label.map(|label| {
+                        el().px(8.0)
+                            .py(3.0)
+                            .max_w(200.0)
+                            .shrink_by(0.0)
+                            .radius(r_sm())
+                            .fill(tint(p.foreground, 0x14))
+                            .child(
+                                text(label)
+                                    .font(font_ui(12.0, 500.0))
+                                    .color(rgb(p.foreground))
+                                    .truncate(),
+                            )
+                    }))
                     .child(
-                        text_input(&self.palette_edit, font_ui(14.0, 400.0))
+                        text_input(&self.palette_edit, font_ui(15.0, 400.0))
                             .key("palette/input")
                             .label("Command palette search")
                             .single_line()
                             .grow(1.0)
                             .color(rgb(p.foreground))
-                            .placeholder(
-                                "Search courses, files, deadlines, or commands…",
-                                rgb(p.muted),
-                            )
+                            .placeholder("Search or jump to…", tint(p.foreground, 0x66))
                             .on_edit(|s: &mut RustZone| &mut s.palette_edit)
                             .on_submit(|s: &mut RustZone, tx: &mut rune::Tx| {
                                 let results = s.palette_results();
@@ -1265,21 +1489,21 @@ impl RustZone {
                                     tx.blur();
                                 }
                             }),
-                    )
-                    .child(kbd("Esc")),
+                    ),
             )
             .child(h_divider())
-            .child(scope_bar)
-            .child(h_divider())
             .child(
+                // The height stays put while you type, so nothing jumps.
                 col()
                     .key("scroll/palette")
                     .w_full()
                     .min_h(0.0)
-                    .max_h(340.0)
+                    .h(row_height * (PALETTE_PAGE as f32 + 0.5))
+                    .px(6.0)
+                    .py(6.0)
                     .scroll(scroll_spec())
                     .scroll_edge_fade(16.0)
-                    .scroll_margin(20.0)
+                    .scroll_margin(row_height * 0.5)
                     .child(list),
             )
             .child(h_divider())
@@ -1302,7 +1526,7 @@ impl RustZone {
                 .items_center()
                 .fill(dimmer)
                 .transition(motion::backdrop_transition())
-                .transition_motion(motion::snappy(), motion::snappy())
+                .transition_motion(motion::palette_exit(), motion::palette_exit())
                 .modal(true, |s: &mut RustZone| {
                     if !s.pop_palette_scope() {
                         s.close_palette(None);
@@ -1547,7 +1771,7 @@ impl RustZone {
                             .gap(10.)
                             .items_center()
                             .child(
-                                icon_button("font/back", "back", "Back to Appearance")
+                                icon_button("font/back", "back", "Back to Looks")
                                     .size(42., 42.)
                                     .on_press_tx(|s: &mut RustZone, tx: &mut rune::Tx| {
                                         tx.blur();
@@ -3090,7 +3314,7 @@ mod fuzzy_palette_tests {
             (Key::Up, 0),
             (Key::Up, last),
             (Key::Down, 0),
-            (Key::PageDown, 6),
+            (Key::PageDown, super::PALETTE_PAGE),
             (Key::PageUp, 0),
         ]
         .into_iter()
@@ -3104,6 +3328,88 @@ mod fuzzy_palette_tests {
             assert_eq!(rt.state.palette_selected, expected, "step {i}");
             assert_eq!(rt.state.palette_query(), ">");
         }
+    }
+
+    #[test]
+    fn palette_ignores_a_resting_mouse() {
+        let mut rt = crate::assignment_submission_tests::runtime();
+        rt.set_viewport((1200.0, 800.0), 1.0);
+        rt.update(|s, tx| {
+            s.assignment = None;
+            tx.instant();
+        });
+        rt.frame(0.0);
+        rt.pointer_move(600.0, 300.0);
+        rt.update(|s, tx| {
+            s.open_palette(tx);
+            tx.instant();
+        });
+        rt.frame(0.1);
+        rt.pointer_move(600.0, 300.0);
+        rt.frame(0.2);
+        assert_eq!(rt.state.palette_selected, 0, "opening under the mouse");
+        for i in 0..12 {
+            rt.key(rune::KeyEvent {
+                key: rune::Key::Down,
+                mods: Default::default(),
+            });
+            rt.frame(0.3 + i as f64 * 0.1);
+        }
+        for i in 0..60 {
+            rt.frame(2.0 + i as f64 / 60.0);
+        }
+        assert_eq!(rt.state.palette_selected, 12, "rows scrolling under it");
+        let (row, _) = rt.presented("pal/row/12").unwrap();
+        let (highlight, _) = rt.presented("pal/highlight").unwrap();
+        assert!((row[1] - highlight[1]).abs() < 1.0, "{row:?} {highlight:?}");
+        let (row, _) = rt.presented("pal/row/10").unwrap();
+        rt.pointer_move(row[0] + 40.0, row[1] + 10.0);
+        rt.pointer_move(row[0] + 44.0, row[1] + 12.0);
+        rt.frame(3.1);
+        assert_eq!(rt.state.palette_selected, 10, "a moving mouse selects");
+    }
+
+    #[test]
+    fn palette_filters_stay_on_one_line_on_a_phone() {
+        let mut rt = crate::assignment_submission_tests::runtime();
+        rt.set_viewport((390.0, 844.0), 1.0);
+        rt.update(|s, tx| {
+            s.assignment = None;
+            s.open_palette(tx);
+            tx.instant();
+        });
+        rt.frame(0.0);
+        rt.frame(1.0);
+        let (all, _) = rt.presented("pal/scope/all").unwrap();
+        let (themes, _) = rt.presented("pal/scope/themes").unwrap();
+        assert!((all[1] - themes[1]).abs() < 1.0, "{all:?} {themes:?}");
+        rt.update(|s, tx| {
+            s.palette_edit.text = ":".into();
+            s.poll(1.5, tx);
+        });
+        for i in 0..90 {
+            rt.frame(2.0 + i as f64 / 60.0);
+        }
+        let (row, _) = rt.presented("palette/filters").unwrap();
+        let (themes, _) = rt.presented("pal/scope/themes").unwrap();
+        assert!(
+            themes[0] >= row[0] && themes[0] + themes[2] <= row[0] + row[2] + 0.5,
+            "{row:?} {themes:?}"
+        );
+    }
+
+    #[test]
+    fn palette_context_matches_need_whole_words() {
+        let hit = |title: &str, context: &str, q: &str| {
+            let tokens: Vec<&str> = q.split_whitespace().collect();
+            super::match_with_context(title, &[context], q, &tokens, 10).is_some()
+        };
+        assert!(hit("Lecture 3.pdf", "Data Structures", "lec data"));
+        assert!(hit("Lecture 3.pdf", "Data Structures", "lct"));
+        assert!(!hit("Lecture 3.pdf", "Data Structures", "dtrs"));
+        assert!(!hit("Export Course Revision Sheet", "", "pro"));
+        assert!(hit("Data Structures and Algorithms", "", "dsa"));
+        assert!(hit("Ünïcode notes", "Été", "Été"));
     }
 
     #[test]

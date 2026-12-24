@@ -91,6 +91,40 @@ pub fn modal_transition() -> Transition {
     }
 }
 
+/// The command palette settles down from just above its place.
+pub fn palette_transition() -> Transition {
+    if reduced_motion() {
+        Transition::identity()
+    } else {
+        Transition::opacity()
+            .combined(Transition::scale(0.97))
+            .combined(Transition::offset(0.0, -10.0))
+    }
+}
+
+pub fn palette_enter() -> Spring {
+    if reduced_motion() {
+        Spring::NONE
+    } else {
+        Spring::new(0.22, 0.1)
+    }
+}
+
+/// Leaves faster than it came, so the page you picked isn't kept waiting.
+pub fn palette_exit() -> Curve {
+    let seconds = if reduced_motion() { 0.0 } else { 0.09 };
+    Curve::tween(seconds, Easing::EASE_OUT)
+}
+
+/// A highlight following the selection from row to row.
+pub fn glide() -> Spring {
+    if reduced_motion() {
+        Spring::NONE
+    } else {
+        Spring::new(0.16, 0.08)
+    }
+}
+
 /// Backdrop dimmer fade.
 pub fn backdrop_transition() -> Transition {
     if reduced_motion() {

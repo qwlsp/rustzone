@@ -584,7 +584,7 @@ pub fn assessment_loading_state(
     let stage_lower = stage.to_lowercase();
     let steps: &[(&str, &str)] =
         if stage_lower.contains("result") || stage_lower.contains("feedback and answers") {
-            &[("award", "Results"), ("file_text", "Review")]
+            &[("grade", "Results"), ("file_text", "Review")]
         } else if stage_lower.contains("question") || stage_lower.contains("opening quiz") {
             &[
                 ("clipboard-check", "Attempt"),
@@ -601,7 +601,7 @@ pub fn assessment_loading_state(
             &[
                 ("file_text", "Instructions"),
                 ("layers", "Submissions"),
-                ("award", "Feedback"),
+                ("grade", "Feedback"),
             ]
         };
     let short_stage = if stage_lower.contains("navigation") {

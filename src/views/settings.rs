@@ -11,7 +11,7 @@ use crate::{
 use rune::{Color, Cursor, El, col, el, row, text, text_input};
 
 const PAGES: [(&str, &str); 4] = [
-    ("star", "Appearance"),
+    ("star", "Looks"),
     ("key", "Account"),
     ("layers", "Storage"),
     ("bell", "Alerts"),
@@ -135,17 +135,26 @@ fn theme_card(
 ) -> El {
     let p = palette();
     let bar = |w: f32, color: Color| el().w_frac(w).h(5.0).radius(2.5).fill(color);
+    // Fills sit inside the 1px border, so their corners are 1px tighter.
+    let inner = r_sm() - 1.0;
     let preview = row()
         .w_full()
         .h(62.0)
         .radius(r_sm())
         .continuous_corners()
         .clip_rounded(r_sm())
+        .padding(1.0)
         .border(1.0, tint(p.foreground, 0x20));
     let preview = match colors {
         Some(t) => preview
             .fill(rgb(t.background))
-            .child(el().w_frac(0.26).h_full().fill(rgb(t.panel)))
+            .child(
+                el().w_frac(0.26)
+                    .h_full()
+                    .corners([inner, 0.0, 0.0, inner])
+                    .continuous_corners()
+                    .fill(rgb(t.panel)),
+            )
             .child(
                 col()
                     .grow(1.0)
@@ -161,8 +170,20 @@ fn theme_card(
             ),
         // It could be any theme, so show both kinds.
         None => preview
-            .child(el().w_frac(0.5).h_full().fill(rgb(0x1b1b1d)))
-            .child(el().w_frac(0.5).h_full().fill(rgb(0xf2f2f4))),
+            .child(
+                el().w_frac(0.5)
+                    .h_full()
+                    .corners([inner, 0.0, 0.0, inner])
+                    .continuous_corners()
+                    .fill(rgb(0x1b1b1d)),
+            )
+            .child(
+                el().w_frac(0.5)
+                    .h_full()
+                    .corners([0.0, inner, inner, 0.0])
+                    .continuous_corners()
+                    .fill(rgb(0xf2f2f4)),
+            ),
     };
     let mut label = row().w_full().h(18.0).items_center().gap(6.0).child(
         text(name)
@@ -244,7 +265,8 @@ impl RustZone {
             .transition(motion::modal_transition())
             .transition_motion(motion::pop(), motion::snappy());
         if !is_mobile {
-            card = card.max_h(600.0);
+            // Keep the filled sidebar inside the border instead of painting over it.
+            card = card.max_h(600.0).padding(1.0);
         }
         if self.font_dropdown_open {
             return modal_backdrop(
@@ -351,6 +373,8 @@ impl RustZone {
                             .h_full()
                             .padding(14.0)
                             .gap(16.0)
+                            .corners([r_lg() - 1.0, 0.0, 0.0, r_lg() - 1.0])
+                            .continuous_corners()
                             .fill(rgb(p.background))
                             .child(name.px(12.0).pt(6.0))
                             .child(tabs),

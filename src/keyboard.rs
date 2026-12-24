@@ -169,8 +169,7 @@ impl RustZone {
             if move_next || move_prev || matches!(event.key, Key::PageDown | Key::PageUp) {
                 let len = self.palette_results().len();
                 if len > 0 {
-                    // Six full rows fit in the 340px result viewport.
-                    const PAGE: usize = 6;
+                    use crate::views::PALETTE_PAGE as PAGE;
                     let current = self.palette_selected.min(len - 1);
                     self.palette_selected = match event.key {
                         Key::PageDown => (current + PAGE).min(len - 1),
@@ -179,14 +178,7 @@ impl RustZone {
                         _ => (current + len - 1) % len,
                     };
                     self.sync_palette_theme_preview();
-                    tx.scroll_into_view_in(
-                        "scroll/palette",
-                        format!(
-                            "pal/{}/{}",
-                            if len > 16 { "row" } else { "item" },
-                            self.palette_selected
-                        ),
-                    );
+                    self.reveal_palette_selection(tx);
                 }
                 return true;
             }
@@ -589,11 +581,7 @@ impl RustZone {
             if self.palette_open {
                 self.close_palette(Some(tx));
             } else {
-                self.palette_open = true;
-                self.palette_edit.clear();
-                self.palette_selected = 0;
-                self.palette_stack.clear();
-                tx.focus("palette/input", false);
+                self.open_palette(tx);
             }
             return true;
         }

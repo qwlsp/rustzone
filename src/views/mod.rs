@@ -5,6 +5,7 @@ pub(crate) mod content;
 mod content_author;
 mod course;
 pub(crate) use course::GradeSort;
+pub(crate) use modals::PALETTE_PAGE;
 mod courses;
 pub(crate) mod feeds;
 mod lecturer;

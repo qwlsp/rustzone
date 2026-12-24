@@ -460,7 +460,7 @@ impl RustZone {
                 ("Groups", "people", p.purple, Groups),
                 ("Checklists", "clipboard-check", p.green, Checklists),
                 ("Surveys", "clipboard", p.red, Surveys),
-                ("Rubrics", "award", p.yellow, Rubrics),
+                ("Rubrics", "grade", p.yellow, Rubrics),
             ];
             if teaching {
                 tiles.extend([
@@ -635,11 +635,11 @@ impl RustZone {
                 .unwrap_or("Untitled");
             if let Some(child) = tool.child(r) {
                 let glyph = match child {
-                    Grades(_) => "award",
+                    Grades(_) => "grade",
                     Topics(_) | Posts(..) | Thread(..) => "discussion",
                     Members(_) => "people",
                     Items(_) => "clipboard-check",
-                    _ => "award",
+                    _ => "grade",
                 };
                 view = view.child(
                     col()

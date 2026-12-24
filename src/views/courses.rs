@@ -130,7 +130,7 @@ pub(super) fn grade_mark(key: &str, score: &str, color: u32) -> El {
 }
 
 /// Whether a linked page is a test going by its title, which is all a link has.
-fn names_a_test(title: &str) -> bool {
+pub(super) fn names_a_test(title: &str) -> bool {
     title.split(|c: char| !c.is_alphanumeric()).any(|word| {
         ["test", "quiz", "exam"]
             .iter()
@@ -432,7 +432,7 @@ impl RustZone {
                     .radius(r_pill())
                     .fill(tint(c, 0x22))
                     .help("Module average")
-                    .child(icon("award", 11.0, rgb(c)))
+                    .child(icon("grade", 11.0, rgb(c)))
                     .child(
                         text(format!("{a:.0}%"))
                             .font(font_ui(11.0, 600.0))
@@ -482,7 +482,7 @@ impl RustZone {
             ))
             .child(quick_tab_btn(
                 "grades",
-                "award",
+                "grade",
                 "Grades",
                 CourseTab::Grades,
             ));
@@ -836,14 +836,15 @@ impl RustZone {
         let selected_day_in_month =
             selected.and_then(|(sy, sm, sd)| (sy == year && sm == month).then_some(sd));
 
-        let mut cal_grid = col().w_full().gap(4.0);
+        // The course sidebar is short on height; its cells already space the numbers out.
+        let mut cal_grid = col().w_full().gap(if course.is_some() { 0.0 } else { 4.0 });
         let mut dow_row = row().w_full().gap(4.0);
         for d in ["M", "T", "W", "T", "F", "S", "S"] {
             dow_row = dow_row.child(
                 el().grow(1.0).min_w(0.0).h(18.0).center().child(
                     text(d)
                         .font(font_ui(10.5, 600.0))
-                        .color(tint(p.muted, 0xaa)),
+                        .color(tint(p.foreground, 0x80)),
                 ),
             );
         }
@@ -951,6 +952,10 @@ impl RustZone {
                                             ))
                                             .color(if is_today {
                                                 contrast_text(p.accent)
+                                            } else if course.is_some()
+                                                && (year, month, day) < (today_y, today_m, today_d)
+                                            {
+                                                tint(p.foreground, 0x88)
                                             } else {
                                                 rgb(p.foreground)
                                             }),
@@ -1003,7 +1008,7 @@ impl RustZone {
                     .center()
                     .label("Submitted")
                     .help("Submitted")
-                    .child(icon("check", 14.0, rgb(p.green)))
+                    .child(icon("grade", 16.0, rgb(p.green)))
             } else {
                 let (label, color) = match left {
                     Some(left) if left > 0 => (
@@ -1275,7 +1280,7 @@ impl RustZone {
                             .help(format!("{}\n{cname}\n{score}", d.title))
                             .on_press(Self::deadline_action(*cid, d))
                             .child(el().shrink_by(0.0).label("Grade").child(icon(
-                                "award",
+                                "grade",
                                 17.0,
                                 rgb(p.green),
                             )))

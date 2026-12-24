@@ -2473,7 +2473,7 @@ impl RustZone {
                     .fill(tint(score_color, 0x20))
                     .border(1.0, tint(score_color, 0x44))
                     .center()
-                    .child(icon("award", 22.0, rgb(score_color))),
+                    .child(icon("grade", 22.0, rgb(score_color))),
             );
 
         if !hero_score.is_empty() {
