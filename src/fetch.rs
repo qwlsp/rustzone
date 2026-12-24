@@ -684,7 +684,7 @@ impl RustZone {
                 .iter()
                 .find(|c| c.id == id)
                 .map(|c| c.title().to_owned()),
-            fraction: (total > 1).then(|| q.done as f32 / total as f32),
+            fraction: (total > 1).then_some(q.done as f32 / total as f32),
         })
     }
 }

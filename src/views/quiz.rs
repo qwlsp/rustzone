@@ -177,7 +177,7 @@ fn score_percent(score: &str) -> Option<f32> {
     }
     let (earned, total) = score.split_once('/')?;
     let (earned, total): (f32, f32) = (earned.trim().parse().ok()?, total.trim().parse().ok()?);
-    (total > 0.0).then(|| earned / total * 100.0)
+    (total > 0.0).then_some(earned / total * 100.0)
 }
 
 fn open_attempt(attempt: &QuizAttemptRecord) -> impl Fn(&mut RustZone) + 'static {
