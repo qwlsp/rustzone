@@ -743,7 +743,7 @@ pub enum AppMsg {
     StartupThemes(Vec<theme::ThemeEntry>),
     SystemFontsReady,
     SystemThemeChanged,
-    FetchFinished(u64, fetch::Resource, bool),
+    FetchFinished(u64, fetch::Resource, Option<String>),
     CoursesLoaded(Client, Vec<Course>, Option<u64>),
     LecturerManaged {
         course_id: u64,
@@ -918,6 +918,8 @@ pub enum AppMsg {
         ids: Vec<u64>,
         saved: Vec<(u64, PathBuf, String)>,
         failed: usize,
+        error: Option<String>,
+        cancelled: bool,
     },
     SyncProgress {
         course_id: u64,
@@ -929,6 +931,8 @@ pub enum AppMsg {
         course_id: u64,
         completed: usize,
         cancelled: bool,
+        failed: usize,
+        error: Option<String>,
     },
     UpdateChecked {
         manual: bool,
@@ -1151,6 +1155,8 @@ pub struct RustZone {
     pub font_override_edit: TextEdit,
 
     pub course_sync: Option<CourseSyncState>,
+    /// Set while "Download all" is running.
+    batch_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
     pub new_topics: HashSet<u64>,
     pub new_announcements: HashSet<u64>,
     pub new_grades: HashSet<(u64, String)>,
@@ -1434,6 +1440,7 @@ impl RustZone {
             cred_password_edit: TextEdit::default(),
             font_override_edit: TextEdit::default(),
             course_sync: None,
+            batch_cancel: None,
             new_topics: HashSet::new(),
             new_announcements: HashSet::new(),
             new_grades: HashSet::new(),
@@ -1794,6 +1801,10 @@ impl RustZone {
                                                 .join(format!("activity-{cid}.json")),
                                             600,
                                         )
+                                        && act
+                                            .iter()
+                                            .filter_map(|p| p.author_image.as_ref())
+                                            .all(|p| p.is_file())
                                     {
                                         h.fresh.insert((cid, fetch::Resource::Activity));
                                     }
@@ -1808,12 +1819,7 @@ impl RustZone {
                                 if let Some((deadlines, mtime)) =
                                     cache::load_deadlines_with_mtime(cid)
                                 {
-                                    if mark_fresh
-                                        && is_fresh(mtime, 600)
-                                        && !deadlines
-                                            .iter()
-                                            .any(api::Deadline::needs_submission_status)
-                                    {
+                                    if mark_fresh && is_fresh(mtime, 600) {
                                         h.fresh.insert((cid, fetch::Resource::Deadlines));
                                     }
                                     h.deadlines.insert(cid, deadlines);
@@ -2360,6 +2366,7 @@ impl RustZone {
         }
         self.cancel_browser_login();
         self.cancel_course_offline_sync();
+        self.cancel_batch_download();
         if let Some(p) = &self.doc_preview {
             p.active_render_gen.store(0, Ordering::Relaxed);
         }
@@ -4801,7 +4808,16 @@ impl RustZone {
         self.download_resources(false);
     }
 
+    pub(crate) fn cancel_batch_download(&mut self) {
+        if let Some(cancel) = &self.batch_cancel {
+            cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
     fn download_resources(&mut self, selected_only: bool) {
+        if self.batch_cancel.is_some() {
+            return;
+        }
         let Some(client) = self.client.clone() else {
             self.push_toast("Offline — cannot download files");
             return;
@@ -4823,32 +4839,48 @@ impl RustZone {
             self.selected_downloads.remove(&topic.topic_id);
         }
         self.push_toast(format!("Downloading {} files…", topics.len()));
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.batch_cancel = Some(Arc::clone(&cancel));
         self.spawn_bulk(move |tx, waker| {
             let ids: Vec<_> = topics.iter().map(|t| t.topic_id).collect();
             let work = Mutex::new(topics.into_iter());
             let saved = Mutex::new(Vec::new());
+            let error = Mutex::new(None);
             std::thread::scope(|scope| {
                 for _ in 0..ids.len().min(4) {
                     scope.spawn(|| {
-                        loop {
+                        while !cancel.load(Ordering::Relaxed) {
                             let Some(t) = work.lock().unwrap_or_else(|e| e.into_inner()).next()
                             else {
                                 break;
                             };
-                            if let Ok(path) = client.download(&t) {
-                                saved.lock().unwrap_or_else(|e| e.into_inner()).push((
+                            match client.download_with_progress_cancel(&t, Some(&cancel), |_, _| {})
+                            {
+                                Ok(path) => saved.lock().unwrap_or_else(|e| e.into_inner()).push((
                                     t.topic_id,
                                     path,
                                     cache::topic_revision(&t),
-                                ));
+                                )),
+                                Err(e) => {
+                                    error
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .get_or_insert(e.to_string());
+                                }
                             }
                         }
                     });
                 }
             });
-            let saved = saved.into_inner().unwrap();
+            let saved = saved.into_inner().unwrap_or_else(|e| e.into_inner());
             let failed = ids.len() - saved.len();
-            let _ = tx.send_blocking(AppMsg::BatchDownloadDone { ids, saved, failed });
+            let _ = tx.send_blocking(AppMsg::BatchDownloadDone {
+                cancelled: failed > 0 && cancel.load(Ordering::Relaxed),
+                ids,
+                saved,
+                failed,
+                error: error.into_inner().unwrap_or_else(|e| e.into_inner()),
+            });
             if let Some(w) = &waker {
                 w();
             }
@@ -4898,7 +4930,8 @@ impl RustZone {
                 }
             };
             let work = Mutex::new(topics.into_iter());
-            let completed = std::sync::atomic::AtomicUsize::new(0);
+            let attempted = std::sync::atomic::AtomicUsize::new(0);
+            let failures = Mutex::new((0, None));
             std::thread::scope(|scope| {
                 for _ in 0..total.min(4) {
                     scope.spawn(|| {
@@ -4907,14 +4940,28 @@ impl RustZone {
                             else {
                                 break;
                             };
-                            let saved =
+                            let result =
                                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                    client.download(&t)
+                                    client.download_with_progress_cancel(
+                                        &t,
+                                        Some(&cancel),
+                                        |_, _| {},
+                                    )
                                 }))
-                                .ok()
-                                .and_then(Result::ok)
-                                .map(|path| (t.topic_id, path, cache::topic_revision(&t)));
-                            let count = completed.fetch_add(1, Ordering::Relaxed) + 1;
+                                .unwrap_or_else(|_| {
+                                    Err(anyhow::anyhow!("Something went wrong inside RustZone."))
+                                });
+                            let saved = match result {
+                                Ok(path) => Some((t.topic_id, path, cache::topic_revision(&t))),
+                                Err(e) => {
+                                    let mut failures =
+                                        failures.lock().unwrap_or_else(|e| e.into_inner());
+                                    failures.0 += 1;
+                                    failures.1.get_or_insert(e.to_string());
+                                    None
+                                }
+                            };
+                            let count = attempted.fetch_add(1, Ordering::Relaxed) + 1;
                             send(AppMsg::SyncProgress {
                                 course_id,
                                 completed: count,
@@ -4925,11 +4972,14 @@ impl RustZone {
                     });
                 }
             });
-            let completed = completed.into_inner();
+            let (failed, error) = failures.into_inner().unwrap_or_else(|e| e.into_inner());
+            let completed = attempted.into_inner() - failed;
             send(AppMsg::SyncDone {
                 course_id,
                 completed,
-                cancelled: completed < total,
+                cancelled: completed < total && cancel.load(Ordering::Relaxed),
+                failed,
+                error,
             });
         });
     }
@@ -8348,6 +8398,39 @@ mod assignment_submission_tests {
         rt.frame(1.6);
         assert_eq!(rt.state.course_tab, CourseTab::Files);
         assert_eq!(rt.state.course_search.query(), "B.pdf");
+    }
+
+    #[test]
+    fn a_failed_load_says_why_and_a_bulk_download_can_be_cancelled() {
+        for width in [412., 1280.] {
+            let mut rt = runtime();
+            rt.set_viewport((width, 740.), 1.);
+            rt.update(|s, _| {
+                let course = s.courses[0].clone();
+                s.open_course_at(course, CourseTab::Files);
+            });
+            rt.frame(0.);
+            rt.frame(0.8);
+            assert!(rt.state.fetch_failure().is_none());
+
+            let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            rt.update(|s, _| {
+                let id = s.course.as_ref().unwrap().id;
+                for &kind in fetch::resources_for_tab(CourseTab::Files) {
+                    s.fetches.fail_for_test((id, kind), "The server did not answer.");
+                }
+                s.batch_cancel = Some(Arc::clone(&cancel));
+            });
+            rt.frame(1.);
+            rt.frame(1.8);
+            assert_eq!(
+                rt.state.fetch_failure().unwrap().1,
+                "The server did not answer."
+            );
+            rt.click("course/load-retry");
+            rt.click("files/download-cancel");
+            assert!(cancel.load(Ordering::Relaxed));
+        }
     }
 
     #[test]

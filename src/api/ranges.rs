@@ -1,100 +1,125 @@
-//! Only the coordinator writes to disk. Late speculative responses cannot
-//! modify the file, even after it has been renamed or the caller cancelled.
+//! Adaptive downloads. The first request asks for the opening of the file, which is all of
+//! it for short documents. Other connections fetch the rest at the same time. They also take
+//! over part of the opening when the measured speed says that it is worth another request.
+//!
+//! Only the coordinator writes to disk. Late responses cannot modify the file, even after it
+//! has been renamed or the caller cancelled.
 use super::*;
 use std::io::{Seek, SeekFrom};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::time::Instant;
 use ureq::{Body, http::Response};
 
-const BLOCK: u64 = 128 * 1024;
-pub(super) const PROBE: &str = "bytes=0-131071";
+const KIB: u64 = 1024;
+const MIB: u64 = 1024 * KIB;
 const MAX_STREAMS: usize = if cfg!(target_os = "android") { 6 } else { 10 };
-const FOREGROUND_WORKERS: usize = if cfg!(target_os = "android") { 8 } else { 14 };
+const RANGE_WORKERS: usize = if cfg!(target_os = "android") { 8 } else { 14 };
+const STREAM_WORKERS: usize = if cfg!(target_os = "android") { 6 } else { 12 };
 const HEDGE_WORKERS: usize = if cfg!(target_os = "android") { 2 } else { 3 };
-const PREFETCH_WORKERS: usize = if cfg!(target_os = "android") { 2 } else { 4 };
-const MAX_PIECE: u64 = 1024 * 1024;
+/// Tries per piece after lost connections, and after the server refuses it.
+const LOST_ATTEMPTS: u32 = 5;
+const REFUSED_ATTEMPTS: u32 = 3;
+/// The most one range request asks for.
+const MAX_RUN: u64 = 4 * MIB;
+const LONGEST_TURN: Duration = Duration::from_secs(5);
+/// What the first request asks for. Bounded, so that its connection can be used again, and
+/// small, because every connection starts slowly and several get going sooner than one.
+const OPENING: u64 = 128 * KIB;
+pub(super) const PREFETCH_LIMIT: u64 = 8 * MIB;
+/// Up to this much per connection, the rest of a file is split evenly in a single round.
+const EVEN_SHARE: u64 = 512 * KIB;
+/// The run number of duplicate requests. Real runs count up from here.
+const HEDGE: u32 = 0;
+const TICK: Duration = Duration::from_millis(30);
+/// Below this a file is quicker to fetch again than to keep track of.
+const RESUMABLE: u64 = MIB;
 
-pub(super) struct Probe {
-    pub size: u64,
-    tag: String,
+/// The server cannot serve this file in pieces, so it has to be fetched whole.
+#[derive(Debug)]
+pub(super) struct Unsplittable(&'static str);
+impl std::fmt::Display for Unsplittable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+impl std::error::Error for Unsplittable {}
+
+pub(super) type Fetch =
+    dyn Fn(&str, &str, &dyn Fn() -> bool) -> Result<Response<Body>> + Send + Sync;
+
+enum Lane {
+    Stream,
+    Range,
+    Hedge,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn read_piece(
-    response: &mut Response<Body>,
-    start: u64,
-    end: u64,
-    size: u64,
-    tag: &str,
-    stop: &AtomicBool,
-    piece_done: &AtomicBool,
-    high_water: &AtomicUsize,
-) -> Result<Vec<u8>> {
-    let _span = crate::prof_span!("net::range_piece");
-    let headers = response.headers();
-    ensure!(
-        response.status() == 206
-            && !headers.contains_key("content-encoding")
-            && headers.get("etag").is_some_and(|v| v == tag)
-            && headers
-                .get("content-range")
-                .is_some_and(|v| v == format!("bytes {start}-{}/{size}", end - 1).as_str()),
-        "File changed or invalid range response"
-    );
-    let mut data = Vec::with_capacity((end - start) as usize);
-    let mut reader = response.body_mut().as_reader().take(end - start + 1);
-    let mut buf = [0; 16384];
+fn pool(lane: Lane) -> &'static crate::fetch::Pool {
+    static STREAM: OnceLock<crate::fetch::Pool> = OnceLock::new();
+    static RANGE: OnceLock<crate::fetch::Pool> = OnceLock::new();
+    static HEDGE: OnceLock<crate::fetch::Pool> = OnceLock::new();
+    match lane {
+        Lane::Stream => STREAM.get_or_init(|| crate::fetch::Pool::io(STREAM_WORKERS)),
+        Lane::Range => RANGE.get_or_init(|| crate::fetch::Pool::io(RANGE_WORKERS)),
+        Lane::Hedge => HEDGE.get_or_init(|| crate::fetch::Pool::io(HEDGE_WORKERS)),
+    }
+}
+
+/// Runs blocking work on another thread, so that cancelling never waits for a socket. If
+/// nothing has arrived after `hedge`, asks once more and takes whichever answers first.
+pub(super) fn detached<T: Send + 'static>(
+    cancelled: &dyn Fn() -> bool,
+    hedge: Option<Duration>,
+    work: impl Fn(&dyn Fn() -> bool) -> Result<T> + Send + Sync + 'static,
+) -> Result<T> {
+    let stop = Cancel(Arc::new(AtomicBool::new(false)));
+    let work = Arc::new(work);
+    let (tx, rx) = mpsc::channel();
+    let start = |lane| {
+        let (work, tx, stop) = (work.clone(), tx.clone(), stop.0.clone());
+        pool(lane).submit(move || {
+            if !stop.load(Ordering::Acquire) {
+                let _ = tx.send(work(&|| stop.load(Ordering::Acquire)));
+            }
+        });
+    };
+    start(Lane::Stream);
+    let began = Instant::now();
+    let mut pending = 1;
+    let mut hedged = false;
     loop {
-        ensure!(
-            !stop.load(Ordering::Acquire) && !piece_done.load(Ordering::Acquire),
-            "Transfer cancelled"
-        );
-        let n = reader.read(&mut buf)?;
-        if n == 0 {
-            break;
+        ensure!(!cancelled(), "Download cancelled");
+        match rx.recv_timeout(TICK) {
+            Ok(Err(_)) if pending > 1 => pending -= 1,
+            Ok(result) => return result,
+            Err(_) if !hedged && hedge.is_some_and(|after| began.elapsed() >= after) => {
+                hedged = true;
+                pending += 1;
+                start(Lane::Hedge);
+            }
+            Err(_) => {}
         }
-        data.extend_from_slice(&buf[..n]);
-        // Retries and speculative copies cover the same prefix. Count it once.
-        high_water.fetch_max(data.len().min((end - start) as usize), Ordering::Relaxed);
     }
-    if (data.len() as u64) < end - start {
-        return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
-    }
-    ensure!(data.len() as u64 == end - start, "Unexpected range length");
-    bench::record_bytes_in(data.len() as u64);
-    Ok(data)
 }
 
-pub(super) fn parse(response: &Response<Body>) -> Option<Probe> {
-    if response.status() != 206 {
-        return None;
+/// Downloads in progress, which share the range workers evenly. Without this a file opened
+/// during a bulk download would wait behind all of its requests.
+static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+
+struct Active;
+impl Active {
+    fn new() -> Self {
+        ACTIVE.fetch_add(1, Ordering::Relaxed);
+        Self
     }
-    let _span = crate::prof_span!("net::range_piece");
-    let headers = response.headers();
-    let size = headers
-        .get("content-range")?
-        .to_str()
-        .ok()?
-        .split_once('/')?
-        .1
-        .parse::<u64>()
-        .ok()?;
-    let tag = headers.get("etag")?.to_str().ok()?.to_owned();
-    if !(1..=transfer::LIMIT).contains(&size)
-        || tag.len() < 2
-        || !tag.starts_with('"')
-        || !tag.ends_with('"')
-    {
-        return None;
+    fn share() -> usize {
+        (RANGE_WORKERS / ACTIVE.load(Ordering::Relaxed).max(1)).clamp(2, MAX_STREAMS - 1)
     }
-    if headers.contains_key("content-encoding")
-        || headers.get("content-range")?
-            != format!("bytes 0-{}/{size}", BLOCK.min(size) - 1).as_str()
-    {
-        return None;
+}
+impl Drop for Active {
+    fn drop(&mut self) {
+        ACTIVE.fetch_sub(1, Ordering::Relaxed);
     }
-    Some(Probe { size, tag })
 }
 
 struct Cancel(Arc<AtomicBool>);
@@ -104,655 +129,1073 @@ impl Drop for Cancel {
     }
 }
 
-// Keep requests large during the bulk transfer. Split the last wave so a
-// single slow socket can't monopolize a full MiB while other workers idle.
-fn piece_offsets(size: u64, streams: usize) -> Vec<u64> {
-    let remaining = size - BLOCK;
-    let pieces = remaining
-        .div_ceil(MAX_PIECE)
-        .max(streams.saturating_sub(1) as u64);
-    let tail = if pieces > streams as u64 {
-        (streams.max(16) as u64).min(pieces - 1)
-    } else {
-        0
-    };
-    let bulk = pieces - tail;
-    let mut offsets = vec![0];
-    offsets.extend((0..=bulk).map(|i| BLOCK + remaining * i / pieces));
-    if tail > 0 {
-        let start = *offsets.last().unwrap();
-        let parts = tail * 4;
-        offsets.extend((1..=parts).map(|i| start + (size - start) * i / parts));
-    }
-    offsets
+/// Where a complete or partial response starts, with the size and strong validator that
+/// every later piece must match.
+#[derive(Debug, PartialEq)]
+pub(super) struct Source {
+    pub start: u64,
+    pub end: u64,
+    pub size: u64,
+    pub tag: String,
 }
 
-#[derive(Clone, Copy)]
-enum Lane {
-    Foreground,
-    Hedge,
-    Prefetch,
-}
-
-fn range_pool(lane: Lane) -> &'static crate::fetch::Pool {
-    static FOREGROUND: OnceLock<crate::fetch::Pool> = OnceLock::new();
-    static HEDGE: OnceLock<crate::fetch::Pool> = OnceLock::new();
-    static PREFETCH: OnceLock<crate::fetch::Pool> = OnceLock::new();
-    match lane {
-        Lane::Foreground => FOREGROUND.get_or_init(|| crate::fetch::Pool::io(FOREGROUND_WORKERS)),
-        Lane::Hedge => HEDGE.get_or_init(|| crate::fetch::Pool::io(HEDGE_WORKERS)),
-        Lane::Prefetch => PREFETCH.get_or_init(|| crate::fetch::Pool::io(PREFETCH_WORKERS)),
-    }
-}
-
-fn median_duration(durations: &[Duration]) -> Option<Duration> {
-    if durations.is_empty() {
-        return None;
-    }
-    let mut sorted = durations.to_vec();
-    sorted.sort_unstable();
-    Some(sorted[sorted.len() / 2])
-}
-
-pub(super) fn complete_single_chunk(response: &Response<Body>) -> Option<u64> {
-    if response.status() != 206 {
-        return None;
-    }
+pub(super) fn source(response: &Response<Body>) -> Option<Source> {
     let headers = response.headers();
-    if headers.contains_key("content-encoding") {
+    let text = |name: &str| headers.get(name)?.to_str().ok();
+    let tag = text("etag")?;
+    if tag.len() < 2
+        || !tag.starts_with('"')
+        || !tag.ends_with('"')
+        || headers.contains_key("content-encoding")
+    {
         return None;
     }
-    let size = headers
-        .get("content-range")?
-        .to_str()
-        .ok()?
-        .split_once('/')?
-        .1
-        .parse::<u64>()
-        .ok()?;
-    if !(1..=BLOCK).contains(&size) {
-        return None;
-    }
-    if headers.get("content-range")? != format!("bytes 0-{}/{size}", size - 1).as_str() {
-        return None;
-    }
-    Some(size)
+    let (start, end, size) = match response.status().as_u16() {
+        200 => {
+            let size = text("content-length")?.trim().parse().ok()?;
+            (0, size, size)
+        }
+        206 => {
+            let (range, size) = text("content-range")?
+                .strip_prefix("bytes ")?
+                .split_once('/')?;
+            let (start, end) = range.split_once('-')?;
+            let end = end.parse::<u64>().ok()?.checked_add(1)?;
+            (start.parse().ok()?, end, size.parse().ok()?)
+        }
+        _ => return None,
+    };
+    (start < end && end <= size && size <= transfer::LIMIT).then(|| Source {
+        start,
+        end,
+        size,
+        tag: tag.to_owned(),
+    })
 }
 
-impl Probe {
-    pub(super) fn save(
-        &self,
-        response: Response<Body>,
-        file: &mut fs::File,
-        mut progress: impl FnMut(u64, Option<u64>),
-        cancel: Option<&AtomicBool>,
-        is_prefetch: bool,
-        fetch: impl Fn(&str, &str, &dyn Fn() -> bool) -> Result<Response<Body>> + Send + Sync + 'static,
-    ) -> Result<()> {
-        let size = self.size;
-        ensure!(
-            !cancel.is_some_and(|c| c.load(Ordering::Acquire)),
-            "Transfer cancelled"
-        );
-        let stop = Cancel(Arc::new(AtomicBool::new(false)));
-        if size <= BLOCK {
-            let mut response = response;
-            let never = AtomicBool::new(false);
-            let data = read_piece(
-                &mut response,
-                0,
-                size,
-                size,
-                &self.tag,
-                &stop.0,
-                &never,
-                &AtomicUsize::new(0),
-            )?;
-            file.write_all(&data)?;
-            progress(size, Some(size));
-            return Ok(());
-        }
-        let _ = file.set_len(size);
-        let mut done = 0;
-        let limit = if is_prefetch {
-            PREFETCH_WORKERS
-        } else {
-            MAX_STREAMS
-        };
-        let streams = size.div_ceil(BLOCK).clamp(2, limit as u64) as usize;
-        let offsets = piece_offsets(size, streams);
-        let count = offsets.len() - 1;
-        let fetch = Arc::new(fetch);
-        let bytes: Arc<[AtomicUsize]> = (0..count).map(|_| AtomicUsize::new(0)).collect();
-        let piece_done: Arc<[AtomicBool]> = (0..count).map(|_| AtomicBool::new(false)).collect();
-        let mut received = vec![false; count];
-        let mut hedged = vec![false; count];
-        let mut dispatched_at: Vec<Option<Instant>> = vec![None; count];
-        let mut durations = Vec::with_capacity(count);
-        let (tx, rx) = mpsc::sync_channel(streams.max(4));
-        let base_lane = if is_prefetch {
-            Lane::Prefetch
-        } else {
-            Lane::Foreground
-        };
-        let dispatch = |i: usize, first: Option<Response<Body>>, lane: Lane| {
-            let bytes = bytes.clone();
-            let piece_done = piece_done.clone();
-            let start = offsets[i];
-            let end = offsets[i + 1];
-            let (fetch, tag, tx, stop) =
-                (fetch.clone(), self.tag.clone(), tx.clone(), stop.0.clone());
-            range_pool(lane).submit(move || {
-                if stop.load(Ordering::Acquire) || piece_done[i].load(Ordering::Acquire) {
-                    return;
-                }
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let range = format!("bytes={start}-{}", end - 1);
-                    let mut part = match first {
-                        Some(part) => part,
-                        None => fetch(&range, &tag, &|| {
-                            stop.load(Ordering::Acquire) || piece_done[i].load(Ordering::Acquire)
-                        })?,
-                    };
-                    if stop.load(Ordering::Acquire) || piece_done[i].load(Ordering::Acquire) {
-                        bail!("Transfer cancelled");
-                    }
-                    match read_piece(
-                        &mut part,
-                        start,
-                        end,
-                        size,
-                        &tag,
-                        &stop,
-                        &piece_done[i],
-                        &bytes[i],
-                    ) {
-                        Err(e)
-                            if e.downcast_ref::<std::io::Error>().is_some()
-                                && !stop.load(Ordering::Acquire)
-                                && !piece_done[i].load(Ordering::Acquire) =>
-                        {
-                            for _ in 0..10 {
-                                if stop.load(Ordering::Acquire)
-                                    || piece_done[i].load(Ordering::Acquire)
-                                {
-                                    bail!("Transfer cancelled");
-                                }
-                                std::thread::sleep(Duration::from_millis(25));
-                            }
-                            let mut retry = fetch(&range, &tag, &|| {
-                                stop.load(Ordering::Acquire)
-                                    || piece_done[i].load(Ordering::Acquire)
-                            })?;
-                            read_piece(
-                                &mut retry,
-                                start,
-                                end,
-                                size,
-                                &tag,
-                                &stop,
-                                &piece_done[i],
-                                &bytes[i],
-                            )
-                        }
-                        result => result,
-                    }
-                }))
-                .unwrap_or_else(|_| Err(anyhow::anyhow!("Range worker failed")));
-                let _ = tx.send((i, result));
-            });
-        };
-        // Read the already-open probe on the fast lane so it never queues behind
-        // bulk downloads, while remaining pieces use the regular worker lane.
-        let now = Instant::now();
-        dispatched_at[0] = Some(now);
-        dispatch(
-            0,
-            Some(response),
-            if is_prefetch {
-                Lane::Prefetch
-            } else {
-                Lane::Hedge
-            },
-        );
-        for (i, slot) in dispatched_at.iter_mut().enumerate().take(streams).skip(1) {
-            *slot = Some(now);
-            dispatch(i, None, base_lane);
-        }
-        let mut next = streams;
-        let mut left = count;
-        let mut last_progress = Instant::now();
-        let mut reported = 0;
-        let mut last_report = Instant::now();
-        let mut failures = vec![false; count];
-        let mut races = 0;
-        let max_hedges = (streams / 2).clamp(2, HEDGE_WORKERS);
-        while left > 0 {
-            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
-                bail!("Prefetch cancelled")
-            }
-            match rx.recv_timeout(Duration::from_millis(30)) {
-                Ok((i, result)) if !received[i] => {
-                    let data = match result {
-                        Ok(data) => data,
-                        Err(_) if hedged[i] && !failures[i] => {
-                            failures[i] = true;
-                            continue;
-                        }
-                        Err(e) => return Err(e),
-                    };
-                    file.seek(SeekFrom::Start(offsets[i]))?;
-                    file.write_all(&data)?;
-                    received[i] = true;
-                    piece_done[i].store(true, Ordering::Release);
-                    left -= 1;
-                    last_progress = Instant::now();
-                    if !hedged[i]
-                        && let Some(started) = dispatched_at[i]
-                    {
-                        durations.push(started.elapsed());
-                    }
-                    done += data.len() as u64;
+/// Piece boundaries, which depend on the size alone so that a later run can resume. A piece
+/// is the unit that is saved, retried and duplicated. Requests cover several at a time.
+fn boundaries(size: u64) -> Vec<u64> {
+    // OPENING has to be a boundary, also when counted from another one.
+    let mut out: Vec<u64> = (0..size.div_ceil(OPENING)).map(|i| i * OPENING).collect();
+    out.push(size);
+    out
+}
 
-                    if next < count {
-                        dispatched_at[next] = Some(Instant::now());
-                        dispatch(next, None, base_lane);
-                        next += 1;
-                    }
-                }
-                Ok(_) => continue,
-                Err(mpsc::RecvTimeoutError::Disconnected) => bail!("Range workers stopped"),
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
-            }
-            // Completed pieces can be seconds apart on large files. Sample
-            // active sockets too, reserving 100% for verified writes.
-            if left == 0 || last_report.elapsed() >= Duration::from_millis(16) {
-                let current = if left == 0 {
-                    done
-                } else {
-                    bytes[..next]
-                        .iter()
-                        .map(|b| b.load(Ordering::Relaxed) as u64)
-                        .sum::<u64>()
-                        .min(size - 1)
-                };
-                if current > reported {
-                    progress(current, Some(size));
-                    reported = current;
-                    last_report = Instant::now();
-                }
-            }
-            // Once enough pieces have completed to establish a baseline (or the
-            // final wave stalls), hedge stragglers on the dedicated hedge lane.
-            if !is_prefetch && left > 0 && races < max_hedges {
-                let completed = count - left;
-                let hedge_floor = if cfg!(target_os = "android") {
-                    Duration::from_millis(500)
-                } else {
-                    Duration::from_millis(180)
-                };
-                let tail_stall = median_duration(&durations).unwrap_or(hedge_floor).max(
-                    if cfg!(target_os = "android") {
-                        Duration::from_millis(250)
-                    } else {
-                        Duration::from_millis(180)
-                    },
-                );
-                let cutoff = if completed >= (count / 3).max(2) {
-                    median_duration(&durations).map(|med| {
-                        let mult = if cfg!(target_os = "android") {
-                            med * 2
-                        } else {
-                            med * 3 / 2
-                        };
-                        mult.max(hedge_floor)
-                    })
-                } else {
-                    None
-                };
-                let stalled = next == count
-                    && left <= (streams / 3).max(2)
-                    && last_progress.elapsed() >= tail_stall;
-                if cutoff.is_some() || stalled {
-                    let mut candidates: Vec<(usize, usize)> = (0..next)
-                        .filter(|&i| {
-                            !received[i]
-                                && !hedged[i]
-                                && (stalled
-                                    || cutoff.is_some_and(|limit| {
-                                        dispatched_at[i].is_some_and(|t| t.elapsed() >= limit)
-                                    }))
-                        })
-                        .map(|i| (i, bytes[i].load(Ordering::Relaxed)))
-                        .collect();
-                    candidates.sort_by_key(|&(_, got)| got);
-                    for (i, _) in candidates {
-                        if races >= max_hedges {
-                            break;
-                        }
-                        hedged[i] = true;
-                        races += 1;
-                        dispatch(i, None, Lane::Hedge);
-                    }
-                }
+/// A partly downloaded file and its record of finished pieces. Closing the app or losing
+/// the connection keeps both, and the next attempt continues from there.
+pub(super) struct Partial {
+    pub path: PathBuf,
+    pub file: fs::File,
+    record: Option<PathBuf>,
+    saved: Option<Progress>,
+    synced: Instant,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Progress {
+    size: u64,
+    tag: String,
+    done: Vec<usize>,
+}
+
+impl Partial {
+    /// `keep` names the folder for resumable files. Without it the file is temporary.
+    pub(super) fn open(target: &Path, mode: u32, keep: Option<&Path>) -> Result<Self> {
+        let mut options = fs::OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        let options = open_with_mode(&mut options, mode);
+        if let Some(dir) = keep {
+            private_dir(dir)?;
+            let id = crate::cache::assignment_file_id(&target.to_string_lossy());
+            let path = dir.join(format!("{id:x}.data"));
+            let file = options.open(&path)?;
+            // Another RustZone process may be fetching the same file.
+            if file.try_lock().is_ok() {
+                let record = dir.join(format!("{id:x}.json"));
+                let saved = crate::cache::read_json::<Progress>(&record).filter(|p| {
+                    p.done.iter().all(|&i| i + 1 < boundaries(p.size).len())
+                        && (1..=transfer::LIMIT).contains(&p.size)
+                        && file.metadata().is_ok_and(|m| m.len() == p.size)
+                });
+                return Ok(Self {
+                    path,
+                    file,
+                    record: Some(record),
+                    saved,
+                    synced: Instant::now(),
+                });
             }
         }
-        if transfer::diagnostics() {
-            eprintln!("Download streams={streams}, pieces={count}, hedges={races}");
+        let path = crate::cache::unique_temp_path(target);
+        let file = options
+            .open(&path)
+            .with_context(|| format!("Could not create temporary file {}", path.display()))?;
+        Ok(Self {
+            path,
+            file,
+            record: None,
+            saved: None,
+            synced: Instant::now(),
+        })
+    }
+
+    /// The first range to ask for, and the validator if it continues an earlier attempt.
+    pub(super) fn opening(&self, is_prefetch: bool) -> (String, String) {
+        let length = if is_prefetch { PREFETCH_LIMIT } else { OPENING };
+        let (start, tag) = self
+            .saved
+            .as_ref()
+            .and_then(|saved| {
+                let edges = boundaries(saved.size);
+                let first = (0..edges.len() - 1).find(|i| !saved.done.contains(i))?;
+                Some((edges[first], saved.tag.clone()))
+            })
+            .unwrap_or_default();
+        (format!("bytes={start}-{}", start + length - 1), tag)
+    }
+
+    /// Forgets everything received, for a file that has to start again.
+    pub(super) fn reset(&mut self) -> Result<()> {
+        self.saved = None;
+        if let Some(record) = &self.record {
+            let _ = fs::remove_file(record);
         }
-        ensure!(done == size, "Incomplete file");
+        self.file.set_len(0)?;
+        self.file.rewind()?;
         Ok(())
     }
+
+    fn remember(&mut self, source: &Source, state: &[Piece], now: bool) {
+        if source.size < RESUMABLE || (!now && self.synced.elapsed() < Duration::from_secs(3)) {
+            return;
+        }
+        let Some(record) = &self.record else { return };
+        self.synced = Instant::now();
+        let done = (0..state.len())
+            .filter(|&i| state[i] == Piece::Done)
+            .collect();
+        // The record must never claim data that a power cut could lose.
+        if self.file.sync_data().is_ok() {
+            let _ = crate::cache::write_json_atomic(
+                record,
+                &Progress {
+                    size: source.size,
+                    tag: source.tag.clone(),
+                    done,
+                },
+            );
+        }
+    }
+
+    /// Moves the finished file into place.
+    pub(super) fn commit(mut self, target: &Path) -> Result<()> {
+        self.file.flush()?;
+        if let Some(record) = &self.record {
+            let _ = fs::remove_file(record);
+        }
+        let Self { path, file, .. } = self;
+        drop(file);
+        crate::cache::rename_replacing(&path, target)
+            .inspect_err(|_| {
+                let _ = fs::remove_file(&path);
+            })
+            .with_context(|| format!("Could not save downloaded file {}", target.display()))
+    }
+
+    /// Cleans up after a failure, unless there is something to continue from.
+    pub(super) fn abandon(self) {
+        let Self {
+            path, file, record, ..
+        } = self;
+        drop(file);
+        if !record.is_some_and(|r| r.is_file()) {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Piece {
+    Free,
+    Taken,
+    Done,
+}
+
+enum Event {
+    Data(usize, Vec<u8>),
+    /// A connection is finished. If it broke off, the pieces from there on are unfetched.
+    Ended {
+        who: Who,
+        broken: Option<(usize, anyhow::Error)>,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Who {
+    Stream,
+    /// The last piece of the requested run, and the run's number.
+    Range(usize, u32),
+    Hedge(usize),
+}
+
+struct Shared {
+    edges: Vec<u64>,
+    state: Mutex<Vec<Piece>>,
+    /// Furthest byte seen per piece. Retries and duplicates count once.
+    bytes: Vec<AtomicU64>,
+    /// Pieces whose request has a worker. Others wait their turn behind other downloads.
+    begun: Vec<AtomicBool>,
+    /// Which run each piece belongs to. A stuck connection loses the pieces it has queued.
+    run: Vec<AtomicU32>,
+    stop: Arc<AtomicBool>,
+}
+
+impl Shared {
+    fn state(&self) -> std::sync::MutexGuard<'_, Vec<Piece>> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn read_piece(
+        &self,
+        i: usize,
+        reader: &mut impl Read,
+        stopped: &dyn Fn() -> bool,
+    ) -> Result<Vec<u8>> {
+        let length = (self.edges[i + 1] - self.edges[i]) as usize;
+        let mut data = Vec::with_capacity(length);
+        let mut buf = [0; 16384];
+        while data.len() < length {
+            ensure!(!stopped(), "Transfer cancelled");
+            let want = buf.len().min(length - data.len());
+            let n = reader.read(&mut buf[..want])?;
+            if n == 0 {
+                return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
+            }
+            data.extend_from_slice(&buf[..n]);
+            self.bytes[i].fetch_max(data.len() as u64, Ordering::Relaxed);
+        }
+        bench::record_bytes_in(length as u64);
+        Ok(data)
+    }
+
+    /// Reads consecutive pieces until it meets one that another connection has.
+    fn stream(
+        &self,
+        pieces: std::ops::Range<usize>,
+        response: Response<Body>,
+        tx: &mpsc::SyncSender<Event>,
+    ) {
+        let _span = crate::prof_span!("net::stream");
+        let stopped = || self.stop.load(Ordering::Acquire);
+        let mut reader = response.into_body().into_reader();
+        let stop = pieces.end;
+        for i in pieces {
+            {
+                let mut state = self.state();
+                if state[i] != Piece::Free {
+                    break;
+                }
+                state[i] = Piece::Taken;
+            }
+            match self.read_piece(i, &mut reader, &stopped) {
+                Ok(data) => {
+                    if tx.send(Event::Data(i, data)).is_err() {
+                        return;
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(Event::Ended {
+                        who: Who::Stream,
+                        broken: Some((i, e)),
+                    });
+                    return;
+                }
+            }
+            if i + 1 == stop {
+                // Reading to the end hands the connection back for reuse.
+                let _ = reader.read(&mut [0]);
+            }
+        }
+        let _ = tx.send(Event::Ended {
+            who: Who::Stream,
+            broken: None,
+        });
+    }
+
+    /// Fetches pieces `first..=last` with one request, reporting each as it completes.
+    fn range(
+        &self,
+        (first, last, run): (usize, usize, u32),
+        tag: &str,
+        fetch: &Fetch,
+        tx: &mpsc::SyncSender<Event>,
+    ) -> std::result::Result<(), (usize, anyhow::Error)> {
+        let _span = crate::prof_span!("net::range");
+        let mut at = first;
+        self.range_pieces(&mut at, last, run, tag, fetch, tx)
+            .map_err(|e| (at, e))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn range_pieces(
+        &self,
+        at: &mut usize,
+        last: usize,
+        run: u32,
+        tag: &str,
+        fetch: &Fetch,
+        tx: &mpsc::SyncSender<Event>,
+    ) -> Result<()> {
+        // A duplicate request may have delivered the piece this one is stuck on.
+        let stopped =
+            |i: usize| self.stop.load(Ordering::Acquire) || self.state()[i] == Piece::Done;
+        ensure!(!stopped(*at), "Transfer cancelled");
+        let (start, end) = (self.edges[*at], self.edges[last + 1]);
+        let first = *at;
+        self.begun[first].store(true, Ordering::Release);
+        let mut response = fetch(&format!("bytes={start}-{}", end - 1), tag, &|| {
+            stopped(first)
+        })?;
+        let headers = response.headers();
+        if response.status() != 206 {
+            return Err(Unsplittable("Server ignored a byte range").into());
+        }
+        if headers.contains_key("content-encoding")
+            || headers.get("etag").is_none_or(|v| v != tag)
+            || headers.get("content-range").is_none_or(|v| {
+                v != format!("bytes {start}-{}/{}", end - 1, self.edges.last().unwrap()).as_str()
+            })
+        {
+            return Err(Unsplittable("File changed or invalid range response").into());
+        }
+        let mut reader = response.body_mut().as_reader();
+        while *at <= last {
+            let i = *at;
+            if i > first && self.run[i].load(Ordering::Acquire) != run {
+                break;
+            }
+            let data = self.read_piece(i, &mut reader, &|| stopped(i))?;
+            if i == last {
+                ensure!(reader.read(&mut [0])? == 0, "Unexpected range length");
+            }
+            *at += 1;
+            if tx.send(Event::Data(i, data)).is_err() {
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// What the coordinator knows about a piece in flight.
+#[derive(Clone)]
+struct Flight {
+    began: Instant,
+    moved: Instant,
+    seen: u64,
+    attempts: u32,
+    retry_at: Instant,
+    /// Range requests currently covering this piece.
+    copies: u32,
+    hedged: bool,
+    /// Its request is still busy with an earlier piece.
+    queued: bool,
+    /// Whether `began` is real. The stream claims its pieces without telling us.
+    timed: bool,
+}
+
+/// Saves `response`, which must match `source`, and whatever `partial` still lacks.
+/// `parallel` allows further connections through `fetch`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn save(
+    source: &Source,
+    response: Response<Body>,
+    latency: Duration,
+    partial: &mut Partial,
+    parallel: bool,
+    cancelled: &dyn Fn() -> bool,
+    mut progress: impl FnMut(u64, Option<u64>),
+    fetch: Arc<Fetch>,
+) -> Result<()> {
+    let size = source.size;
+    let edges = boundaries(size);
+    let count = edges.len() - 1;
+    let mut state = vec![Piece::Free; count];
+    match partial.saved.take() {
+        Some(saved) if saved.size == size && saved.tag == source.tag => {
+            for i in saved.done {
+                state[i] = Piece::Done;
+            }
+        }
+        _ => partial.reset()?,
+    }
+    let edge = |at| {
+        edges
+            .binary_search(&at)
+            .map_err(|_| Unsplittable("Unexpected range"))
+    };
+    let (first, opening) = (edge(source.start)?, edge(source.end)?);
+    ensure!(
+        first == 0 || state[..first].iter().all(|s| *s == Piece::Done),
+        Unsplittable("Unexpected range start")
+    );
+    partial.file.set_len(size)?;
+    let stop = Cancel(Arc::new(AtomicBool::new(false)));
+    let _active = Active::new();
+    let shared = Arc::new(Shared {
+        bytes: (0..count)
+            .map(|i| {
+                AtomicU64::new(if state[i] == Piece::Done {
+                    edges[i + 1] - edges[i]
+                } else {
+                    0
+                })
+            })
+            .collect(),
+        begun: (0..count).map(|_| AtomicBool::new(false)).collect(),
+        run: (0..count).map(|_| AtomicU32::new(0)).collect(),
+        edges,
+        state: Mutex::new(state),
+        stop: stop.0.clone(),
+    });
+    let received = || {
+        shared
+            .bytes
+            .iter()
+            .map(|b| b.load(Ordering::Relaxed))
+            .sum::<u64>()
+    };
+    let opened = || {
+        shared.bytes[first..opening]
+            .iter()
+            .map(|b| b.load(Ordering::Relaxed))
+            .sum::<u64>()
+    };
+    let mut left = shared.state().iter().filter(|s| **s != Piece::Done).count();
+    let resumed = received();
+    let (tx, rx) = mpsc::sync_channel(MAX_STREAMS + HEDGE_WORKERS);
+    {
+        let (shared, tx) = (shared.clone(), tx.clone());
+        pool(Lane::Stream).submit(move || shared.stream(first..opening, response, &tx));
+    }
+    let began = Instant::now();
+    let mut flights = vec![
+        Flight {
+            began,
+            moved: began,
+            seen: 0,
+            attempts: 0,
+            retry_at: began,
+            copies: 0,
+            hedged: false,
+            queued: false,
+            timed: false,
+        };
+        count
+    ];
+    let request = |first: usize, last: usize, run: u32| {
+        let (shared, tx, fetch) = (shared.clone(), tx.clone(), fetch.clone());
+        let tag = source.tag.clone();
+        let (lane, who) = if run == HEDGE {
+            (Lane::Hedge, Who::Hedge(last))
+        } else {
+            (Lane::Range, Who::Range(last, run))
+        };
+        pool(lane).submit(move || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                shared.range((first, last, run), &tag, &*fetch, &tx)
+            }))
+            .unwrap_or_else(|_| Err((first, anyhow::anyhow!("Range worker failed"))));
+            let _ = tx.send(Event::Ended {
+                who,
+                broken: result.err(),
+            });
+        });
+    };
+    // A range request costs about one response delay before its first byte.
+    let worthwhile =
+        (latency * 3 / 2).clamp(Duration::from_millis(700), Duration::from_millis(1500));
+    let patience = (latency * 3 / 2).clamp(Duration::from_millis(250), Duration::from_secs(3));
+    let mut streaming = true;
+    let mut spread = false;
+    let mut ranges = 0usize;
+    let mut runs = HEDGE + 1;
+    let mut hedges = 0usize;
+    let mut total_hedges = 0u32;
+    let mut reported = 0;
+    let mut last_report = began;
+    let mut times = Vec::new();
+    let outcome = loop {
+        if left == 0 {
+            break Ok(());
+        }
+        if cancelled() {
+            break Err(anyhow::anyhow!("Download cancelled"));
+        }
+        match rx.recv_timeout(TICK) {
+            Ok(Event::Data(i, data)) => {
+                let now = Instant::now();
+                let flight = &mut flights[i];
+                flight.copies = flight.copies.saturating_sub(1);
+                if shared.state()[i] != Piece::Done {
+                    let written = partial
+                        .file
+                        .seek(SeekFrom::Start(shared.edges[i]))
+                        .and_then(|_| partial.file.write_all(&data));
+                    if let Err(e) = written {
+                        break Err(e.into());
+                    }
+                    let state = {
+                        let mut state = shared.state();
+                        state[i] = Piece::Done;
+                        state.clone()
+                    };
+                    left -= 1;
+                    if flight.timed {
+                        times.push((now - flight.began).as_secs_f64() / data.len() as f64);
+                    }
+                    if left > 0 {
+                        partial.remember(source, &state, false);
+                    }
+                }
+                if let Some(next) = flights.get_mut(i + 1).filter(|next| next.queued) {
+                    (next.queued, next.began, next.moved) = (false, now, now);
+                    shared.begun[i + 1].store(true, Ordering::Release);
+                }
+            }
+            Ok(Event::Ended { who, broken }) => {
+                let last = match who {
+                    Who::Stream => {
+                        streaming = false;
+                        broken.as_ref().map(|(i, _)| *i)
+                    }
+                    Who::Range(last, _) => {
+                        ranges -= 1;
+                        Some(last)
+                    }
+                    Who::Hedge(last) => {
+                        hedges -= 1;
+                        flights[last].hedged = false;
+                        Some(last)
+                    }
+                };
+                let (Some((at, error)), Some(last)) = (broken, last) else {
+                    continue;
+                };
+                // Give back what this connection still had, unless another one has it too.
+                for (i, flight) in flights.iter_mut().enumerate().take(last + 1).skip(at) {
+                    if let Who::Range(_, run) = who
+                        && shared.run[i].load(Ordering::Relaxed) != run
+                    {
+                        break;
+                    }
+                    flight.queued = false;
+                    if who != Who::Stream {
+                        flight.copies = flight.copies.saturating_sub(1);
+                    }
+                    let mut state = shared.state();
+                    if state[i] == Piece::Taken && flight.copies == 0 {
+                        state[i] = Piece::Free;
+                    }
+                }
+                if who == Who::Stream || shared.state()[at] != Piece::Free {
+                    continue;
+                }
+                if error.is::<Unsplittable>() {
+                    break Err(error);
+                }
+                let flight = &mut flights[at];
+                flight.attempts += 1;
+                // Lost connections are worth resuming. A server that keeps refusing one
+                // piece may still serve the file whole.
+                let lost = error.is::<network::Unreachable>() || error.is::<std::io::Error>();
+                let limit = if lost {
+                    LOST_ATTEMPTS
+                } else {
+                    REFUSED_ATTEMPTS
+                };
+                if flight.attempts >= limit {
+                    break Err(if lost {
+                        error
+                    } else {
+                        error.context(Unsplittable("Server refused part of the file"))
+                    });
+                }
+                flight.retry_at = Instant::now() + backoff(flight.attempts - 1);
+            }
+            Err(_) => {}
+        }
+
+        let now = Instant::now();
+        let got = received();
+        if got > reported && got < size && last_report.elapsed() >= Duration::from_millis(16) {
+            progress(got, Some(size));
+            reported = got;
+            last_report = now;
+        }
+        if !parallel {
+            if !streaming && left > 0 {
+                break Err(anyhow::anyhow!("Incomplete file"));
+            }
+            continue;
+        }
+        let age = began.elapsed();
+        let speed = (got - resumed) as f64 / age.as_secs_f64();
+        // Time left for the opening at its current speed. No data at all counts as forever.
+        let opened = opened();
+        spread |= !streaming
+            || (age >= Duration::from_millis(150)
+                && (source.end - source.start - opened) as f64 * age.as_secs_f64() / opened as f64
+                    > worthwhile.as_secs_f64());
+        // Until then the first connection keeps the opening to itself.
+        let lowest = if spread { 0 } else { opening };
+        let mut idle = false;
+        let share = Active::share();
+        while ranges < share {
+            let run = {
+                let mut state = shared.state();
+                let ready = |i: usize, state: &[Piece]| {
+                    i >= lowest && state[i] == Piece::Free && flights[i].retry_at <= now
+                };
+                let free = (lowest..count).filter(|&i| state[i] == Piece::Free).count();
+                // Long runs save round trips. They shrink towards the end, so that all
+                // connections finish together.
+                let piece = shared.edges[1] - shared.edges[0];
+                let limit = |bytes: u64| (bytes / piece) as usize;
+                let longest = free
+                    .div_ceil(2 * share)
+                    .max(free.div_ceil(share).min(limit(EVEN_SHARE)))
+                    .clamp(1, limit(MAX_RUN));
+                (0..count).rev().find(|&i| ready(i, &state)).map(|last| {
+                    let mut first = last;
+                    // A piece that failed before is asked for alone.
+                    while first > 0
+                        && last - first + 1 < longest
+                        && flights[last].attempts == 0
+                        && flights[first - 1].attempts == 0
+                        && ready(first - 1, &state)
+                    {
+                        first -= 1;
+                    }
+                    state[first..=last].fill(Piece::Taken);
+                    (first, last)
+                })
+            };
+            let Some((first, last)) = run else {
+                idle = true;
+                break;
+            };
+            for (i, flight) in flights.iter_mut().enumerate().take(last + 1).skip(first) {
+                (flight.began, flight.moved, flight.timed) = (now, now, true);
+                flight.queued = i > first;
+                flight.copies += 1;
+                shared.begun[i].store(false, Ordering::Relaxed);
+                shared.run[i].store(runs, Ordering::Release);
+            }
+            ranges += 1;
+            request(first, last, runs);
+            runs += 1;
+        }
+        times.sort_unstable_by(f64::total_cmp);
+        let usual = (times.len() >= 3).then(|| times[times.len() / 2]);
+        // On a slow line every connection waits its turn, which is not the same as being
+        // stuck. Asking twice would only slow it down further.
+        let turn = Duration::try_from_secs_f64(
+            (ranges + usize::from(streaming)) as f64 * (32 * KIB) as f64 / speed,
+        )
+        .unwrap_or(LONGEST_TURN)
+        .min(LONGEST_TURN);
+        let patience = patience.max(turn);
+        let state = shared.state().clone();
+        for i in (0..count).filter(|&i| state[i] == Piece::Taken) {
+            let seen = shared.bytes[i].load(Ordering::Relaxed);
+            let flight = &mut flights[i];
+            if flight.queued {
+                continue;
+            }
+            if seen != flight.seen {
+                (flight.seen, flight.moved) = (seen, now);
+            }
+            let waiting = flight.copies > 0 && !shared.begun[i].load(Ordering::Acquire);
+            if waiting || !flight.timed {
+                (flight.began, flight.moved, flight.timed) = (now, now, true);
+            }
+            let stuck = now - flight.moved >= patience;
+            // With nothing else to fetch, a piece far slower than the others gets help.
+            let running = (now - flight.began).as_secs_f64();
+            let slow = idle
+                && now - flight.began > patience * 2
+                && usual.is_some_and(|usual| running > 3.0 * usual * (seen + 16 * KIB) as f64);
+            if (stuck || slow) && !flight.hedged && hedges < HEDGE_WORKERS {
+                flight.hedged = true;
+                flight.moved = now;
+                flight.copies += 1;
+                hedges += 1;
+                total_hedges += 1;
+                request(i, i, HEDGE);
+                // Pieces queued behind this one go to connections that are moving.
+                let run = shared.run[i].load(Ordering::Relaxed);
+                let mut state = shared.state();
+                for j in i + 1..count {
+                    if !flights[j].queued || shared.run[j].load(Ordering::Relaxed) != run {
+                        break;
+                    }
+                    shared.run[j].store(HEDGE, Ordering::Release);
+                    flights[j].queued = false;
+                    flights[j].copies -= 1;
+                    if state[j] == Piece::Taken && flights[j].copies == 0 {
+                        state[j] = Piece::Free;
+                    }
+                }
+            }
+        }
+    };
+    if transfer::diagnostics() {
+        eprintln!(
+            "Download pieces={count}, spread={spread}, hedges={total_hedges}, resumed={resumed}, ok={}",
+            outcome.is_ok()
+        );
+    }
+    if outcome.is_err() {
+        let state = shared.state().clone();
+        if state.contains(&Piece::Done) {
+            partial.remember(source, &state, true);
+        }
+        return outcome;
+    }
+    progress(size, Some(size));
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn reject_changed_truncated_or_misaligned_ranges() {
-        for (range, tag, body, valid) in [
-            ("bytes 0-2/3", "\"x\"", "abc", true),
-            ("bytes 1-3/4", "\"x\"", "abc", false),
-            ("bytes 0-2/3", "W/\"x\"", "abc", false),
-            ("bytes 0-2/3", "\"x\"", "ab", false),
-            ("bytes 0-2/3", "\"x\"", "abcd", false),
-        ] {
-            let mut r = Response::builder()
-                .status(206)
-                .header("content-range", range)
-                .header("etag", tag)
-                .body(Body::builder().data(body.as_bytes().to_vec()))
-                .unwrap();
-            assert_eq!(
-                parse(&r).is_some_and(|p| read_piece(
-                    &mut r,
-                    0,
-                    p.size,
-                    p.size,
-                    &p.tag,
-                    &AtomicBool::new(false),
-                    &AtomicBool::new(false),
-                    &AtomicUsize::new(0)
-                )
-                .is_ok()),
-                valid
-            );
-        }
+
+    fn byte(i: u64) -> u8 {
+        (i % 251) as u8
     }
 
-    #[test]
-    fn complete_single_chunk_accepts_full_small_206_without_strong_etag() {
-        let small = Response::builder()
-            .status(206)
-            .header("content-range", "bytes 0-2/3")
-            .header("etag", "W/\"weak\"")
-            .body(Body::builder().data(b"abc".to_vec()))
-            .unwrap();
-        assert_eq!(complete_single_chunk(&small), Some(3));
-
-        let partial = Response::builder()
-            .status(206)
-            .header("content-range", format!("bytes 0-{}/{}", BLOCK - 1, BLOCK + 1))
-            .body(Body::builder().data(vec![]))
-            .unwrap();
-        assert_eq!(complete_single_chunk(&partial), None);
-
-        let encoded = Response::builder()
-            .status(206)
-            .header("content-range", "bytes 0-2/3")
-            .header("content-encoding", "gzip")
-            .body(Body::builder().data(b"abc".to_vec()))
-            .unwrap();
-        assert_eq!(complete_single_chunk(&encoded), None);
-    }
-}
-
-#[cfg(test)]
-mod transfer_tests {
-    use super::*;
-    fn piece(size: u64, range: &str) -> Response<Body> {
-        let range = range.strip_prefix("bytes=").unwrap();
-        let (a, b) = range.split_once('-').unwrap();
-        let data = (a.parse::<u64>().unwrap()..=b.parse::<u64>().unwrap())
-            .map(|i| (i % 251) as u8)
-            .collect::<Vec<_>>();
+    fn whole(size: u64, reader: impl Read + Send + Sync + 'static) -> Response<Body> {
         Response::builder()
-            .status(206)
             .header("etag", "\"v1\"")
-            .header("content-range", format!("bytes {range}/{size}"))
-            .body(Body::builder().data(data))
+            .header("content-length", size)
+            .body(Body::builder().reader(reader))
             .unwrap()
     }
 
+    fn data(range: std::ops::Range<u64>) -> std::io::Cursor<Vec<u8>> {
+        std::io::Cursor::new(range.map(byte).collect())
+    }
+
+    fn part(size: u64, range: &str) -> Response<Body> {
+        let (a, b) = range
+            .strip_prefix("bytes=")
+            .and_then(|r| r.split_once('-'))
+            .unwrap();
+        let (a, b): (u64, u64) = (a.parse().unwrap(), b.parse().unwrap_or(size - 1));
+        Response::builder()
+            .status(206)
+            .header("etag", "\"v1\"")
+            .header("content-range", format!("bytes {a}-{b}/{size}"))
+            .body(Body::builder().reader(data(a..b + 1)))
+            .unwrap()
+    }
+
+    /// Delivers `good` bytes, then waits or breaks.
+    struct Faulty {
+        data: std::io::Cursor<Vec<u8>>,
+        good: u64,
+        pause: Option<Duration>,
+    }
+    impl Read for Faulty {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let room = self.good.saturating_sub(self.data.position()) as usize;
+            if room == 0 {
+                match self.pause.take() {
+                    Some(pause) => {
+                        std::thread::sleep(pause);
+                        self.good = u64::MAX;
+                    }
+                    None => return Err(std::io::ErrorKind::ConnectionReset.into()),
+                }
+                return self.data.read(buf);
+            }
+            let n = buf.len().min(room);
+            self.data.read(&mut buf[..n])
+        }
+    }
+
+    struct Dir(PathBuf);
+    impl Dir {
+        fn new() -> Self {
+            let dir = crate::cache::unique_temp_path(&std::env::temp_dir().join("rz-ranges"));
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+        fn open(&self) -> Partial {
+            Partial::open(&self.0.join("file"), 0o600, Some(&self.0.join("partial"))).unwrap()
+        }
+        fn check(&self, partial: Partial, size: u64) {
+            let target = self.0.join("file");
+            partial.commit(&target).unwrap();
+            let got = fs::read(target).unwrap();
+            assert_eq!(got.len() as u64, size);
+            assert!((0..size).all(|i| got[i as usize] == byte(i)));
+            assert_eq!(fs::read_dir(self.0.join("partial")).unwrap().count(), 0);
+        }
+    }
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
     fn run(
-        size: u64,
-        cancel: Option<&AtomicBool>,
-        fetch: impl Fn(&str, &str) -> Result<Response<Body>> + Send + Sync + 'static,
+        partial: &mut Partial,
+        response: Response<Body>,
+        cancelled: &dyn Fn() -> bool,
+        fetch: impl Fn(&str) -> Result<Response<Body>> + Send + Sync + 'static,
     ) -> Result<()> {
-        let path = crate::cache::unique_temp_path(&std::env::temp_dir().join("rz-probe"));
-        let first = piece(size, PROBE);
+        let source = source(&response).unwrap();
         let mut last = 0;
-        let result = parse(&first).unwrap().save(
-            first,
-            &mut fs::File::create(&path)?,
+        save(
+            &source,
+            response,
+            Duration::from_millis(1),
+            partial,
+            true,
+            cancelled,
             |done, total| {
-                assert!(done > last && done <= size);
-                assert_eq!(total, Some(size));
+                assert!(done > last && done <= source.size, "{done} after {last}");
+                assert_eq!(total, Some(source.size));
                 last = done;
             },
-            cancel,
-            cancel.is_some(),
-            move |range, tag, _| fetch(range, tag),
-        );
-        let data = fs::read(&path)?;
-        fs::remove_file(path)?;
-        if result.is_ok() {
-            assert_eq!(last, size);
-            assert_eq!(data.len() as u64, size);
-            assert!(data.iter().enumerate().all(|(i, &x)| x == (i % 251) as u8));
-        }
-        result
-    }
-
-    #[test]
-    fn large_file_has_small_final_ranges() {
-        for size in [20 * MAX_PIECE + 7, 84_083_229] {
-            let offsets = piece_offsets(size, MAX_STREAMS);
-            assert_eq!(&offsets[..2], &[0, BLOCK]);
-            assert_eq!(offsets.last(), Some(&size));
-            assert!(
-                offsets
-                    .windows(2)
-                    .all(|w| w[1] > w[0] && w[1] - w[0] <= MAX_PIECE)
-            );
-            assert!(
-                offsets
-                    .windows(2)
-                    .rev()
-                    .take(64)
-                    .all(|w| w[1] - w[0] <= MAX_PIECE / 4)
-            );
-        }
-    }
-
-    #[test]
-    fn sub_64k_file_fetches_tail_in_parallel_with_probe() {
-        let size = BLOCK + 4096;
-        let (tx, rx) = mpsc::channel();
-        let rx = Mutex::new(rx);
-        struct WaitForTail {
-            rx: Mutex<mpsc::Receiver<()>>,
-            cursor: std::io::Cursor<Vec<u8>>,
-        }
-        impl Read for WaitForTail {
-            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-                if self.cursor.position() == 0 {
-                    self.rx
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .recv_timeout(Duration::from_secs(2))
-                        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "serial"))?;
-                }
-                self.cursor.read(buf)
-            }
-        }
-        let mut first = piece(size, PROBE);
-        let data0: Vec<u8> = (0..BLOCK).map(|i| (i % 251) as u8).collect();
-        *first.body_mut() = Body::builder().reader(WaitForTail {
-            rx,
-            cursor: std::io::Cursor::new(data0),
-        });
-        let path = crate::cache::unique_temp_path(&std::env::temp_dir().join("rz-sub64k"));
-        let res = parse(&first).unwrap().save(
-            first,
-            &mut fs::File::create(&path).unwrap(),
-            |_, _| {},
-            None,
-            false,
-            move |range, _, _| {
-                let _ = tx.send(());
-                Ok(piece(size, range))
-            },
-        );
-        let written = fs::read(&path).unwrap();
-        fs::remove_file(path).unwrap();
-        res.unwrap();
-        assert_eq!(written.len() as u64, size);
-        assert!(
-            written
-                .iter()
-                .enumerate()
-                .all(|(i, &b)| b == (i % 251) as u8)
-        );
-    }
-
-    #[test]
-    fn dynamic_chunks_cover_uneven_files() {
-        for size in [BLOCK + 1, BLOCK + 16 * 1024, 883281, 17 * MAX_PIECE + 13] {
-            run(size, None, move |range, tag| {
+            Arc::new(move |range: &str, tag: &str, _: &dyn Fn() -> bool| {
                 assert_eq!(tag, "\"v1\"");
-                Ok(piece(size, range))
-            })
-            .unwrap();
-        }
+                fetch(range)
+            }),
+        )
     }
 
     #[test]
-    fn changed_and_ignored_ranges_fail_before_commit() {
-        for ignored in [true, false] {
+    fn boundaries_cover_the_file_in_small_steps() {
+        for size in [
+            1,
+            300,
+            128 * KIB,
+            128 * KIB + 1,
+            883_281,
+            3 * MIB,
+            84_083_229,
+        ] {
+            let edges = boundaries(size);
+            assert_eq!((edges[0], *edges.last().unwrap()), (0, size));
+            assert!(size <= OPENING || edges.contains(&OPENING));
             assert!(
-                run(BLOCK * 2, None, move |r, _| {
-                    let mut part = piece(BLOCK * 2, r);
-                    if ignored {
-                        *part.status_mut() = ureq::http::StatusCode::OK;
-                    } else {
-                        part.headers_mut().insert("etag", "\"v2\"".parse().unwrap());
-                    }
-                    Ok(part)
-                })
-                .is_err()
+                edges
+                    .windows(2)
+                    .all(|w| w[1] > w[0] && w[1] - w[0] <= OPENING)
             );
         }
     }
 
     #[test]
-    fn progress_arrives_before_a_slow_range_finishes() {
-        // Hold the second half until the coordinator reports the first half.
-        struct Paused {
-            resume: std::sync::Mutex<mpsc::Receiver<()>>,
-            cursor: std::io::Cursor<Vec<u8>>,
-        }
-        impl Read for Paused {
-            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-                if self.cursor.position() == 16384 {
-                    self.resume
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .recv_timeout(Duration::from_secs(3))
-                        .unwrap();
-                }
-                let n = buf.len().min(16384);
-                self.cursor.read(&mut buf[..n])
+    fn only_strong_complete_responses_can_be_split() {
+        let build = |status: u16, headers: &[(&str, &str)]| {
+            let mut r = Response::builder().status(status);
+            for (k, v) in headers {
+                r = r.header(*k, *v);
             }
+            source(&r.body(Body::builder().data(vec![])).unwrap())
+        };
+        let ok = build(200, &[("etag", "\"a\""), ("content-length", "9")]).unwrap();
+        assert_eq!((ok.start, ok.size), (0, 9));
+        let rest = build(206, &[("etag", "\"a\""), ("content-range", "bytes 4-8/9")]).unwrap();
+        assert_eq!((rest.start, rest.end, rest.size), (4, 9, 9));
+        for (status, headers) in [
+            (200, vec![("etag", "W/\"a\""), ("content-length", "9")]),
+            (200, vec![("content-length", "9")]),
+            (200, vec![("etag", "\"a\"")]),
+            (200, vec![("etag", "\"a\""), ("content-length", "0")]),
+            (
+                206,
+                vec![("etag", "\"a\""), ("content-range", "bytes 4-9/9")],
+            ),
+            (416, vec![("etag", "\"a\""), ("content-length", "9")]),
+        ] {
+            assert_eq!(build(status, &headers), None);
         }
-        let size = BLOCK * 2;
-        let first = piece(size, PROBE);
-        let path = crate::cache::unique_temp_path(&std::env::temp_dir().join("rz-slow"));
-        let (tx, rx) = mpsc::channel();
-        let resume = std::sync::Mutex::new(Some(rx));
-        let mut updates = Vec::new();
-        let result = parse(&first).unwrap().save(
-            first,
-            &mut fs::File::create(&path).unwrap(),
-            |done, _| {
-                updates.push(done);
-                if done == BLOCK + 16384 {
-                    tx.send(()).unwrap();
-                }
-            },
-            None,
-            false,
-            move |range, _, _| {
-                let mut part = piece(size, range);
-                *part.body_mut() = Body::builder().reader(Paused {
-                    resume: std::sync::Mutex::new(
-                        resume
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .take()
-                            .unwrap(),
-                    ),
-                    cursor: std::io::Cursor::new(vec![0; BLOCK as usize]),
-                });
-                Ok(part)
-            },
-        );
-        fs::remove_file(path).unwrap();
-        result.unwrap();
-        assert!(updates.contains(&(BLOCK + 16384)));
-        assert_eq!(updates.last(), Some(&size));
     }
 
     #[test]
-    fn incomplete_range_retries_once() {
-        let first = AtomicBool::new(true);
-        run(BLOCK * 2, None, move |range, _| {
-            let mut data = piece(BLOCK * 2, range);
-            if first.swap(false, Ordering::AcqRel) {
-                *data.body_mut() = Body::builder().data(vec![1; 15]);
-            }
-            Ok(data)
+    fn a_quick_file_uses_one_connection() {
+        let dir = Dir::new();
+        let mut partial = dir.open();
+        run(
+            &mut partial,
+            whole(3 * MIB, data(0..3 * MIB)),
+            &|| false,
+            |_| panic!("a range was not worth it"),
+        )
+        .unwrap();
+        dir.check(partial, 3 * MIB);
+    }
+
+    #[test]
+    fn a_stalled_stream_is_overtaken_by_ranges() {
+        let (dir, size) = (Dir::new(), 3 * MIB);
+        let mut partial = dir.open();
+        let stream = Faulty {
+            data: data(0..size),
+            good: 100_000,
+            pause: Some(Duration::from_secs(20)),
+        };
+        let began = Instant::now();
+        run(&mut partial, whole(size, stream), &|| false, move |r| {
+            Ok(part(size, r))
         })
         .unwrap();
+        assert!(began.elapsed() < Duration::from_secs(5));
+        dir.check(partial, size);
     }
 
     #[test]
-    fn cancelled_prefetch_skips_workers() {
-        assert!(
-            run(BLOCK * 3, Some(&AtomicBool::new(true)), |_, _| panic!(
-                "cancelled"
-            ))
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn straggler_cannot_delay_or_overwrite_the_winner() {
-        let first = AtomicBool::new(true);
-        let (release, wait) = mpsc::channel();
-        let wait = Mutex::new(wait);
-        let result = run(BLOCK * 4, None, move |range, _| {
-            let first_tail = format!("bytes={BLOCK}-");
-            if range.starts_with(&first_tail) && first.swap(false, Ordering::AcqRel) {
-                wait.lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .recv_timeout(Duration::from_secs(5))
-                    .unwrap();
-                bail!("late failure")
+    fn pieces_behind_a_stuck_connection_go_to_others() {
+        let (dir, size) = (Dir::new(), 3 * MIB);
+        let mut partial = dir.open();
+        let stream = part(size, &format!("bytes=0-{}", OPENING - 1));
+        let calls = AtomicUsize::new(0);
+        let began = Instant::now();
+        run(&mut partial, stream, &|| false, move |r| {
+            if calls.fetch_add(1, Ordering::Relaxed) == 0 {
+                std::thread::sleep(Duration::from_secs(4));
             }
-            Ok(piece(BLOCK * 4, range))
+            Ok(part(size, r))
+        })
+        .unwrap();
+        assert!(began.elapsed() < Duration::from_secs(2));
+        dir.check(partial, size);
+    }
+
+    #[test]
+    fn a_broken_stream_and_failing_pieces_recover_without_starting_again() {
+        let (dir, size) = (Dir::new(), 3 * MIB);
+        let mut partial = dir.open();
+        let stream = Faulty {
+            data: data(0..size),
+            good: MIB,
+            pause: None,
+        };
+        let failures = AtomicUsize::new(0);
+        run(&mut partial, whole(size, stream), &|| false, move |r| {
+            let start: u64 = r[6..].split_once('-').unwrap().0.parse().unwrap();
+            assert!(start >= MIB, "finished pieces were fetched again");
+            match failures.fetch_add(1, Ordering::Relaxed) {
+                0 => Err(network::Unreachable("offline".into()).into()),
+                1 => bail!("LearningZone returned HTTP 500."),
+                _ => Ok(part(size, r)),
+            }
+        })
+        .unwrap();
+        dir.check(partial, size);
+    }
+
+    #[test]
+    fn a_cancelled_download_stops_at_once_and_resumes_later() {
+        let (dir, size) = (Dir::new(), 3 * MIB);
+        let mut partial = dir.open();
+        let stream = Faulty {
+            data: data(0..size),
+            good: MIB + 5,
+            pause: Some(Duration::from_secs(20)),
+        };
+        let began = Instant::now();
+        let stop = move || began.elapsed() > Duration::from_millis(150);
+        run(&mut partial, whole(size, stream), &stop, |_| {
+            bail!("no ranges yet")
+        })
+        .unwrap_err();
+        assert!(began.elapsed() < Duration::from_secs(2));
+        partial.abandon();
+
+        let mut partial = dir.open();
+        let (range, tag) = partial.opening(false);
+        assert_eq!(
+            (range.as_str(), tag.as_str()),
+            ("bytes=1048576-1179647", "\"v1\"")
+        );
+        run(&mut partial, part(size, &range), &|| false, move |r| {
+            let start: u64 = r[6..].split_once('-').unwrap().0.parse().unwrap();
+            assert!(
+                start >= MIB + OPENING,
+                "saved or streamed pieces were fetched again"
+            );
+            Ok(part(size, r))
+        })
+        .unwrap();
+        dir.check(partial, size);
+    }
+
+    #[test]
+    fn a_changed_file_discards_what_was_saved() {
+        let (dir, size) = (Dir::new(), 2 * MIB);
+        let mut partial = dir.open();
+        partial.file.set_len(3 * MIB).unwrap();
+        partial.saved = Some(Progress {
+            size: 3 * MIB,
+            tag: "\"old\"".into(),
+            done: vec![0, 1],
         });
-        release.send(()).unwrap();
-        result.unwrap();
+        run(&mut partial, whole(size, data(0..size)), &|| false, |_| {
+            panic!("no ranges")
+        })
+        .unwrap();
+        dir.check(partial, size);
+    }
+
+    #[test]
+    fn mismatched_and_refused_ranges_ask_for_a_whole_copy() {
+        for kind in 0..3 {
+            let (dir, size) = (Dir::new(), 3 * MIB);
+            let mut partial = dir.open();
+            let stream = Faulty {
+                data: data(0..size),
+                good: 10,
+                pause: None,
+            };
+            let error = run(&mut partial, whole(size, stream), &|| false, move |r| {
+                let mut response = part(size, r);
+                match kind {
+                    0 => *response.status_mut() = ureq::http::StatusCode::OK,
+                    1 => {
+                        response
+                            .headers_mut()
+                            .insert("etag", "\"v2\"".parse().unwrap());
+                    }
+                    _ => bail!("LearningZone returned HTTP 500."),
+                }
+                Ok(response)
+            })
+            .unwrap_err();
+            assert!(error.is::<Unsplittable>(), "{error:#}");
+        }
+    }
+
+    #[test]
+    fn a_silent_first_answer_is_asked_for_again() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        let began = Instant::now();
+        let value = detached(&|| false, Some(Duration::from_millis(50)), move |_| {
+            let call = seen.fetch_add(1, Ordering::Relaxed);
+            if call == 0 {
+                std::thread::sleep(Duration::from_secs(3));
+            }
+            Ok(call)
+        })
+        .unwrap();
+        assert_eq!(value, 1);
+        assert!(began.elapsed() < Duration::from_secs(1));
     }
 }

@@ -147,3 +147,29 @@ Four launches per scenario used the isolated profiles described above. Warm colu
 | Onboarding | 7.31 / 5.20 | 229.7 / 151.6 | 17.35 / 5.27 |
 
 Dashboard scroll reached 983.5 logical points each run. The first onboarding run built 653 views in four seconds versus 777–778 on warm runs. The release executable measured 74,557,960 bytes with the current unwind panic profile. The combined ELF exception sections measured 4,998,704 bytes. The locked test run passed 329 tests with five ignored. Clippy passed with warnings denied. Android, Windows and macOS were outside this Linux run.
+
+## LearningZone network measurements, 24 December 2026
+
+Authenticated Linux development builds with an isolated cache. "Before" is commit `94b6d36`. Download runs alternated between the two builds, and every file matched on SHA-256.
+
+| Check | Before | After |
+| --- | ---: | ---: |
+| Deadlines first shown, largest course (median of 5) | 2.95 s | 1.02 s |
+| Deadline refresh complete, largest course | never (4 unknown) | 0.93 s |
+| 198 KiB file (median of 12) | 0.98 s | 1.08 s |
+| 862 KiB file (median of 30) | 1.30 s | 1.24 s |
+| 4,149 KiB file (median of 12) | 3.36 s | 2.12 s |
+
+The before and after deadline figures come from separate sessions. Download times vary by a factor of two or more between runs, so treat the file rows as equal speed.
+
+A local fault-injecting server gave these results for the current engine:
+
+| Fault | Result |
+| --- | --- |
+| Cancel during a transfer | returns within 0.03 s (previously up to 11.5 s without range support) |
+| Server replies 429 with a 2 s cooldown | no requests during the cooldown (previously 7) |
+| 3 MB at 100 KB/s, limited by the user's link | 30.0 s, no extra data |
+| 3 MB at 100 KB/s, limited per connection | 8.0 s, against 30.0 s on one connection |
+| One range always fails, 24 MiB | 18 s and 48 MiB sent, because the whole file is fetched again |
+
+Interrupted downloads of 1 MiB or more keep finished pieces for seven days in the `partial` cache directory and resume when the server's strong ETag still matches. An empty submissions list counts as not submitted. The submission history page is only a fallback.

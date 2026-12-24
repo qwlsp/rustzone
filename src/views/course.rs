@@ -865,6 +865,27 @@ impl RustZone {
         if let Some(tb) = tab_bar {
             root = root.child(tb);
         }
+        if let Some((what, why)) = self.fetch_failure() {
+            root = root.child(
+                row()
+                    .key("course/load-error")
+                    .w_full()
+                    .px(16.0)
+                    .py(8.0)
+                    .gap(10.0)
+                    .items_center()
+                    .child(
+                        caption(format!("Could not load {what}. {why}"))
+                            .grow(1.0)
+                            .min_w(0.0),
+                    )
+                    .child(
+                        button("course/load-retry", "Retry")
+                            .shrink_by(0.0)
+                            .on_press(|s: &mut RustZone| s.retry_failed()),
+                    ),
+            );
+        }
         root.child(
             col()
                 .key(tab_key)
@@ -1176,10 +1197,13 @@ impl RustZone {
                     s.sort_rows();
                 }),
             )
-            .child(
+            .child(if self.batch_cancel.is_some() {
+                button_icon("files/download-cancel", "close", "Cancel download")
+                    .on_press(|s: &mut RustZone| s.cancel_batch_download())
+            } else {
                 button_icon("files/download-all", "download", download_label)
-                    .on_press(move |s: &mut RustZone| s.download_resources(selected > 0)),
-            );
+                    .on_press(move |s: &mut RustZone| s.download_resources(selected > 0))
+            });
 
         let controls = if is_mobile {
             let control_w = ((viewport_w - 32.0 - 36.0 - 16.0) / 2.0).max(64.0);
@@ -1193,8 +1217,13 @@ impl RustZone {
                         s.sort_rows();
                     });
 
-            let dl_all_btn = glass_circle_button("files/download-all", "download", "Download all")
-                .on_press(|s: &mut RustZone| s.download_visible_resources());
+            let dl_all_btn = if self.batch_cancel.is_some() {
+                glass_circle_button("files/download-cancel", "close", "Cancel download")
+                    .on_press(|s: &mut RustZone| s.cancel_batch_download())
+            } else {
+                glass_circle_button("files/download-all", "download", "Download all")
+                    .on_press(|s: &mut RustZone| s.download_visible_resources())
+            };
 
             row()
                 .w_full()

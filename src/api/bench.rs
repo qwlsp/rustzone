@@ -690,14 +690,7 @@ mod suite {
         let tmp = crate::cache::unique_temp_path(&std::env::temp_dir().join("rustzone-retry"));
         let client = bench_client(&url, tmp.clone());
         let (response, _) = client
-            .request_until(
-                &url,
-                true,
-                Some(("bytes=5-9", r#""v1""#)),
-                None,
-                None,
-                &|| false,
-            )
+            .file_request(&url, Some(("bytes=5-9", r#""v1""#)), None, &|| false)
             .unwrap();
         assert_eq!(response.status().as_u16(), 206);
         server.join().unwrap();
@@ -794,7 +787,7 @@ mod suite {
                         let file = c.cache.join("meta").join(format!("{name}-{cid}.json"));
                         let url = format!("{orig}/d2l/api/le/1.100/{cid}/{route}");
                         let _ = crate::cache::revalidate::<serde_json::Value>(&file, &url, |tag| {
-                            let (mut resp, _) = c.request(&url, false, None, tag)?;
+                            let mut resp = c.request(&url, tag)?;
                             if resp.status().as_u16() == 304 {
                                 return Ok(None);
                             }
@@ -841,6 +834,7 @@ mod suite {
             ),
         ] {
             reset_for_test();
+            server.cfg.range_hits.store(0, Ordering::Relaxed);
             let target = tmp.join(format!("dl-{}.bin", label.replace(' ', "_")));
             let t0 = Instant::now();
             client
@@ -962,14 +956,13 @@ mod suite {
                     let _ = cl.progressive_deadlines(
                         c_id,
                         Some(&b),
-                        false,
                         &std::collections::HashSet::new(),
                         |_| {},
                     );
                 });
                 let cl = client.clone();
                 s.spawn(move || {
-                    let _ = cl.activity_feed(c_id);
+                    let _ = cl.activity_feed(c_id, |_| {});
                 });
             }
         });

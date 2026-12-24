@@ -873,6 +873,8 @@ pub struct DeadlineUpdate {
     statuses_ok: bool,
 }
 
+const STATUS_LOOKUPS: usize = if cfg!(target_os = "android") { 6 } else { 12 };
+
 impl DeadlineUpdate {
     pub(crate) fn complete(&self) -> bool {
         self.missing.is_empty() && self.statuses_ok
@@ -907,8 +909,10 @@ impl DeadlineUpdate {
         &mut self,
         confirmed: &HashSet<u64>,
         early: &mut impl FnMut(DeadlineUpdate),
-        lookup: &(impl Fn(u64) -> Option<bool> + Sync),
+        lookup: &(impl Fn(u64) -> Result<Option<bool>> + Sync),
     ) {
+        self.statuses_ok = false;
+        let mut all_answered = true;
         // Reuse only positive evidence from this course. An old negative
         // may have changed since the user last opened the assignment.
         let mut gaps = Vec::new();
@@ -927,9 +931,9 @@ impl DeadlineUpdate {
             let queue = Mutex::new(gaps.into_iter());
             std::thread::scope(|scope| {
                 let (tx, rx) = std::sync::mpsc::channel();
-                // Keep up to four requests in flight without waiting for the slower
-                // member before starting the next lookup.
-                for _ in 0..count.min(4) {
+                // Keep requests in flight without waiting for the slower ones before
+                // starting the next lookup.
+                for _ in 0..count.min(STATUS_LOOKUPS) {
                     let tx = tx.clone();
                     let queue = &queue;
                     scope.spawn(move || {
@@ -944,6 +948,10 @@ impl DeadlineUpdate {
                 }
                 drop(tx);
                 for (received, (i, status)) in rx.into_iter().enumerate() {
+                    let Ok(status) = status else {
+                        all_answered = false;
+                        continue;
+                    };
                     self.items[i].submitted = status;
                     if status.is_some() && received + 1 < count {
                         early(self.clone());
@@ -951,7 +959,7 @@ impl DeadlineUpdate {
                 }
             });
         }
-        self.statuses_ok = !self.items.iter().any(Deadline::needs_submission_status);
+        self.statuses_ok = all_answered;
     }
 
     fn sort(&mut self) {
@@ -981,6 +989,9 @@ struct DropboxFolder {
     due_date: Option<String>,
     #[serde(default)]
     availability: Option<DropboxAvailability>,
+    /// 0 is a file, 1 text, 2 on paper and 3 observed in person.
+    #[serde(default)]
+    submission_type: u8,
     #[serde(default)]
     is_hidden: bool,
 }
@@ -1465,6 +1476,20 @@ struct ClientCaches {
     course_paths: HashMap<u64, String>,
     lecturer_courses: std::collections::HashSet<u64>,
     actors: std::collections::HashMap<String, (String, Option<PathBuf>)>,
+    /// Authors whose photo exists but could not be fetched. The next refresh tries again.
+    photo_failed: std::collections::HashSet<String>,
+}
+
+impl ClientCaches {
+    /// Whether the author still has to be fetched. A photo can also disappear, when the
+    /// file cache is cleared or trimmed.
+    fn author_incomplete(&self, url: &str) -> bool {
+        self.photo_failed.contains(url)
+            || self
+                .actors
+                .get(url)
+                .is_none_or(|(_, image)| image.as_ref().is_some_and(|p| !p.is_file()))
+    }
 }
 
 #[derive(Clone)]
@@ -1538,12 +1563,6 @@ fn backoff(attempt: u32) -> Duration {
     let jitter = std::collections::hash_map::RandomState::new().hash_one(attempt) % (base / 2);
     Duration::from_millis(base + jitter)
 }
-fn transient(e: &ureq::Error) -> bool {
-    matches!(
-        e,
-        ureq::Error::Timeout(_) | ureq::Error::HostNotFound | ureq::Error::ConnectionFailed
-    ) || matches!(e,ureq::Error::Io(io) if matches!(io.kind(),std::io::ErrorKind::TimedOut|std::io::ErrorKind::Interrupted|std::io::ErrorKind::ConnectionReset|std::io::ErrorKind::UnexpectedEof|std::io::ErrorKind::BrokenPipe))
-}
 pub(crate) fn drain(mut response: ureq::http::Response<ureq::Body>) {
     use std::io::Read;
     let _ = std::io::copy(
@@ -1551,11 +1570,13 @@ pub(crate) fn drain(mut response: ureq::http::Response<ureq::Body>) {
         &mut std::io::sink(),
     );
 }
-fn retry_delay(resp: &ureq::http::Response<ureq::Body>, attempt: u32) -> Duration {
-    resp.headers()
+/// The server's requested wait, in seconds or as a date, or our own backoff.
+fn retry_delay(headers: &ureq::http::HeaderMap, attempt: u32) -> Duration {
+    headers
         .get("retry-after")
         .and_then(|h| h.to_str().ok())
         .and_then(|s| {
+            let s = s.trim();
             s.parse::<u64>().ok().map(Duration::from_secs).or_else(|| {
                 let date = chrono::DateTime::parse_from_rfc2822(s).ok()?;
                 Some(Duration::from_secs(
@@ -1564,6 +1585,70 @@ fn retry_delay(resp: &ureq::http::Response<ureq::Body>, attempt: u32) -> Duratio
             })
         })
         .unwrap_or_else(|| backoff(attempt))
+}
+
+const RETRIES: u32 = 2;
+
+/// Sends a request that is safe to repeat, retrying connection failures and busy
+/// servers. Every caller shares one cooldown per origin, so a rate limit seen by one
+/// worker holds back the rest. The outer error means the caller gave up.
+fn send_retrying(
+    url: &Url,
+    retries: u32,
+    cancelled: &dyn Fn() -> bool,
+    mut send: impl FnMut() -> Result<std::result::Result<network::Reply, network::SendError>>,
+) -> Result<(std::result::Result<network::Reply, String>, u32)> {
+    let mut attempt = 0;
+    loop {
+        ensure!(!cancelled(), "Transfer cancelled");
+        // Requests with a deadline of their own take their chance instead of waiting.
+        if retries > 0 {
+            wait_for_origin(url, cancelled)?;
+        }
+        match send()? {
+            Ok(response) => {
+                let status = response.status().as_u16();
+                if attempt == retries || !matches!(status, 429 | 502 | 503 | 504) {
+                    return Ok((Ok(response), attempt));
+                }
+                let delay = retry_delay(response.headers(), attempt);
+                if delay > Duration::from_secs(30) {
+                    return Ok((Ok(response), attempt));
+                }
+                drain(response);
+                if status == 429 {
+                    cool_down(url, delay);
+                }
+                wait_retry(delay, cancelled)?;
+            }
+            Err(error) => {
+                if error.host_failed {
+                    network::record_host_failure(url);
+                }
+                if attempt == retries || !error.transient {
+                    return Ok((Err(error.message), attempt));
+                }
+                wait_retry(backoff(attempt), cancelled)?;
+            }
+        }
+        attempt += 1;
+    }
+}
+
+/// How a GET travels: buffered or streamed over the shared HTTP/2 connection, or as a
+/// binary download with its own HTTP/1.1 connection and no overall time limit.
+#[derive(Clone, Copy, PartialEq)]
+enum Via {
+    Api,
+    Html,
+    File,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Conditions<'a> {
+    range: Option<(&'a str, &'a str)>,
+    validator: Option<&'a str>,
+    deadline: Option<std::time::Instant>,
 }
 
 pub(crate) fn cache_fresh(path: &Path, seconds: u64) -> bool {
@@ -1735,502 +1820,211 @@ impl Client {
         Ok(())
     }
 
-    fn response(&self, path: &str) -> Result<ureq::http::Response<ureq::Body>> {
-        self.request(path, false, None, None)
-            .map(|(response, _)| response)
+    fn response(&self, path: &str) -> Result<network::Reply> {
+        self.request(path, None)
     }
 
-    fn request(
-        &self,
-        path: &str,
-        download: bool,
-        range: Option<(&str, &str)>,
-        validator: Option<&str>,
-    ) -> Result<(ureq::http::Response<ureq::Body>, Url)> {
-        self.request_until(path, download, range, validator, None, &|| false)
+    fn request(&self, path: &str, validator: Option<&str>) -> Result<network::Reply> {
+        let conditions = Conditions {
+            validator,
+            ..Default::default()
+        };
+        self.get(path, Via::Api, conditions, &|| false)
+            .map(|(response, _)| response)
     }
 
     pub(crate) fn quiz_response(
         &self,
         path: &str,
         deadline: std::time::Instant,
-    ) -> Result<ureq::http::Response<ureq::Body>> {
-        self.request_until(path, false, None, None, Some(deadline), &|| false)
+    ) -> Result<network::Reply> {
+        let conditions = Conditions {
+            deadline: Some(deadline),
+            ..Default::default()
+        };
+        self.get(path, Via::Api, conditions, &|| false)
             .map(|(response, _)| response)
     }
 
-    fn request_until_h2(
+    fn send_get(
         &self,
-        path: &str,
-        stream_html: bool,
-        validator: Option<&str>,
-        deadline: Option<std::time::Instant>,
-        cancelled: &dyn Fn() -> bool,
-    ) -> Result<(ureq::http::Response<ureq::Body>, Url)> {
-        let _span = crate::prof_span!("net::http_get");
-        let req_started = std::time::Instant::now();
-        let endpoint = bench::classify_path(path, stream_html, false);
-        let mut total_retries = 0u32;
-        let mut total_redirects = 0u32;
-        let mut url = Url::parse(crate::instance::origin())?.join(path)?;
-        let h2 = network::shared_h2_client();
-        for _ in 0..6 {
-            #[cfg(not(test))]
-            let allowed = url.scheme() == "https"
-                && url.host_str() == Some(crate::instance::host())
-                && url.port_or_known_default() == Some(443);
-            #[cfg(test)]
-            let allowed = (url.scheme() == "https"
-                && url.host_str() == Some(crate::instance::host())
-                && url.port_or_known_default() == Some(443))
-                || (url.scheme() == "http" && url.host_str() == Some("127.0.0.1"));
-            ensure!(
-                allowed,
-                "Refusing to send session cookies outside LearningZone."
-            );
-            let mut last_err = None;
-            let mut response = None;
-            let retries = if deadline.is_some() { 0 } else { 2u32 };
-            for attempt in 0..=retries {
-                ensure!(!cancelled(), "Transfer cancelled");
-                let mut request = h2
-                    .get(url.as_str())
-                    .header("Cookie", &self.cookie)
-                    .header(
-                        "User-Agent",
-                        concat!(
-                            "RustZone/",
-                            env!("CARGO_PKG_VERSION"),
-                            " (student desktop client)"
-                        ),
-                    )
-                    .header("Referer", format!("{BASE}/d2l/home"));
-                if let Some(end) = deadline {
-                    let remaining = end
-                        .checked_duration_since(std::time::Instant::now())
-                        .context("Quiz request timed out")?;
-                    request = request.timeout(remaining);
-                }
-                if let Some(etag) = validator {
-                    request = request.header("If-None-Match", etag);
-                }
-                match request.send() {
-                    Ok(resp) => {
-                        let status = resp.status().as_u16();
-                        if matches!(status, 429 | 502 | 503 | 504) && attempt < retries {
-                            let delay = network::h2_retry_delay(resp.headers(), attempt);
-                            if delay > Duration::from_secs(30) {
-                                response = Some(resp);
-                                break;
-                            }
-                            drop(resp);
-                            total_retries += 1;
-                            if status == 429 {
-                                cool_down(&url, delay);
-                            }
-                            wait_retry(delay, cancelled)?;
-                            continue;
-                        }
-                        response = Some(resp);
-                        break;
-                    }
-                    Err(err) => {
-                        if err.is_connect() || err.is_timeout() {
-                            network::record_host_failure(&url);
-                        }
-                        last_err = Some(err.to_string());
-                        if !network::h2_transient(&err) {
-                            break;
-                        }
-                        if attempt < retries {
-                            total_retries += 1;
-                            wait_retry(backoff(attempt), cancelled)?;
-                            continue;
-                        }
-                    }
-                }
+        url: &Url,
+        via: Via,
+        conditions: Conditions,
+        remaining: Option<Duration>,
+    ) -> std::result::Result<network::Reply, network::SendError> {
+        const AGENT: &str = concat!(
+            "RustZone/",
+            env!("CARGO_PKG_VERSION"),
+            " (student desktop client)"
+        );
+        let referer = format!("{BASE}/d2l/home");
+        if via != Via::File {
+            let mut request = network::shared_h2_client()
+                .get(url.as_str())
+                .header("Cookie", &self.cookie)
+                .header("User-Agent", AGENT)
+                .header("Referer", referer);
+            if let Some(remaining) = remaining {
+                request = request.timeout(remaining);
             }
-            let response = match response {
-                Some(r) => r,
-                None => {
-                    bench::record_http_with_proto(
-                        endpoint,
-                        "GET",
-                        0,
-                        req_started,
-                        total_retries,
-                        total_redirects,
-                        validator.is_some(),
-                        false,
-                        0,
-                    );
-                    let detail = last_err.unwrap_or_else(|| "network error".into());
-                    bail!(
-                        "Could not connect to LearningZone ({detail}). Check your connection and try Refresh."
-                    );
-                }
-            };
-            let status = response.status().as_u16();
-            let is_h2 = response.version() == reqwest::Version::HTTP_2;
-            match status {
-                200..=299 => {
-                    let (converted, bytes) = if stream_html {
-                        // reqwest removes encoded lengths when decompressing. Let save_whole
-                        // enforce the decoded size limit and count bytes as it streams.
-                        let mut builder = ureq::http::Response::builder().status(status);
-                        *builder.headers_mut().unwrap() = response.headers().clone();
-                        (builder.body(ureq::Body::builder().reader(response))?, 0)
-                    } else {
-                        let (body, _, bytes) = network::h2_to_ureq(response, 32 * 1024 * 1024)?;
-                        (body, bytes)
-                    };
-                    bench::record_http_with_proto(
-                        endpoint,
-                        "GET",
-                        status,
-                        req_started,
-                        total_retries,
-                        total_redirects,
-                        validator.is_some(),
-                        is_h2,
-                        bytes,
-                    );
-                    return Ok((converted, url));
-                }
-                304 if validator.is_some() => {
-                    let (converted, is_h2, bytes) = network::h2_to_ureq(response, 64 * 1024)?;
-                    bench::record_http_with_proto(
-                        endpoint,
-                        "GET",
-                        status,
-                        req_started,
-                        total_retries,
-                        total_redirects,
-                        true,
-                        is_h2,
-                        bytes,
-                    );
-                    return Ok((converted, url));
-                }
-                301..=399 => {
-                    total_redirects += 1;
-                    let location = response
-                        .headers()
-                        .get("location")
-                        .and_then(|h| h.to_str().ok())
-                        .context("LearningZone returned a redirect without a destination")?
-                        .to_owned();
-                    drop(response);
-                    let next = url.join(&location)?;
-                    ensure!(
-                        url.origin() == next.origin(),
-                        "Your LearningZone session expired."
-                    );
-                    url = next;
-                    ensure!(
-                        !url.path()
-                            .split('/')
-                            .any(|part| part.eq_ignore_ascii_case("login")
-                                || part.eq_ignore_ascii_case("login.d2l")
-                                || part.eq_ignore_ascii_case("login.aspx")),
-                        "Your LearningZone session expired. Sign in in your browser, paste your cookie and press Refresh."
-                    );
-                }
-                401 => {
-                    bench::record_http_with_proto(
-                        endpoint,
-                        "GET",
-                        401,
-                        req_started,
-                        total_retries,
-                        total_redirects,
-                        validator.is_some(),
-                        is_h2,
-                        0,
-                    );
-                    bail!(
-                        "Your LearningZone session expired or requires sign-in. Sign in in your browser, paste your cookie and press Refresh."
-                    )
-                }
-                403 => {
-                    bench::record_http_with_proto(
-                        endpoint,
-                        "GET",
-                        403,
-                        req_started,
-                        total_retries,
-                        total_redirects,
-                        validator.is_some(),
-                        is_h2,
-                        0,
-                    );
-                    bail!(
-                        "LearningZone denied access (HTTP 403). Refresh your session cookie and try again."
-                    )
-                }
-                404 => {
-                    bench::record_http_with_proto(
-                        endpoint,
-                        "GET",
-                        404,
-                        req_started,
-                        total_retries,
-                        total_redirects,
-                        validator.is_some(),
-                        is_h2,
-                        0,
-                    );
-                    bail!("This course resource is not available (HTTP 404).")
-                }
-                code => {
-                    bench::record_http_with_proto(
-                        endpoint,
-                        "GET",
-                        code,
-                        req_started,
-                        total_retries,
-                        total_redirects,
-                        validator.is_some(),
-                        is_h2,
-                        0,
-                    );
-                    bail!("LearningZone returned HTTP {code}. Try again shortly.")
-                }
+            if let Some(etag) = conditions.validator {
+                request = request.header("If-None-Match", etag);
+            }
+            return network::h2_send(request, (via == Via::Api).then_some(32 * 1024 * 1024));
+        }
+        let mut request = self
+            .agent
+            .get(url.as_str())
+            .header("Cookie", &self.cookie)
+            .header("User-Agent", AGENT)
+            .header("Referer", &referer)
+            .header("Accept-Encoding", "identity");
+        if let Some(etag) = conditions.validator {
+            request = request.header("If-None-Match", etag);
+        }
+        if let Some((bytes, tag)) = conditions.range {
+            request = request.header("Range", bytes);
+            if !tag.is_empty() {
+                request = request.header("If-Range", tag);
             }
         }
-        bail!("LearningZone redirected too many times. Refresh your session and try again.")
+        let (headers, read) = if conditions.range.is_some() {
+            (Duration::from_secs(20), Duration::from_secs(15))
+        } else {
+            (Duration::from_secs(45), Duration::from_secs(45))
+        };
+        request
+            .config()
+            .timeout_global(remaining)
+            .timeout_resolve(Some(Duration::from_secs(15)))
+            .timeout_per_write(Some(Duration::from_secs(30)))
+            .timeout_recv_response(Some(headers))
+            .timeout_connect(Some(Duration::from_secs(4)))
+            .timeout_per_read(Some(read))
+            .build()
+            .call()
+            .map_err(Into::into)
     }
 
-    fn request_until(
+    fn get(
         &self,
         path: &str,
-        download: bool,
-        range: Option<(&str, &str)>,
-        validator: Option<&str>,
-        deadline: Option<std::time::Instant>,
+        via: Via,
+        conditions: Conditions,
         cancelled: &dyn Fn() -> bool,
-    ) -> Result<(ureq::http::Response<ureq::Body>, Url)> {
-        if !download {
-            ensure!(range.is_none(), "Byte ranges require a download request");
-            return self.request_until_h2(path, false, validator, deadline, cancelled);
-        }
+    ) -> Result<(network::Reply, Url)> {
         let _span = crate::prof_span!("net::http_get");
-        let req_started = std::time::Instant::now();
-        let endpoint = bench::classify_path(path, download, range.is_some());
-        let mut total_retries = 0u32;
-        let mut total_redirects = 0u32;
+        let started = std::time::Instant::now();
+        let endpoint = bench::classify_path(path, via == Via::File, conditions.range.is_some());
+        let mut retried = 0;
+        let mut redirects = 0;
         let mut url = Url::parse(crate::instance::origin())?.join(path)?;
         for _ in 0..6 {
-            #[cfg(not(test))]
-            let allowed = url.scheme() == "https"
-                && url.host_str() == Some(crate::instance::host())
-                && url.port_or_known_default() == Some(443);
-            #[cfg(test)]
             let allowed = (url.scheme() == "https"
                 && url.host_str() == Some(crate::instance::host())
                 && url.port_or_known_default() == Some(443))
-                || (url.scheme() == "http" && url.host_str() == Some("127.0.0.1"));
+                || (cfg!(test) && url.scheme() == "http" && url.host_str() == Some("127.0.0.1"));
             ensure!(
                 allowed,
                 "Refusing to send session cookies outside LearningZone."
             );
-            let mut last_err = None;
-            let mut response = None;
             // Interactive requests share one deadline across redirects and retry manually.
-            // Retry transport and status failures here. Range workers handle body errors.
-            let retries = if deadline.is_some() { 0 } else { 2u32 };
-            for attempt in 0..=retries {
-                ensure!(!cancelled(), "Transfer cancelled");
-                if range.is_some() {
-                    wait_for_origin(&url, cancelled)?;
-                }
-                let mut request = self
-                    .agent
-                    .get(url.as_str())
-                    .header("Cookie", &self.cookie)
-                    .header(
-                        "User-Agent",
-                        concat!(
-                            "RustZone/",
-                            env!("CARGO_PKG_VERSION"),
-                            " (student desktop client)"
-                        ),
-                    )
-                    .header("Referer", &format!("{BASE}/d2l/home"));
-                if let Some(end) = deadline {
-                    let remaining = end
-                        .checked_duration_since(std::time::Instant::now())
-                        .context("Quiz request timed out")?;
-                    request = request.config().timeout_global(Some(remaining)).build();
-                }
-                if let Some(etag) = validator {
-                    request = request.header("If-None-Match", etag);
-                }
-                if download {
-                    let (recv, read) = if range.is_some() {
-                        (Duration::from_secs(20), Duration::from_secs(15))
-                    } else {
-                        (Duration::from_secs(45), Duration::from_secs(45))
-                    };
-                    request = request
-                        .header("Accept-Encoding", "identity")
-                        .config()
-                        .timeout_global(None)
-                        .timeout_resolve(Some(Duration::from_secs(15)))
-                        .timeout_per_write(Some(Duration::from_secs(30)))
-                        .timeout_recv_response(Some(recv))
-                        .timeout_connect(Some(Duration::from_secs(4)))
-                        .timeout_per_read(Some(read))
-                        .build();
-                }
-                if let Some((bytes, tag)) = range {
-                    request = request.header("Range", bytes);
-                    if !tag.is_empty() {
-                        request = request.header("If-Range", tag);
-                    }
-                }
-                match request.call() {
-                    Ok(resp) => {
-                        let status = resp.status().as_u16();
-                        if matches!(status, 429 | 502 | 503 | 504) && attempt < retries {
-                            let delay = retry_delay(&resp, attempt);
-                            if delay > Duration::from_secs(30) {
-                                response = Some(resp);
-                                break;
-                            }
-                            drain(resp);
-                            total_retries += 1;
-                            if status == 429 {
-                                cool_down(&url, delay);
-                            }
-                            wait_retry(delay, cancelled)?;
-                            continue;
-                        }
-                        response = Some(resp);
-                        break;
-                    }
-                    Err(err) => {
-                        if matches!(err, ureq::Error::ConnectionFailed | ureq::Error::Timeout(_)) {
-                            network::record_host_failure(&url);
-                        }
-                        last_err = Some(err.to_string());
-                        if !transient(&err) {
-                            break;
-                        }
-                        if attempt < retries {
-                            total_retries += 1;
-                            wait_retry(backoff(attempt), cancelled)?;
-                            continue;
-                        }
-                    }
-                }
-            }
-            let response = match response {
-                Some(r) => r,
-                None => {
-                    bench::record_http(
-                        endpoint,
-                        "GET",
-                        0,
-                        req_started,
-                        total_retries,
-                        total_redirects,
-                        validator.is_some(),
-                        0,
-                    );
-                    let detail = last_err.unwrap_or_else(|| "network error".into());
-                    bail!(
-                        "Could not connect to LearningZone ({detail}). Check your connection and try Refresh."
-                    );
+            let retries = if conditions.deadline.is_some() {
+                0
+            } else {
+                RETRIES
+            };
+            let (result, attempts) = send_retrying(&url, retries, cancelled, || {
+                let remaining = conditions
+                    .deadline
+                    .map(|end| {
+                        end.checked_duration_since(std::time::Instant::now())
+                            .context("Quiz request timed out")
+                    })
+                    .transpose()?;
+                Ok(self.send_get(&url, via, conditions, remaining))
+            })?;
+            retried += attempts;
+            let record = |status, h2, bytes| {
+                bench::record_http_with_proto(
+                    endpoint,
+                    "GET",
+                    status,
+                    started,
+                    retried,
+                    redirects,
+                    conditions.validator.is_some(),
+                    h2,
+                    bytes,
+                )
+            };
+            let response = match result {
+                Ok(response) => response,
+                Err(detail) => {
+                    record(0, false, 0);
+                    return Err(network::Unreachable(detail).into());
                 }
             };
             let status = response.status().as_u16();
-            match status {
-                200..=299 => {
-                    network::note_download_activity();
-                    bench::record_http(
-                        endpoint,
-                        "GET",
-                        status,
-                        req_started,
-                        total_retries,
-                        total_redirects,
-                        validator.is_some(),
-                        0,
-                    );
-                    return Ok((response, url));
-                }
-                400 | 416 if range.is_some_and(|(_, tag)| tag.is_empty()) => {
-                    bench::record_http(
-                        endpoint,
-                        "GET",
-                        status,
-                        req_started,
-                        total_retries,
-                        total_redirects,
-                        validator.is_some(),
-                        0,
-                    );
-                    return Ok((response, url));
-                }
-                304 if validator.is_some() => {
-                    network::note_download_activity();
-                    bench::record_http(
-                        endpoint,
-                        "GET",
-                        status,
-                        req_started,
-                        total_retries,
-                        total_redirects,
-                        true,
-                        0,
-                    );
-                    return Ok((response, url));
-                }
-                301..=399 => {
-                    total_redirects += 1;
-                    let location = response
+            if matches!(status, 301..=303 | 305..=399)
+                || (status == 304 && conditions.validator.is_none())
+            {
+                redirects += 1;
+                let next = url.join(
+                    response
                         .headers()
                         .get("location")
                         .and_then(|h| h.to_str().ok())
-                        .context("LearningZone returned a redirect without a destination")?;
-                    let next = url.join(location)?;
+                        .context("LearningZone returned a redirect without a destination")?,
+                )?;
+                drain(response);
+                ensure!(
+                    url.origin() == next.origin(),
+                    "Your LearningZone session expired."
+                );
+                url = next;
+                ensure!(
+                    !url.path()
+                        .split('/')
+                        .any(|part| part.eq_ignore_ascii_case("login")
+                            || part.eq_ignore_ascii_case("login.d2l")
+                            || part.eq_ignore_ascii_case("login.aspx")),
+                    "Your LearningZone session expired. Sign in in your browser, paste your cookie and press Refresh."
+                );
+                continue;
+            }
+            record(
+                status,
+                response.version() == ureq::http::Version::HTTP_2,
+                if via == Via::Api {
+                    response.body().content_length().unwrap_or_default()
+                } else {
+                    0
+                },
+            );
+            match status {
+                200..=299 | 304 => {}
+                // The range engine decides what a refused range means.
+                400 | 416 if conditions.range.is_some() => {}
+                _ => {
                     drain(response);
-                    ensure!(
-                        url.origin() == next.origin(),
-                        "Your LearningZone session expired."
-                    );
-                    url = next;
-                    ensure!(
-                        !url.path()
-                            .split('/')
-                            .any(|part| part.eq_ignore_ascii_case("login")
-                                || part.eq_ignore_ascii_case("login.d2l")
-                                || part.eq_ignore_ascii_case("login.aspx")),
-                        "Your LearningZone session expired. Sign in in your browser, paste your cookie and press Refresh."
-                    );
-                }
-                401 => {
-                    drain(response);
-                    bail!(
-                        "Your LearningZone session expired or requires sign-in. Sign in in your browser, paste your cookie and press Refresh."
-                    )
-                }
-                403 => {
-                    drain(response);
-                    bail!(
-                        "LearningZone denied access (HTTP 403). Refresh your session cookie and try again."
-                    )
-                }
-                404 => {
-                    drain(response);
-                    bail!("This course resource is not available (HTTP 404).")
-                }
-                code => {
-                    drain(response);
-                    bail!("LearningZone returned HTTP {code}. Try again shortly.")
+                    match status {
+                        401 => bail!(
+                            "Your LearningZone session expired or requires sign-in. Sign in in your browser, paste your cookie and press Refresh."
+                        ),
+                        403 => bail!(
+                            "LearningZone denied access (HTTP 403). Refresh your session cookie and try again."
+                        ),
+                        404 => bail!("This course resource is not available (HTTP 404)."),
+                        code => bail!("LearningZone returned HTTP {code}. Try again shortly."),
+                    }
                 }
             }
+            if via == Via::File {
+                network::note_download_activity();
+            }
+            return Ok((response, url));
         }
         bail!("LearningZone redirected too many times. Refresh your session and try again.")
     }
@@ -2408,7 +2202,7 @@ impl Client {
         let lock = lock_download_target(&file);
         let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         crate::cache::revalidate(&file, &path, |tag| {
-            let (response, _) = self.request(&path, false, None, tag)?;
+            let response = self.request(&path, tag)?;
             if response.status().as_u16() == 304 {
                 return Ok(None);
             }
@@ -2512,101 +2306,60 @@ impl Client {
             expires_at: Option<serde_json::Value>,
             expires_in: Option<serde_json::Value>,
         }
-        let mut retried_403 = false;
-        let mut transient_attempt = 0u32;
         let started = std::time::Instant::now();
-        let h2 = network::shared_h2_client();
+        let url = Url::parse(&format!("{BASE}/d2l/lp/auth/oauth2/token"))?;
+        let mut second_try = false;
         loop {
             let csrf = self.csrf_token()?;
-            let url = format!("{BASE}/d2l/lp/auth/oauth2/token");
-            let resp = h2
-                .post(&url)
-                .header("Cookie", &self.cookie)
-                .header(
-                    "User-Agent",
-                    concat!(
-                        "RustZone/",
-                        env!("CARGO_PKG_VERSION"),
-                        " (student desktop client)"
-                    ),
-                )
-                .header("Referer", format!("{BASE}/d2l/home"))
-                .header("Origin", crate::instance::origin())
-                .header("X-Csrf-Token", csrf.as_str())
-                .header("Content-Type", "application/x-www-form-urlencoded")
-                .body("scope=*:*:*")
-                .send();
-            let resp = match resp {
-                Ok(r) => r,
-                Err(err) if network::h2_transient(&err) && transient_attempt < 2 => {
-                    if let Ok(parsed) = Url::parse(&url) {
-                        network::record_host_failure(&parsed);
-                    }
-                    std::thread::sleep(backoff(transient_attempt));
-                    transient_attempt += 1;
-                    continue;
-                }
-                Err(err) => {
-                    bench::record_http_with_proto(
-                        "oauth",
-                        "POST",
-                        0,
-                        started,
-                        transient_attempt,
-                        0,
-                        false,
-                        false,
-                        0,
-                    );
-                    return Err(err).context("Failed to request Brightspace OAuth token");
-                }
-            };
-            let status = resp.status().as_u16();
-            let is_h2 = resp.version() == reqwest::Version::HTTP_2;
-            self.check_session_status(status, &csrf);
-            if status == 403 && !retried_403 {
-                retried_403 = true;
-                drop(resp);
-                continue;
-            }
-            if matches!(status, 429 | 502 | 503 | 504) && transient_attempt < 2 {
-                let delay = network::h2_retry_delay(resp.headers(), transient_attempt);
-                if delay <= Duration::from_secs(15) {
-                    drop(resp);
-                    std::thread::sleep(delay);
-                    transient_attempt += 1;
-                    continue;
-                }
-            }
-            if status != 200 {
-                bench::record_http_with_proto(
-                    "oauth",
-                    "POST",
-                    status,
-                    started,
-                    transient_attempt,
-                    0,
-                    false,
-                    is_h2,
-                    0,
-                );
-                bail!("Brightspace OAuth token request returned HTTP {status}");
-            }
-            let body = resp
-                .bytes()
-                .context("Failed to read Brightspace OAuth token")?;
+            let (result, retries) = send_retrying(&url, RETRIES, &|| false, || {
+                Ok(network::h2_send(
+                    network::shared_h2_client()
+                        .post(url.as_str())
+                        .header("Cookie", &self.cookie)
+                        .header(
+                            "User-Agent",
+                            concat!(
+                                "RustZone/",
+                                env!("CARGO_PKG_VERSION"),
+                                " (student desktop client)"
+                            ),
+                        )
+                        .header("Referer", format!("{BASE}/d2l/home"))
+                        .header("Origin", crate::instance::origin())
+                        .header("X-Csrf-Token", csrf.as_str())
+                        .header("Content-Type", "application/x-www-form-urlencoded")
+                        .body("scope=*:*:*"),
+                    Some(1024 * 1024),
+                ))
+            })?;
+            let status = result.as_ref().map_or(0, |r| r.status().as_u16());
             bench::record_http_with_proto(
                 "oauth",
                 "POST",
-                200,
+                status,
                 started,
-                transient_attempt,
+                retries,
                 0,
                 false,
-                is_h2,
-                body.len() as u64,
+                status != 0,
+                0,
             );
-            let token: OAuthToken = serde_json::from_slice(&body)?;
+            let mut resp = result
+                .map_err(network::Unreachable)
+                .context("Failed to request Brightspace OAuth token")?;
+            self.check_session_status(status, &csrf);
+            if status == 403 && !second_try {
+                second_try = true;
+                continue;
+            }
+            ensure!(
+                status == 200,
+                "Brightspace OAuth token request returned HTTP {status}"
+            );
+            let token: OAuthToken = resp
+                .body_mut()
+                .read_json()
+                .context("Failed to read Brightspace OAuth token")?;
             let seconds = |v: serde_json::Value| {
                 v.as_u64().or_else(|| {
                     v.as_str()?
@@ -2703,80 +2456,60 @@ impl Client {
     ) -> Result<ureq::http::Response<ureq::Body>> {
         let started = std::time::Instant::now();
         let endpoint = bench::classify_path(url, false, false);
-        let h2 = network::shared_h2_client();
-        let mut refreshed = None;
-        for attempt in 0..3 {
-            let auth = refreshed.as_deref().unwrap_or(auth);
-            let response = h2
-                .get(url)
-                .header("Authorization", auth)
-                .header("Accept", accept)
-                .header(
-                    "User-Agent",
-                    concat!(
-                        "RustZone/",
-                        env!("CARGO_PKG_VERSION"),
-                        " (student desktop client)"
-                    ),
+        let origin = Url::parse(url)?;
+        let mut auth = auth.to_owned();
+        for second_try in [false, true] {
+            let (result, retries) = send_retrying(&origin, RETRIES, &|| false, || {
+                Ok(network::h2_send(
+                    network::shared_h2_client()
+                        .get(url)
+                        .header("Authorization", &auth)
+                        .header("Accept", accept)
+                        .header(
+                            "User-Agent",
+                            concat!(
+                                "RustZone/",
+                                env!("CARGO_PKG_VERSION"),
+                                " (student desktop client)"
+                            ),
+                        ),
+                    Some(16 * 1024 * 1024),
+                ))
+            })?;
+            let (status, h2, bytes) = result.as_ref().map_or((0, false, 0), |r| {
+                (
+                    r.status().as_u16(),
+                    r.version() == ureq::http::Version::HTTP_2,
+                    r.body().content_length().unwrap_or_default(),
                 )
-                .send();
-            let delay = match response {
-                Ok(resp) => {
-                    let status = resp.status().as_u16();
-                    if matches!(status, 401 | 403)
-                        && let Some(t) = auth.strip_prefix("Bearer ")
-                    {
-                        self.invalidate_oauth_token(t);
-                        if refreshed.is_none() && attempt < 2 {
-                            drop(resp);
-                            refreshed = Some(format!("Bearer {}", self.oauth_token()?));
-                            continue;
-                        }
-                    }
-                    if attempt == 2 || !matches!(status, 429 | 502 | 503 | 504) {
-                        let (converted, is_h2, bytes) =
-                            network::h2_to_ureq(resp, 16 * 1024 * 1024)?;
-                        bench::record_http_with_proto(
-                            endpoint, "GET", status, started, attempt, 0, false, is_h2, bytes,
-                        );
-                        return Ok(converted);
-                    }
-                    let delay = network::h2_retry_delay(resp.headers(), attempt);
-                    if delay > Duration::from_secs(30) {
-                        let (converted, is_h2, bytes) =
-                            network::h2_to_ureq(resp, 16 * 1024 * 1024)?;
-                        bench::record_http_with_proto(
-                            endpoint, "GET", status, started, attempt, 0, false, is_h2, bytes,
-                        );
-                        return Ok(converted);
-                    }
-                    drop(resp);
-                    delay
+            });
+            bench::record_http_with_proto(
+                endpoint, "GET", status, started, retries, 0, false, h2, bytes,
+            );
+            let response = result.map_err(network::Unreachable)?;
+            if matches!(status, 401 | 403)
+                && let Some(token) = auth.strip_prefix("Bearer ")
+            {
+                self.invalidate_oauth_token(token);
+                if !second_try {
+                    auth = format!("Bearer {}", self.oauth_token()?);
+                    continue;
                 }
-                Err(e) if attempt == 2 || !network::h2_transient(&e) => {
-                    if let Ok(parsed) = Url::parse(url) {
-                        network::record_host_failure(&parsed);
-                    }
-                    bench::record_http_with_proto(
-                        endpoint, "GET", 0, started, attempt, 0, false, false, 0,
-                    );
-                    return Err(e.into());
-                }
-                Err(_) => {
-                    if let Ok(parsed) = Url::parse(url) {
-                        network::record_host_failure(&parsed);
-                    }
-                    backoff(attempt)
-                }
-            };
-            std::thread::sleep(delay);
+            }
+            return Ok(response);
         }
         unreachable!()
     }
 
     /// Fetches Brightspace's Course Activity Feed (`prd.activityfeed.eu-west-1.brightspace.com`),
     /// resolving author display names and extracting downloadable attachments.
-    pub fn activity_feed(&self, course_id: u64) -> Result<Vec<ActivityPost>> {
+    /// `early` receives the posts as soon as they arrive if author names and photos
+    /// still have to be looked up.
+    pub fn activity_feed(
+        &self,
+        course_id: u64,
+        early: impl FnOnce(Vec<ActivityPost>),
+    ) -> Result<Vec<ActivityPost>> {
         let token = self.oauth_token()?;
         let auth = format!("Bearer {token}");
         let url = format!(
@@ -2800,11 +2533,14 @@ impl Client {
             items
                 .iter()
                 .filter_map(|i| i["actor"].as_str())
-                .filter(|url| !url.is_empty() && !cache.actors.contains_key(*url))
+                .filter(|url| !url.is_empty() && cache.author_incomplete(url))
                 .collect::<std::collections::BTreeSet<_>>()
                 .into_iter()
                 .collect::<Vec<_>>()
         };
+        if !unknown.is_empty() {
+            early(self.activity_posts(items));
+        }
         // Bound parallelism even when a feed contains many distinct authors.
         {
             let work = Mutex::new(unknown.iter().copied());
@@ -2816,18 +2552,25 @@ impl Client {
                             else {
                                 break;
                             };
-                            if let Some(actor) = self.resolve_actor(url, &auth) {
-                                self.caches
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .actors
-                                    .insert(url.to_owned(), actor);
+                            if let Some((actor, photo_failed)) = self.resolve_actor(url, &auth) {
+                                let mut cache =
+                                    self.caches.lock().unwrap_or_else(|e| e.into_inner());
+                                cache.actors.insert(url.to_owned(), actor);
+                                if photo_failed {
+                                    cache.photo_failed.insert(url.to_owned());
+                                } else {
+                                    cache.photo_failed.remove(url);
+                                }
                             }
                         }
                     });
                 }
             });
         }
+        Ok(self.activity_posts(items))
+    }
+
+    fn activity_posts(&self, items: &[serde_json::Value]) -> Vec<ActivityPost> {
         let actors_snapshot: HashMap<String, (String, Option<PathBuf>)> = self
             .caches
             .lock()
@@ -2912,10 +2655,15 @@ impl Client {
             }
         }
         posts.sort_by(|a, b| b.published.cmp(&a.published));
-        Ok(unique_posts(posts))
+        unique_posts(posts)
     }
 
-    fn resolve_actor(&self, actor_url: &str, auth: &str) -> Option<(String, Option<PathBuf>)> {
+    /// The author's name and photo, and whether fetching the photo failed.
+    fn resolve_actor(
+        &self,
+        actor_url: &str,
+        auth: &str,
+    ) -> Option<((String, Option<PathBuf>), bool)> {
         let parsed = Url::parse(actor_url).ok()?;
         let host = parsed.host_str()?;
         if parsed.scheme() != "https"
@@ -2940,7 +2688,7 @@ impl Client {
             && let Some((name, image)) = crate::cache::read_json::<(String, Option<PathBuf>)>(&file)
             && image.as_ref().is_none_or(|p| p.is_file())
         {
-            return Some((name, image));
+            return Some(((name, image), false));
         }
         let mut resp = self
             .activity_get(
@@ -2954,11 +2702,14 @@ impl Client {
         }
         let val: serde_json::Value = resp.body_mut().read_json().ok()?;
         let (name, image_url) = actor_profile(&val);
+        let has_photo = image_url.is_some();
         let image = image_url.and_then(|url| self.actor_image(&url, auth).ok());
-        if user.is_some() {
+        let photo_failed = has_photo && image.is_none();
+        // Remembering a failure would hide the photo for a day.
+        if user.is_some() && !photo_failed {
             let _ = crate::cache::write_json_atomic(&file, &(&name, &image));
         }
-        Some((name, image))
+        Some(((name, image), photo_failed))
     }
 
     fn actor_image(&self, source: &str, auth: &str) -> Result<PathBuf> {
@@ -3462,21 +3213,30 @@ impl Client {
         Ok(html)
     }
 
-    fn assignment_history_status(&self, course_id: u64, folder_id: u64) -> Option<bool> {
-        let history =
-            format!("/d2l/lms/dropbox/user/folders_history.d2l?db={folder_id}&ou={course_id}");
-        if let Ok(html) = self.get_text(&history)
-            && !parse_submission_history_html(&html).is_empty()
-        {
-            return Some(true);
+    /// Whether an assignment the status page left out was submitted. `None` means that
+    /// LearningZone does not say, which is an answer; only a failed lookup is an error.
+    fn assignment_status(&self, course_id: u64, folder_id: u64) -> Result<Option<bool>> {
+        // The API answers many of these at once. The history page is slower and gets
+        // slower still when several are requested together, so it is only a fallback.
+        let api = self.json::<Vec<serde_json::Value>>(&format!(
+            "/d2l/api/le/{}/{course_id}/dropbox/folders/{folder_id}/submissions/mysubmissions/",
+            self.le
+        ));
+        match api {
+            // An empty list means that nothing was handed in.
+            Ok(entries) if entries.is_empty() => return Ok(Some(false)),
+            Ok(entries) => {
+                if let Some(status) = submission_status(&entries) {
+                    return Ok(Some(status));
+                }
+            }
+            Err(e) if e.is::<network::Unreachable>() => return Err(e),
+            Err(_) => {}
         }
-        let entries = self
-            .json::<Vec<serde_json::Value>>(&format!(
-                "/d2l/api/le/{}/{course_id}/dropbox/folders/{folder_id}/submissions/mysubmissions/",
-                self.le
-            ))
-            .ok()?;
-        submission_status(&entries)
+        let html = self.get_text(&format!(
+            "/d2l/lms/dropbox/user/folders_history.d2l?db={folder_id}&ou={course_id}"
+        ))?;
+        Ok((!parse_submission_history_html(&html).is_empty()).then_some(true))
     }
 
     pub fn deadlines(&self, course_id: u64) -> Vec<Deadline> {
@@ -3488,14 +3248,13 @@ impl Client {
         course_id: u64,
         batch: Option<&CalendarBatch>,
     ) -> DeadlineUpdate {
-        self.progressive_deadlines(course_id, batch, true, &HashSet::new(), |_| {})
+        self.progressive_deadlines(course_id, batch, &HashSet::new(), |_| {})
     }
 
     pub(crate) fn progressive_deadlines(
         &self,
         course_id: u64,
         batch: Option<&CalendarBatch>,
-        overlap_statuses: bool,
         confirmed: &HashSet<u64>,
         mut early: impl FnMut(DeadlineUpdate),
     ) -> DeadlineUpdate {
@@ -3514,14 +3273,13 @@ impl Client {
                 .map(|(_, b)| b.as_ref())
         });
         std::thread::scope(|scope| {
-            let mut statuses = overlap_statuses.then(|| {
-                let client = self.clone();
-                scope.spawn(move || {
-                    client
-                        .folder_list(course_id)
-                        .map(|html| parse_folders_list_status_html(&html))
-                })
-            });
+            // The slowest request here, so it never waits for the assignment list.
+            let client = self.clone();
+            let mut statuses = Some(scope.spawn(move || {
+                client
+                    .folder_list(course_id)
+                    .map(|html| parse_folders_list_status_html(&html))
+            }));
             let quizzes = scope.spawn(|| self.quiz_list::<QuizPage>(course_id));
             let calendar = scope.spawn(|| self.calendar_events(course_id, batch));
             let mut items = Vec::new();
@@ -3530,6 +3288,12 @@ impl Client {
                 self.le
             ));
             let folders_ok = folders.is_ok();
+            let on_paper: HashSet<u64> = folders
+                .iter()
+                .flatten()
+                .filter(|f| matches!(f.submission_type, 2 | 3))
+                .map(|f| f.id)
+                .collect();
             if let Ok(folders) = folders {
                 for folder in folders.into_iter().filter(|f| !f.is_hidden) {
                     items.push(Deadline {
@@ -3551,13 +3315,6 @@ impl Client {
             }
             if items.is_empty() {
                 statuses = None;
-            } else if statuses.is_none() {
-                let client = self.clone();
-                statuses = Some(scope.spawn(move || {
-                    client
-                        .folder_list(course_id)
-                        .map(|html| parse_folders_list_status_html(&html))
-                }));
             }
             let quizzes = quizzes
                 .join()
@@ -3615,7 +3372,11 @@ impl Client {
                         }
                     }
                     update.resolve_missing_statuses(confirmed, &mut early, &|id| {
-                        self.assignment_history_status(course_id, id)
+                        if on_paper.contains(&id) {
+                            // Handed in outside LearningZone, so an empty list proves nothing.
+                            return Ok(None);
+                        }
+                        self.assignment_status(course_id, id)
                     });
                 }
             }
@@ -3636,10 +3397,8 @@ impl Client {
             .then(|| crate::cache::read_json::<(String, String)>(&validator_path))
             .flatten()
             .filter(|(url, _)| *url == course.image_url);
-        let (mut response, _) = self.request(
+        let mut response = self.request(
             &course.image_url,
-            false,
-            None,
             validator.as_ref().map(|(_, tag)| tag.as_str()),
         )?;
         if response.status().as_u16() == 304 {
@@ -4045,159 +3804,216 @@ impl Client {
                 format!("Could not create download directory {}", parent.display())
             })?;
         }
-        let started = std::time::Instant::now();
-        let (mut response, mut resolved) = if allow_html && !video::video_cdn(&url) {
-            self.request_until_h2(url.as_str(), true, validator, None, &cancelled)?
-        } else {
-            let initial_range = (!allow_html).then_some((ranges::PROBE, ""));
-            self.file_request(url.as_str(), initial_range, validator, &cancelled)?
-        };
-        if response.status() == 304 && target.is_file() {
-            if let Ok(meta) = fs::metadata(target) {
-                on_progress(meta.len(), Some(meta.len()));
+        // Callers fetching into the cache hold the target lock, so one partial file is enough.
+        let keep = (!is_prefetch && !allow_html && target.starts_with(&self.cache))
+            .then(|| self.cache.join("partial"));
+        let mut partial = ranges::Partial::open(target, mode, keep.as_deref())?;
+        let result = self.receive(
+            &url,
+            target,
+            &mut partial,
+            allow_html,
+            &mut on_progress,
+            &cancelled,
+            is_prefetch,
+            validator,
+        );
+        match result {
+            Ok(None) => {
+                partial.abandon();
+                Ok(validator.map(str::to_owned))
             }
-            return Ok(validator.map(str::to_owned));
-        }
-        ensure!(!cancelled(), "Download cancelled");
-        let probe = ranges::parse(&response);
-        let single_chunk = probe
-            .is_none()
-            .then(|| ranges::complete_single_chunk(&response))
-            .flatten();
-        if response.status() != 200 && probe.is_none() && single_chunk.is_none() && !is_prefetch {
-            drain(response);
-            (response, resolved) = self.file_request(url.as_str(), None, None, &cancelled)?;
-        }
-        if is_prefetch
-            && probe.as_ref().is_none_or(|p| p.size > 8 * 1024 * 1024)
-            && single_chunk.is_none()
-        {
-            drain(response);
-            bail!("Skipping unbounded prefetch");
-        }
-        let mut etag = response
-            .headers()
-            .get("etag")
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_owned);
-        if transfer::diagnostics() {
-            eprintln!(
-                "Download headers in {:?}, redirected={}",
-                started.elapsed(),
-                resolved != url
-            );
-        }
-        ensure!(
-            response.status() == 200 || probe.is_some() || single_chunk.is_some(),
-            "Expected a complete file response"
-        );
-        let is_html = response
-            .headers()
-            .get("content-type")
-            .and_then(|h| h.to_str().ok())
-            .is_some_and(|t| t.contains("text/html"));
-        ensure!(
-            !is_html || allow_html,
-            "LearningZone returned a sign-in page instead of the file. Refresh your session cookie."
-        );
-        let total_bytes = probe.as_ref().map(|p| p.size).or(single_chunk).or_else(|| {
-            response
-                .headers()
-                .get("content-length")
-                .and_then(|h| h.to_str().ok())
-                .and_then(|s| s.trim().parse::<u64>().ok())
-                .filter(|&n| n > 0)
-        });
-        ensure!(
-            total_bytes.unwrap_or_default() <= transfer::LIMIT,
-            "This file exceeds the 512 MB download limit. Open it in LearningZone instead."
-        );
-        on_progress(0, total_bytes);
-        let temp = crate::cache::unique_temp_path(target);
-        let result = (|| -> Result<()> {
-            let mut opts = fs::OpenOptions::new();
-            opts.write(true).create(true).truncate(true);
-            let mut file = open_with_mode(&mut opts, mode)
-                .open(&temp)
-                .with_context(|| format!("Could not create temporary file {}", temp.display()))?;
-            let whole = if let Some(p) = probe {
-                let client = self.clone();
-                let download = resolved.clone();
-                let ranged = p.save(
-                    response,
-                    &mut file,
-                    &mut on_progress,
-                    cancel,
-                    is_prefetch,
-                    move |bytes, tag, stopped| {
-                        client
-                            .file_request(download.as_str(), Some((bytes, tag)), None, stopped)
-                            .map(|(part, _)| part)
-                    },
-                );
-                match ranged {
-                    Ok(()) => None,
-                    Err(e) if is_prefetch || cancelled() => return Err(e),
-                    Err(e) => {
-                        if transfer::diagnostics() {
-                            eprintln!("Range fallback: {e}");
-                        }
-                        use std::io::Seek;
-                        file.set_len(0)?;
-                        file.rewind()?;
-                        let (full, _) = self.file_request(url.as_str(), None, None, &cancelled)?;
-                        ensure!(
-                            full.status() == 200
-                                && (allow_html
-                                    || !full
-                                        .headers()
-                                        .get("content-type")
-                                        .and_then(|v| v.to_str().ok())
-                                        .is_some_and(|v| v.contains("text/html"))),
-                            "Invalid fallback response"
-                        );
-                        etag = None;
-                        Some(full)
-                    }
+            Ok(Some(etag)) => {
+                // Cancellable previews already hold the target lock. Only background
+                // prefetches need to acquire it before publishing their temporary file.
+                let lock = is_prefetch.then(|| lock_download_target(target));
+                let guard = lock.as_ref().map(|lock| lock.try_lock());
+                let refused = if cancelled() {
+                    Some("Download cancelled")
+                } else if matches!(guard, Some(Err(_))) || (is_prefetch && target.exists()) {
+                    Some("Foreground transfer in progress")
+                } else {
+                    None
+                };
+                if let Some(reason) = refused {
+                    partial.abandon();
+                    bail!(reason);
                 }
-            } else {
-                Some(response)
-            };
-            if let Some(mut full) = whole {
-                let length = single_chunk.or_else(|| {
-                    full.headers()
-                        .get("content-length")
-                        .and_then(|v| v.to_str().ok()?.parse().ok())
-                });
-                ensure!(
-                    length.unwrap_or_default() <= transfer::LIMIT,
-                    "File too large"
-                );
-                // A server that ignored the probe must not be sent more ranges.
-                transfer::save_whole(&mut full, length, &mut file, on_progress)?;
+                partial.commit(target)?;
+                Ok(etag)
             }
-            // Cancellable previews already hold the target lock. Only background
-            // prefetches need to acquire it before publishing their temporary file.
-            let lock = is_prefetch.then(|| lock_download_target(target));
-            let _guard = match &lock {
-                Some(lock) => Some(
-                    lock.try_lock()
-                        .map_err(|_| anyhow::anyhow!("Foreground transfer in progress"))?,
-                ),
-                None => None,
-            };
-            ensure!(!cancelled(), "Download cancelled");
-            ensure!(!is_prefetch || !target.exists(), "Prefetch cancelled");
-            file.flush()?;
-            drop(file);
-            crate::cache::rename_replacing(&temp, target)
-                .with_context(|| format!("Could not save downloaded file {}", target.display()))?;
-            Ok(())
-        })();
-        if result.is_err() {
-            let _ = fs::remove_file(&temp);
+            Err(e) => {
+                partial.abandon();
+                Err(e)
+            }
         }
-        result.map(|_| etag)
+    }
+
+    /// Fetches into `partial` and returns the new validator, or `None` if the cached
+    /// file is still current.
+    #[allow(clippy::too_many_arguments, clippy::option_option)]
+    fn receive(
+        &self,
+        url: &Url,
+        target: &Path,
+        partial: &mut ranges::Partial,
+        allow_html: bool,
+        on_progress: &mut impl FnMut(u64, Option<u64>),
+        cancelled: &dyn Fn() -> bool,
+        is_prefetch: bool,
+        validator: Option<&str>,
+    ) -> Result<Option<Option<String>>> {
+        let html = allow_html && !video::video_cdn(url);
+        let mut splittable = !html;
+        let mut last_error = None;
+        // A second pass starts again without ranges, or after a broken stream.
+        for attempt in 0..2 {
+            let started = std::time::Instant::now();
+            let range = splittable.then(|| partial.opening(is_prefetch));
+            let resuming = range.as_ref().is_some_and(|(_, tag)| !tag.is_empty());
+            let (client, source) = (self.clone(), url.clone());
+            let tag = validator.map(str::to_owned);
+            // A slow first answer is asked for twice. Normal ones arrive well within this.
+            let hedge = (!is_prefetch).then_some(Duration::from_millis(1000));
+            let (mut response, resolved) = ranges::detached(cancelled, hedge, move |stopped| {
+                let conditions = Conditions {
+                    validator: tag.as_deref().filter(|_| !resuming),
+                    range: range.as_ref().map(|(r, t)| (r.as_str(), t.as_str())),
+                    deadline: None,
+                };
+                if html {
+                    client.get(source.as_str(), Via::Html, conditions, stopped)
+                } else {
+                    client.file_request(
+                        source.as_str(),
+                        conditions.range,
+                        conditions.validator,
+                        stopped,
+                    )
+                }
+            })?;
+            let latency = started.elapsed();
+            let status = response.status().as_u16();
+            if status == 304 && target.is_file() {
+                if let Ok(meta) = fs::metadata(target) {
+                    on_progress(meta.len(), Some(meta.len()));
+                }
+                return Ok(None);
+            }
+            if matches!(status, 400 | 416) {
+                // The server will not split this file, or the saved part no longer fits it.
+                drain(response);
+                splittable = false;
+                continue;
+            }
+            ensure!(
+                matches!(status, 200 | 206),
+                "Expected a complete file response"
+            );
+            let is_html = response
+                .headers()
+                .get("content-type")
+                .and_then(|h| h.to_str().ok())
+                .is_some_and(|t| t.contains("text/html"));
+            ensure!(
+                !is_html || allow_html,
+                "LearningZone returned a sign-in page instead of the file. Refresh your session cookie."
+            );
+            let etag = response
+                .headers()
+                .get("etag")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
+            let found = splittable.then(|| ranges::source(&response)).flatten();
+            // Without a strong validator only a range holding the whole file is usable.
+            let complete = response
+                .headers()
+                .get("content-range")
+                .and_then(|v| v.to_str().ok()?.strip_prefix("bytes 0-")?.split_once('/'))
+                .and_then(|(end, size)| {
+                    let size = size.parse::<u64>().ok()?;
+                    (end.parse::<u64>().ok()? + 1 == size).then_some(size)
+                });
+            if status == 206 && found.is_none() && complete.is_none() {
+                drain(response);
+                splittable = false;
+                continue;
+            }
+            let total = found.as_ref().map(|s| s.size).or(complete).or_else(|| {
+                response
+                    .headers()
+                    .get("content-length")
+                    .and_then(|h| h.to_str().ok())
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+                    .filter(|&n| n > 0)
+            });
+            if is_prefetch && total.is_none_or(|size| size > ranges::PREFETCH_LIMIT) {
+                bail!("Skipping unbounded prefetch");
+            }
+            ensure!(
+                total.unwrap_or_default() <= transfer::LIMIT,
+                "This file exceeds the 512 MB download limit. Open it in LearningZone instead."
+            );
+            if transfer::diagnostics() {
+                eprintln!(
+                    "Download headers in {latency:?}, redirected={}",
+                    resolved != *url
+                );
+            }
+            if !resuming || status == 200 {
+                on_progress(0, total);
+            }
+            let saved = if let Some(found) = found {
+                let client = self.clone();
+                ranges::save(
+                    &found,
+                    response,
+                    latency,
+                    partial,
+                    !is_prefetch,
+                    cancelled,
+                    &mut *on_progress,
+                    Arc::new(move |bytes: &str, tag: &str, stopped: &dyn Fn() -> bool| {
+                        client
+                            .file_request(resolved.as_str(), Some((bytes, tag)), None, stopped)
+                            .map(|(part, _)| part)
+                    }),
+                )
+            } else {
+                partial.reset()?;
+                transfer::save_whole(
+                    std::mem::replace(
+                        &mut response,
+                        ureq::http::Response::new(ureq::Body::builder().data(Vec::new())),
+                    ),
+                    total,
+                    &mut partial.file,
+                    &mut *on_progress,
+                    cancelled,
+                )
+            };
+            match saved {
+                Ok(()) => return Ok(Some(etag)),
+                Err(e) => {
+                    let split = e.is::<ranges::Unsplittable>();
+                    let lost = e.is::<std::io::Error>();
+                    if cancelled()
+                        || is_prefetch
+                        || attempt > 0
+                        || !(split || lost)
+                    {
+                        return Err(e);
+                    }
+                    if transfer::diagnostics() {
+                        eprintln!("Download restarted: {e:#}");
+                    }
+                    // Finished pieces stay on disk until a whole copy actually starts.
+                    splittable &= !split;
+                    last_error = Some(e);
+                }
+            }
+        }
+        Err(last_error.unwrap_or_else(|| anyhow::anyhow!("Could not download this file")))
     }
 
     pub(crate) fn page_image_path(&self, url: &str) -> PathBuf {
@@ -4951,6 +4767,23 @@ mod tests {
     }
 
     #[test]
+    fn authors_with_a_missing_or_failed_photo_are_fetched_again() {
+        let photo = std::env::temp_dir().join(format!("rustzone-author-{}", std::process::id()));
+        fs::write(&photo, "x").unwrap();
+        let mut cache = ClientCaches::default();
+        assert!(cache.author_incomplete("a"));
+        cache
+            .actors
+            .insert("a".into(), ("A".into(), Some(photo.clone())));
+        cache.actors.insert("none".into(), ("B".into(), None));
+        assert!(!cache.author_incomplete("a") && !cache.author_incomplete("none"));
+        fs::remove_file(&photo).unwrap();
+        assert!(cache.author_incomplete("a"));
+        cache.photo_failed.insert("none".into());
+        assert!(cache.author_incomplete("none"));
+    }
+
+    #[test]
     fn activity_cache_without_profile_photos_still_loads() {
         let post: ActivityPost = serde_json::from_value(serde_json::json!({
             "id": "post-1", "author": "Paul Morrison", "published": null,
@@ -5099,8 +4932,8 @@ mod tests {
         assert_eq!(repeat.items[3].submitted, Some(true));
         let mut early = Vec::new();
         update.resolve_missing_statuses(&HashSet::new(), &mut |u| early.push(u), &|id| match id {
-            1 => Some(true),
-            4 => None,
+            1 => Ok(Some(true)),
+            4 => bail!("offline"),
             _ => panic!("unnecessary lookup for {id}"),
         });
         assert!(!early.is_empty());
@@ -5110,9 +4943,11 @@ mod tests {
         assert!(!update.complete());
         update.resolve_missing_statuses(&HashSet::new(), &mut |_| {}, &|id| {
             assert_eq!(id, 4);
-            Some(false)
+            Ok(None)
         });
+        // "LearningZone does not say" is final. Asking again would never finish.
         assert!(update.complete());
+        assert_eq!(update.items[3].submitted, None);
         let confirmed = Deadline {
             id: 2,
             submitted: Some(true),
@@ -5482,6 +5317,54 @@ mod tests {
             Some(&(true, Some("45/50 (90%)".to_owned())))
         );
         assert_eq!(map.get(&99784), Some(&(false, None)));
+    }
+}
+
+#[cfg(test)]
+mod retry_tests {
+    use super::*;
+
+    fn reply(status: u16, wait: &str) -> network::Reply {
+        ureq::http::Response::builder()
+            .status(status)
+            .header("retry-after", wait)
+            .body(ureq::Body::builder().data(Vec::new()))
+            .unwrap()
+    }
+
+    #[test]
+    fn a_rate_limit_holds_back_every_other_request_to_that_server() {
+        let url = Url::parse("https://rate-limit.invalid/a").unwrap();
+        let limited = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let mut first = true;
+                let (result, retries) = send_retrying(&url, RETRIES, &|| false, || {
+                    Ok(Ok(if std::mem::take(&mut first) {
+                        reply(429, "1")
+                    } else {
+                        reply(200, "0")
+                    }))
+                })
+                .unwrap();
+                assert_eq!((result.unwrap().status().as_u16(), retries), (200, 1));
+                limited.wait();
+            });
+            std::thread::sleep(Duration::from_millis(200));
+            let began = std::time::Instant::now();
+            let _ = send_retrying(&url, RETRIES, &|| false, || Ok(Ok(reply(200, "0")))).unwrap();
+            assert!(began.elapsed() > Duration::from_millis(500));
+            limited.wait();
+        });
+    }
+
+    #[test]
+    fn retry_after_accepts_seconds_and_dates() {
+        assert_eq!(retry_delay(reply(429, "7").headers(), 0).as_secs(), 7);
+        let date = chrono::DateTime::from_timestamp(now_unix_secs() + 20, 0)
+            .unwrap()
+            .to_rfc2822();
+        assert!((18..=20).contains(&retry_delay(reply(429, &date).headers(), 0).as_secs()));
     }
 }
 

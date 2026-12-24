@@ -52,9 +52,15 @@ pub fn sweep_stale_temp_files() {
             "lecturer-attachments",
             "meta",
             "previews",
+            "partial",
         ]
         .map(|s| root.join(s)),
     );
+    // Interrupted downloads can be continued for a week.
+    let expired = SystemTime::now()
+        .checked_sub(std::time::Duration::from_secs(7 * 86400))
+        .unwrap_or(SystemTime::UNIX_EPOCH);
+    let partial = root.join("partial");
     while let Some(dir) = dirs.pop() {
         for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
             let Ok(meta) = entry.metadata() else { continue };
@@ -67,7 +73,8 @@ pub fn sweep_stale_temp_files() {
                 } else if dir != root && dir.starts_with(&root) {
                     dirs.push(entry.path());
                 }
-            } else if old
+            } else if (dir == partial && meta.modified().is_ok_and(|m| m < expired))
+                || old
                 && meta.is_file()
                 && name.rsplit_once(".part-").is_some_and(|(_, suffix)| {
                     suffix.split_once('-').is_some_and(|(pid, seq)| {
@@ -989,6 +996,7 @@ pub fn cache_stats() -> CacheStats {
         "avatars",
         "actors",
         "validators",
+        "partial",
     ]
     .iter()
     .map(|name| dir_size(&cache_dir().join(name)).0)
@@ -1014,6 +1022,7 @@ pub fn clear_file_cache(root: &Path) -> Result<u64> {
         "avatars",
         "actors",
         "validators",
+        "partial",
     ] {
         let dir = root.join(name);
         if dir.is_dir() {
@@ -2317,6 +2326,7 @@ pub(crate) fn touch_download(root: &Path, target: &Path) {
                     root.join("resources"),
                     root.join("feedback"),
                     root.join("lecturer-attachments"),
+                    root.join("partial"),
                 ],
                 Some(&target),
                 DOWNLOAD_CAP,

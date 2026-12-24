@@ -510,8 +510,12 @@ impl RustZone {
                 AppMsg::LecturerPublished { course_id, result } => {
                     self.finish_lecturer_publish(course_id, result);
                 }
-                AppMsg::FetchFinished(id, kind, success) => {
-                    self.fetches.finish((id, kind), success);
+                AppMsg::FetchFinished(id, kind, error) => {
+                    self.fetches.finish((id, kind), error.is_none());
+                    match error {
+                        Some(error) => self.fetches.failed.insert((id, kind), error),
+                        None => self.fetches.failed.remove(&(id, kind)),
+                    };
                     self.run_fetches();
                     if self.fetches.is_idle() {
                         self.check_alerts();
@@ -1911,6 +1915,11 @@ impl RustZone {
                     }
                     self.downloads.save();
                     rows_dirty = true;
+                    // Fetch the author photos on screen again.
+                    self.fetches.forget_recent();
+                    if let Some(id) = self.course.as_ref().map(|c| c.id) {
+                        self.request_resources(id, fetch::resources_for_tab(self.course_tab));
+                    }
                     match result {
                         Ok(bytes) => self.push_toast(format!(
                             "Cleared {} of cached files and previews",
@@ -1919,7 +1928,14 @@ impl RustZone {
                         Err(e) => self.push_toast(format!("Could not clear cache: {e}")),
                     }
                 }
-                AppMsg::BatchDownloadDone { ids, saved, failed } => {
+                AppMsg::BatchDownloadDone {
+                    ids,
+                    saved,
+                    failed,
+                    error,
+                    cancelled,
+                } => {
+                    self.batch_cancel = None;
                     for id in ids {
                         self.downloading.remove(&id);
                     }
@@ -1929,11 +1945,13 @@ impl RustZone {
                     }
                     self.downloads.save();
                     rows_dirty = true;
-                    if failed == 0 {
-                        self.push_toast(format!("Downloaded {count} files"));
+                    self.push_toast(if cancelled {
+                        format!("Download cancelled after {count} files")
+                    } else if let Some(error) = error {
+                        format!("Downloaded {count} files, {failed} failed: {error}")
                     } else {
-                        self.push_toast(format!("Downloaded {count} files ({failed} failed)"));
-                    }
+                        format!("Downloaded {count} files")
+                    });
                 }
                 AppMsg::SyncProgress {
                     course_id,
@@ -1955,6 +1973,8 @@ impl RustZone {
                     course_id,
                     completed,
                     cancelled,
+                    failed,
+                    error,
                 } => {
                     if self.course_sync.as_ref().map(|s| s.course_id) != Some(course_id) {
                         continue;
@@ -1964,6 +1984,8 @@ impl RustZone {
                     rows_dirty = true;
                     self.push_toast(if cancelled {
                         format!("Sync cancelled after {completed} files")
+                    } else if let Some(error) = error {
+                        format!("Synced {completed} files, {failed} failed: {error}")
                     } else {
                         format!("Offline sync complete ({completed} files)")
                     });

@@ -106,59 +106,53 @@ impl Client {
     ) -> Result<(ureq::http::Response<ureq::Body>, Url)> {
         let mut url = Url::parse(source)?;
         if !video_cdn(&url) {
-            return self.request_until(source, true, range, validator, None, cancelled);
+            let conditions = Conditions {
+                range,
+                validator,
+                deadline: None,
+            };
+            return self.get(source, Via::File, conditions, cancelled);
         }
         let started = std::time::Instant::now();
-        let mut retries = 0u32;
-        let mut redirects = 0u32;
-        for _ in 0..6 {
-            ensure!(!cancelled(), "Video cancelled");
-            wait_for_origin(&url, cancelled)?;
-            let mut req = self
-                .agent
-                .get(url.as_str())
-                .header("Accept-Encoding", "identity");
-            if let Some((bytes, tag)) = range {
-                req = req.header("Range", bytes);
-                if !tag.is_empty() {
-                    req = req.header("If-Range", tag);
-                }
-            }
-            let result = req
-                .config()
-                .timeout_global(None)
-                .timeout_resolve(Some(Duration::from_secs(10)))
-                .timeout_connect(Some(Duration::from_secs(6)))
-                .timeout_per_write(Some(Duration::from_secs(15)))
-                .timeout_recv_response(Some(Duration::from_secs(20)))
-                .timeout_per_read(Some(Duration::from_secs(30)))
-                .build()
-                .call();
-            let response = match result {
-                Ok(resp) => resp,
-                Err(e) if transient(&e) && retries < 2 => {
-                    if matches!(e, ureq::Error::ConnectionFailed | ureq::Error::Timeout(_)) {
-                        network::record_host_failure(&url);
+        let mut retried = 0;
+        for redirects in 0..6 {
+            let (result, attempts) = send_retrying(&url, RETRIES, cancelled, || {
+                let mut request = self
+                    .agent
+                    .get(url.as_str())
+                    .header("Accept-Encoding", "identity");
+                if let Some((bytes, tag)) = range {
+                    request = request.header("Range", bytes);
+                    if !tag.is_empty() {
+                        request = request.header("If-Range", tag);
                     }
-                    wait_retry(backoff(retries), cancelled)?;
-                    retries += 1;
-                    continue;
                 }
-                Err(e) => {
-                    bench::record_http("video", "GET", 0, started, retries, redirects, false, 0);
-                    bail!(
-                        "Video transfer failed: {}",
-                        match e {
-                            ureq::Error::Timeout(_) => "timeout",
-                            ureq::Error::ConnectionFailed => "connection failed",
-                            _ => "network error",
+                Ok(request
+                    .config()
+                    .timeout_global(None)
+                    .timeout_resolve(Some(Duration::from_secs(10)))
+                    .timeout_connect(Some(Duration::from_secs(6)))
+                    .timeout_per_write(Some(Duration::from_secs(15)))
+                    .timeout_recv_response(Some(Duration::from_secs(20)))
+                    .timeout_per_read(Some(Duration::from_secs(30)))
+                    .build()
+                    .call()
+                    // The error could name the signed URL, so keep only its kind.
+                    .map_err(|e| network::SendError {
+                        message: match e {
+                            ureq::Error::Timeout(_) => "video timeout",
+                            ureq::Error::ConnectionFailed => "video connection failed",
+                            _ => "video network error",
                         }
-                    );
-                }
-            };
-            let status = response.status().as_u16();
-            if matches!(status, 301 | 302 | 303 | 307 | 308) {
-                redirects += 1;
+                        .into(),
+                        ..e.into()
+                    }))
+            })?;
+            retried += attempts;
+            let status = result.as_ref().map_or(0, |r| r.status().as_u16());
+            if matches!(status, 301 | 302 | 303 | 307 | 308)
+                && let Ok(response) = result
+            {
                 let next = url.join(
                     response
                         .headers()
@@ -171,20 +165,10 @@ impl Client {
                 url = next;
                 continue;
             }
-            if retries < 2 && matches!(status, 429 | 502 | 503 | 504) {
-                let delay = retry_delay(&response, retries);
-                if delay <= Duration::from_secs(30) {
-                    if status == 429 {
-                        cool_down(&url, delay);
-                    }
-                    drain(response);
-                    wait_retry(delay, cancelled)?;
-                    retries += 1;
-                    continue;
-                }
-            }
-            bench::record_http("video", "GET", status, started, retries, redirects, false, 0);
-            return Ok((response, url));
+            bench::record_http(
+                "video", "GET", status, started, retried, redirects, false, 0,
+            );
+            return Ok((result.map_err(network::Unreachable)?, url));
         }
         bail!("Too many video redirects")
     }

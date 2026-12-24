@@ -50,10 +50,9 @@ impl CachedCourseHydration {
         for &id in self.news.keys() {
             mark(id, News, "news", 600);
         }
-        for (&id, items) in &self.deadlines {
-            if !items.iter().any(api::Deadline::needs_submission_status) {
-                mark(id, Deadlines, "deadlines", 600);
-            }
+        for &id in self.deadlines.keys() {
+            // Only complete results reach the disk, so an unknown status is a final one.
+            mark(id, Deadlines, "deadlines", 600);
         }
         for &id in self.grades.keys() {
             mark(id, Grades, "grades", 1800);
@@ -174,34 +173,39 @@ impl Resource {
         client: &Client,
         course: &Course,
         batch: Option<&api::CalendarBatch>,
-        overlap_statuses: bool,
         confirmed: &HashSet<u64>,
-        early: impl FnMut(api::DeadlineUpdate),
-    ) -> Option<AppMsg> {
+        mut early: impl FnMut(AppMsg),
+    ) -> anyhow::Result<AppMsg> {
         let _span = crate::prof_span!("fetch::resource");
         let id = course.id;
-        Some(match self {
+        Ok(match self {
             Activity => {
-                let posts = client.activity_feed(id).ok()?;
+                let posts = client.activity_feed(id, |posts| {
+                    // Never replace known names and photos with placeholders.
+                    if cache::load_activity_feed(id).is_none() {
+                        early(AppMsg::ActivityLoaded(id, posts));
+                    }
+                })?;
                 cache::save_activity_feed(id, &posts);
                 AppMsg::ActivityLoaded(id, posts)
             }
-            Image => AppMsg::CourseImage(id, client.image(course).ok()?),
+            Image => AppMsg::CourseImage(id, client.image(course)?),
             News => {
-                let news = client.news(id).ok()?;
+                let news = client.news(id)?;
                 AppMsg::NewsLoaded(id, news)
             }
             Deadlines => {
-                let update =
-                    client.progressive_deadlines(id, batch, overlap_statuses, confirmed, early);
+                let update = client.progressive_deadlines(id, batch, confirmed, |update| {
+                    early(AppMsg::DeadlinesLoaded(id, update))
+                });
                 AppMsg::DeadlinesLoaded(id, update)
             }
             Grades => {
-                let grades = client.grades(id).ok()?;
+                let grades = client.grades(id)?;
                 AppMsg::GradesLoaded(id, grades)
             }
             Content => {
-                let toc = client.toc(id).ok()?;
+                let toc = client.toc(id)?;
                 AppMsg::ContentLoaded(id, Arc::new(toc))
             }
         })
@@ -222,6 +226,8 @@ pub(super) struct Queue {
     hover: Option<(u64, Instant, bool)>,
     active: Vec<Job>,
     recent: HashMap<Job, Instant>,
+    /// Why the latest attempt at a job failed, until one succeeds.
+    pub failed: HashMap<Job, String>,
     done: usize,
 }
 
@@ -251,6 +257,10 @@ impl Queue {
 
     pub fn is_idle(&self) -> bool {
         self.active.is_empty() && self.pending.is_empty() && !self.listing
+    }
+
+    pub(crate) fn forget_recent(&mut self) {
+        self.recent.clear();
     }
 
     pub(crate) fn clear_pending(&mut self) {
@@ -305,6 +315,13 @@ impl Queue {
         Some(job)
     }
 
+    #[cfg(test)]
+    pub(crate) fn fail_for_test(&mut self, job: Job, why: &str) {
+        self.pending.retain(|j| *j != job);
+        self.finish(job, false);
+        self.failed.insert(job, why.into());
+    }
+
     pub fn finish(&mut self, job: Job, success: bool) {
         self.active.retain(|j| *j != job);
         if success {
@@ -322,6 +339,21 @@ impl Queue {
 }
 
 impl RustZone {
+    /// What could not be loaded for the open course tab, and why.
+    pub(crate) fn fetch_failure(&self) -> Option<(&'static str, &str)> {
+        let id = self.course.as_ref()?.id;
+        resources_for_tab(self.course_tab)
+            .iter()
+            .filter(|&&kind| !self.fetches.contains((id, kind)))
+            .find_map(|&kind| Some((kind.name(), self.fetches.failed.get(&(id, kind))?.as_str())))
+    }
+
+    pub(crate) fn retry_failed(&mut self) {
+        if let Some(id) = self.course.as_ref().map(|c| c.id) {
+            self.request_resources(id, resources_for_tab(self.course_tab));
+        }
+    }
+
     pub(crate) fn course_interest(&mut self, id: u64, inside: bool, tx: &mut Tx) {
         if !inside {
             if self.fetches.hover.is_some_and(|(h, _, _)| h == id) {
@@ -578,12 +610,6 @@ impl RustZone {
             } else {
                 None
             };
-            let overlap_statuses = kind == Deadlines
-                && self.deadlines_cache.get(&id).is_some_and(|items| {
-                    items
-                        .iter()
-                        .any(|d| d.kind == api::DeadlineKind::Assignment)
-                });
             let confirmed = self
                 .deadlines_cache
                 .get(&id)
@@ -606,23 +632,25 @@ impl RustZone {
                         &client,
                         &course,
                         batch.as_deref(),
-                        overlap_statuses,
                         &confirmed,
-                        |update| {
-                            let _ = tx.try_send(AppMsg::DeadlinesLoaded(id, update));
+                        |msg| {
+                            let _ = tx.try_send(msg);
                             if let Some(w) = &waker {
                                 w();
                             }
                         },
                     )
                 }))
-                .ok()
-                .flatten();
-                let success = result.is_some() && !matches!(&result, Some(AppMsg::DeadlinesLoaded(_, update)) if !update.complete());
-                if let Some(msg) = result {
-                    let _ = tx.send_blocking(msg);
-                }
-                let _ = tx.send_blocking(AppMsg::FetchFinished(id, kind, success));
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("Something went wrong inside RustZone.")));
+                let error = match result {
+                    Ok(msg) => {
+                        let partial = matches!(&msg, AppMsg::DeadlinesLoaded(_, update) if !update.complete());
+                        let _ = tx.send_blocking(msg);
+                        partial.then(|| "LearningZone did not return everything.".to_owned())
+                    }
+                    Err(e) => Some(e.to_string()),
+                };
+                let _ = tx.send_blocking(AppMsg::FetchFinished(id, kind, error));
                 if let Some(w) = waker {
                     w();
                 }

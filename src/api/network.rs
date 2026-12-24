@@ -163,7 +163,9 @@ impl Resolver for Dns {
         let _span = crate::prof_span!("net::dns_resolve");
         let scheme = uri.scheme_str().unwrap_or("");
         let host = uri.host().unwrap_or("");
-        let port = uri.port_u16().unwrap_or(if scheme == "http" { 80 } else { 443 });
+        let port = uri
+            .port_u16()
+            .unwrap_or(if scheme == "http" { 80 } else { 443 });
         let key = host_dns_key(host);
         let started = Instant::now();
         let budget = timeout.after;
@@ -284,7 +286,8 @@ struct DnsResolveFuture {
 }
 
 impl std::future::Future for DnsResolveFuture {
-    type Output = std::result::Result<reqwest::dns::Addrs, Box<dyn std::error::Error + Send + Sync>>;
+    type Output =
+        std::result::Result<reqwest::dns::Addrs, Box<dyn std::error::Error + Send + Sync>>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
         let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -320,17 +323,19 @@ impl reqwest::dns::Resolve for ReqwestDns {
         static DNS_POOL: OnceLock<crate::fetch::Pool> = OnceLock::new();
         let state: DnsFutureState = Arc::new(Mutex::new((None, None)));
         let state_bg = state.clone();
-        DNS_POOL.get_or_init(|| crate::fetch::Pool::io(4)).submit(move || {
-            let res = RESOLVER.resolve_host(&host);
-            let waker = {
-                let mut g = state_bg.lock().unwrap_or_else(|e| e.into_inner());
-                g.0 = Some(res);
-                g.1.take()
-            };
-            if let Some(w) = waker {
-                w.wake();
-            }
-        });
+        DNS_POOL
+            .get_or_init(|| crate::fetch::Pool::io(4))
+            .submit(move || {
+                let res = RESOLVER.resolve_host(&host);
+                let waker = {
+                    let mut g = state_bg.lock().unwrap_or_else(|e| e.into_inner());
+                    g.0 = Some(res);
+                    g.1.take()
+                };
+                if let Some(w) = waker {
+                    w.wake();
+                }
+            });
         Box::pin(DnsResolveFuture { state })
     }
 }
@@ -354,50 +359,102 @@ pub(crate) fn shared_h2_client() -> &'static reqwest::blocking::Client {
     })
 }
 
-pub(super) fn h2_transient(e: &reqwest::Error) -> bool {
-    e.is_timeout() || e.is_connect() || e.is_request() || e.is_body()
-}
+pub(super) type Reply = ureq::http::Response<ureq::Body>;
 
-pub(super) fn h2_retry_delay(headers: &reqwest::header::HeaderMap, attempt: u32) -> Duration {
-    if let Some(val) = headers
-        .get("retry-after")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.trim().parse::<u64>().ok())
-    {
-        return Duration::from_secs(val.min(60));
+/// The request got no usable answer: a connection problem, not a refusal.
+#[derive(Debug)]
+pub(crate) struct Unreachable(pub String);
+impl std::fmt::Display for Unreachable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Could not connect to LearningZone ({}). Check your connection and try Refresh.",
+            self.0
+        )
     }
-    super::backoff(attempt)
+}
+impl std::error::Error for Unreachable {}
+
+/// A failed send, in the terms the shared retry loop needs.
+pub(super) struct SendError {
+    pub message: String,
+    pub transient: bool,
+    pub host_failed: bool,
 }
 
-/// Converts a buffered `reqwest` response into a `ureq::http::Response<ureq::Body>` so
-/// all existing callers keep working seamlessly while gaining HTTP/2 multiplexing.
-pub(super) fn h2_to_ureq(
-    mut resp: reqwest::blocking::Response,
-    max_bytes: usize,
-) -> Result<(ureq::http::Response<ureq::Body>, bool, u64)> {
-    let is_h2 = resp.version() == reqwest::Version::HTTP_2;
-    let status = resp.status().as_u16();
-    let mut builder = ureq::http::Response::builder().status(status);
-    for (name, val) in resp.headers() {
-        let lower = name.as_str();
-        // reqwest already transparently decompressed gzip/brotli bodies.
-        if lower.eq_ignore_ascii_case("content-encoding")
-            || lower.eq_ignore_ascii_case("content-length")
-            || lower.eq_ignore_ascii_case("transfer-encoding")
-        {
-            continue;
+impl From<ureq::Error> for SendError {
+    fn from(e: ureq::Error) -> Self {
+        use std::io::ErrorKind::*;
+        let host_failed = matches!(e, ureq::Error::ConnectionFailed | ureq::Error::Timeout(_));
+        let transient = host_failed
+            || matches!(e, ureq::Error::HostNotFound)
+            || matches!(&e, ureq::Error::Io(io) if matches!(
+                io.kind(),
+                TimedOut | Interrupted | ConnectionReset | ConnectionAborted | ConnectionRefused
+                    | UnexpectedEof | BrokenPipe | NetworkUnreachable | HostUnreachable
+            ));
+        Self {
+            message: e.to_string(),
+            transient,
+            host_failed,
         }
-        builder = builder.header(name.as_str(), val.as_bytes());
     }
-    let mut buf = Vec::new();
-    let mut limited = (&mut resp).take((max_bytes as u64).saturating_add(1));
-    limited.read_to_end(&mut buf)?;
-    ensure!(buf.len() <= max_bytes, "Response exceeded size limit");
-    let len = buf.len() as u64;
-    let out = builder
-        .body(ureq::Body::builder().data(buf))
-        .context("Failed to construct HTTP response")?;
-    Ok((out, is_h2, len))
+}
+
+impl From<reqwest::Error> for SendError {
+    fn from(e: reqwest::Error) -> Self {
+        Self {
+            message: e.without_url().to_string(),
+            transient: false,
+            host_failed: false,
+        }
+    }
+}
+
+/// Sends over the shared HTTP/2 client. With a limit the whole body is read here, so a
+/// connection lost halfway through is retried like any other failure.
+pub(super) fn h2_send(
+    request: reqwest::blocking::RequestBuilder,
+    limit: Option<u64>,
+) -> std::result::Result<Reply, SendError> {
+    let response = request.send().map_err(|e| {
+        let host_failed = e.is_connect() || e.is_timeout();
+        SendError {
+            transient: host_failed || e.is_request() || e.is_body(),
+            host_failed,
+            ..e.into()
+        }
+    })?;
+    let mut builder = ureq::http::Response::builder()
+        .status(response.status())
+        .version(response.version());
+    if let Some(headers) = builder.headers_mut() {
+        headers.clone_from(response.headers());
+        // reqwest has already decompressed the body.
+        for name in ["content-encoding", "content-length", "transfer-encoding"] {
+            headers.remove(name);
+        }
+    }
+    let failed = |message: String, transient| SendError {
+        message,
+        transient,
+        host_failed: false,
+    };
+    let body = match limit {
+        None => ureq::Body::builder().reader(response),
+        Some(limit) => {
+            let mut data = Vec::new();
+            response
+                .take(limit + 1)
+                .read_to_end(&mut data)
+                .map_err(|e| failed(e.to_string(), true))?;
+            if data.len() as u64 > limit {
+                return Err(failed("response exceeded size limit".into(), false));
+            }
+            ureq::Body::builder().data(data)
+        }
+    };
+    builder.body(body).map_err(|e| failed(e.to_string(), false))
 }
 
 pub(crate) fn shared_agent() -> &'static ureq::Agent {
@@ -515,7 +572,9 @@ impl Client {
                     .send()
                     .map(|r| (r.status().as_u16(), r.version() == reqwest::Version::HTTP_2))
                     .unwrap_or((0, false));
-                bench::record_http_with_proto("warmup", "HEAD", status, started, 0, 0, false, is_h2, 0);
+                bench::record_http_with_proto(
+                    "warmup", "HEAD", status, started, 0, 0, false, is_h2, 0,
+                );
             });
         }
     }
@@ -559,10 +618,14 @@ fn quiz_dns_wait_respects_request_timeout() {
 fn ureq_and_reqwest_share_dns_cache_entries() {
     let dns = Dns::default();
     let ip: IpAddr = "203.0.113.10".parse().unwrap();
-    dns.0.lock().unwrap_or_else(|e| e.into_inner()).entries.insert(
-        host_dns_key("shared.example"),
-        (Instant::now(), vec![SocketAddr::new(ip, 0)]),
-    );
+    dns.0
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entries
+        .insert(
+            host_dns_key("shared.example"),
+            (Instant::now(), vec![SocketAddr::new(ip, 0)]),
+        );
     let resolved = dns
         .resolve(
             &"https://shared.example/file.pdf".parse().unwrap(),
