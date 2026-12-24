@@ -211,6 +211,7 @@ pub(super) fn kind_label(kind: &str) -> &str {
     match kind {
         "ASSIGNMENT" => "Assignment",
         "QUIZ" => "Quiz",
+        "EVENT" => "Event",
         "ASSESSMENTS" => "Assessments",
         "LINK" => "Link",
         other => other,
@@ -370,6 +371,7 @@ impl RustZone {
                     crate::lecturer_manage::ManageTab::Items => "course-tab/manage",
                     crate::lecturer_manage::ManageTab::Marking => "course-tab/marking",
                     crate::lecturer_manage::ManageTab::Classlist => "course-tab/classlist",
+                    crate::lecturer_manage::ManageTab::AtRisk => "course-tab/at-risk",
                 },
                 self.lecturer_page(viewport_w),
             ),
@@ -2110,8 +2112,7 @@ impl RustZone {
             let dl = &deadlines[ix];
             if let Some(prefix) = &filter {
                 if dl
-                    .due_date
-                    .as_deref()
+                    .calendar_date()
                     .is_some_and(|date| format_iso_short(date).starts_with(prefix))
                 {
                     active_dls.push(dl);
@@ -2185,7 +2186,7 @@ impl RustZone {
                         .radius(r_pill())
                         .fill(tint(p.green, 0x20))
                         .help("Submitted")
-                        .child(icon("upload", 11.5, rgb(p.green)))
+                        .child(icon("check", 11.5, rgb(p.green)))
                 } else if urgency == DeadlineUrgency::Overdue {
                     if submitted == Some(false) {
                         el().size(22.0, 22.0)
@@ -2322,7 +2323,12 @@ impl RustZone {
                                     ),
                             ),
                     )
-                    .child(self.calendar_grid(now, year, month, Some(course_id))),
+                    .child(self.calendar_grid(
+                        now,
+                        year,
+                        month,
+                        crate::CalendarFor::Course(course_id),
+                    )),
             )
             .child(
                 row()

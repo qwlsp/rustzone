@@ -45,6 +45,7 @@ class RustZoneActivity : RuneActivity() {
         System.loadLibrary(nativeLibraryName())
         RustZoneBridge.attach(this)
         super.onCreate(savedInstanceState)
+        SyncJobService.schedule(this)
         configureCutoutAndSystemBars()
         configureHighRefreshRate()
         uiZoom = RustZoneBridge.currentUiZoom()
@@ -214,6 +215,7 @@ class RustZoneActivity : RuneActivity() {
     @Suppress("DEPRECATION")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         if (requestCode == REQUEST_CODE_WEB_LOGIN) {
+            WebLoginActivity.supplied = null
             val cookie = if (resultCode == RESULT_OK) {
                 data?.getStringExtra(WebLoginActivity.EXTRA_COOKIE).orEmpty()
             } else {
@@ -233,7 +235,9 @@ class RustZoneActivity : RuneActivity() {
     @Suppress("DEPRECATION")
     fun cancelWebLogin() { finishActivity(REQUEST_CODE_WEB_LOGIN) }
 
-    fun startWebLogin(startUrl: String, useSaved: Boolean) {
+    fun startWebLogin(startUrl: String, useSaved: Boolean, supplied: String) {
+        // Kept in memory: Intent extras pass through the system and can be saved with the task.
+        WebLoginActivity.supplied = CredentialStore.parse(supplied)
         val intent = Intent(this, WebLoginActivity::class.java).apply {
             putExtra(WebLoginActivity.EXTRA_URL, startUrl)
             putExtra("useSaved", useSaved)

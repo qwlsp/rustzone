@@ -1,5 +1,6 @@
 #![allow(dead_code)]
 
+mod alerts;
 #[cfg(target_os = "android")]
 pub mod android_bridge;
 mod annotations;
@@ -47,10 +48,12 @@ mod quiz_export;
 mod read_queue;
 mod reader;
 mod reader_ui;
+mod risk;
 mod rubric;
 mod scroll;
 mod startup;
 mod study;
+mod sync;
 mod syntax;
 mod tar;
 mod theme;
@@ -58,6 +61,7 @@ mod transfer;
 mod ui;
 mod updater;
 mod views;
+mod widget;
 mod zoom;
 
 use api::{
@@ -144,6 +148,21 @@ pub enum DeadlineFilter {
     All,
     Assignments,
     Quizzes,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DeadlineTab {
+    Todo,
+    Overdue,
+    Done,
+}
+
+/// Which page a month calendar belongs to; each keeps its own month and day.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CalendarFor {
+    Dashboard,
+    Deadlines,
+    Course(u64),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -281,6 +300,7 @@ pub struct AssignmentView {
     pub drop_hover: bool,
     pub show_submission_form: bool,
     pub expanded_rubrics: std::collections::HashSet<(usize, usize)>,
+    pub flow: views::submission::SubmitFlow,
 }
 
 #[derive(Clone, Debug)]
@@ -330,11 +350,7 @@ impl DownloadMeter {
             text.push_str(&format!("   {}/s", cache::format_bytes(self.speed as u64)));
             if let Some(size) = total {
                 let seconds = (size.saturating_sub(done) as f64 / self.speed).ceil() as u64;
-                text.push_str(&format!(
-                    "   {}:{:02}\u{a0}left",
-                    seconds / 60,
-                    seconds % 60
-                ));
+                text.push_str(&format!("   {}", transfer::time_left(seconds)));
             }
         }
         Some(text)
@@ -363,7 +379,7 @@ fn download_meter_estimates_only_remaining_transfer_time() {
     };
     assert_eq!(
         meter.detail(1024, Some(64 * 1024)).as_deref(),
-        Some("1 KB / 64 KB   1 KB/s   1:03\u{a0}left")
+        Some("1 KB / 64 KB   1 KB/s   1m 3s left")
     );
     assert_eq!(meter.detail(1024, None).as_deref(), Some("1 KB   1 KB/s"));
     assert_eq!(
@@ -957,11 +973,20 @@ pub struct DashboardDerived {
     pub files_tab: usize,
     pub content_filter: Option<String>,
     pub content_types: Vec<String>,
+    /// Work still to hand in, soonest first.
     pub upcoming_deadlines: Vec<(u64, String, Deadline)>,
+    /// How many more there are, and how many ahead are already submitted.
+    upcoming_counts: [usize; 2],
     pub recent_graded: Vec<(u64, String, Deadline)>,
+    /// Quizzes that can be taken now, those not taken yet first.
+    open_quizzes: Vec<(u64, String, Deadline)>,
     content_page: usize,
     content_total: usize,
     content_items: Vec<(u64, String, DashboardItem)>,
+    /// When each of `content_items` was published.
+    content_dates: Vec<Option<i64>>,
+    /// Unopened files published lately.
+    content_new: usize,
     pub recent_news: Vec<(u64, String, NewsItem)>,
 }
 
@@ -1097,12 +1122,17 @@ pub struct RustZone {
     notification_limit: usize,
     notification_grades: bool,
     pub news_unread_only: bool,
-    pub grades_year: Option<u32>,
+    /// Years opened or folded by hand on the Grades page; the newest starts open.
+    grade_years_open: HashMap<Option<u32>, bool>,
     pub dashboard_files_tab: usize,
     dashboard_filter: Option<String>,
     dashboard_filter_open: bool,
+    /// How many times "Show more" was pressed.
     dashboard_page: usize,
-    pub show_past_deadlines: bool,
+    pub deadline_tab: DeadlineTab,
+    deadline_filter_open: bool,
+    deadline_month_offset: i32,
+    deadline_day: Option<(i32, u32, u32)>,
     pub show_other_deadlines: bool,
     pub show_course_done_deadlines: bool,
     pub show_course_submitted: bool,
@@ -1148,6 +1178,7 @@ pub struct RustZone {
     last_theme_poll: f64,
     theme_stamp: theme::ThemeStamp,
     pub started_data_load: bool,
+    pub(crate) schedule: sync::Schedule,
     benchmark: Option<std::cell::RefCell<startup::Benchmark>>,
     pub is_demo_scene: bool,
     #[cfg(debug_assertions)]
@@ -1188,6 +1219,7 @@ pub struct RustZone {
     pub lecturer_snippets: lecturer_snippets::SnippetStore,
     pub snippet_form_open: bool,
     pub snippet_label_edit: TextEdit,
+    pub snippet_filter: TextEdit,
     pub snippet_body_edit: TextEdit,
     pub lecturer_active_criterion: usize,
 
@@ -1373,12 +1405,15 @@ impl RustZone {
             notification_limit: 0,
             notification_grades: false,
             news_unread_only: false,
-            grades_year: None,
+            grade_years_open: HashMap::new(),
             dashboard_files_tab: 0,
             dashboard_filter: None,
             dashboard_filter_open: false,
             dashboard_page: 0,
-            show_past_deadlines: false,
+            deadline_tab: DeadlineTab::Todo,
+            deadline_filter_open: false,
+            deadline_month_offset: 0,
+            deadline_day: None,
             show_other_deadlines: false,
             course_grade_sort: Default::default(),
             expanded_grade: None,
@@ -1423,6 +1458,7 @@ impl RustZone {
             last_theme_poll: 0.0,
             theme_stamp: theme::ThemeStamp::current(&theme::theme_source_path()),
             started_data_load: false,
+            schedule: Default::default(),
             benchmark: options
                 .benchmark
                 .then(|| std::cell::RefCell::new(startup::Benchmark::new(options.scroll_check))),
@@ -1457,6 +1493,7 @@ impl RustZone {
             lecturer_snippets: lecturer_snippets::SnippetStore::load(),
             snippet_form_open: false,
             snippet_label_edit: TextEdit::default(),
+            snippet_filter: TextEdit::default(),
             snippet_body_edit: TextEdit::default(),
             lecturer_active_criterion: 0,
             flashcard_drill: None,
@@ -2081,8 +2118,31 @@ impl RustZone {
         } else {
             "Opening sign-in browser…".into()
         });
+        if cfg!(test) {
+            return; // Tests must never open a browser.
+        }
         let cookie_file = self.cookie_file.clone();
         self.spawn_dedicated(move |tx, waker| {
+            let (mfa_tx, mfa_waker) = (tx.clone(), waker.clone());
+            options.on_mfa = Some(Arc::new(move |code: &str| {
+                let message = if code.is_empty() {
+                    "Approve the sign-in in Microsoft Authenticator".to_owned()
+                } else {
+                    format!("Enter {code} in Microsoft Authenticator to sign in")
+                };
+                let _ = mfa_tx.try_send(AppMsg::Ui(Box::new(move |s| {
+                    let cancelled = s
+                        .auth_cancel
+                        .as_ref()
+                        .is_none_or(|c| c.load(std::sync::atomic::Ordering::Relaxed));
+                    if s.auth_in_progress && !cancelled {
+                        s.status_message = Some(message);
+                    }
+                })));
+                if let Some(w) = &mfa_waker {
+                    w();
+                }
+            }));
             let res =
                 auth::browser_login_with_options(&cookie_file, options).map_err(|e| e.to_string());
             let _ = tx.send_blocking(AppMsg::AuthFinished {
@@ -2158,6 +2218,7 @@ impl RustZone {
             use_saved_credentials: false,
             persist_override: persist,
             cancel: None,
+            on_mfa: None,
         };
         self.start_browser_login_with_options(options, true);
     }
@@ -2257,6 +2318,7 @@ impl RustZone {
             use_saved_credentials: false,
             persist_override: persist,
             cancel: None,
+            on_mfa: None,
         };
         self.start_browser_login_with_options(options, true);
     }
@@ -2310,6 +2372,8 @@ impl RustZone {
             ui_zoom: self.state.ui_zoom,
             preview_cache_limit_mb: self.state.preview_cache_limit_mb,
             notifications_enabled: self.state.notifications_enabled,
+            background_checks: self.state.background_checks,
+            reminder_hours: self.state.reminder_hours.clone(),
             auto_update_check: self.state.auto_update_check,
             ..Default::default()
         };
@@ -2372,6 +2436,7 @@ impl RustZone {
                     Err(e)
                 }
             });
+            alerts::forget();
             let result = cookie
                 .map_err(anyhow::Error::from)
                 .and(auth::clear_saved_profile())
@@ -2399,23 +2464,45 @@ impl RustZone {
             self.cookie_modal_error = Some("Clipboard does not contain text.".into());
             return;
         };
-        let trimmed = raw.trim().to_owned();
-        if trimmed.is_empty() {
+        if raw.trim().is_empty() {
             self.cookie_modal_error = Some("Clipboard is empty.".into());
             return;
         }
+        let cookie = match cache::clean_cookie(&raw) {
+            Ok(cookie) => cookie.to_owned(),
+            Err(e) => {
+                self.cookie_modal_error = Some(e.to_string());
+                return;
+            }
+        };
+        self.cookie_modal_error = None;
+        self.push_toast("Checking cookie…");
         let cookie_file = self.cookie_file.clone();
         self.spawn_bg(move |tx, waker| {
-            let res = cache::save_cookie_atomic(&cookie_file, &trimmed).map_err(|e| e.to_string());
-            let _ = tx.send_blocking(AppMsg::Ui(Box::new(move |s| match res {
-                Ok(()) => {
-                    s.cookie_modal = false;
-                    s.cookie_modal_error = None;
-                    s.push_toast("Session cookie saved. Refreshing…");
-                    s.refresh();
+            let live = auth::verify_cookie_live(&cookie);
+            // Saved here, not on the worker: signing out drops this message, so a check that
+            // finishes late cannot bring the session back.
+            let _ = tx.send_blocking(AppMsg::Ui(Box::new(move |s| {
+                if s.auth_in_progress {
+                    return;
                 }
-                Err(e) => {
-                    s.cookie_modal_error = Some(format!("Could not save cookie: {e}"));
+                if !live {
+                    s.cookie_modal_error = Some(
+                        "LearningZone did not accept that cookie. Check your connection, or copy a fresh one."
+                            .into(),
+                    );
+                    return;
+                }
+                match cache::save_cookie_atomic(&cookie_file, &cookie) {
+                    Ok(()) => {
+                        s.cookie_modal = false;
+                        s.cookie_modal_error = None;
+                        s.push_toast("Session cookie saved. Refreshing…");
+                        s.refresh();
+                    }
+                    Err(e) => {
+                        s.cookie_modal_error = Some(format!("Could not save cookie: {e}"));
+                    }
                 }
             })));
             if let Some(w) = waker {
@@ -2734,7 +2821,7 @@ impl RustZone {
                 }
                 self.lecturer.kind == lecturer::Kind::Quiz && self.quiz_navigate_back()
             }
-            lecturer_manage::ManageTab::Classlist => false,
+            lecturer_manage::ManageTab::Classlist | lecturer_manage::ManageTab::AtRisk => false,
         }
     }
 
@@ -3695,13 +3782,17 @@ impl RustZone {
             loading: cached.is_none(),
             submitting: submit_state.submitting,
             error: submit_state.error,
-            success: submit_state.success,
+            success: None,
             selected_files: submit_state.selected_files,
             expanded_rubrics: Default::default(),
+            flow: Default::default(),
             pending_nav: cached.is_none().then_some(nav),
             drop_hover: false,
             show_submission_form: submit_state.show_submission_form,
         });
+        if let Some(a) = &mut self.assignment {
+            a.measure_files();
+        }
         if cached.is_none() {
             self.resume_pending_assignment();
         }
@@ -3955,18 +4046,7 @@ impl RustZone {
     fn attach_pasted_files(&mut self, pasted: Vec<PathBuf>) -> usize {
         let mut added = 0;
         if let Some(av) = &mut self.assignment {
-            for p in pasted {
-                if !av.selected_files.contains(&p) {
-                    av.selected_files.push(p);
-                    added += 1;
-                }
-            }
-        }
-        if added > 0 {
-            self.push_toast(format!(
-                "Attached {added} file{} from clipboard",
-                if added == 1 { "" } else { "s" }
-            ));
+            added = av.attach(pasted);
         }
         added
     }
@@ -4027,6 +4107,7 @@ impl RustZone {
             .flatten();
         let has_cached = cached_summary.is_some();
         self.quiz = Some(views::quiz::QuizSession {
+            nav: None,
             course_id,
             quiz_id,
             summary: cached_summary,
@@ -4581,13 +4662,15 @@ impl RustZone {
         if a.submitting || a.selected_files.is_empty() {
             return;
         }
-        let Some(client) = self.client.clone() else {
+        let client = self.client.clone();
+        if client.is_none() && !self.is_demo_scene {
             a.error = Some("Not connected".into());
             return;
-        };
+        }
         a.submitting = true;
         a.error = None;
         a.success = None;
+        a.measure_files();
         let nav = self.navigation;
         let course_id = a.course_id;
         let folder_id = a.folder_id;
@@ -4603,6 +4686,17 @@ impl RustZone {
             format!("{} files", files.len())
         };
         let transfer_id = self.transfers.begin_upload(label);
+        if let Some(a) = &mut self.assignment {
+            a.flow = views::submission::SubmitFlow {
+                transfer: Some(transfer_id),
+                sizes: std::mem::take(&mut a.flow.sizes),
+                ..Default::default()
+            };
+        }
+        let Some(client) = client else {
+            self.simulate_submission(transfer_id, comment);
+            return;
+        };
         self.spawn_dedicated(move |tx, waker| {
             let res = client
                 .submit_assignment(
@@ -5687,9 +5781,20 @@ impl RustZone {
                 ),
                 (
                     "cmnav/classlist",
-                    "Classlist",
+                    // Five tabs leave no room for the full word on a phone.
+                    if viewport_w < 480.0 {
+                        "Class"
+                    } else {
+                        "Classlist"
+                    },
                     "cap",
                     CourseTab::Teaching(lecturer_manage::ManageTab::Classlist),
+                ),
+                (
+                    "cmnav/at-risk",
+                    "At risk",
+                    "eye",
+                    CourseTab::Teaching(lecturer_manage::ManageTab::AtRisk),
                 ),
             ]
         } else {
@@ -6215,7 +6320,7 @@ impl RustZone {
             let _s = crate::prof_span!("view::quiz");
             (
                 "body/quiz",
-                self.quiz_view(is_mobile, safe_area, chrome_insets),
+                self.quiz_view(is_mobile, safe_area, chrome_insets, viewport_w),
             )
         } else if self.doc_preview.is_some() {
             let _s = crate::prof_span!("view::doc_preview");
@@ -6630,6 +6735,9 @@ impl RustZone {
         if let Some(menu) = self.content_add_menu() {
             shell = shell.child(menu);
         }
+        if self.deadline_filter_open && self.view == View::Deadlines {
+            shell = shell.child(self.deadline_type_menu());
+        }
         if self.dashboard_filter_open && self.view == View::Courses {
             shell = shell.child(self.dashboard_type_menu());
         }
@@ -6783,6 +6891,446 @@ fn demo_scene_populate(s: &mut RustZone) {
     s.rebuild_visible_courses();
 }
 
+/// A marked attempt with answers long enough to need wrapping on a phone.
+pub(crate) fn demo_scene_quiz_result(s: &mut RustZone) {
+    demo_scene_quiz_attempts(s);
+    let blank = |answer: &str, expected: &str, correct| quiz::QuizResultBlank {
+        user_answer: answer.into(),
+        expected: Some(expected.into()),
+        correct: Some(correct),
+    };
+    let option = |label: &str, selected, is_expected| quiz::QuizResultOption {
+        label_doc: None,
+        label: label.into(),
+        selected,
+        is_multi: false,
+        correct_mark: selected.then_some(false),
+        is_expected,
+    };
+    let ranked = |label: &str, rank: &str, expected: &str| quiz::QuizResultOrderItem {
+        label: label.into(),
+        user_rank: rank.into(),
+        expected_rank: Some(expected.into()),
+        correct: Some(rank == expected),
+    };
+    let question = |number, prompt: &str| quiz::QuizResultQuestion {
+        number,
+        score: "0 / 3 points".into(),
+        prompt: prompt.into(),
+        prompt_doc: None,
+        options: vec![],
+        matches: vec![],
+        blanks: vec![],
+        order_items: vec![],
+        answers: vec![],
+        feedback: Some("The question tests time complexity of array and list operations".into()),
+        correct: Some(false),
+    };
+    let questions = vec![
+        quiz::QuizResultQuestion {
+            blanks: vec![
+                blank("", "1, constant, O(1), O (1)", false),
+                blank(
+                    "log n",
+                    "1, constant, O(1), O (1), constant time, order of one",
+                    false,
+                ),
+                blank("n2", "n2", true),
+            ],
+            ..question(
+                1,
+                "Fill in the blanks: insertTail is [1], deleteBefore is [2] and bubble sort is [3].",
+            )
+        },
+        quiz::QuizResultQuestion {
+            options: vec![
+                option("8, 12, 4, 17, 6, 9, 21, 34, 55, 89", true, false),
+                option("6, 8, 12, 17, 4, 9, 21, 34, 55, 89", false, true),
+                option("6, 12, 8, 17, 4, 9", false, false),
+            ],
+            ..question(2, "What is the resultant array after the second step?")
+        },
+        quiz::QuizResultQuestion {
+            order_items: vec![
+                ranked("O(n log n) comparisons in the average case", "1", "3"),
+                ranked("O(1)", "2", "2"),
+            ],
+            ..question(3, "Order these from fastest to slowest.")
+        },
+        quiz::QuizResultQuestion {
+            answers: vec!["std::collections::HashMap::with_capacity_and_hasher".into()],
+            ..question(4, "Name the constructor.")
+        },
+    ];
+    if let Some(quiz) = &mut s.quiz {
+        quiz.attempt_result = Some(quiz::QuizAttemptResult {
+            course_id: quiz.course_id,
+            quiz_id: quiz.quiz_id,
+            attempt_id: 1,
+            attempt_label: "Attempt 1".into(),
+            written: "Dec 24, 2026 2:10 PM - Dec 24, 2026 2:31 PM".into(),
+            attempt_score: "3 / 30  10%".into(),
+            overall_grade: "3 / 30  10%".into(),
+            questions,
+        });
+    }
+}
+
+/// A practice test taken many times.
+fn demo_scene_quiz_attempts(s: &mut RustZone) {
+    demo_scene_populate(s);
+    let scores = [55, 76, 79, 87, 100, 0, 0, 0, 0, 96, 100, 92, 100, 84];
+    s.quiz = Some(views::quiz::QuizSession {
+        nav: None,
+        course_id: 101,
+        quiz_id: 443997,
+        summary: Some(quiz::QuizSummary {
+            start_form: None,
+            course_id: 101,
+            quiz_id: 443997,
+            name: "Practice Phase Test 1".into(),
+            description: String::new(),
+            instructions: "Specific Test Instructions\n\nThere are 10 questions to attempt totaling 100 marks. The questions are randomised.\nThe test takes 40 minutes. If you qualify for extra time, the extra time will be applied automatically to you.\nDO NOT use the browser's back button. You will not be able to resume the test.\nDo not refer to lab worksheets, tutorial solutions or questions, lecture slides, or any other notes during the test.\nDo not attempt to communicate with any other students.\n\nThe Phase Test has 10 questions. Answer all the questions.".into(),
+            start_date: None,
+            end_date: None,
+            due_date: None,
+            time_limit_minutes: Some(40),
+            attempts_allowed: None,
+            unlimited_attempts: true,
+            in_progress_attempt_id: None,
+            completed_attempts: scores.len(),
+            attempts: scores
+                .iter()
+                .enumerate()
+                .map(|(ix, score)| quiz::QuizAttemptRecord {
+                    attempt_id: ix as u64 + 1,
+                    label: format!("Attempt {}", ix + 1),
+                    score: format!("{score}/100  {score}%"),
+                    in_progress: false,
+                })
+                .collect(),
+            overall_grade: Some("100/100  100%".into()),
+            requires_password: false,
+            availability: quiz::QuizAvailability::Open,
+            can_take: true,
+            retake_incorrect_only: false,
+            retake_questions_count: None,
+        }),
+        page_data: None,
+        attempt_result: None,
+        export_open: false,
+        order_target: None,
+        loading: false,
+        saving: false,
+        submitting: false,
+        submitted: false,
+        confirm_submit: false,
+        focused_question: 0,
+        started_at: None,
+        timer: None,
+        last_timer_display_secs: None,
+        timer_label: rune::LiveText::new(String::new()),
+        pending_text_save: None,
+        error: None,
+    });
+}
+
+/// Open quizzes, undated work and a pile of overdue labs.
+fn demo_scene_deadlines(s: &mut RustZone) {
+    demo_scene_populate(s);
+    let work = |id, kind, title: &str, due: Option<&str>, submitted| api::Deadline {
+        id,
+        course_id: 101,
+        kind,
+        title: title.into(),
+        start_date: None,
+        end_date: None,
+        due_date: due.map(str::to_owned),
+        url: String::new(),
+        submitted,
+        score: None,
+    };
+    use api::DeadlineKind::{Assignment, Quiz};
+    let mut items = vec![
+        work(911, Quiz, "Mock Phase Test 1", None, Some(true)),
+        work(912, Quiz, "Practice Phase Test 1", None, Some(true)),
+        work(913, Quiz, "Practice Phase Test 2", None, None),
+        work(914, Assignment, "Mock Test 1", None, Some(false)),
+        work(915, Assignment, "Who Gets the Next Ride", None, None),
+    ];
+    items[0].start_date = Some("2026-12-16T12:00:00Z".into());
+    items[1].start_date = Some("2026-12-12T12:00:00Z".into());
+    items.extend((0..11).map(|i| {
+        let due = format!("2026-01-{:02}T12:00:00Z", 10 + i);
+        work(
+            920 + i,
+            Assignment,
+            &format!("Lab {}", i + 1),
+            Some(&due),
+            Some(false),
+        )
+    }));
+    s.deadlines_cache.clear();
+    s.deadlines_cache.insert(101, items);
+    s.bump_data_rev();
+    s.set_view(View::Deadlines);
+}
+
+/// Marks from three years, with the dashboard showing only the latest.
+fn demo_scene_grades(s: &mut RustZone) {
+    demo_scene_populate(s);
+    for (id, name, year) in [
+        (201, "Object Oriented Programming", 2025),
+        (202, "Database Design", 2025),
+        (203, "Computer Networks", 2025),
+        (301, "Academic and Study Skills in English 1", 2024),
+        (302, "Academic and Study Skills in English 2", 2024),
+        (303, "Introduction to Application Design", 2024),
+        (304, "Introduction to Globalisation and Global", 2024),
+        (305, "Introduction to Computing and Applied Ma", 2024),
+        (306, "Problem Solving and Programming", 2024),
+    ] {
+        s.courses.push(Course {
+            id,
+            name: format!("{name} - CTEC{id}_{year}_601"),
+            code: String::new(),
+            image_url: String::new(),
+        });
+    }
+    for (course, marks) in [
+        (101, &[("The Back Button", 99., 100.)][..]),
+        (
+            102,
+            &[
+                ("SAP", 92., 100.),
+                ("Portfolio", 47., 50.),
+                (
+                    "Assessment 2 - GUI/OO Specification, Module Selector",
+                    45.,
+                    50.,
+                ),
+            ],
+        ),
+        (103, &[("Lexer", 31., 50.), ("Parser", 11.5, 25.)]),
+        (
+            201,
+            &[("Phase Test 1", 16., 20.), ("Coursework", 68., 100.)],
+        ),
+        (202, &[("Schema Report", 55., 100.)]),
+        (203, &[("Packet Lab", 9., 10.), ("Exam", 71., 100.)]),
+        (
+            301,
+            &[
+                ("SAP", 74.5, 100.),
+                ("Presentation", 77., 100.),
+                ("Essay", 72., 100.),
+            ],
+        ),
+        (302, &[("Assignment 1: Problem Solution Essay", 72., 100.)]),
+        (
+            303,
+            &[
+                ("SAP", 86.83, 100.),
+                ("Project", 86., 100.),
+                ("Phase Test 1", 87.65, 100.),
+            ],
+        ),
+        (
+            304,
+            &[
+                ("SAP", 88.57, 100.),
+                ("Poster Presentation", 80., 100.),
+                ("Exam", 97.14, 100.),
+            ],
+        ),
+        (
+            305,
+            &[
+                ("SAP", 85.8, 100.),
+                ("Coursework Assignment", 88., 100.),
+                ("Phase Test 1", 78., 100.),
+                ("Phase Test 2", 90., 100.),
+            ],
+        ),
+        (
+            306,
+            &[
+                ("SAP", 90.93, 100.),
+                ("Phase Test 1", 97., 100.),
+                ("Project", 91., 100.),
+                ("Phase Test 2", 20.75, 30.),
+                ("Phase Test 2- Part 2 (Problem-Solving Task)", 64., 70.),
+            ],
+        ),
+    ] {
+        let grades = marks.iter().enumerate().map(|(ix, (name, earned, total))| {
+            let mut grade = serde_json::json!({
+                "GradeObjectIdentifier": (course * 10 + ix as u64).to_string(),
+                "GradeObjectName": name,
+                "DisplayedGrade": format!("{:.0} %", earned / total * 100.),
+                "PointsNumerator": earned,
+                "PointsDenominator": total,
+            });
+            if ix == 1 {
+                grade["Comments"] =
+                    serde_json::json!({"Text": "Clear structure, well argued.", "Html": ""});
+            }
+            serde_json::from_value(grade).unwrap()
+        });
+        s.grades_cache.insert(course, grades.collect());
+    }
+    s.year = Some(2026);
+    s.rebuild_visible_courses();
+    s.set_view(View::Grades);
+}
+
+/// The dashboard's content list with a bit of everything in it.
+fn demo_scene_content(s: &mut RustZone) {
+    demo_scene_populate(s);
+    let now = api::now_unix_secs();
+    for (n, (course, title, file, days, unread)) in [
+        (101, "Week 5 Pre Reading", "reading.docx", 0, Some(true)),
+        (
+            102,
+            "The Bridge Problem - Semaphores",
+            "bridge.pptx",
+            0,
+            Some(true),
+        ),
+        (
+            101,
+            "Threads, Locks and Races",
+            "threads.pptx",
+            1,
+            Some(false),
+        ),
+        (103, "Parser Worksheet", "parser.pdf", 2, Some(true)),
+        (102, "Mock Phase Test 1", "", 3, None),
+        (
+            104,
+            "How this course helped a student get an internship",
+            "",
+            8,
+            None,
+        ),
+        (104, "Regression Data", "data.xlsx", 9, Some(false)),
+        (103, "Grammar Notes", "grammar.pdf", 30, Some(true)),
+        (101, "Course Handbook", "handbook.pdf", 60, Some(false)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let link = file.is_empty();
+        let mut topic: Topic = serde_json::from_value(serde_json::json!({
+            "TopicId": 9100 + n,
+            "Title": title,
+            "Url": if link { "https://example.com/page".into() } else { format!("/content/{file}") },
+            "TypeIdentifier": if link { "Link" } else { "File" },
+            "LastModifiedDate": api::utc_iso(now - days * 86_400),
+        }))
+        .expect("demo topic");
+        topic.unread = unread;
+        let toc = s.content_cache.entry(course).or_insert_with(|| {
+            Arc::new(serde_json::from_value(serde_json::json!({ "Modules": [] })).expect("demo"))
+        });
+        let toc = Arc::make_mut(toc);
+        if toc.modules.is_empty() {
+            toc.modules.push(
+                serde_json::from_value(
+                    serde_json::json!({ "ModuleId": course, "Title": "Week 5", "Topics": [], "Modules": [] }),
+                )
+                .expect("demo module"),
+            );
+        }
+        toc.modules[0].topics.push(topic);
+    }
+    for (id, course, title, hours, submitted, score) in [
+        (
+            9201,
+            101,
+            "Practical 4: Deadlock Detection",
+            20,
+            false,
+            None,
+        ),
+        (9202, 103, "Lexer Assignment", 60, false, None),
+        (9203, 102, "Consensus Essay", 200, false, None),
+        (9204, 104, "Regression Report", 300, false, None),
+        (9205, 101, "Practical 3: Schedulers", 190, true, None),
+        (9206, 102, "Practical 2: Clocks", 190, true, None),
+        (9207, 103, "Missed Worksheet", -200, false, None),
+        (9208, 101, "The Back Button", -220, true, Some("99/100")),
+        (
+            9209,
+            104,
+            "Assessment 2 - Specification and Models",
+            -320,
+            true,
+            Some("45/50"),
+        ),
+        (
+            9210,
+            102,
+            "Assessment 1 - Portfolio",
+            -400,
+            true,
+            Some("47/50"),
+        ),
+    ] {
+        s.deadlines_cache.entry(course).or_default().push(Deadline {
+            id,
+            course_id: course,
+            kind: api::DeadlineKind::Assignment,
+            title: title.into(),
+            start_date: None,
+            due_date: Some(api::utc_iso(now + hours * 3_600)),
+            end_date: None,
+            url: String::new(),
+            submitted: Some(submitted),
+            score: score.map(str::to_owned),
+        });
+    }
+    for (id, course, title, days) in [
+        (9301, 101, "Lab moved to room 2.14", 1),
+        (9302, 104, "Welcome", 330),
+    ] {
+        let item = serde_json::from_value(serde_json::json!({
+            "Id": id,
+            "Title": title,
+            "Body": { "Text": title, "Html": format!("<p>{title}</p>") },
+            "StartDate": api::utc_iso(now - days * 86_400),
+            "IsPublished": true
+        }))
+        .expect("demo announcement");
+        s.news_cache.entry(course).or_default().push(item);
+    }
+    s.new_announcements.insert(9301);
+    s.bump_data_rev();
+}
+
+/// A document preview held at one point of its download.
+fn demo_scene_loading(s: &mut RustZone, label: &str, downloading: bool) {
+    demo_scene_populate(s);
+    // Waiting for the course list keeps the preview from starting real work.
+    s.fetches.listing = true;
+    let topic: Topic = serde_json::from_value(serde_json::json!({
+        "TopicId": 1009,
+        "Title": "Lecture 2 - Scheduling.pptx",
+        "Url": "/d2l/file/1009.pptx",
+        "TypeIdentifier": "File"
+    }))
+    .expect("demo topic");
+    s.open_doc_preview(Arc::new(topic));
+    if let Some(prev) = &mut s.doc_preview {
+        prev.pending_nav = None;
+        prev.progress = Some(LoadProgress {
+            label: label.into(),
+            detail: downloading.then(|| "696 KB / 999 KB   335 KB/s   1s left".into()),
+            fraction: downloading.then_some(0.7),
+        });
+    }
+}
+
 fn init_state() -> RustZone {
     let options = CLI_OPTIONS
         .get()
@@ -6843,6 +7391,19 @@ fn build_app_spec() -> AppSpec<RustZone> {
                 let id = s.transfers.begin("Case 2 — submission.zip".into());
                 s.transfers.update(id, 851_968, Some(2_302_616));
             }),
+            ("content", demo_scene_content),
+            ("grades", demo_scene_grades),
+            ("deadlines", demo_scene_deadlines),
+            ("dashboard-quizzes", |s| {
+                demo_scene_deadlines(s);
+                s.set_view(View::Courses);
+            }),
+            ("loading", |s| {
+                demo_scene_loading(s, "Downloading PPTX…", true)
+            }),
+            ("loading-start", |s| {
+                demo_scene_loading(s, "Opening PPTX…", false)
+            }),
             ("turnitin", |s| {
                 demo_scene_populate(s);
                 s.assignment = Some(AssignmentView {
@@ -6875,7 +7436,23 @@ fn build_app_spec() -> AppSpec<RustZone> {
                     drop_hover: false,
                     show_submission_form: false,
                     expanded_rubrics: Default::default(),
+                    flow: Default::default(),
                 });
+            }),
+            ("submission", |s| {
+                views::submission::demo_scene(s, "history")
+            }),
+            ("submission-new", |s| {
+                views::submission::demo_scene(s, "new")
+            }),
+            ("submission-form", |s| {
+                views::submission::demo_scene(s, "form")
+            }),
+            ("submission-upload", |s| {
+                views::submission::demo_scene(s, "upload")
+            }),
+            ("submission-done", |s| {
+                views::submission::demo_scene(s, "done")
             }),
             ("rubric", |s| {
                 demo_scene_populate(s);
@@ -6902,6 +7479,7 @@ fn build_app_spec() -> AppSpec<RustZone> {
                     drop_hover: false,
                     show_submission_form: false,
                     expanded_rubrics: Default::default(),
+                    flow: Default::default(),
                 });
             }),
             ("notifications", |s| {
@@ -6942,9 +7520,12 @@ fn build_app_spec() -> AppSpec<RustZone> {
                 demo_scene_populate(s);
                 s.open_settings();
             }),
+            ("quiz-attempts", demo_scene_quiz_attempts),
+            ("quiz-result", demo_scene_quiz_result),
             ("quiz", |s| {
                 demo_scene_populate(s);
                 s.quiz = Some(views::quiz::QuizSession {
+                    nav: None,
                     course_id: 101,
                     quiz_id: 443997,
                     summary: Some(quiz::QuizSummary {
@@ -7054,6 +7635,44 @@ fn build_app_spec() -> AppSpec<RustZone> {
                     pending_text_save: None,
                     error: None,
                 });
+                let page = s.quiz.as_mut().and_then(|q| q.page_data.as_mut()).unwrap();
+                let mut order = page.questions[1].clone();
+                order.kind = quiz::QuestionKind::Ordering;
+                order.prompt = "Put the statements of the factorial program in order.".into();
+                order.options.clear();
+                order.flagged = false;
+                order.inputs = [
+                    "return num * factorial(num-1); }",
+                    "}",
+                    "public int factorial(int num){",
+                ]
+                .into_iter()
+                .enumerate()
+                .map(|(ix, label)| quiz::AnswerField {
+                    name: format!("order{ix}"),
+                    label: label.into(),
+                    label_doc: None,
+                    value: String::new(),
+                    choices: (1..=3).map(|n| (n.to_string(), n.to_string())).collect(),
+                    multiline: false,
+                })
+                .collect();
+                for ix in 2..10 {
+                    let mut question = if ix == 2 {
+                        order.clone()
+                    } else {
+                        page.questions[0].clone()
+                    };
+                    question.number = ix + 1;
+                    if ix > 4 {
+                        question.selected_values.clear();
+                    }
+                    page.questions.push(question);
+                    page.nav_slots.push(quiz::QuizNavSlot {
+                        number: ix + 1,
+                        question_ix: Some(ix),
+                    });
+                }
             }),
         ],
         ..AppSpec::new("RustZone", (1240.0, 820.0), init_state, view)
@@ -7251,6 +7870,7 @@ mod assignment_submission_tests {
             success: None,
             selected_files: vec![PathBuf::from("work.pdf")],
             expanded_rubrics: Default::default(),
+            flow: Default::default(),
             pending_nav: None,
             drop_hover: false,
             show_submission_form: true,
@@ -8089,7 +8709,7 @@ mod assignment_submission_tests {
                     View::Deadlines,
                     CourseTab::Activity,
                     cache::ResourceViewMode::List,
-                    "deadline/other/101/",
+                    "deadline/undated/101/",
                 ),
                 (
                     View::Announcements,
@@ -8369,6 +8989,70 @@ mod assignment_submission_tests {
         }
     }
 
+    #[test]
+    fn unreachable_sign_in_can_be_retried_without_opening_a_window() {
+        let mut rt = runtime();
+        let s = &mut rt.state;
+        s.silent_reauth_tried = true;
+        s.has_saved_credentials = true;
+        s.auth_in_progress = true;
+        s.tx_msg
+            .try_send(AppMsg::AuthFinished {
+                silent: true,
+                from_credentials_form: false,
+                saved_username: None,
+                result: Ok(auth::LoginOutcome::Offline.into()),
+            })
+            .unwrap();
+        rt.update(|s, tx| {
+            s.poll(0.1, tx);
+        });
+        assert!(!rt.state.silent_reauth_tried);
+        assert!(!rt.state.auth_in_progress);
+        assert!(rt.state.error.as_deref().unwrap().contains("connection"));
+    }
+
+    #[test]
+    fn enter_signs_in_from_the_focused_credential_fields() {
+        for (onboarding, prefix) in [(true, "onboard"), (false, "settings")] {
+            let mut rt = runtime();
+            rt.set_viewport((1200.0, 800.0), 1.0);
+            rt.update(|s, tx| {
+                s.assignment = None;
+                s.onboarding_open = onboarding;
+                s.onboarding_step = 1;
+                s.onboarding_signed_in = false;
+                s.client = None;
+                s.settings_modal = !onboarding;
+                s.settings_tab = 1;
+                s.cred_username_edit = TextEdit::new("p1234567");
+                tx.instant();
+            });
+            let enter = || rune::KeyEvent {
+                key: rune::Key::Enter,
+                mods: Default::default(),
+            };
+            rt.frame(0.0);
+            rt.update(|_, tx| tx.focus(format!("{prefix}/username"), false));
+            rt.frame(0.1);
+            rt.key(enter());
+            rt.frame(0.2);
+            let password = format!("{prefix}/password");
+            rt.update(|s, tx| {
+                assert_eq!(tx.focused(), Some(password.as_str()));
+                assert!(!s.auth_in_progress);
+            });
+            rt.key(rune::KeyEvent {
+                key: rune::Key::Text("fixture".into()),
+                mods: Default::default(),
+            });
+            rt.frame(0.3);
+            rt.key(enter());
+            rt.frame(0.4);
+            assert!(rt.state.auth_in_progress, "{prefix}: Enter should sign in");
+        }
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn refresh_can_recheck_an_unavailable_keyring() {
@@ -8497,6 +9181,17 @@ mod assignment_submission_tests {
         for (id, kind) in jobs {
             assert_eq!(s.fetches.contains((id, kind)), visible.contains(&id));
         }
+        // The Grades page lists every year, whichever one the dashboard shows.
+        s.view = View::Grades;
+        s.queue_refresh();
+        assert!((1..=20).all(|id| s.fetches.contains((id, Grades))));
+        assert!(!s.fetches.contains((5, News)));
+        // A graded module from another year needs its picture too.
+        assert!(!s.fetches.contains((5, Image)));
+        s.grades_cache
+            .insert(5, vec![serde_json::from_str("{}").unwrap()]);
+        s.load_grade_picture(5);
+        assert!(s.fetches.contains((5, Image)));
     }
 
     #[test]

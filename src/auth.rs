@@ -29,9 +29,14 @@ pub enum LoginOutcome {
     NeedsInteractive(String),
     /// Supplied or saved DMU credentials were rejected by `idpedir.dmu.ac.uk` or Microsoft.
     InvalidCredentials,
+    /// The sign-in page could not be reached.
+    Offline,
     /// Sign-in was cancelled by the user before completion.
     Cancelled,
 }
+
+/// Told the number to enter in Microsoft Authenticator, or "" when there is none.
+pub type MfaPrompt = Arc<dyn Fn(&str) + Send + Sync>;
 
 #[derive(Clone)]
 pub struct LoginOptions {
@@ -45,6 +50,9 @@ pub struct LoginOptions {
     pub persist_override: bool,
     /// Optional cancellation flag polled during browser startup and monitoring.
     pub cancel: Option<Arc<AtomicBool>>,
+    /// Shows an Authenticator request to the user. With this set, a silent sign-in waits for
+    /// approval instead of giving up, which would send a second request from a new window.
+    pub on_mfa: Option<MfaPrompt>,
 }
 
 impl LoginOptions {
@@ -55,6 +63,7 @@ impl LoginOptions {
             use_saved_credentials: true,
             persist_override: false,
             cancel: None,
+            on_mfa: None,
         }
     }
 
@@ -65,6 +74,7 @@ impl LoginOptions {
             use_saved_credentials: true,
             persist_override: false,
             cancel: None,
+            on_mfa: None,
         }
     }
 }
@@ -76,6 +86,16 @@ pub struct LoginReport {
     pub credentials_saved: bool,
     /// Non-fatal warning if sign-in succeeded but persisting credentials to the keyring failed.
     pub keyring_warning: Option<String>,
+}
+
+impl From<LoginOutcome> for LoginReport {
+    fn from(outcome: LoginOutcome) -> Self {
+        Self {
+            outcome,
+            credentials_saved: false,
+            keyring_warning: None,
+        }
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -197,8 +217,38 @@ fn hex_decode(hex: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// Stores credentials in the system keyring without placing secrets on the command line.
+/// Marks saved credentials that DMU or Microsoft rejected. It outlives a restart, so an old
+/// password is not submitted on every launch until the account locks.
+fn rejected_marker() -> PathBuf {
+    cache::state_dir().join("saved-login-rejected")
+}
+
+fn saved_login_rejected() -> bool {
+    !cfg!(test) && rejected_marker().exists()
+}
+
+fn mark_saved_login_rejected() {
+    if !cfg!(test)
+        && let Err(e) = std::fs::write(rejected_marker(), "")
+    {
+        eprintln!("Could not remember the rejected sign-in: {e}");
+    }
+}
+
 pub fn save_credentials(username: &str, password: &str) -> Result<()> {
+    write_credentials(username, password)?;
+    let _ = std::fs::remove_file(rejected_marker());
+    Ok(())
+}
+
+pub fn clear_credentials() -> Result<()> {
+    erase_credentials()?;
+    let _ = std::fs::remove_file(rejected_marker());
+    Ok(())
+}
+
+/// Stores credentials in the system keyring without placing secrets on the command line.
+fn write_credentials(username: &str, password: &str) -> Result<()> {
     ensure!(
         crate::instance::dmu(),
         "Use interactive browser sign-in for this institution."
@@ -381,6 +431,7 @@ pub fn load_credentials() -> Option<SavedCredentials> {
 }
 
 pub(crate) const KEYRING_UNAVAILABLE: &str = "saved credentials unavailable in keyring";
+const NO_SAVED_LOGIN: &str = "no saved session or credentials";
 
 // Secret Service can start after the desktop. Only retry a quick miss while
 // restoring an existing session, never a password submission or a slow prompt.
@@ -430,7 +481,7 @@ pub fn saved_username() -> Option<String> {
     }
 }
 
-pub fn clear_credentials() -> Result<()> {
+fn erase_credentials() -> Result<()> {
     if !crate::instance::dmu() {
         return Ok(());
     }
@@ -965,6 +1016,7 @@ fn launch_and_monitor_browser(
     creds_rx: Option<&std::sync::mpsc::Receiver<Option<SavedCredentials>>>,
     fail_on_invalid_creds: bool,
     cancel: Option<&AtomicBool>,
+    on_mfa: Option<&MfaPrompt>,
     remove_profile_on_drop: bool,
 ) -> Result<MonitorResult> {
     crate::api::private_dir(profile)?;
@@ -1031,6 +1083,7 @@ fn launch_and_monitor_browser(
         creds_rx,
         fail_on_invalid_creds,
         cancel,
+        on_mfa,
     );
     #[cfg(target_os = "windows")]
     if matches!(result, Ok(MonitorResult::RetryableStartupExit(_))) {
@@ -1064,7 +1117,7 @@ pub fn browser_login(cookie_file: &Path, silent: bool) -> Result<LoginOutcome> {
 
 pub fn browser_login_with_options(
     cookie_file: &Path,
-    options: LoginOptions,
+    mut options: LoginOptions,
 ) -> Result<LoginReport> {
     let _login = LOGIN_IO.lock().unwrap_or_else(|e| e.into_inner());
     if options
@@ -1072,139 +1125,105 @@ pub fn browser_login_with_options(
         .as_ref()
         .is_some_and(|flag| flag.load(Ordering::Relaxed))
     {
-        return Ok(LoginReport {
-            outcome: LoginOutcome::Cancelled,
-            credentials_saved: false,
-            keyring_warning: None,
-        });
+        return Ok(LoginOutcome::Cancelled.into());
     }
+    let wants_saved = options.use_saved_credentials && options.credentials_override.is_none();
+    let rejected = wants_saved && saved_login_rejected();
+    if rejected {
+        options.use_saved_credentials = false;
+    }
+    let silent = options.silent;
+    let mut report = run_login(cookie_file, options)?;
+    if wants_saved {
+        if rejected && silent {
+            report.outcome = explain_rejected_login(report.outcome);
+        } else if report.outcome == LoginOutcome::InvalidCredentials {
+            mark_saved_login_rejected();
+        }
+    }
+    Ok(report)
+}
+
+/// The browser session could not sign in without the password, and the saved one is known to
+/// be wrong. Ask for a new one rather than opening a window.
+fn explain_rejected_login(outcome: LoginOutcome) -> LoginOutcome {
+    match outcome {
+        LoginOutcome::NeedsInteractive(reason)
+            if reason == KEYRING_UNAVAILABLE || reason == NO_SAVED_LOGIN =>
+        {
+            LoginOutcome::InvalidCredentials
+        }
+        other => other,
+    }
+}
+
+fn run_login(cookie_file: &Path, options: LoginOptions) -> Result<LoginReport> {
     #[cfg(target_os = "android")]
     {
+        use crate::android_bridge::WebLoginOutcome;
         let login_url = crate::instance::login().to_owned();
-        let mut previous_creds: Option<Option<SavedCredentials>> = None;
-        let mut keyring_warning = None;
-
-        if let Some(ref creds) = options.credentials_override
-            && crate::instance::dmu()
-        {
-            previous_creds = Some(load_credentials());
-            if let Err(e) = save_credentials(&creds.username, &creds.password) {
-                keyring_warning = Some(e.to_string());
-                previous_creds = None;
+        let use_saved = crate::instance::dmu() && options.use_saved_credentials;
+        // Typed credentials stay in memory. They reach the Keystore only after they work.
+        let supplied = match &options.credentials_override {
+            Some(creds) if crate::instance::dmu() => {
+                zeroize::Zeroizing::new(serde_json::to_string(creds)?)
             }
-        }
-
-        let restore_previous = |prev: Option<Option<SavedCredentials>>| {
-            if let Some(old) = prev {
-                match old {
-                    Some(c) => {
-                        let _ = save_credentials(&c.username, &c.password);
-                    }
-                    None => {
-                        let _ = clear_credentials();
-                    }
-                }
-            }
+            _ => Default::default(),
         };
-
-        let use_saved = crate::instance::dmu()
-            && (options.use_saved_credentials || options.credentials_override.is_some());
         let cancelled = || {
             options
                 .cancel
                 .as_ref()
                 .is_some_and(|flag| flag.load(Ordering::Relaxed))
         };
-        let result: Result<LoginOutcome> = (|| {
-            if cancelled() {
-                return Ok(LoginOutcome::Cancelled);
-            }
-            if options.silent {
-                if !has_saved_profile()
-                    && options.credentials_override.is_none()
-                    && (!use_saved || load_credentials().is_none())
-                {
-                    return Ok(LoginOutcome::NeedsInteractive(
-                        "no saved session or credentials".into(),
-                    ));
-                }
-                match crate::android_bridge::silent_webview_login(
-                    &login_url,
-                    Duration::from_secs(45),
-                    use_saved,
-                    options.cancel.as_deref(),
-                )? {
-                    crate::android_bridge::SilentLoginOutcome::Cookie(cookie_header) => {
-                        if verify_cookie_live(&cookie_header) {
-                            if cancelled() {
-                                return Ok(LoginOutcome::Cancelled);
-                            }
-                            cache::save_cookie_atomic(cookie_file, &cookie_header)?;
-                            Ok(LoginOutcome::SignedIn)
-                        } else {
-                            Ok(LoginOutcome::NeedsInteractive(
-                                "captured session was not accepted".into(),
-                            ))
-                        }
+        if options.silent
+            && !has_saved_profile()
+            && supplied.is_empty()
+            && (!use_saved || load_credentials().is_none())
+        {
+            return Ok(LoginOutcome::NeedsInteractive(NO_SAVED_LOGIN.into()).into());
+        }
+        let result = if options.silent {
+            crate::android_bridge::silent_webview_login(
+                &login_url,
+                Duration::from_secs(if options.on_mfa.is_some() { 170 } else { 45 }),
+                use_saved,
+                &supplied,
+                options.on_mfa.clone(),
+                options.cancel.as_deref(),
+            )
+        } else {
+            crate::android_bridge::webview_login(
+                &login_url,
+                Duration::from_secs(300),
+                use_saved,
+                &supplied,
+                options.cancel.as_deref(),
+            )
+        };
+        if cancelled() {
+            return Ok(LoginOutcome::Cancelled.into());
+        }
+        let outcome = match result? {
+            WebLoginOutcome::Cookie(cookie_header) => {
+                if verify_cookie_live(&cookie_header) {
+                    if cancelled() {
+                        return Ok(LoginOutcome::Cancelled.into());
                     }
-                    crate::android_bridge::SilentLoginOutcome::InvalidCredentials => {
-                        Ok(LoginOutcome::InvalidCredentials)
-                    }
-                    crate::android_bridge::SilentLoginOutcome::NeedsInteractive => {
-                        Ok(LoginOutcome::MfaRequired)
-                    }
-                }
-            } else {
-                let cookie_header = crate::android_bridge::webview_login(
-                    &login_url,
-                    Duration::from_secs(300),
-                    use_saved,
-                    options.cancel.as_deref(),
-                )?;
-                if !verify_cookie_live(&cookie_header) {
+                    cache::save_cookie_atomic(cookie_file, &cookie_header)?;
+                    LoginOutcome::SignedIn
+                } else if options.silent {
+                    LoginOutcome::NeedsInteractive("captured session was not accepted".into())
+                } else {
                     bail!("Captured Android WebView cookies were not accepted by LearningZone.");
                 }
-                if cancelled() {
-                    return Ok(LoginOutcome::Cancelled);
-                }
-                cache::save_cookie_atomic(cookie_file, &cookie_header)?;
-                Ok(LoginOutcome::SignedIn)
             }
-        })();
-
-        if cancelled() {
-            restore_previous(previous_creds);
-            return Ok(LoginReport {
-                outcome: LoginOutcome::Cancelled,
-                credentials_saved: false,
-                keyring_warning,
-            });
-        }
-        let outcome = match result {
-            Ok(outcome) => outcome,
-            Err(err) => {
-                restore_previous(previous_creds);
-                return Err(err);
-            }
+            WebLoginOutcome::InvalidCredentials => LoginOutcome::InvalidCredentials,
+            WebLoginOutcome::MfaRequired => LoginOutcome::MfaRequired,
+            WebLoginOutcome::Offline => LoginOutcome::Offline,
+            WebLoginOutcome::NeedsInteractive(reason) => LoginOutcome::NeedsInteractive(reason),
         };
-
-        let credentials_saved = if outcome == LoginOutcome::SignedIn {
-            if options.persist_override && options.credentials_override.is_some() {
-                previous_creds.is_some()
-            } else {
-                restore_previous(previous_creds);
-                false
-            }
-        } else {
-            restore_previous(previous_creds);
-            false
-        };
-
-        return Ok(LoginReport {
-            outcome,
-            credentials_saved,
-            keyring_warning,
-        });
+        return Ok(report_with_saved_override(outcome, &options));
     }
 
     #[cfg(not(target_os = "android"))]
@@ -1232,11 +1251,7 @@ pub fn browser_login_with_options(
             None
         };
         if options.silent && !profile.is_dir() && creds.is_none() {
-            return Ok(LoginReport {
-                outcome: LoginOutcome::NeedsInteractive("no saved session or credentials".into()),
-                credentials_saved: false,
-                keyring_warning: None,
-            });
+            return Ok(LoginOutcome::NeedsInteractive(NO_SAVED_LOGIN.into()).into());
         }
         let fail_on_invalid_creds = options.silent || options.credentials_override.is_some();
         let cancel = options.cancel.as_deref();
@@ -1252,6 +1267,7 @@ pub fn browser_login_with_options(
             async_creds_rx.as_ref(),
             fail_on_invalid_creds,
             cancel,
+            options.on_mfa.as_ref(),
             false,
         )? {
             MonitorResult::Outcome(outcome) => outcome,
@@ -1285,6 +1301,7 @@ pub fn browser_login_with_options(
                         None,
                         fail_on_invalid_creds,
                         cancel,
+                        options.on_mfa.as_ref(),
                         true,
                     )? {
                         MonitorResult::Outcome(outcome) => outcome,
@@ -1298,25 +1315,24 @@ pub fn browser_login_with_options(
             }
         };
 
-        let mut credentials_saved = false;
-        let mut keyring_warning = None;
-        if outcome == LoginOutcome::SignedIn
-            && options.persist_override
-            && crate::instance::dmu()
-            && let Some(ref creds) = options.credentials_override
-        {
-            match save_credentials(&creds.username, &creds.password) {
-                Ok(()) => credentials_saved = true,
-                Err(e) => keyring_warning = Some(e.to_string()),
-            }
-        }
-
-        Ok(LoginReport {
-            outcome,
-            credentials_saved,
-            keyring_warning,
-        })
+        Ok(report_with_saved_override(outcome, &options))
     }
+}
+
+/// Saves typed credentials once they have signed in successfully, when asked to.
+fn report_with_saved_override(outcome: LoginOutcome, options: &LoginOptions) -> LoginReport {
+    let mut report = LoginReport::from(outcome);
+    if report.outcome == LoginOutcome::SignedIn
+        && options.persist_override
+        && crate::instance::dmu()
+        && let Some(creds) = &options.credentials_override
+    {
+        match save_credentials(&creds.username, &creds.password) {
+            Ok(()) => report.credentials_saved = true,
+            Err(e) => report.keyring_warning = Some(e.to_string()),
+        }
+    }
+    report
 }
 
 fn pick_free_port() -> Result<u16> {
@@ -1360,6 +1376,17 @@ struct AutofillState {
     tile_attempts: u8,
     tile_last_at: Option<Instant>,
     idp_seen_without_creds_at: Option<Instant>,
+    mfa_since: Option<Instant>,
+    mfa_code: Option<String>,
+}
+
+/// How long a silent sign-in waits for an Authenticator approval.
+const MFA_WAIT: Duration = Duration::from_secs(90);
+
+/// The number in an "mfa-push:42" page result. It is shown to the user, so only digits pass.
+fn mfa_push_code(result: &str) -> Option<String> {
+    let code = result.strip_prefix("mfa-push:")?;
+    Some(code.chars().filter(char::is_ascii_digit).take(6).collect())
 }
 
 fn dmu_short_username(raw: &str) -> String {
@@ -1426,6 +1453,7 @@ fn monitor_cdp_for_cookies(
     creds_rx: Option<&std::sync::mpsc::Receiver<Option<SavedCredentials>>>,
     fail_on_invalid_creds: bool,
     cancel: Option<&AtomicBool>,
+    on_mfa: Option<&MfaPrompt>,
 ) -> Result<MonitorResult> {
     let agent: ureq::Agent = crate::api::network::agent_config_builder()
         .timeout_global(Some(Duration::from_secs(2)))
@@ -1509,7 +1537,13 @@ fn monitor_cdp_for_cookies(
                 && let Ok(mut page_ws) = CdpSocket::connect(&page_ws_url)
             {
                 let _ = page_ws.delete_learningzone_session_cookies(&mut page_req_id);
-                let _ = page_ws.navigate(&mut page_req_id, login_url);
+                if page_ws
+                    .navigate(&mut page_req_id, login_url)
+                    .is_ok_and(|ok| !ok)
+                {
+                    let _ = ws.close_browser(&mut req_id);
+                    return Ok(MonitorResult::Outcome(LoginOutcome::Offline));
+                }
                 cached_page_ws = Some((page_ws_url, page_ws));
                 navigated = true;
                 break;
@@ -1528,7 +1562,12 @@ fn monitor_cdp_for_cookies(
             let _ = ws.close_browser(&mut req_id);
             return Ok(MonitorResult::Outcome(LoginOutcome::Cancelled));
         }
-        if poll_start.elapsed() > timeout {
+        let timed_out = match autofill.mfa_since {
+            // Leave time for the redirects that follow an approval.
+            Some(since) if silent => since.elapsed() > MFA_WAIT + Duration::from_secs(30),
+            _ => poll_start.elapsed() > timeout,
+        };
+        if timed_out {
             if silent {
                 return Ok(MonitorResult::Outcome(LoginOutcome::NeedsInteractive(
                     "silent sign-in timed out".into(),
@@ -1616,6 +1655,7 @@ fn monitor_cdp_for_cookies(
                 step_silent,
                 fail_on_invalid_creds,
                 active_creds,
+                on_mfa,
                 &mut autofill,
             ) {
                 PageAction::Continue => {}
@@ -1678,6 +1718,7 @@ fn handle_page_step(
     silent: bool,
     fail_on_invalid_creds: bool,
     creds: Option<&SavedCredentials>,
+    on_mfa: Option<&MfaPrompt>,
     state: &mut AutofillState,
 ) -> PageAction {
     if !crate::instance::dmu() {
@@ -1731,6 +1772,7 @@ fn handle_page_step(
             };
             let js = format!(
                 r#"(() => {{
+                    if (location.origin !== 'https://idpedir.dmu.ac.uk') return 'wrong-origin';
                     if (document.readyState === 'loading') return 'loading';
                     const u = document.querySelector('#Ecom_User_ID, input[name="Ecom_User_ID"]');
                     const p = document.querySelector('#Ecom_Password, input[name="Ecom_Password"]');
@@ -1785,6 +1827,7 @@ fn handle_page_step(
                 if fail_on_invalid_creds {
                     return PageAction::InvalidCredentials;
                 }
+                mark_saved_login_rejected();
             }
         }
         return PageAction::Continue;
@@ -1820,6 +1863,7 @@ fn handle_page_step(
 
         let js = format!(
             r#"(() => {{
+                if (location.origin !== 'https://login.microsoftonline.com') return 'wrong-origin';
                 if (document.readyState === 'loading') return 'loading';
                 const isVisible = el => {{
                     if (!el) return false;
@@ -1847,6 +1891,12 @@ fn handle_page_step(
                     .filter(isVisible)
                     .map(el => (el.innerText || '').toLowerCase())
                     .join(' ');
+                if (['#idDiv_SAASTO_Title', '#idDiv_SAASDS_Title'].some(sel => isVisible(document.querySelector(sel)))) return 'mfa';
+                // An Authenticator request can be approved without touching this page.
+                const number = document.querySelector('#idRichContext_DisplaySign');
+                if (isVisible(number) || isVisible(document.querySelector('#idDiv_SAOTCAS_Title'))) {{
+                    return 'mfa-push:' + (isVisible(number) ? number.innerText.trim() : '');
+                }}
                 if (hasVisibleMfaEl || headingText.includes('approve sign in') || headingText.includes('enter code') || headingText.includes('verify your identity')) {{
                     return 'mfa';
                 }}
@@ -1922,9 +1972,27 @@ fn handle_page_step(
                     state.submitted_ms_pass = true;
                 }
                 Some("ms-invalid") if state.submitted_ms_pass => {
+                    let already_rejected = state.idp_finished;
                     state.idp_finished = true;
                     if fail_on_invalid_creds {
                         return PageAction::InvalidCredentials;
+                    }
+                    // Reported on every poll while the error is visible.
+                    if !already_rejected {
+                        mark_saved_login_rejected();
+                    }
+                }
+                Some(result) if result.starts_with("mfa-push:") => {
+                    let code = mfa_push_code(result);
+                    if let Some(show) = on_mfa
+                        && code != state.mfa_code
+                    {
+                        show(code.as_deref().unwrap_or_default());
+                        state.mfa_code = code;
+                    }
+                    let since = state.mfa_since.get_or_insert_with(Instant::now);
+                    if silent && (on_mfa.is_none() || since.elapsed() > MFA_WAIT) {
+                        return PageAction::MfaRequired;
                     }
                 }
                 Some("mfa") if silent => {
@@ -2007,8 +2075,7 @@ fn build_learningzone_cookie_header(cookies: &[CdpCookie]) -> Option<String> {
     (!header.is_empty()).then_some(header)
 }
 
-#[cfg(target_os = "android")]
-fn verify_cookie_live(cookie_header: &str) -> bool {
+pub(crate) fn verify_cookie_live(cookie_header: &str) -> bool {
     verify_cookie_live_with(crate::api::network::shared_agent(), cookie_header)
 }
 
@@ -2343,13 +2410,16 @@ impl CdpSocket {
         Ok(())
     }
 
-    fn navigate(&mut self, req_id: &mut u64, url: &str) -> Result<()> {
-        let _ = self.call_with_params(
+    /// Returns false when the browser could not load the page at all.
+    fn navigate(&mut self, req_id: &mut u64, url: &str) -> Result<bool> {
+        let reply = self.call_with_params(
             req_id,
             "Page.navigate",
             Some(serde_json::json!({ "url": url })),
         )?;
-        Ok(())
+        Ok(!reply["result"]["errorText"]
+            .as_str()
+            .is_some_and(|e| e.starts_with("net::") && e != "net::ERR_ABORTED"))
     }
 
     fn close_browser(&mut self, req_id: &mut u64) -> Result<()> {
@@ -2438,6 +2508,31 @@ mod tests {
             domain: "learningzone.dmu.ac.uk".into(),
         }];
         assert!(build_learningzone_cookie_header(&cookies).is_none());
+    }
+
+    #[test]
+    fn a_rejected_saved_login_asks_for_a_new_password() {
+        for reason in [KEYRING_UNAVAILABLE, NO_SAVED_LOGIN] {
+            assert_eq!(
+                explain_rejected_login(LoginOutcome::NeedsInteractive(reason.into())),
+                LoginOutcome::InvalidCredentials
+            );
+        }
+        for other in [
+            LoginOutcome::SignedIn,
+            LoginOutcome::Offline,
+            LoginOutcome::NeedsInteractive("silent sign-in timed out".into()),
+        ] {
+            assert_eq!(explain_rejected_login(other.clone()), other);
+        }
+    }
+
+    #[test]
+    fn mfa_number_is_digits_only() {
+        assert_eq!(mfa_push_code("mfa-push:42").as_deref(), Some("42"));
+        assert_eq!(mfa_push_code("mfa-push:").as_deref(), Some(""));
+        assert_eq!(mfa_push_code("mfa-push:<b>7").as_deref(), Some("7"));
+        assert_eq!(mfa_push_code("mfa"), None);
     }
 
     #[test]

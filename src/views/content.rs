@@ -648,7 +648,7 @@ impl RustZone {
                     _ => format!("Downloading {}…", kind),
                 },
                 detail: None,
-                fraction: Some(0.05),
+                fraction: None,
             },
         );
         let client = self.client.clone();
@@ -658,7 +658,8 @@ impl RustZone {
         let tx = self.tx_msg.clone();
         let waker = self.waker.clone();
         inspector_pool().submit(move || {
-            if download_cancel.load(Ordering::Acquire) || gen_counter.load(Ordering::Relaxed) != my_gen
+            if download_cancel.load(Ordering::Acquire)
+                || gen_counter.load(Ordering::Relaxed) != my_gen
             {
                 return;
             }
@@ -3085,6 +3086,7 @@ impl RustZone {
                             label,
                             detail,
                             frac,
+                            Some(self.loading_art(&topic.kind())),
                             false,
                         )
                         .pb(bottom + 48.0),

@@ -18,6 +18,10 @@ RustZone stores a local sign-in session and may retain a dedicated browser profi
 
 The notification panel stores local read markers and grade change detection times. RustZone stores pending read acknowledgements with learner and course identifiers to retry on refresh. If you configure a shared study directory, your chosen file sync service may transfer notes, draft text, attachment paths and completion marks. Grade exports and bulk downloads can contain private student information. Store them in a location approved by your institution.
 
+RustZone can check LearningZone in the background, on a timer while it is open and, if you use the Linux timer or the Android app, while it is closed. These checks use your saved session and, if you saved them, your sign-in details to renew it. You can turn them off in Settings. To avoid repeating a notification, RustZone stores a local record of the ones it has sent. Notifications can show course names, titles and that a grade was posted, and your operating system may show them on the lock screen. The Android widget stores your next deadlines on the device and shows them on your home screen.
+
+The lecturer At risk list is worked out on your device from the classlist and submissions when you open it. RustZone does not save it.
+
 You can clear saved credentials and cached previews in Settings. Saved sessions and other local data can be removed by deleting RustZone’s local app data. Files you saved elsewhere can be deleted separately. Removing local data leaves records already held by LearningZone in your university account. For access to or deletion of those records, contact DMU.
 
 ## Updates and external services

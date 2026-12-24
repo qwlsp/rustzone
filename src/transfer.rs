@@ -26,43 +26,26 @@ impl Download {
             .map(|total| (self.downloaded as f64 / total as f64).clamp(0.0, 1.0) as f32)
     }
 
-    fn detail(&self, elapsed: Duration) -> String {
-        let mut detail = match self.total.filter(|&total| total > 0) {
-            Some(total) => format!(
-                "{} / {}",
-                cache::format_bytes(self.downloaded),
-                cache::format_bytes(total)
-            ),
-            None if self.downloaded > 0 => {
-                format!(
-                    "{} {}",
-                    cache::format_bytes(self.downloaded),
-                    if self.uploading {
-                        "uploaded"
-                    } else {
-                        "downloaded"
-                    }
-                )
-            }
-            None => return "Connecting…".into(),
-        };
+    /// Amount, speed and time left, each shown as its own item.
+    fn facts(&self, elapsed: Duration) -> Vec<String> {
+        let sent = cache::format_bytes(self.downloaded);
+        let mut facts = vec![match self.total.filter(|&total| total > 0) {
+            Some(total) => format!("{sent} of {}", cache::format_bytes(total)),
+            None if self.downloaded > 0 && self.uploading => format!("{sent} uploaded"),
+            None if self.downloaded > 0 => format!("{sent} downloaded"),
+            None => return vec!["Connecting…".into()],
+        }];
         if self.fraction() == Some(1.0) {
-            return format!("{detail} · Finishing…");
-        }
-        if elapsed.as_secs_f64() >= 0.5 && self.downloaded > 0 {
+            facts.push("Finishing…".into());
+        } else if elapsed.as_secs_f64() >= 0.5 && self.downloaded > 0 {
             let speed = self.downloaded as f64 / elapsed.as_secs_f64();
-            detail.push_str(&format!(" · {}/s", cache::format_bytes(speed as u64)));
+            facts.push(format!("{}/s", cache::format_bytes(speed as u64)));
             if let Some(total) = self.total.filter(|&total| total > self.downloaded) {
                 let seconds = ((total - self.downloaded) as f64 / speed).ceil() as u64;
-                let remaining = if seconds < 60 {
-                    format!("{seconds}s")
-                } else {
-                    format!("{}m {}s", seconds / 60, seconds % 60)
-                };
-                detail.push_str(&format!(" · {remaining} left"));
+                facts.push(time_left(seconds));
             }
         }
-        detail
+        facts
     }
 }
 
@@ -70,6 +53,14 @@ impl Download {
 pub struct Transfers {
     next_id: u64,
     active: BTreeMap<u64, Download>,
+}
+
+pub(crate) fn time_left(seconds: u64) -> String {
+    if seconds < 60 {
+        format!("{seconds}s left")
+    } else {
+        format!("{}m {}s left", seconds / 60, seconds % 60)
+    }
 }
 
 impl Transfers {
@@ -104,6 +95,15 @@ impl Transfers {
         }
     }
 
+    /// Fraction sent and the facts line of a running transfer.
+    pub fn progress(&self, id: u64) -> Option<(Option<f32>, Vec<String>)> {
+        let transfer = self.active.get(&id)?;
+        Some((
+            transfer.fraction(),
+            transfer.facts(transfer.started.elapsed()),
+        ))
+    }
+
     pub fn finish(&mut self, id: u64) -> bool {
         self.active.remove(&id).is_some()
     }
@@ -124,6 +124,29 @@ pub fn reporter(
             waker();
         }
     }
+}
+
+fn facts_row(key: String, facts: Vec<String>, gap: f32) -> El {
+    let p = palette();
+    let mut line = row()
+        .key(key)
+        .min_w(0.0)
+        .items_center()
+        .flex_wrap()
+        .gap(gap);
+    for (ix, fact) in facts.into_iter().enumerate() {
+        line = line.child(
+            text(fact)
+                .font(font_ui(10.5, 400.0))
+                .color(if ix == 0 {
+                    tint(p.foreground, 0xc8)
+                } else {
+                    tint(p.foreground, 0x90)
+                })
+                .shrink_by(0.0),
+        );
+    }
+    line
 }
 
 impl RustZone {
@@ -151,7 +174,14 @@ impl RustZone {
             .box_shadow(modal_shadow())
             .transition(motion::toast_transition())
             .transition_motion(motion::pop(), motion::snappy());
-        if let Some((id, download)) = self.transfers.active.last_key_value() {
+        // The assignment page draws its own upload, so the toast leaves that one out.
+        let mut elsewhere = self
+            .transfers
+            .active
+            .iter()
+            .rev()
+            .filter(|(id, _)| !self.assignment_shows_transfer(**id));
+        if let Some((id, download)) = elsewhere.next() {
             let direction = if download.uploading {
                 "upload"
             } else {
@@ -166,9 +196,10 @@ impl RustZone {
             let percent = fraction.map_or("…".into(), |value| {
                 format!("{:.0}%", (value * 100.0).floor())
             });
-            let mut detail = download.detail(download.started.elapsed());
-            if self.transfers.active.len() > 1 {
-                detail.push_str(&format!(" · {} transfers", self.transfers.active.len()));
+            let mut facts = download.facts(download.started.elapsed());
+            let others = elsewhere.count();
+            if others > 0 {
+                facts.push(format!("{} transfers", others + 1));
             }
             let mut bar =
                 crate::ui::progress_bar(format!("{direction}/progress/{id}"), fraction, 3.0)
@@ -229,16 +260,7 @@ impl RustZone {
                             .w_full()
                             .items_center()
                             .gap(8.0)
-                            .child(
-                                text(detail)
-                                    .key(format!("{direction}/detail"))
-                                    .font(font_ui(10.5, 400.0))
-                                    .color(rgb(p.muted))
-                                    .grow(1.0)
-                                    .min_w(0.0)
-                                    .wrap_anywhere()
-                                    .max_lines(2),
-                            )
+                            .child(facts_row(format!("{direction}/detail"), facts, 10.0).grow(1.0))
                             .child(
                                 text(percent)
                                     .key(format!("{direction}/percent"))
@@ -267,13 +289,7 @@ impl RustZone {
                                         .truncate()
                                         .help(&download.label),
                                 )
-                                .child(
-                                    text(detail)
-                                        .key(format!("{direction}/detail"))
-                                        .font(font_ui(10.5, 400.0))
-                                        .color(rgb(p.muted))
-                                        .truncate(),
-                                ),
+                                .child(facts_row(format!("{direction}/detail"), facts, 16.0)),
                         )
                         .child(
                             text(percent)
@@ -327,15 +343,16 @@ mod tests {
         assert_eq!(jobs.active[&id].fraction(), None);
         assert!(
             jobs.active[&id]
-                .detail(Duration::ZERO)
+                .facts(Duration::ZERO)
+                .concat()
                 .contains("downloaded")
         );
         jobs.update(id, 1_048_576, Some(4_194_304));
         assert_eq!(jobs.active[&id].fraction(), Some(0.25));
         assert!(
             jobs.active[&id]
-                .detail(Duration::from_secs(2))
-                .contains("6s left")
+                .facts(Duration::from_secs(2))
+                .contains(&"6s left".into())
         );
         jobs.update(id, 500, Some(400));
         assert_eq!(jobs.active[&id].fraction(), Some(1.0));

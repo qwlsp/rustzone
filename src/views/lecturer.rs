@@ -691,6 +691,13 @@ impl RustZone {
                 "Classlist",
                 "Enrolled students & staff",
             ),
+            (
+                "cmnav/at-risk",
+                ManageTab::AtRisk,
+                "eye",
+                "At risk",
+                "Missing work & low marks",
+            ),
         ];
         let mut items = col().key("cmnav/teach-menu/items").w_full().gap(2.0).child(
             el().px(10.0).pt(4.0).pb(6.0).child(
@@ -746,12 +753,14 @@ impl RustZone {
             ManageTab::Items,
             ManageTab::Marking,
             ManageTab::Classlist,
+            ManageTab::AtRisk,
         ];
         let keys = [
             "cmnav/create",
             "cmnav/manage",
             "cmnav/marking",
             "cmnav/classlist",
+            "cmnav/at-risk",
         ];
         let count = tabs.len();
         let current = self.lecturer.teach_menu_selected.min(count - 1);

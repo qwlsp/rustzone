@@ -446,7 +446,8 @@ impl RustZone {
                 .unwrap_or("Preparing preview…");
             let detail = prev.progress.as_ref().and_then(|pr| pr.detail.as_deref());
             let fraction = prev.progress.as_ref().and_then(|pr| pr.fraction);
-            crate::ui::progress_card("spinner/preview", label, detail, fraction, false)
+            let art = self.loading_art(&prev.kind);
+            crate::ui::progress_card("spinner/preview", label, detail, fraction, Some(art), false)
         } else if let Some(err) = &prev.error {
             col()
                 .w_full()

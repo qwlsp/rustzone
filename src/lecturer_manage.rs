@@ -19,6 +19,7 @@ pub enum ManageTab {
     Items,
     Marking,
     Classlist,
+    AtRisk,
 }
 
 #[derive(Clone, Debug)]
@@ -122,6 +123,7 @@ pub struct Management {
     pub score: TextEdit,
     pub feedback: TextEdit,
     pub members: Vec<ClassMember>,
+    pub risk: Option<crate::risk::Report>,
     pub search: TextEdit,
     pub pending_mutation: bool,
     pub feedback_files: Vec<std::path::PathBuf>,
@@ -166,6 +168,18 @@ impl Management {
     }
     pub fn dirty(&self) -> bool {
         self.item_dirty() || self.marking_dirty()
+    }
+    /// The next submission without a published mark, wrapping past the end of the list.
+    pub fn next_unmarked(&self) -> Option<usize> {
+        let count = self.entries.len();
+        let start = self.selected_entry.map_or(0, |i| i + 1);
+        (0..count)
+            .map(|i| (start + i) % count)
+            .filter(|&i| Some(i) != self.selected_entry)
+            .find(|&i| {
+                let entry = &self.entries[i];
+                entry.feedback["IsGraded"].as_bool() != Some(true) && !entry.submissions.is_empty()
+            })
     }
     pub fn select_entry(&mut self, index: usize) {
         if self.loading {
@@ -215,6 +229,10 @@ pub enum ManageData {
         entries: Vec<MarkingEntry>,
     },
     Classlist(Vec<ClassMember>),
+    AtRisk {
+        report: crate::risk::Report,
+        folders: Vec<ManagedItem>,
+    },
     Feedback {
         index: usize,
         value: Value,
@@ -981,6 +999,10 @@ impl RustZone {
             ManageTab::Classlist => self.run_lecturer_management(false, |c, id| {
                 Ok(ManageData::Classlist(c.teaching_classlist(id)?))
             }),
+            ManageTab::AtRisk => {
+                self.lecturer.manage.risk = None;
+                self.run_lecturer_management(false, |c, id| c.at_risk(id));
+            }
         }
     }
     pub fn load_lecturer_items(&mut self, kind: Kind) {
@@ -1092,6 +1114,47 @@ impl RustZone {
                 entries: entries?,
             })
         });
+    }
+    pub fn mark_next(&mut self) {
+        match self.lecturer.manage.next_unmarked() {
+            Some(index) => {
+                self.lecturer.manage.select_entry(index);
+                self.lecturer_active_criterion = 0;
+                self.lecturer.active_dropdown = None;
+            }
+            None => self.push_toast("No other submissions need marking"),
+        }
+    }
+    /// Comments whose title or text contains the filter, with their position in the bank.
+    pub fn matching_snippets(&self) -> Vec<usize> {
+        let query = self.snippet_filter.text.trim().to_lowercase();
+        self.lecturer_snippets
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| {
+                s.label.to_lowercase().contains(&query) || s.body.to_lowercase().contains(&query)
+            })
+            .map(|(i, _)| i)
+            .collect()
+    }
+    pub fn insert_snippet(&mut self, index: usize) {
+        let Some(snippet) = self.lecturer_snippets.items.get(index) else {
+            return;
+        };
+        let feedback = &mut self.lecturer.manage.feedback;
+        if !feedback.text.trim().is_empty() {
+            feedback.insert("\n");
+        }
+        feedback.insert(&snippet.body);
+        self.snippet_filter.clear();
+    }
+    pub fn toggle_snippet_form(&mut self) {
+        self.snippet_form_open = !self.snippet_form_open;
+        // Feedback that is worth reusing is usually already written.
+        if self.snippet_form_open && self.snippet_body_edit.text.trim().is_empty() {
+            self.snippet_body_edit = TextEdit::new(self.lecturer.manage.feedback.text.trim());
+        }
     }
     pub fn save_lecturer_feedback(&mut self, publish: bool) {
         let m = &self.lecturer.manage;
@@ -1262,6 +1325,10 @@ impl RustZone {
                         m.selected_entry = None;
                     }
                     ManageData::Classlist(members) => m.members = members,
+                    ManageData::AtRisk { report, folders } => {
+                        m.risk = Some(report);
+                        m.folders = folders;
+                    }
                     ManageData::FeedbackFiles { index, saved } => {
                         if let Some(entry) = m.entries.get_mut(index) {
                             entry.feedback = saved.feedback;

@@ -132,6 +132,26 @@ impl RustZone {
             ManageTab::Classlist => {
                 m.members = members();
             }
+            ManageTab::AtRisk => {
+                let classlist: Vec<_> = (1..=4)
+                    .map(|i| {
+                        json!({"Identifier": (9000 + i).to_string(),
+                            "DisplayName": format!("Sample learner {i:03}"),
+                            "ClasslistRoleDisplayName": "Learner",
+                            "LastAccessed": "2026-12-10T08:30:00Z"})
+                    })
+                    .collect();
+                let folder = items(Kind::Assignment).remove(0);
+                let mut marked = entries();
+                marked[1].feedback["IsGraded"] = json!(true);
+                marked[1].feedback["Score"] = json!(34.0);
+                m.folders = vec![folder.clone()];
+                m.risk = Some(crate::risk::build(
+                    &classlist,
+                    vec![(folder, Some(marked))],
+                    crate::api::parse_iso_unix("2026-12-19T00:00:00Z").unwrap_or_default(),
+                ));
+            }
         }
     }
     pub fn debug_save_lecturer_draft(&mut self) {
@@ -375,6 +395,146 @@ mod tests {
         });
         assert!(rt.state.lecturer.manage.loading);
         assert!(rt.state.lecturer.manage.error.is_none());
+    }
+
+    fn press(rt: &mut rune::Runtime<RustZone>, key: rune::Key) {
+        rt.update(|s, tx| {
+            s.on_key(&event(key), tx);
+        });
+    }
+
+    fn event(key: rune::Key) -> rune::KeyEvent {
+        rune::KeyEvent {
+            key,
+            mods: Default::default(),
+        }
+    }
+
+    #[test]
+    fn n_walks_through_unmarked_work_without_losing_feedback() {
+        let mut state = app();
+        state.set_course_tab(crate::CourseTab::Teaching(ManageTab::Marking));
+        state.load_marking_submissions(501);
+        let mut rt = rune::Runtime::new(
+            state,
+            crate::view,
+            (1240.0, 900.0),
+            rune::Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        let n = || rune::Key::Text("n".into());
+        let selected = |rt: &rune::Runtime<RustZone>| rt.state.lecturer.manage.selected_entry;
+        assert!(rt.find("lecturer/marking/start").is_some());
+        press(&mut rt, n());
+        assert_eq!(selected(&rt), Some(1), "the first one is already marked");
+        press(&mut rt, n());
+        assert_eq!(selected(&rt), Some(2));
+        press(&mut rt, n());
+        assert_eq!(selected(&rt), Some(1), "wraps around");
+        rt.update(|s, _| s.lecturer.manage.feedback.insert("Draft"));
+        press(&mut rt, n());
+        assert_eq!(selected(&rt), Some(1), "unsaved feedback stays open");
+        assert!(rt.state.lecturer.manage.error.is_some());
+        rt.update(|s, _| {
+            s.discard_lecturer_changes();
+            s.lecturer.manage.entries[2].submissions.clear();
+        });
+        press(&mut rt, n());
+        assert_eq!(
+            selected(&rt),
+            Some(1),
+            "nothing was handed in for the other"
+        );
+        assert!(rt.state.toast.is_some());
+    }
+
+    #[test]
+    fn saved_comments_can_be_found_and_inserted_from_the_keyboard() {
+        let mut state = app();
+        state.lecturer_snippets = Default::default();
+        state.set_course_tab(crate::CourseTab::Teaching(ManageTab::Marking));
+        state.load_marking_submissions(501);
+        state.lecturer.manage.select_entry(1);
+        let mut rt = rune::Runtime::new(
+            state,
+            crate::view,
+            (1240.0, 1400.0),
+            rune::Env::new(true, 1.0),
+        );
+        rt.on_key = Some(|s, event, tx| s.on_key(event, tx));
+        rt.frame(0.0);
+        rt.key(event(rune::Key::Text("c".into())));
+        rt.frame(1.0);
+        // "n" and "c" are ordinary letters while typing.
+        for c in "boundary and".chars() {
+            rt.key(event(rune::Key::Text(c.to_string())));
+        }
+        rt.frame(1.5);
+        assert_eq!(rt.state.snippet_filter.text, "boundary and");
+        assert_eq!(rt.state.lecturer.manage.selected_entry, Some(1));
+        rt.frame(2.0);
+        assert!(rt.find("lecturer/snippet/2").is_some());
+        assert!(rt.find("lecturer/snippet/0").is_none());
+        rt.key(event(rune::Key::Enter));
+        rt.frame(3.0);
+        assert!(rt.state.lecturer.manage.feedback.text.contains("boundary"));
+        assert!(rt.state.snippet_filter.text.is_empty());
+        rt.update(|s, tx| {
+            assert_eq!(tx.focused(), Some("lecturer/marking/feedback"));
+            s.toggle_snippet_form();
+        });
+        assert!(rt.state.snippet_body_edit.text.contains("boundary"));
+    }
+
+    #[test]
+    fn a_long_at_risk_list_only_builds_the_rows_in_view() {
+        let mut state = app();
+        state.set_course_tab(crate::CourseTab::Teaching(ManageTab::AtRisk));
+        let report = state.lecturer.manage.risk.as_mut().unwrap();
+        let student = report.students[3].clone();
+        report.students = (0..200)
+            .map(|id| crate::risk::Student {
+                id,
+                ..student.clone()
+            })
+            .collect();
+        let mut rt = rune::Runtime::new(
+            state,
+            crate::view,
+            (1240.0, 700.0),
+            rune::Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.frame(1.0);
+        assert!(rt.presented("lecturer/risk/student/0").is_some());
+        assert!(rt.presented("lecturer/risk/student/199").is_none());
+    }
+
+    #[test]
+    fn at_risk_students_are_listed_and_lead_to_their_assignment() {
+        for (w, h) in [(390.0, 840.0), (1240.0, 900.0)] {
+            let mut state = app();
+            state.set_course_tab(crate::CourseTab::Teaching(ManageTab::AtRisk));
+            let mut rt = rune::Runtime::new(state, crate::view, (w, h), rune::Env::new(true, 1.0));
+            rt.frame(0.0);
+            rt.frame(1.0);
+            // One failed, one never submitted. The others are fine or waiting for a mark.
+            for id in [9002, 9004] {
+                let (r, _) = rt
+                    .presented(&format!("lecturer/risk/{id}/501"))
+                    .unwrap_or_else(|| panic!("{w} missing {id}"));
+                assert!(r[0] >= 0.0 && r[0] + r[2] <= w, "{w} {r:?}");
+            }
+            assert!(rt.find("lecturer/risk/student/9001").is_none());
+            assert!(rt.find("lecturer/risk/student/9003").is_none());
+            rt.click("lecturer/risk/9002/501");
+            rt.frame(2.0);
+            assert_eq!(
+                rt.state.course_tab,
+                crate::CourseTab::Teaching(ManageTab::Marking)
+            );
+            assert_eq!(rt.state.lecturer.manage.folder.as_ref().unwrap().id, 501);
+        }
     }
 
     #[test]

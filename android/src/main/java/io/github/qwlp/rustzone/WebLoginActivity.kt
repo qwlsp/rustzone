@@ -9,6 +9,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.ViewGroup
@@ -41,6 +42,8 @@ class WebLoginActivity : Activity() {
     private var initialCookie: String? = null
     private var clickedLzSso: Boolean = false
     private var submittedIdp: Boolean = false
+    private var submittedAtMs: Long = 0L
+    private var visitedIdp: Boolean = false
     private var submittedMsEmail: Boolean = false
     private var submittedMsPass: Boolean = false
     private var clickedKmsi: Boolean = false
@@ -182,7 +185,7 @@ class WebLoginActivity : Activity() {
 
         val useSaved = intent.getBooleanExtra("useSaved", false)
         RustZoneBridge.io.execute {
-            val creds = if (useSaved) CredentialStore.loadParsed(applicationContext) else null
+            val creds = supplied ?: if (useSaved) CredentialStore.loadParsed(applicationContext) else null
             mainHandler.post {
                 if (!isDestroyed && !isFinishing) {
                     savedCreds = creds
@@ -213,20 +216,28 @@ class WebLoginActivity : Activity() {
             return
         }
         if (host == "idpedir.dmu.ac.uk") {
+            visitedIdp = true
             val c = savedCreds ?: return
             if (!submittedIdp) {
                 webView.evaluateJavascript(WebAuthAutomation.buildIdpAutofillJs(c)) { res ->
                     if (!completed && WebAuthAutomation.decodeEvalResult(res) == "submitted") {
                         submittedIdp = true
+                        submittedAtMs = SystemClock.uptimeMillis()
+                    }
+                }
+            } else if (SystemClock.uptimeMillis() - submittedAtMs > 2500L) {
+                webView.evaluateJavascript(WebAuthAutomation.IDP_CHECK_ERROR_JS) { res ->
+                    if (!completed && WebAuthAutomation.decodeEvalResult(res) == "invalid") {
+                        finishCancelled(INVALID_CREDENTIALS)
                     }
                 }
             }
         } else if (host == "login.microsoftonline.com") {
             val js = WebAuthAutomation.buildMicrosoftStepJs(
                 clickKmsi = !clickedKmsi,
-                clickTile = !clickedTile,
-                fillEmail = !submittedMsEmail && savedCreds != null,
-                fillPass = !submittedMsPass && savedCreds != null,
+                clickTile = !visitedIdp && !clickedTile,
+                fillEmail = !visitedIdp && !submittedMsEmail && savedCreds != null,
+                fillPass = !visitedIdp && !submittedMsPass && savedCreds != null,
                 creds = savedCreds,
             )
             webView.evaluateJavascript(js) { res ->
@@ -236,6 +247,7 @@ class WebLoginActivity : Activity() {
                     "tile-clicked" -> clickedTile = true
                     "email-submitted" -> submittedMsEmail = true
                     "pass-submitted" -> submittedMsPass = true
+                    "ms-invalid" -> if (submittedMsPass) finishCancelled(INVALID_CREDENTIALS)
                 }
             }
         }
@@ -324,9 +336,15 @@ class WebLoginActivity : Activity() {
     }
 
     companion object {
+        /** Credentials typed in RustZone for this attempt. Never written to disk. */
+        @Volatile
+        var supplied: CredentialStore.Credentials? = null
+
         const val EXTRA_URL = "io.github.qwlp.rustzone.EXTRA_URL"
         const val EXTRA_COOKIE = "io.github.qwlp.rustzone.EXTRA_COOKIE"
         const val EXTRA_ERROR = "io.github.qwlp.rustzone.EXTRA_ERROR"
+        /** Matched by `nativeOnWebLoginResult`, which reports it as a rejected password. */
+        private const val INVALID_CREDENTIALS = "invalid_credentials"
         private const val LEARNINGZONE_ORIGIN = "https://learningzone.dmu.ac.uk"
         private const val DEFAULT_URL = "$LEARNINGZONE_ORIGIN/d2l/home"
     }

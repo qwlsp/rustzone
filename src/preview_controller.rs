@@ -156,7 +156,7 @@ impl RustZone {
                 Some(LoadProgress {
                     label: format!("Opening {}…", kind),
                     detail: None,
-                    fraction: Some(0.05),
+                    fraction: None,
                 })
             }),
             error: None,

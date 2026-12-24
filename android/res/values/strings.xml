@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="widget_name">Upcoming deadlines</string>
+    <string name="widget_description">Your next assignments, quizzes and events</string>
+    <string name="widget_refresh">Update deadlines</string>
+</resources>

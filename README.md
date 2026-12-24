@@ -14,12 +14,16 @@ A fast, native Brightspace and DMU LearningZone client for students and lecturer
 - Submit assignments, take quizzes, view rubrics, and export deadlines to `.ics`
 - Save local Markdown study notes per topic and sync whole courses for offline use
 - Jump anywhere with `Ctrl+K` global search
+- Get system notifications for new grades, feedback, and announcements, and reminders before deadlines at the times you choose
+- See your next deadlines in an Android home screen widget
 
 ### For lecturers
 - Automatically enabled on courses where your account has a teaching role
 - Create and edit modules, HTML lessons, announcements, assignments, and quizzes
 - Upload resources, manage visibility and release conditions, and save local drafts
 - Grade individual and group submissions with scores, feedback, rubrics, and file attachments
+- Go straight to the next unmarked submission with `N`, and find a saved comment with `C`
+- List students with missing work or low marks in **At risk**
 - Search the classlist and export gradebook items to CSV
 
 ![RustZone lecturer workspace](docs/screenshots/lecturer.png)
@@ -53,6 +57,19 @@ Linux video playback uses GStreamer with the base, good, and libav plugins. Sour
   ```
 - **Synced notes and drafts**: Set `RUSTZONE_STUDY_DIR` to an absolute path in your synced folder to store Markdown notes, lecturer drafts, and completion marks there
 
+## Notifications and background checks
+
+RustZone checks for updates every 30 minutes while it is open. Turn notifications or background checks off, and pick reminder times, in **Settings > Alerts**.
+
+- **Linux**: To check while RustZone is closed too, turn on the systemd user timer that comes with the package:
+  ```sh
+  systemctl --user enable --now rustzone-sync.timer
+  ```
+  The timer runs `rustzone --sync`, which does one check without opening a window. Outside a package install, copy both `packaging/rustzone-sync.*` files to `~/.config/systemd/user` and change the path in `ExecStart`.
+- **Android**: Checks run about once an hour, also while RustZone is closed. Add the **Upcoming deadlines** widget from your home screen's widget list.
+
+If your session expires, RustZone tries once to renew it without a window, using your saved sign-in. If that fails, it sends one notification asking you to sign in.
+
 ## Keyboard shortcuts
 
 Use Space to play or pause media and the left or right arrow to skip ten seconds.
@@ -64,6 +81,7 @@ Use Space to play or pause media and the left or right arrow to skip ten seconds
 - `[` / `]`: Previous or next item in reader and preview
 - `H` / `D` / `A` / `G`: Switch between Courses, Deadlines, Announcements, and All Grades
 - `1` / `2` / `3` / `4` / `6`: Switch course tabs (Content, Activity, All Files, Grades, Tools)
+- `N` / `C`: While marking, open the next unmarked submission or find a saved comment
 - `Ctrl+N`: Open study note for current topic
 - `Ctrl+R`: Reload session and data
 - `?`: Show all shortcuts

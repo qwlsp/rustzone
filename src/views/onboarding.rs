@@ -414,11 +414,9 @@ impl RustZone {
                 };
 
                 let subtitle = if self.auth_in_progress {
-                    if is_dmu {
-                        "Approve MFA in the browser window"
-                    } else {
-                        "Finish sign-in in the browser window"
-                    }
+                    self.status_message
+                        .as_deref()
+                        .unwrap_or("Finish sign-in in the browser window")
                 } else if signed_in {
                     if self.has_saved_credentials {
                         "Auto sign-in enabled"
@@ -553,7 +551,10 @@ impl RustZone {
                                             .min_w(0.0)
                                             .color(rgb(p.foreground))
                                             .placeholder("Username or email", rgb(p.muted))
-                                            .on_edit(|s: &mut RustZone| &mut s.cred_username_edit),
+                                            .on_edit(|s: &mut RustZone| &mut s.cred_username_edit)
+                                            .on_submit(|s: &mut RustZone, tx| {
+                                                s.submit_credentials_form(true, tx)
+                                            }),
                                     ),
                             )
                             .child(
@@ -577,7 +578,10 @@ impl RustZone {
                                             .min_w(0.0)
                                             .color(rgb(p.foreground))
                                             .placeholder("Password", rgb(p.muted))
-                                            .on_edit(|s: &mut RustZone| &mut s.cred_password_edit),
+                                            .on_edit(|s: &mut RustZone| &mut s.cred_password_edit)
+                                            .on_submit(|s: &mut RustZone, tx| {
+                                                s.submit_credentials_form(true, tx)
+                                            }),
                                     ),
                             )
                             .child(remember_row),

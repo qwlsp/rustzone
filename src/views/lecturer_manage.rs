@@ -47,6 +47,7 @@ impl RustZone {
                 }
             }
             ManageTab::Classlist => self.classlist_header(viewport_w),
+            ManageTab::AtRisk => self.at_risk_header(),
             ManageTab::Create => self.simple_header("Create", "plus", None, viewport_w),
         };
 
@@ -64,6 +65,7 @@ impl RustZone {
                 ManageTab::Items => self.lecturer_items_panel(viewport_w),
                 ManageTab::Marking => self.lecturer_marking_panel(viewport_w),
                 ManageTab::Classlist => self.lecturer_classlist_panel(viewport_w),
+                ManageTab::AtRisk => self.at_risk_panel(),
                 ManageTab::Create => col(),
             });
         }
@@ -885,8 +887,9 @@ impl RustZone {
                     ),
             );
         let mut snippet_chips = row().w_full().gap(6.0).flex_wrap().items_center();
-        for (idx, snip) in self.lecturer_snippets.items.iter().enumerate() {
-            let body_insert = snip.body.clone();
+        for idx in self.matching_snippets() {
+            let snip = &self.lecturer_snippets.items[idx];
+            let preview = snip.body.clone();
             let label = snip.label.clone();
             snippet_chips = snippet_chips.child(
                 row()
@@ -900,14 +903,9 @@ impl RustZone {
                     .fill(rgb(p.raised))
                     .border(1.0, divider_subtle())
                     .child(
-                        el()
-                            .cursor(rune::Cursor::Pointer)
-                            .on_press(move |s: &mut RustZone| {
-                                if !s.lecturer.manage.feedback.text.trim().is_empty() {
-                                    s.lecturer.manage.feedback.insert("\n");
-                                }
-                                s.lecturer.manage.feedback.insert(&body_insert);
-                            })
+                        el().cursor(rune::Cursor::Pointer)
+                            .help(preview)
+                            .on_press(move |s: &mut RustZone| s.insert_snippet(idx))
                             .child(
                                 text(label)
                                     .font(font_ui(11.5, 550.0))
@@ -918,7 +916,7 @@ impl RustZone {
                         icon_button(
                             format!("lecturer/snippet-rm/{idx}"),
                             "close",
-                            "Remove snippet",
+                            "Remove comment",
                         )
                         .size(18.0, 18.0)
                         .on_press(move |s: &mut RustZone| {
@@ -928,31 +926,60 @@ impl RustZone {
             );
         }
         snippet_chips = snippet_chips.child(
-            el()
-                .key("lecturer/snippet-add-toggle")
+            el().key("lecturer/snippet-add-toggle")
                 .px(9.0)
                 .py(4.0)
                 .radius(crate::ui::r_pill())
                 .fill(tint(p.foreground, 0x0a))
                 .border(1.0, divider_subtle())
                 .cursor(rune::Cursor::Pointer)
-                .on_press(|s: &mut RustZone| s.snippet_form_open = !s.snippet_form_open)
+                .on_press(|s: &mut RustZone| s.toggle_snippet_form())
                 .child(
                     text(if self.snippet_form_open {
                         "Cancel"
                     } else {
-                        "+ Snippet"
+                        "+ Comment"
                     })
                     .font(font_ui(11.5, 600.0))
                     .color(rgb(p.foreground)),
                 ),
         );
 
-        let mut feedback = col()
-            .w_full()
-            .gap(8.0)
-            .child(field_label("Feedback"))
-            .child(snippet_chips);
+        let mut feedback = col().w_full().gap(8.0).child(field_label("Feedback"));
+        if !self.lecturer_snippets.items.is_empty() {
+            feedback = feedback.child(
+                row()
+                    .w_full()
+                    .h(34.0)
+                    .px(10.0)
+                    .items_center()
+                    .gap(8.0)
+                    .radius(r_md())
+                    .continuous_corners()
+                    .fill(rgb(p.raised))
+                    .border(1.0, divider_subtle())
+                    .child(icon("search", 13.0, rgb(p.muted)))
+                    .child(
+                        text_input(&self.snippet_filter, font_ui(12.5, 400.0))
+                            .key("lecturer/snippet-filter")
+                            .label("Find a saved comment")
+                            .single_line()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .color(rgb(p.foreground))
+                            .placeholder("Find a saved comment (C)", rgb(p.muted))
+                            .on_edit(|s: &mut RustZone| &mut s.snippet_filter)
+                            // Inserts the first match and returns to the feedback.
+                            .on_submit(|s: &mut RustZone, tx| {
+                                if let Some(&index) = s.matching_snippets().first() {
+                                    s.insert_snippet(index);
+                                    tx.focus("lecturer/marking/feedback", false);
+                                }
+                            }),
+                    ),
+            );
+        }
+        feedback = feedback.child(snippet_chips);
 
         if self.snippet_form_open {
             feedback = feedback.child(
@@ -974,7 +1001,7 @@ impl RustZone {
                             .child(
                                 text_input(&self.snippet_label_edit, font_ui(12.5, 500.0))
                                     .key("lecturer/snippet-label")
-                                    .label("Snippet title")
+                                    .label("Comment title")
                                     .single_line()
                                     .w_full()
                                     .color(rgb(p.foreground))
@@ -992,34 +1019,29 @@ impl RustZone {
                             .child(
                                 text_input(&self.snippet_body_edit, font_ui(12.5, 400.0))
                                     .key("lecturer/snippet-body")
-                                    .label("Snippet text")
+                                    .label("Comment text")
                                     .w_full()
                                     .color(rgb(p.foreground))
                                     .placeholder("Feedback text to insert...", rgb(p.muted))
                                     .on_edit(|s: &mut RustZone| &mut s.snippet_body_edit),
                             ),
                     )
-                    .child(
-                        row()
-                            .w_full()
-                            .justify_end()
-                            .child(
-                                crate::ui::button_accent("lecturer/snippet-save", "Save snippet").on_press(
-                                    |s: &mut RustZone| {
-                                        let label = s.snippet_label_edit.text.clone();
-                                        let body = s.snippet_body_edit.text.clone();
-                                        if s.lecturer_snippets.add(label, body) {
-                                            s.snippet_label_edit.clear();
-                                            s.snippet_body_edit.clear();
-                                            s.snippet_form_open = false;
-                                            s.push_toast("Saved feedback snippet");
-                                        } else {
-                                            s.push_toast("Enter both a snippet label and text");
-                                        }
-                                    },
-                                ),
-                            ),
-                    ),
+                    .child(row().w_full().justify_end().child(
+                        crate::ui::button_accent("lecturer/snippet-save", "Save comment").on_press(
+                            |s: &mut RustZone| {
+                                let label = s.snippet_label_edit.text.clone();
+                                let body = s.snippet_body_edit.text.clone();
+                                if s.lecturer_snippets.add(label, body) {
+                                    s.snippet_label_edit.clear();
+                                    s.snippet_body_edit.clear();
+                                    s.snippet_form_open = false;
+                                    s.push_toast("Saved to your comments");
+                                } else {
+                                    s.push_toast("Enter both a label and the comment");
+                                }
+                            },
+                        ),
+                    )),
             );
         }
 
@@ -1116,12 +1138,12 @@ impl RustZone {
             let active_crit = self
                 .lecturer_active_criterion
                 .min(m.criteria.len().saturating_sub(1));
-            criteria = criteria
-                .child(field_label("Rubric overrides"))
-                .child(
-                    caption("Keys 1-9 score active criterion | [ and ] switch student")
-                        .wrap(),
-                );
+            criteria = criteria.child(field_label("Rubric overrides")).child(
+                caption(
+                    "Keys 1-9 score active criterion | [ and ] switch student | N next unmarked",
+                )
+                .wrap(),
+            );
             for (i, c) in m.criteria.iter().enumerate() {
                 let is_active = i == active_crit;
                 criteria = criteria.child(
@@ -1312,6 +1334,16 @@ impl RustZone {
                 )
                 .shrink_by(0.0),
             );
+            if m.next_unmarked().is_some() {
+                let start = if viewport_w >= 640.0 {
+                    button_icon("lecturer/marking/start", "edit", "Mark next")
+                        .h(36.0)
+                        .shrink_by(0.0)
+                } else {
+                    icon_button("lecturer/marking/start", "edit", "Mark next")
+                };
+                header = header.child(start.on_press(|s: &mut RustZone| s.mark_next()));
+            }
             if !m.entries.is_empty() {
                 if viewport_w >= 640.0 {
                     header = header.child(
@@ -1449,6 +1481,16 @@ impl RustZone {
                             }),
                     ),
             );
+        if m.next_unmarked().is_some() {
+            header = header.child(
+                icon_button(
+                    "lecturer/marking/next-unmarked",
+                    "arrow",
+                    "Next unmarked (N)",
+                )
+                .on_press(|s: &mut RustZone| s.mark_next()),
+            );
+        }
 
         if !m.loading {
             if compact_actions || viewport_w < 860.0 {

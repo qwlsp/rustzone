@@ -109,12 +109,13 @@ class RustZoneBridge private constructor(private val appContext: Context) {
     }
 
     /** Launches [WebLoginActivity] on the UI thread to sign into DMU LearningZone SSO. */
-    fun launchWebLogin(startUrl: String, useSaved: Boolean): Boolean {
+    fun launchWebLogin(startUrl: String, useSaved: Boolean, supplied: String): Boolean {
         val activity = activityRef.get() ?: return false
         activity.runOnUiThread {
             try {
-                activity.startWebLogin(startUrl, useSaved)
+                activity.startWebLogin(startUrl, useSaved, supplied)
             } catch (e: Throwable) {
+                WebLoginActivity.supplied = null
                 deliverWebLoginResult("", e.message ?: "Could not open sign-in screen.")
             }
         }
@@ -122,9 +123,21 @@ class RustZoneBridge private constructor(private val appContext: Context) {
     }
 
     /** Launches silent offscreen WebView re-authentication using persisted cookies and/or Keystore credentials. */
-    fun launchSilentWebLogin(startUrl: String, useSaved: Boolean): Boolean {
+    fun launchSilentWebLogin(
+        startUrl: String,
+        useSaved: Boolean,
+        supplied: String,
+        waitForMfa: Boolean,
+    ): Boolean {
         return try {
-            WebAuthAutomation.runSilentLogin(appContext, startUrl, useSaved) { status, cookie ->
+            WebAuthAutomation.runSilentLogin(
+                appContext,
+                startUrl,
+                useSaved,
+                supplied,
+                waitForMfa,
+                onMfa = { code -> nativeOnMfaPrompt(code) },
+            ) { status, cookie ->
                 deliverSilentLoginResult(status, cookie)
             }
             true
@@ -253,6 +266,9 @@ class RustZoneBridge private constructor(private val appContext: Context) {
         }
     }
 
+    /** Stores what the home screen widget shows and redraws it. An empty payload clears it. */
+    fun updateWidget(payload: String) = DeadlineWidget.store(appContext, payload)
+
     fun closePdfIfPath(path: String) {
         io.execute { PdfRendererHelper.closeIfPath(path) }
     }
@@ -329,6 +345,7 @@ class RustZoneBridge private constructor(private val appContext: Context) {
         }
 
         @JvmStatic external fun nativeFlushWrites()
+        @JvmStatic external fun nativeSync()
         @JvmStatic external fun nativeTrimMemory(level: Int)
         @JvmStatic external fun nativeSystemThemeChanged()
         private const val NOTIFICATION_CHANNEL_ID = "rustzone_updates"
@@ -351,12 +368,19 @@ class RustZoneBridge private constructor(private val appContext: Context) {
         @JvmStatic
         external fun nativeOnSilentLoginResult(status: String, cookieHeader: String)
 
+        @JvmStatic
+        external fun nativeOnMfaPrompt(code: String)
+
         fun attach(activity: RustZoneActivity) {
-            val appCtx = activity.applicationContext
+            attach(activity.applicationContext).updateActivity(activity)
+        }
+
+        /** Connects the native library without a window, for background checks. */
+        fun attach(context: Context): RustZoneBridge {
+            val appCtx = context.applicationContext
             val bridge = instance ?: synchronized(this) {
                 instance ?: RustZoneBridge(appCtx).also { instance = it }
             }
-            bridge.updateActivity(activity)
             val downloadsDir = appCtx.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
                 ?: File(appCtx.filesDir, "downloads")
             downloadsDir.mkdirs()
@@ -366,6 +390,7 @@ class RustZoneBridge private constructor(private val appContext: Context) {
                 appCtx.cacheDir.absolutePath,
                 downloadsDir.absolutePath,
             )
+            return bridge
         }
 
         fun deliverWebLoginResult(cookieHeader: String, errorMessage: String) {

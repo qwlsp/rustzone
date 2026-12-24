@@ -3,6 +3,8 @@
 -keep class io.github.qwlp.rustzone.RustZoneActivity { *; }
 -keep class io.github.qwlp.rustzone.WebLoginActivity { *; }
 -keep class io.github.qwlp.rustzone.RustZoneFileProvider { *; }
+-keep class io.github.qwlp.rustzone.SyncJobService { *; }
+-keep class io.github.qwlp.rustzone.DeadlineWidget { *; }
 -keep class io.github.qwlp.rustzone.RustZoneBridge { *; }
 -keep class io.github.qwlp.rustzone.RustZoneBridge$* { *; }
 -keep class io.github.qwlp.rustzone.PdfRendererHelper { *; }

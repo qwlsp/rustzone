@@ -146,27 +146,51 @@ struct BridgeState {
 }
 
 static BRIDGE: OnceLock<Mutex<Option<BridgeState>>> = OnceLock::new();
-static LOGIN_WAITERS: OnceLock<Mutex<Option<mpsc::Sender<Result<String, String>>>>> =
+static LOGIN_WAITERS: OnceLock<Mutex<Option<mpsc::Sender<Result<WebLoginOutcome, String>>>>> =
     OnceLock::new();
-static SILENT_LOGIN_WAITERS: OnceLock<Mutex<Option<mpsc::Sender<SilentLoginOutcome>>>> =
+static SILENT_LOGIN_WAITERS: OnceLock<Mutex<Option<mpsc::Sender<WebLoginOutcome>>>> =
     OnceLock::new();
 
 #[derive(Clone, Debug)]
-pub enum SilentLoginOutcome {
+pub enum WebLoginOutcome {
     Cookie(String),
-    NeedsInteractive,
+    NeedsInteractive(String),
+    MfaRequired,
+    Offline,
     InvalidCredentials,
+}
+
+static MFA_PROMPT: Mutex<Option<crate::auth::MfaPrompt>> = Mutex::new(None);
+
+/// Called from Kotlin when a silent sign-in is waiting for an Authenticator approval.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_qwlp_rustzone_RustZoneBridge_nativeOnMfaPrompt<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    code: JString<'local>,
+) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let code: String = java_text(&mut env, &code)
+            .chars()
+            .filter(char::is_ascii_digit)
+            .take(6)
+            .collect();
+        let show = MFA_PROMPT.lock().ok().and_then(|g| g.clone());
+        if let Some(show) = show {
+            show(&code);
+        }
+    }));
 }
 
 fn bridge_slot() -> &'static Mutex<Option<BridgeState>> {
     BRIDGE.get_or_init(|| Mutex::new(None))
 }
 
-fn login_waiter_slot() -> &'static Mutex<Option<mpsc::Sender<Result<String, String>>>> {
+fn login_waiter_slot() -> &'static Mutex<Option<mpsc::Sender<Result<WebLoginOutcome, String>>>> {
     LOGIN_WAITERS.get_or_init(|| Mutex::new(None))
 }
 
-fn silent_login_waiter_slot() -> &'static Mutex<Option<mpsc::Sender<SilentLoginOutcome>>> {
+fn silent_login_waiter_slot() -> &'static Mutex<Option<mpsc::Sender<WebLoginOutcome>>> {
     SILENT_LOGIN_WAITERS.get_or_init(|| Mutex::new(None))
 }
 
@@ -234,7 +258,9 @@ pub extern "system" fn Java_io_github_qwlp_rustzone_RustZoneBridge_nativeOnWebLo
         let tx = login_waiter_slot().lock().ok().and_then(|mut g| g.take());
         if let Some(tx) = tx {
             if !cookie.trim().is_empty() {
-                let _ = tx.send(Ok(cookie));
+                let _ = tx.send(Ok(WebLoginOutcome::Cookie(cookie)));
+            } else if error == "invalid_credentials" {
+                let _ = tx.send(Ok(WebLoginOutcome::InvalidCredentials));
             } else {
                 let msg = if error.trim().is_empty() {
                     "Sign-in was cancelled.".to_owned()
@@ -262,9 +288,15 @@ pub extern "system" fn Java_io_github_qwlp_rustzone_RustZoneBridge_nativeOnSilen
         let cookie = java_text(&mut env, &cookie_header);
 
         let outcome = match status_str.as_str() {
-            "ok" if !cookie.trim().is_empty() => SilentLoginOutcome::Cookie(cookie),
-            "invalid_credentials" => SilentLoginOutcome::InvalidCredentials,
-            _ => SilentLoginOutcome::NeedsInteractive,
+            "ok" if !cookie.trim().is_empty() => WebLoginOutcome::Cookie(cookie),
+            "invalid_credentials" => WebLoginOutcome::InvalidCredentials,
+            "mfa" => WebLoginOutcome::MfaRequired,
+            "offline" => WebLoginOutcome::Offline,
+            "no_credentials" => {
+                WebLoginOutcome::NeedsInteractive(crate::auth::KEYRING_UNAVAILABLE.into())
+            }
+            "timeout" => WebLoginOutcome::NeedsInteractive("silent sign-in timed out".into()),
+            _ => WebLoginOutcome::NeedsInteractive("silent sign-in did not finish".into()),
         };
 
         let tx = silent_login_waiter_slot()
@@ -355,6 +387,35 @@ pub fn send_notification(title: &str, body: &str) {
     });
 }
 
+/// Hands the widget its deadlines. An empty payload clears it.
+pub fn update_widget(payload: &str) {
+    let _ = with_bridge(|env, bridge| {
+        let json = env.new_string(payload)?;
+        env.call_method(
+            bridge,
+            "updateWidget",
+            "(Ljava/lang/String;)V",
+            &[JValue::Object(&json)],
+        )?;
+        Ok(())
+    });
+}
+
+/// Called from `SyncJobService` on its own thread, usually without an activity.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_qwlp_rustzone_RustZoneBridge_nativeSync(
+    _: JNIEnv<'_>,
+    _: JClass<'_>,
+) {
+    let _ =
+        std::panic::catch_unwind(
+            || match crate::sync::run(&crate::cache::default_cookie_path()) {
+                Ok(summary) => println!("Background check: {summary}"),
+                Err(e) => eprintln!("Background check: {e:#}"),
+            },
+        );
+}
+
 /// Launches `WebLoginActivity` for DMU LearningZone SSO + MFA and waits for the captured cookies.
 fn wait_login<T>(
     rx: mpsc::Receiver<T>,
@@ -380,8 +441,9 @@ pub fn webview_login(
     start_url: &str,
     timeout: Duration,
     use_saved: bool,
+    supplied: &str,
     cancel: Option<&std::sync::atomic::AtomicBool>,
-) -> Result<String> {
+) -> Result<WebLoginOutcome> {
     let (tx, rx) = mpsc::channel();
     {
         let mut guard = login_waiter_slot()
@@ -395,12 +457,17 @@ pub fn webview_login(
 
     let launch_res = with_bridge(|env, bridge| {
         let jurl = env.new_string(start_url)?;
+        let jsupplied = env.new_string(supplied)?;
         let ok = env
             .call_method(
                 bridge,
                 "launchWebLogin",
-                "(Ljava/lang/String;Z)Z",
-                &[JValue::Object(&jurl), JValue::Bool(use_saved as u8)],
+                "(Ljava/lang/String;ZLjava/lang/String;)Z",
+                &[
+                    JValue::Object(&jurl),
+                    JValue::Bool(use_saved as u8),
+                    JValue::Object(&jsupplied),
+                ],
             )?
             .z()?;
         if !ok {
@@ -417,7 +484,7 @@ pub fn webview_login(
     }
 
     match wait_login(rx, timeout, cancel) {
-        Ok(Ok(cookie)) => Ok(cookie),
+        Ok(Ok(outcome)) => Ok(outcome),
         Ok(Err(msg)) => bail!("{msg}"),
         Err(_) => {
             if let Ok(mut g) = login_waiter_slot().lock() {
@@ -433,8 +500,11 @@ pub fn silent_webview_login(
     start_url: &str,
     timeout: Duration,
     use_saved: bool,
+    supplied: &str,
+    on_mfa: Option<crate::auth::MfaPrompt>,
     cancel: Option<&std::sync::atomic::AtomicBool>,
-) -> Result<SilentLoginOutcome> {
+) -> Result<WebLoginOutcome> {
+    let wait_for_mfa = on_mfa.is_some();
     let (tx, rx) = mpsc::channel();
     {
         let mut guard = silent_login_waiter_slot()
@@ -446,14 +516,23 @@ pub fn silent_webview_login(
         *guard = Some(tx);
     }
 
+    if let Ok(mut g) = MFA_PROMPT.lock() {
+        *g = on_mfa;
+    }
     let launch_res = with_bridge(|env, bridge| {
         let jurl = env.new_string(start_url)?;
+        let jsupplied = env.new_string(supplied)?;
         let ok = env
             .call_method(
                 bridge,
                 "launchSilentWebLogin",
-                "(Ljava/lang/String;Z)Z",
-                &[JValue::Object(&jurl), JValue::Bool(use_saved as u8)],
+                "(Ljava/lang/String;ZLjava/lang/String;Z)Z",
+                &[
+                    JValue::Object(&jurl),
+                    JValue::Bool(use_saved as u8),
+                    JValue::Object(&jsupplied),
+                    JValue::Bool(wait_for_mfa as u8),
+                ],
             )?
             .z()?;
         if !ok {
@@ -469,13 +548,19 @@ pub fn silent_webview_login(
         return Err(err);
     }
 
-    match wait_login(rx, timeout, cancel) {
+    let result = wait_login(rx, timeout, cancel);
+    if let Ok(mut g) = MFA_PROMPT.lock() {
+        *g = None;
+    }
+    match result {
         Ok(outcome) => Ok(outcome),
         Err(_) => {
             if let Ok(mut g) = silent_login_waiter_slot().lock() {
                 *g = None;
             }
-            Ok(SilentLoginOutcome::NeedsInteractive)
+            Ok(WebLoginOutcome::NeedsInteractive(
+                "silent sign-in timed out".into(),
+            ))
         }
     }
 }

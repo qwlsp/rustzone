@@ -861,8 +861,7 @@ fn progress_bar_colored(
         .h(height)
         .radius(radius)
         .clip_rounded(radius)
-        .fill(tint(accent, 0x18))
-        .border(1.0, tint(accent, 0x24));
+        .fill(tint(palette().foreground, 0x1a));
 
     if let Some(frac) = fraction {
         let clamped = frac.clamp(0.0, 1.0);
@@ -871,56 +870,24 @@ fn progress_bar_colored(
         } else {
             clamped.max(0.025)
         };
-        let mut fill = el()
+        let fill = el()
             .key(format!("{k}/fill"))
             .h_full()
             .w_frac(fill_frac)
             .radius(radius)
             .clip_rounded(radius)
             .fill(rgb(accent))
-            .linear_gradient(
-                std::f32::consts::FRAC_PI_2,
-                [
-                    (0.0, tint(accent, 0xcc)),
-                    (0.75, rgb(accent)),
-                    (1.0, brighten_color(accent, 0.25)),
-                ],
-            )
             .motion(bar_motion);
-        if !motion::reduced_motion() && clamped > 0.0 && clamped < 1.0 {
-            fill = fill.child(
-                el().key(format!("{k}/shimmer"))
-                    .h_full()
-                    .w(76.0)
-                    .linear_gradient(
-                        std::f32::consts::FRAC_PI_2,
-                        [
-                            (0.0, Color::TRANSPARENT),
-                            (0.5, tint(0xffffff, 0x48)),
-                            (1.0, Color::TRANSPARENT),
-                        ],
-                    )
-                    .animate_if_enabled(rune::LoopSpec::slide(1.35, [-80.0, 0.0], [340.0, 0.0])),
-            );
-        }
         track.child(fill)
     } else {
         track.child(
             el().key(format!("{k}/indeterminate"))
                 .h_full()
-                .w(116.0)
+                .w_frac(0.35)
                 .radius(radius)
-                .fill(tint(accent, 0xd8))
-                .linear_gradient(
-                    std::f32::consts::FRAC_PI_2,
-                    [
-                        (0.0, Color::TRANSPARENT),
-                        (0.35, rgb(accent)),
-                        (0.65, brighten_color(accent, 0.25)),
-                        (1.0, Color::TRANSPARENT),
-                    ],
-                )
-                .animate_if_enabled(rune::LoopSpec::slide(1.2, [-116.0, 0.0], [340.0, 0.0])),
+                .fill(rgb(accent))
+                // Offsets are in widths of the moving segment itself.
+                .animate_if_enabled(rune::LoopSpec::slide(1.4, [-1.0, 0.0], [2.9, 0.0])),
         )
     }
 }
@@ -929,159 +896,82 @@ pub fn progress_bar(key: impl Into<String>, fraction: Option<f32>, height: f32) 
     progress_bar_colored(key, fraction, height, palette().accent)
 }
 
+/// What is loading, its percentage, a slim bar, then the amount, speed and time
+/// left. `art` sits above it when the card fills a pane.
 pub fn progress_card(
     key: impl Into<String>,
     label: impl Into<String>,
     detail: Option<&str>,
     fraction: Option<f32>,
+    art: Option<El>,
     compact: bool,
 ) -> El {
     let p = palette();
     let k = key.into();
     let label = label.into();
     let accent = progress_accent(&label, &p);
-    let pct_text = fraction.map(|f| {
-        if f > 0. && f < 0.01 {
+    let size = if compact { 12.5 } else { 14.0 };
+    let mut header = row().w_full().items_center().gap(12.0).child(
+        text(label.trim_end_matches('…'))
+            .font(font_ui(size, 600.0))
+            .color(rgb(p.foreground))
+            .grow(1.0)
+            .min_w(0.0)
+            .truncate(),
+    );
+    if let Some(f) = fraction {
+        let percent = if f > 0. && f < 0.01 {
             "<1%".to_owned()
         } else if (0.995..1.).contains(&f) {
             "99%".to_owned()
         } else {
             format!("{}%", (f.clamp(0.0, 1.0) * 100.0).round() as u32)
-        }
-    });
-
-    let spinner_size = if compact { 24.0 } else { 28.0 };
-    let mut header = row()
-        .w_full()
-        .items_center()
-        .justify_between()
-        .gap(10.0)
-        .child(
-            row()
-                .items_center()
-                .gap(9.0)
-                .grow(1.0)
-                .min_w(0.0)
-                .child(
-                    el().size(spinner_size, spinner_size)
-                        .radius(r_pill())
-                        .fill(tint(accent, 0x1a))
-                        .border(1.0, tint(accent, 0x36))
-                        .center()
-                        .shrink_by(0.0)
-                        .child(
-                            icon("loader", if compact { 12.5 } else { 14.5 }, rgb(accent))
-                                .key(format!("{k}/spin"))
-                                .animate_if_enabled(rune::LoopSpec::rotation(0.9)),
-                        ),
-                )
-                .child(
-                    text(label)
-                        .font(font_ui(if compact { 12.5 } else { 13.5 }, 600.0))
-                        .color(rgb(p.foreground))
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .truncate(),
-                ),
-        );
-
-    if let Some(pct) = pct_text {
+        };
         header = header.child(
-            el().px(8.0)
-                .py(3.0)
-                .radius(r_pill())
-                .continuous_corners()
-                .fill(tint(accent, 0x1e))
-                .border(1.0, tint(accent, 0x3a))
-                .shrink_by(0.0)
-                .child(
-                    text(pct)
-                        .font(font_mono(if compact { 11.0 } else { 11.5 }, 600.0))
-                        .color(rgb(accent)),
-                ),
+            text(percent)
+                .font(font_mono(size, 700.0))
+                .color(rgb(accent))
+                .shrink_by(0.0),
         );
     }
-
-    let mut card = rune::col()
+    // Keeps its height while empty, so nothing jumps when the numbers arrive.
+    let mut facts = row()
+        .key(format!("{k}/detail"))
+        .w_full()
+        .min_h(fs(11.5) * 1.5)
+        .items_center()
+        .justify_between()
+        .flex_wrap()
+        .gap(10.0);
+    for fact in detail.unwrap_or_default().split("   ") {
+        if !fact.is_empty() {
+            facts = facts.child(
+                text(fact.replace(" / ", " of "))
+                    .font(font_ui(11.5, 400.0))
+                    .color(tint(p.foreground, 0xa8)),
+            );
+        }
+    }
+    let body = rune::col()
         .key(format!("{k}/card"))
         .w_full()
-        .padding(if compact { 14.0 } else { 18.0 })
-        .gap(if compact { 10.0 } else { 13.0 })
-        .radius(r_lg())
-        .continuous_corners()
-        .fill(if compact {
-            tint(p.foreground, 0x05)
-        } else {
-            rgb(p.panel)
-        })
-        .border(1.0, tint(accent, 0x2e))
+        .gap(10.0)
         .child(header)
         .child(progress_bar_colored(
             format!("{k}/bar"),
             fraction,
-            if compact { 5.5 } else { 7.0 },
+            5.0,
             accent,
-        ));
-
-    if let Some(d) = detail
-        && !d.is_empty()
-    {
-        let parts: Vec<&str> = d
-            .split("   ")
-            .flat_map(|seg| seg.split(" · "))
-            .map(str::trim)
-            .filter(|seg| !seg.is_empty())
-            .collect();
-        let font_size = if compact { 10.5 } else { 11.0 };
-        let mut meta = row()
-            .key(format!("{k}/detail"))
-            .w_full()
-            .items_center()
-            .gap(6.0)
-            .flex_wrap();
-        for part in parts {
-            let is_speed = part.ends_with("/s");
-            let is_eta = part.ends_with("left");
-            let (bg, rim, fg) = if is_speed {
-                (tint(accent, 0x1a), tint(accent, 0x38), rgb(accent))
-            } else if is_eta {
-                (tint(p.blue, 0x16), tint(p.blue, 0x32), rgb(p.blue))
-            } else {
-                (
-                    tint(p.foreground, 0x0a),
-                    divider_subtle(),
-                    tint(p.foreground, 0xd8),
-                )
-            };
-            let mut chip = row()
-                .px(if compact { 7.0 } else { 8.5 })
-                .py(if compact { 3.0 } else { 3.5 })
-                .items_center()
-                .gap(4.5)
-                .radius(r_sm())
-                .continuous_corners()
-                .fill(bg)
-                .border(1.0, rim)
-                .shrink_by(0.0);
-            if is_eta {
-                chip = chip.child(icon("clock", 10.5, fg));
-            }
-            chip = chip.child(text(part).font(font_mono(font_size, 500.0)).color(fg));
-            meta = meta.child(chip);
-        }
-        card = card.child(meta);
-    }
-
+        ))
+        .child(facts);
     if compact {
-        card
-    } else {
-        rune::col()
-            .w_full()
-            .grow(1.0)
-            .center()
-            .px(24.0)
-            .child(card.max_w(350.0))
+        return body;
     }
+    let mut pane = rune::col().w_full().grow(1.0).center().px(24.0).gap(24.0);
+    if let Some(art) = art {
+        pane = pane.child(art);
+    }
+    pane.child(body.max_w(320.0))
 }
 
 pub fn label_icon(icon_name: &str, label: impl Into<String>) -> El {
@@ -1181,8 +1071,9 @@ mod assessment_circle_tests {
                         progress_card(
                             "download",
                             "Downloading PPTX…",
-                            Some("35.0 MB / 80.2 MB   1.9 MB/s   0:24\u{a0}left"),
+                            Some("35.0 MB / 80.2 MB   1.9 MB/s   24s left"),
                             Some(0.28),
+                            None,
                             *compact,
                         )
                     },

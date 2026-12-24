@@ -84,7 +84,11 @@ object CredentialStore {
     }
 
     fun loadParsed(context: Context): Credentials? {
-        val raw = loadJson(context) ?: return null
+        return parse(loadJson(context).orEmpty())
+    }
+
+    fun parse(raw: String): Credentials? {
+        if (raw.isEmpty()) return null
         return try {
             val obj = JSONObject(raw)
             val user = obj.optString("username", "").trim()

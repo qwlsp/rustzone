@@ -73,6 +73,30 @@ impl RustZone {
     }
 
     /// Preview-phase global key handler (runs before focus traversal / Tab handling).
+    /// Enter in a sign-in form: moves to the first empty field, or signs in.
+    pub(crate) fn submit_credentials_form(&mut self, onboarding: bool, tx: &mut Tx) {
+        if self.auth_in_progress {
+            return;
+        }
+        let (username, password) = if onboarding {
+            ("onboard/username", "onboard/password")
+        } else {
+            ("settings/username", "settings/password")
+        };
+        if self.cred_username_edit.text.trim().is_empty() {
+            tx.focus(username, false);
+        } else if self.cred_password_edit.text.is_empty() {
+            tx.focus(password, false);
+        } else {
+            tx.blur();
+            if onboarding {
+                self.submit_onboarding_login();
+            } else {
+                self.save_dmu_credentials();
+            }
+        }
+    }
+
     pub(super) fn on_key_preview(&mut self, event: &KeyEvent, tx: &mut Tx) -> bool {
         // Track physical modifier press/release for Hold-Alt hints and Ctrl+Tab MRU commit.
         if let Key::Modifier { modifier, pressed } = event.key {
@@ -226,6 +250,7 @@ impl RustZone {
                     CourseTab::Teaching(lecturer_manage::ManageTab::Items),
                     CourseTab::Teaching(lecturer_manage::ManageTab::Marking),
                     CourseTab::Teaching(lecturer_manage::ManageTab::Classlist),
+                    CourseTab::Teaching(lecturer_manage::ManageTab::AtRisk),
                 ]
                 .get(idx)
                 .copied()
@@ -407,6 +432,39 @@ impl RustZone {
             }
         }
 
+        if event.key == Key::Escape && tx.focused() == Some("lecturer/snippet-filter") {
+            self.snippet_filter.clear();
+            tx.blur();
+            return true;
+        }
+
+        // N opens the next submission to mark, from the list or from another submission.
+        if !event.mods.ctrl
+            && !event.mods.cmd
+            && !event.mods.alt
+            && self.view == View::Course
+            && self.course_tab == CourseTab::Teaching(lecturer_manage::ManageTab::Marking)
+            && self.lecturer.manage.folder.is_some()
+            && !self.lecturer.manage.loading
+            && self.doc_preview.is_none()
+            && self.context_menu.is_none()
+            && !self.palette_open
+            && !self.settings_modal
+            && !self.help_open
+            && self.note_editor.is_none()
+            && !tx.text_focused()
+            && let Key::Text(ref t) = event.key
+        {
+            if t.eq_ignore_ascii_case("n") {
+                self.mark_next();
+                return true;
+            }
+            if t.eq_ignore_ascii_case("c") && self.lecturer.manage.selected_entry.is_some() {
+                tx.focus("lecturer/snippet-filter", false);
+                return true;
+            }
+        }
+
         // Keyboard-first lecturer marking: [ / ] switch student, 1-9 score active rubric criterion
         if !event.mods.ctrl
             && !event.mods.cmd
@@ -470,7 +528,7 @@ impl RustZone {
                 lecturer_manage::ManageTab::Create => self.save_lecturer_draft(),
                 lecturer_manage::ManageTab::Items => self.save_lecturer_changes(),
                 lecturer_manage::ManageTab::Marking => self.save_lecturer_feedback(false),
-                lecturer_manage::ManageTab::Classlist => {}
+                lecturer_manage::ManageTab::Classlist | lecturer_manage::ManageTab::AtRisk => {}
             }
             return true;
         }
@@ -697,33 +755,16 @@ impl RustZone {
                     self.onboarding_step = 2;
                     return true;
                 }
-                if !self.cred_username_edit.text.trim().is_empty()
-                    && self.cred_password_edit.text.is_empty()
-                {
-                    tx.focus("onboard/password", false);
+                if !self.cred_username_edit.text.trim().is_empty() {
+                    self.submit_credentials_form(true, tx);
                     return true;
                 }
-                if !self.cred_username_edit.text.trim().is_empty()
-                    && !self.cred_password_edit.text.is_empty()
-                {
-                    tx.blur();
-                    self.submit_onboarding_login();
-                    return true;
-                }
-            } else if self.settings_modal && self.settings_tab == 1 {
-                if !self.cred_username_edit.text.trim().is_empty()
-                    && self.cred_password_edit.text.is_empty()
-                {
-                    tx.focus("settings/password", false);
-                    return true;
-                }
-                if !self.cred_username_edit.text.trim().is_empty()
-                    && !self.cred_password_edit.text.is_empty()
-                {
-                    tx.blur();
-                    self.save_dmu_credentials();
-                    return true;
-                }
+            } else if self.settings_modal
+                && self.settings_tab == 1
+                && !self.cred_username_edit.text.trim().is_empty()
+            {
+                self.submit_credentials_form(false, tx);
+                return true;
             }
         }
 

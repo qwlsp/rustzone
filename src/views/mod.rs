@@ -1,4 +1,5 @@
 mod assignment;
+mod at_risk;
 mod author_quiz;
 pub(crate) mod content;
 mod content_author;
@@ -13,6 +14,8 @@ mod onboarding;
 mod preview;
 pub mod quiz;
 pub(crate) mod release_conditions;
+mod settings;
+pub mod submission;
 
 use crate::theme::palette;
 

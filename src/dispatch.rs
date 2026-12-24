@@ -206,6 +206,7 @@ impl RustZone {
         }
 
         self.poll_hover_interest(tx);
+        self.poll_background(tx);
 
         changed |= self.app_icons.poll();
         // Re-render as soon as async ImageCache decodes finish (thumbnails, avatars, inline images)
@@ -274,6 +275,22 @@ impl RustZone {
             }
         }
 
+        while let Some(next) = self
+            .assignment
+            .as_mut()
+            .and_then(|a| a.flow.next_scripted(now_secs))
+        {
+            match next {
+                Ok(message) => {
+                    let _ = self.tx_msg.try_send(message);
+                }
+                Err(wait) => {
+                    tx.wake_after(wait);
+                    break;
+                }
+            }
+        }
+
         let mut rows_dirty = false;
         while let Ok(msg) = self.rx_msg.try_recv() {
             let _msg_span = crate::prof_span!("AppMsg::dispatch");
@@ -285,19 +302,9 @@ impl RustZone {
                         && let Some(a) = &mut self.assignment
                         && !a.submitting
                     {
-                        let before = a.selected_files.len();
-                        for path in paths {
-                            if !a.selected_files.contains(&path) {
-                                a.selected_files.push(path);
-                            }
-                        }
-                        let added = a.selected_files.len() - before;
-                        if added > 0 {
-                            a.show_submission_form = true;
-                            self.push_toast(format!(
-                                "Attached {added} file{}",
-                                if added == 1 { "" } else { "s" }
-                            ));
+                        // The new rows are their own confirmation, so only problems get a toast.
+                        if a.attach(paths) > 0 {
+                            tx.animated();
                         } else if failed == 0 {
                             self.push_toast("Files already attached");
                         }
@@ -375,7 +382,7 @@ impl RustZone {
                     self.content_cache.retain(|cid, _| keep(cid));
                     self.news_cache.retain(|cid, _| keep(cid));
                     self.activity_cache.retain(|cid, _| keep(cid));
-                    self.grades_cache.retain(|cid, _| keep(cid));
+                    // Grades stay: they're small, and the Grades page shows every year.
                     self.deadlines_cache.retain(|cid, _| keep(cid));
                     self.decoded_images.retain(|path, _| {
                         self.visible_courses_cache
@@ -467,6 +474,9 @@ impl RustZone {
                     }
                     self.bump_data_rev();
                     self.start_cached_fetches();
+                    if self.offline && !self.fetches.listing {
+                        self.check_alerts();
+                    }
                     if self.fetches.startup && self.client.is_some() && !self.fetches.listing {
                         self.queue_refresh();
                     }
@@ -502,6 +512,9 @@ impl RustZone {
                 AppMsg::FetchFinished(id, kind, success) => {
                     self.fetches.finish((id, kind), success);
                     self.run_fetches();
+                    if self.fetches.is_idle() {
+                        self.check_alerts();
+                    }
                 }
                 AppMsg::CoursesLoaded(client, courses, user) => {
                     if user.is_some()
@@ -611,6 +624,7 @@ impl RustZone {
                 AppMsg::GradesLoaded(id, grades) => {
                     self.observe_grades(id, &grades);
                     self.grades_cache.insert(id, grades);
+                    self.load_grade_picture(id);
                     self.bump_resource_rev(Some(fetch::Resource::Grades));
                     if self.course.as_ref().is_some_and(|c| c.id == id) {
                         rows_dirty = true;
@@ -719,6 +733,7 @@ impl RustZone {
                                             use_saved_credentials: false,
                                             persist_override: persist,
                                             cancel: None,
+                                            on_mfa: None,
                                         };
                                         self.start_browser_login_with_options(
                                             options,
@@ -750,6 +765,7 @@ impl RustZone {
                                             use_saved_credentials: false,
                                             persist_override: persist,
                                             cancel: None,
+                                            on_mfa: None,
                                         };
                                         self.start_browser_login_with_options(
                                             options,
@@ -789,6 +805,18 @@ impl RustZone {
                                         self.cookie_modal_error = Some(msg);
                                     }
                                 }
+                            }
+                            auth::LoginOutcome::Offline => {
+                                self.pending_login_creds = None;
+                                // Nothing was submitted. A later Refresh can try again.
+                                self.silent_reauth_tried = false;
+                                let msg = "Could not reach the sign-in page. Check your connection and try again.".to_owned();
+                                if self.onboarding_open {
+                                    self.onboarding_error = Some(msg.clone());
+                                } else if self.settings_modal {
+                                    self.settings_account_error = Some(msg.clone());
+                                }
+                                self.error = Some(msg);
                             }
                             auth::LoginOutcome::Cancelled => {
                                 self.pending_login_creds = None;
@@ -1310,11 +1338,14 @@ impl RustZone {
                     result,
                 } => {
                     // The upload belongs to the assignment, even if the user navigated away.
-                    let active = nav == self.navigation
-                        && self
-                            .assignment
-                            .as_ref()
-                            .is_some_and(|a| a.course_id == course_id && a.folder_id == folder_id);
+                    // Reopening its page mid-upload still counts as watching it.
+                    let active = self.assignment.as_ref().is_some_and(|a| {
+                        a.course_id == course_id
+                            && a.folder_id == folder_id
+                            && (nav == self.navigation || a.submitting)
+                    });
+                    let watching = active && self.assignment_on_screen();
+                    tx.animated();
                     if active && let Some(a) = &mut self.assignment {
                         a.submitting = false;
                     }
@@ -1358,16 +1389,16 @@ impl RustZone {
                                     detail.submitted = true;
                                 }
                                 if active {
-                                    a.success = Some(
-                                        "Assignment submitted! Refreshing submission history…"
-                                            .into(),
-                                    );
+                                    a.success = Some("Updating your submissions…".into());
+                                    a.flow.refreshing = true;
                                     a.selected_files.clear();
                                     a.show_submission_form = false;
                                     self.assignment_comment_edit.clear();
                                 }
                             }
-                            self.push_toast("Assignment submitted!");
+                            if !watching {
+                                self.push_toast("Assignment submitted!");
+                            }
                         }
                         Err(e) => {
                             let mut shown = false;
@@ -1424,22 +1455,26 @@ impl RustZone {
                                 && a.course_id == course_id
                                 && a.folder_id == folder_id
                             {
-                                a.detail = Some(detail);
-                                a.success = Some("Assignment submitted successfully!".into());
+                                tx.animated();
+                                a.show_refreshed(detail, now_secs);
                             }
                         }
                         Err(e) => {
                             if let Some(a) = &mut self.assignment
                                 && a.course_id == course_id
                                 && a.folder_id == folder_id
+                                && a.success.is_some()
                             {
+                                tx.animated();
+                                a.flow.refreshing = false;
                                 a.success = Some(format!(
-                                    "Assignment submitted, but submission history could not be refreshed: {e}"
+                                    "Your work was submitted, but the list below could not be refreshed: {e}"
                                 ));
+                            } else {
+                                self.push_toast(
+                                    "Assignment submitted; could not refresh submission history.",
+                                );
                             }
-                            self.push_toast(
-                                "Assignment submitted; could not refresh submission history.",
-                            );
                         }
                     }
                 }
@@ -2042,9 +2077,13 @@ impl RustZone {
                     total,
                 } => {
                     self.transfers.update(id, downloaded, total);
+                    if self.assignment_shows_transfer(id) {
+                        tx.animated();
+                    }
                 }
                 AppMsg::TransferFinished { id, message } => {
-                    if self.transfers.finish(id) {
+                    let on_page = self.assignment_shows_transfer(id);
+                    if self.transfers.finish(id) && !on_page {
                         self.push_toast(message);
                     }
                 }
@@ -2073,6 +2112,10 @@ impl RustZone {
                     self.fetches.clear_pending();
                     self.loading = false;
                     self.offline = true;
+                    if !self.fetches.awaiting_cache {
+                        // Saved deadlines still get their reminders.
+                        self.check_alerts();
+                    }
                     if looks_like_auth_error(&e)
                         && !self.silent_reauth_tried
                         && !self.auth_in_progress
@@ -2119,6 +2162,17 @@ impl RustZone {
         if changed {
             self.resume_pending_assignment();
             self.resume_pending_preview();
+        }
+        if let Some(a) = &mut self.assignment
+            && let Some(left) = a.flow.confirmation_left(now_secs)
+        {
+            if left.is_zero() {
+                a.dismiss_confirmation();
+                tx.animated();
+                changed = true;
+            } else {
+                tx.wake_after(left);
+            }
         }
         if let Some((_, at)) = &self.toast {
             tx.wake_after(Duration::from_secs(4).saturating_sub(at.elapsed()));

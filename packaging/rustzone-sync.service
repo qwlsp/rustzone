@@ -1,0 +1,9 @@
+[Unit]
+Description=Check LearningZone for new grades, announcements and deadlines
+Documentation=https://github.com/qwlsp/rustzone
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/rustzone --sync
+TimeoutStartSec=10min
+Nice=10

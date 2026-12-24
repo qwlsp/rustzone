@@ -28,18 +28,15 @@ impl std::fmt::Display for InstanceOrigin {
     }
 }
 
-fn set_read_flag(progress: &mut serde_json::Value, user: u64, topic: u64) -> Result<bool> {
+/// Whether LearningZone still has to be told that this learner opened the topic.
+fn needs_view(progress: &serde_json::Value, user: u64, topic: u64) -> Result<bool> {
     ensure!(
         progress["UserId"] == user
             && progress["ObjectId"] == topic
-            && progress["IsRead"].is_boolean(),
+            && progress["Visited"].is_boolean(),
         "Unexpected LearningZone progress record"
     );
-    if progress["IsRead"] == true {
-        return Ok(false);
-    }
-    progress["IsRead"] = true.into();
-    Ok(true)
+    Ok(progress["Visited"] == false)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -406,7 +403,12 @@ impl Topic {
         self.unread == Some(false)
     }
     pub(crate) fn quiz_id(&self) -> Option<u64> {
-        if !self.url.contains("quizzing") && self.type_identifier != "Quiz" {
+        // Quizzes added to a module arrive as quick links: "…quickLink.d2l?ou=1&type=quiz".
+        if self.activity_type != Some(4)
+            && !self.url.contains("type=quiz")
+            && !self.url.contains("quizzing")
+            && self.type_identifier != "Quiz"
+        {
             return None;
         }
         self.tool_item_id.or_else(|| {
@@ -963,6 +965,8 @@ struct QuizItem {
     #[serde(default)]
     start_date: Option<String>,
     #[serde(default)]
+    end_date: Option<String>,
+    #[serde(default)]
     due_date: Option<String>,
     #[serde(default)]
     is_active: bool,
@@ -1035,6 +1039,30 @@ pub fn now_unix_secs() -> i64 {
 }
 
 impl Deadline {
+    /// The day this belongs on in a calendar. Quizzes often have no due date, so they go on
+    /// the day they close, else the day they opened.
+    pub(crate) fn calendar_date(&self) -> Option<&str> {
+        let quiz = self.kind == DeadlineKind::Quiz;
+        self.due_date
+            .as_deref()
+            .or_else(|| self.end_date.as_deref().filter(|_| quiz))
+            .or_else(|| self.start_date.as_deref().filter(|_| quiz))
+    }
+
+    pub(crate) fn has_closed(&self, now: i64) -> bool {
+        let end = self.end_date.as_deref().and_then(parse_iso_unix);
+        end.is_some_and(|end| end <= now)
+    }
+
+    /// A quiz that has opened and not closed. Without a closing date, it closes when it's due.
+    pub(crate) fn is_open_quiz(&self, now: i64) -> bool {
+        let passed =
+            |date: &Option<String>| date.as_deref().and_then(parse_iso_unix).map(|at| at <= now);
+        self.kind == DeadlineKind::Quiz
+            && passed(&self.start_date) != Some(false)
+            && passed(&self.end_date).or(passed(&self.due_date)) != Some(true)
+    }
+
     pub fn urgency(&self, now_secs: i64) -> DeadlineUrgency {
         let Some(iso) = self.due_date.as_deref() else {
             return DeadlineUrgency::NoDueDate;
@@ -1124,7 +1152,10 @@ pub fn export_deadlines_ics(deadlines: &[Deadline], courses: &[Course]) -> Strin
             }
         };
         out.push_str(&date_line("DTSTART", &due));
-        if let Some(end) = d.end_date.as_deref().and_then(iso_to_ics_utc) {
+        // A quiz's end date is when it closes, not how long it lasts.
+        if d.kind == DeadlineKind::Event
+            && let Some(end) = d.end_date.as_deref().and_then(iso_to_ics_utc)
+        {
             out.push_str(&date_line("DTEND", &end))
         }
         out.push_str(&format!("SUMMARY:{}\r\n", ics_escape(&summary)));
@@ -2532,7 +2563,9 @@ impl Client {
                 );
                 bail!("Brightspace OAuth token request returned HTTP {status}");
             }
-            let body = resp.bytes().context("Failed to read Brightspace OAuth token")?;
+            let body = resp
+                .bytes()
+                .context("Failed to read Brightspace OAuth token")?;
             bench::record_http_with_proto(
                 "oauth",
                 "POST",
@@ -2577,17 +2610,27 @@ impl Client {
         }
     }
 
-    // Read-modify-write only the signed-in learner's read flag. Completion,
-    // exemptions, visit counters and time spent belong to LearningZone.
+    /// Records a view as LearningZone's own viewer does, which also completes topics that
+    /// complete when opened. Setting the read flag alone does not count towards progress.
+    /// Each call adds a visit, so a topic that was already visited is left alone.
     pub fn mark_file_read(&self, course: u64, topic: u64) -> Result<()> {
         let user = self.whoami_user_id().context("Missing learner ID")?;
-        let path = format!("/d2l/api/le/unstable/{course}/content/userprogress/");
-        let mut progress: serde_json::Value = self.json(&format!("{path}{topic}?userId={user}"))?;
-        if !set_read_flag(&mut progress, user, topic)? {
+        let root = format!("/d2l/api/le/unstable/{course}/content");
+        let progress: serde_json::Value =
+            self.json(&format!("{root}/userprogress/{topic}?userId={user}"))?;
+        if !needs_view(&progress, user, topic)? {
             return Ok(());
         }
-        let updated = self.author_json(course, "POST", &path, progress)?;
-        ensure!(updated["IsRead"] == true, "Read status was not confirmed");
+        let viewed = self.author_json(
+            course,
+            "POST",
+            &format!("{root}/topics/{topic}/view"),
+            serde_json::json!({}),
+        )?;
+        ensure!(
+            viewed["FinishedViewUrl"].is_string(),
+            "The view was not confirmed"
+        );
         Ok(())
     }
 
@@ -2665,15 +2708,7 @@ impl Client {
                         let (converted, is_h2, bytes) =
                             network::h2_to_ureq(resp, 16 * 1024 * 1024)?;
                         bench::record_http_with_proto(
-                            endpoint,
-                            "GET",
-                            status,
-                            started,
-                            attempt,
-                            0,
-                            false,
-                            is_h2,
-                            bytes,
+                            endpoint, "GET", status, started, attempt, 0, false, is_h2, bytes,
                         );
                         return Ok(converted);
                     }
@@ -2682,15 +2717,7 @@ impl Client {
                         let (converted, is_h2, bytes) =
                             network::h2_to_ureq(resp, 16 * 1024 * 1024)?;
                         bench::record_http_with_proto(
-                            endpoint,
-                            "GET",
-                            status,
-                            started,
-                            attempt,
-                            0,
-                            false,
-                            is_h2,
-                            bytes,
+                            endpoint, "GET", status, started, attempt, 0, false, is_h2, bytes,
                         );
                         return Ok(converted);
                     }
@@ -2702,15 +2729,7 @@ impl Client {
                         network::record_host_failure(&parsed);
                     }
                     bench::record_http_with_proto(
-                        endpoint,
-                        "GET",
-                        0,
-                        started,
-                        attempt,
-                        0,
-                        false,
-                        false,
-                        0,
+                        endpoint, "GET", 0, started, attempt, 0, false, false, 0,
                     );
                     return Err(e.into());
                 }
@@ -3525,7 +3544,7 @@ impl Client {
                         course_id,
                         kind: DeadlineKind::Quiz,
                         start_date: quiz.start_date,
-                        end_date: None,
+                        end_date: quiz.end_date,
                         title: quiz.name,
                         due_date: quiz.due_date,
                         url: format!(
@@ -4045,18 +4064,14 @@ impl Client {
             !is_html || allow_html,
             "LearningZone returned a sign-in page instead of the file. Refresh your session cookie."
         );
-        let total_bytes = probe
-            .as_ref()
-            .map(|p| p.size)
-            .or(single_chunk)
-            .or_else(|| {
-                response
-                    .headers()
-                    .get("content-length")
-                    .and_then(|h| h.to_str().ok())
-                    .and_then(|s| s.trim().parse::<u64>().ok())
-                    .filter(|&n| n > 0)
-            });
+        let total_bytes = probe.as_ref().map(|p| p.size).or(single_chunk).or_else(|| {
+            response
+                .headers()
+                .get("content-length")
+                .and_then(|h| h.to_str().ok())
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .filter(|&n| n > 0)
+        });
         ensure!(
             total_bytes.unwrap_or_default() <= transfer::LIMIT,
             "This file exceeds the 512 MB download limit. Open it in LearningZone instead."
@@ -4776,18 +4791,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn read_update_preserves_completion_and_checks_the_learner_and_topic() {
-        let mut data = serde_json::json!({
-            "UserId": 12, "ObjectId": 34, "IsRead": false, "Completed": false,
-            "TotalTime": 10, "NumVisits": 2, "IsExempt": false, "CompletedDate": null
+    fn a_view_is_sent_once_and_checks_the_learner_and_topic() {
+        // Older versions set IsRead without recording a visit. Those still need a view.
+        let mut progress = serde_json::json!({
+            "UserId": 12, "ObjectId": 34, "IsRead": true, "Visited": false,
+            "Completed": false, "NumVisits": 0
         });
-        let mut expected = data.clone();
-        expected["IsRead"] = true.into();
-        assert!(set_read_flag(&mut data, 99, 34).is_err());
-        assert!(set_read_flag(&mut data, 12, 99).is_err());
-        assert!(set_read_flag(&mut data, 12, 34).unwrap());
-        assert_eq!(data, expected);
-        assert!(!set_read_flag(&mut data, 12, 34).unwrap());
+        assert!(needs_view(&progress, 99, 34).is_err());
+        assert!(needs_view(&progress, 12, 99).is_err());
+        assert!(needs_view(&progress, 12, 34).unwrap());
+        progress["Visited"] = true.into();
+        assert!(!needs_view(&progress, 12, 34).unwrap());
+        progress["Visited"] = serde_json::Value::Null;
+        assert!(needs_view(&progress, 12, 34).is_err());
     }
 
     #[test]

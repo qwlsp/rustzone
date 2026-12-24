@@ -195,8 +195,8 @@ sed -e "s/android:versionName=\"[^\"]*\"/android:versionName=\"${VERSION}\"/" \
     -e "s/android:versionCode=\"[^\"]*\"/android:versionCode=\"${VERSION_CODE}\"/" \
     "$ROOT/android/AndroidManifest.xml" > "$MANIFEST"
 
-# Generate Android mipmap launcher icons from packaging/rustzone.svg when rsvg-convert/resvg is available
-AAPT_RES_ARGS=()
+# Widget resources, plus mipmap launcher icons from packaging/rustzone.svg when a rasterizer exists
+cp -R "$ROOT/android/res/." "$OUT/res/"
 if command -v rsvg-convert >/dev/null 2>&1 || command -v resvg >/dev/null 2>&1; then
   for spec in "mdpi:48" "hdpi:72" "xhdpi:96" "xxhdpi:144" "xxxhdpi:192"; do
     DENSITY="${spec%%:*}"
@@ -209,18 +209,17 @@ if command -v rsvg-convert >/dev/null 2>&1 || command -v resvg >/dev/null 2>&1; 
       resvg -w "$SIZE" -h "$SIZE" "$ROOT/packaging/rustzone.svg" "$DIR/ic_launcher.png"
     fi
   done
-  "$BUILD_TOOLS/aapt2" compile --dir "$OUT/res" -o "$OUT/res.zip"
-  AAPT_RES_ARGS=("$OUT/res.zip")
 else
   echo "warning: rsvg-convert/resvg not found; building APK without custom launcher icon" >&2
   sed -i 's/android:icon="@mipmap\/ic_launcher"//g' "$MANIFEST"
 fi
+"$BUILD_TOOLS/aapt2" compile --dir "$OUT/res" -o "$OUT/res.zip"
 
 echo "Packaging APK..."
 "$BUILD_TOOLS/aapt2" link \
   -I "$ANDROID_JAR" \
   --manifest "$MANIFEST" \
-  "${AAPT_RES_ARGS[@]}" \
+  "$OUT/res.zip" \
   -o "$OUT/unaligned.apk"
 
 cp "$OUT/dex"/classes*.dex "$OUT/apk/"

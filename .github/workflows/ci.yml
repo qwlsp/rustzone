@@ -59,6 +59,7 @@ jobs:
           mkdir -p "$STAGE"
           install -m755 target/release/rustzone "$STAGE/rustzone"
           install -m644 packaging/rustzone.desktop "$STAGE/rustzone.desktop"
+          install -m644 -t "$STAGE" packaging/rustzone-sync.service packaging/rustzone-sync.timer
           install -m644 packaging/rustzone.svg "$STAGE/rustzone.svg"
           install -m644 LICENSE "$STAGE/LICENSE"
           tar -C target/release -czf "target/release/rustzone-${VERSION}-x86_64.tar.gz" "rustzone-${VERSION}"

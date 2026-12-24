@@ -34,6 +34,7 @@ Usage: rustzone [--cookie PATH] [--course ID] [--page ID]
 --onboarding        Launch directly into the guided onboarding wizard
 --save-login        Save DMU username & password to the system keyring for auto sign-in
 --clear-login       Remove saved DMU credentials from the system keyring
+--sync              Check for updates once, send notifications, then exit
 --course ID         Open an enrolled course
 --page ID           Open an HTML topic within that course
 --check             Verify live enrollments and current resources
@@ -118,10 +119,18 @@ Keep the cookie file private. Refresh rereads it when your session changes."#
             crate::auth::LoginOutcome::NeedsInteractive(reason) => {
                 anyhow::bail!("Sign-in did not complete ({reason}).");
             }
+            crate::auth::LoginOutcome::Offline => {
+                anyhow::bail!("Could not reach the sign-in page. Check your connection.");
+            }
             crate::auth::LoginOutcome::Cancelled => {
                 anyhow::bail!("Sign-in was cancelled.");
             }
         }
+        return Ok(CliAction::Exit);
+    }
+
+    if args.iter().any(|a| a == "--sync") {
+        println!("{}", crate::sync::run(&cookie)?);
         return Ok(CliAction::Exit);
     }
 
@@ -185,6 +194,7 @@ pub(crate) fn validate_lecturer_ui_flag(args: &[String]) -> Result<bool> {
                     | "--clear-login"
                     | "--cookie"
                     | "--check"
+                    | "--sync"
                     | "--download-check"
                     | "--html-check"
                     | "--course"

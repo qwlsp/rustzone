@@ -249,6 +249,10 @@ impl Queue {
         }
     }
 
+    pub fn is_idle(&self) -> bool {
+        self.active.is_empty() && self.pending.is_empty() && !self.listing
+    }
+
     pub(crate) fn clear_pending(&mut self) {
         self.pending.clear();
         self.selected = None;
@@ -406,6 +410,11 @@ impl RustZone {
                 }
             }
         }
+        if self.view == View::Grades {
+            for c in self.courses.iter().filter(|c| c.year().is_some()) {
+                self.fetches.enqueue((c.id, Grades), false);
+            }
+        }
         self.fetches.prioritize(&self.visible_courses_cache);
         if self.view == View::Course
             && let Some(c) = &self.course
@@ -451,6 +460,23 @@ impl RustZone {
         self.run_fetches();
     }
 
+    /// The quiet half of a refresh: only what can lead to a notification.
+    pub(crate) fn refresh_updates(&mut self) {
+        let Some(client) = &self.client else {
+            return;
+        };
+        let ids = self.current_course_ids();
+        let batch = Arc::new(api::CalendarBatch::new(ids.clone()));
+        client.remember_calendar(batch.clone());
+        self.fetches.calendar = Some(batch);
+        for kind in [News, Grades, Deadlines] {
+            for &id in &ids {
+                self.fetches.enqueue((id, kind), false);
+            }
+        }
+        self.run_fetches();
+    }
+
     pub(super) fn request_resources(&mut self, id: u64, kinds: &[Resource]) {
         if self.offline {
             return;
@@ -482,16 +508,50 @@ impl RustZone {
         }
     }
 
-    pub fn fetch_all_grades(&mut self) {
-        if self.client.is_none() {
+    /// The picture beside a graded course; the dashboard only loads its own year's.
+    pub(super) fn load_grade_picture(&mut self, id: u64) {
+        if self.view != View::Grades || self.grades_cache.get(&id).is_none_or(Vec::is_empty) {
             return;
         }
-        for c in self
-            .visible_courses_cache
+        let path = self.images.get(&id).cloned().or_else(|| {
+            (!self.is_demo_scene)
+                .then(|| cache::cached_course_image(id))
+                .flatten()
+        });
+        if let Some(path) = path {
+            self.images.insert(id, path.clone());
+            self.ensure_course_image_loaded(path);
+        } else if self
+            .courses
             .iter()
-            .rev()
-            .filter(|c| c.year().is_some())
+            .any(|c| c.id == id && !c.image_url.is_empty())
         {
+            self.fetches.enqueue((id, Image), false);
+        }
+    }
+
+    /// Every year's grades, not only the year the dashboard is showing.
+    pub fn fetch_all_grades(&mut self) {
+        if !self.is_demo_scene {
+            for c in self.courses.iter().filter(|c| c.year().is_some()) {
+                if let std::collections::hash_map::Entry::Vacant(entry) =
+                    self.grades_cache.entry(c.id)
+                    && let Some(grades) = cache::load_grades(c.id)
+                {
+                    entry.insert(grades);
+                }
+            }
+            self.bump_resource_rev(Some(Grades));
+            let ids: Vec<u64> = self.courses.iter().map(|c| c.id).collect();
+            for id in ids {
+                self.load_grade_picture(id);
+            }
+        }
+        if self.client.is_none() || self.offline {
+            return;
+        }
+        // Each goes to the front of the queue, so the newest year goes last.
+        for c in self.courses.iter().rev().filter(|c| c.year().is_some()) {
             self.fetches.enqueue((c.id, Grades), true);
         }
         self.fetches.prioritize(&self.visible_courses_cache);

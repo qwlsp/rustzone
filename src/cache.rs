@@ -140,7 +140,8 @@ pub fn default_cookie_path() -> PathBuf {
     state_dir().join("cookie")
 }
 
-pub fn save_cookie_atomic(path: &Path, raw: &str) -> Result<()> {
+/// Accepts a copied `Cookie:` header or its value.
+pub(crate) fn clean_cookie(raw: &str) -> Result<&str> {
     let trimmed = raw.trim();
     let cookie = if trimmed
         .get(..7)
@@ -154,6 +155,11 @@ pub fn save_cookie_atomic(path: &Path, raw: &str) -> Result<()> {
         !cookie.is_empty() && !cookie.contains(['\n', '\r']) && cookie.contains('='),
         "Cookie must be a single line containing key=value pairs."
     );
+    Ok(cookie)
+}
+
+pub fn save_cookie_atomic(path: &Path, raw: &str) -> Result<()> {
+    let cookie = clean_cookie(raw)?;
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
         && !parent.exists()
@@ -1353,10 +1359,6 @@ fn default_reader_outline_ratio() -> f32 {
     0.20
 }
 
-fn default_quiz_nav_ratio() -> f32 {
-    0.18
-}
-
 fn default_lecturer_split() -> f32 {
     0.68
 }
@@ -1449,6 +1451,11 @@ pub struct AppState {
     pub seen_topics: Shared<HashMap<u64, HashSet<u64>>>,
     pub seen_grades: Shared<HashMap<u64, HashSet<String>>>,
     pub notifications_enabled: bool,
+    pub background_checks: bool,
+    /// Hours before a deadline to send a reminder.
+    pub reminder_hours: Vec<u32>,
+    /// Marks below this percentage count as low in the lecturer's At risk list.
+    pub pass_mark: u32,
     pub preview_cache_limit_mb: u64,
     #[serde(default)]
     pub onboarded: bool,
@@ -1464,8 +1471,6 @@ pub struct AppState {
     pub activity_split: f32,
     #[serde(default = "default_reader_outline_ratio")]
     pub reader_outline_ratio: f32,
-    #[serde(default = "default_quiz_nav_ratio")]
-    pub quiz_nav_ratio: f32,
     #[serde(default = "default_lecturer_split")]
     pub lecturer_split: f32,
     #[serde(default = "default_marking_split")]
@@ -1523,6 +1528,9 @@ impl Default for AppState {
             seen_topics: Default::default(),
             seen_grades: Default::default(),
             notifications_enabled: true,
+            background_checks: true,
+            reminder_hours: vec![crate::alerts::DEFAULT_LEAD_HOURS],
+            pass_mark: 40,
             preview_cache_limit_mb: 500,
             onboarded: false,
             auto_update_check: true,
@@ -1531,7 +1539,6 @@ impl Default for AppState {
             dashboard_split: default_dashboard_split(),
             activity_split: default_activity_split(),
             reader_outline_ratio: default_reader_outline_ratio(),
-            quiz_nav_ratio: default_quiz_nav_ratio(),
             lecturer_split: default_lecturer_split(),
             marking_split: default_marking_split(),
             quiz_builder_split: default_quiz_builder_split(),
@@ -1547,12 +1554,17 @@ impl Default for AppState {
 }
 
 impl AppState {
+    /// How long before a deadline it is listed among the notifications, in seconds.
+    pub fn reminder_window(&self) -> i64 {
+        let hours = self.reminder_hours.iter().max();
+        i64::from(*hours.unwrap_or(&crate::alerts::DEFAULT_LEAD_HOURS)) * 3600
+    }
+
     pub fn reset_layouts(&mut self) {
         self.content_layout = default_content_layout();
         self.dashboard_split = default_dashboard_split();
         self.activity_split = default_activity_split();
         self.reader_outline_ratio = default_reader_outline_ratio();
-        self.quiz_nav_ratio = default_quiz_nav_ratio();
         self.lecturer_split = default_lecturer_split();
         self.marking_split = default_marking_split();
         self.quiz_builder_split = default_quiz_builder_split();

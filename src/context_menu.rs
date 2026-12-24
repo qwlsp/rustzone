@@ -937,6 +937,7 @@ mod tests {
             success: None,
             selected_files: Vec::new(),
             expanded_rubrics: Default::default(),
+            flow: Default::default(),
             pending_nav: None,
             drop_hover: false,
             show_submission_form: false,
@@ -1099,7 +1100,7 @@ mod tests {
     }
 
     #[test]
-    fn dashboard_pager_fits_and_jumps_to_last_page() {
+    fn dashboard_shows_more_content_in_steps_and_folds_back() {
         for width in [320., 390., 720., 840., 1272.] {
             let mut state = app();
             let toc = Arc::make_mut(state.content_cache.get_mut(&101).unwrap());
@@ -1110,28 +1111,21 @@ mod tests {
                 topics.push(topic);
             }
             let mut rt =
-                rune::Runtime::new(state, crate::view, (width, 2800.), rune::Env::new(true, 1.));
+                rune::Runtime::new(state, crate::view, (width, 9000.), rune::Env::new(true, 1.));
             rt.frame(0.);
-            let bounds = |rt: &rune::Runtime<RustZone>| {
-                rt.elements()
-                    .iter()
-                    .find(|e| e.key.as_deref() == Some("dash/pager"))
-                    .unwrap()
-                    .rect
+            let shown = |rt: &rune::Runtime<RustZone>| {
+                let cache = rt.state.dashboard_cache.borrow();
+                cache.as_ref().unwrap().content_items.len()
             };
-            let rect = bounds(&rt);
-            assert!(
-                rect[0] >= 0. && rect[0] + rect[2] <= width + 0.1,
-                "{width} {rect:?}"
-            );
-            for page in [22, 20, 0] {
-                let (x, y) = rt.find(&format!("dash/page/{page}")).unwrap();
+            assert_eq!(shown(&rt), 7);
+            assert!(rt.find("dash/less").is_none());
+            for (key, expected) in [("dash/more", 21), ("dash/more", 35), ("dash/less", 7)] {
+                let (x, y) = rt.find(key).unwrap();
+                assert!((0. ..=width).contains(&x), "{key} at {x} of {width}");
                 rt.pointer_down(x, y);
                 rt.pointer_up(x, y);
                 rt.frame(0.);
-                assert_eq!(rt.state.dashboard_page, page, "width {width}");
-                let after = bounds(&rt);
-                assert_eq!((rect[0], rect[2]), (after[0], after[2]));
+                assert_eq!(shown(&rt), expected, "width {width}");
             }
         }
     }
@@ -1196,17 +1190,15 @@ mod tests {
                 matches!(category, "MP4" | "all")
             );
         }
-        for (key, page) in [("dash/next", 1), ("dash/prev", 0)] {
-            let (x, y) = rt.find(key).unwrap();
-            rt.pointer_down(x, y);
-            rt.pointer_up(x, y);
-            rt.frame(0.);
-            let cache = rt.state.dashboard_cache.borrow();
-            let page_data = cache.as_ref().unwrap();
-            assert_eq!(page_data.content_page, page);
-            assert_eq!(page_data.content_total, 14);
-            assert_eq!(rt.find("dash/next").is_some(), page == 0);
-        }
+        let (x, y) = rt.find("dash/more").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.);
+        let cache = rt.state.dashboard_cache.borrow();
+        let data = cache.as_ref().unwrap();
+        assert_eq!((data.content_items.len(), data.content_total), (14, 14));
+        drop(cache);
+        assert!(rt.find("dash/more").is_none());
     }
 
     #[test]
@@ -1254,6 +1246,39 @@ mod tests {
     }
 
     #[test]
+    fn quiz_quick_links_open_in_the_app() {
+        let mut state = app();
+        let toc = Arc::make_mut(state.content_cache.get_mut(&101).unwrap());
+        toc.modules[0].topics.push(
+            serde_json::from_value(serde_json::json!({
+                "TopicId": 7041076,
+                "Title": "Mock Phase Test 1",
+                "Url": "/d2l/common/dialogs/quickLink/quickLink.d2l?ou=101&type=quiz&rCode=A-1",
+                "TypeIdentifier": "Link",
+                "LastModifiedDate": "2099-12-16T02:50:19.240Z",
+                "ToolItemId": 658147,
+                "ActivityType": 4
+            }))
+            .unwrap(),
+        );
+        state.bump_data_rev();
+        // It is listed as a quiz, dated by its link.
+        let _ = state.dashboard(1273.);
+        {
+            let cache = state.dashboard_cache.borrow();
+            let data = cache.as_ref().unwrap();
+            assert!(
+                matches!(&data.content_items[0].2, crate::DashboardItem::Assessment(d)
+                    if d.id == 658147 && d.kind == crate::api::DeadlineKind::Quiz)
+            );
+            assert!(data.content_dates[0].is_some());
+        }
+        // Its own link, as opened from Recent, Pinned or the course, goes there too.
+        state.open_course_topic(101, 7041076);
+        assert_eq!(state.quiz.as_ref().unwrap().quiz_id, 658147);
+    }
+
+    #[test]
     fn assessments_survive_pagination_and_open_from_files_and_recent() {
         use crate::api::{Deadline, DeadlineKind};
         let mut state = app();
@@ -1293,8 +1318,8 @@ mod tests {
         );
         // Most recently published standalone assessment sorts to the top of Files (Recent).
         assert_eq!(state.rows[0].topic.dropbox_folder_id(), Some(511));
-        let mut seen = std::collections::HashSet::new();
-        for page in 0..7 {
+        for page in 0..4 {
+            let mut seen = std::collections::HashSet::new();
             state.dashboard_page = page;
             let _ = state.dashboard(1273.);
             let cache = state.dashboard_cache.borrow();
@@ -1310,8 +1335,10 @@ mod tests {
                     matches!(&data.content_items[0].2, crate::DashboardItem::Assessment(d) if d.id == 511)
                 );
             }
+            if page == 3 {
+                assert_eq!((data.content_items.len(), seen.len()), (44, 12));
+            }
         }
-        assert_eq!(seen.len(), 12);
         let topic = state
             .rows
             .iter()

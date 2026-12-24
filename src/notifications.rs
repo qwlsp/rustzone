@@ -8,8 +8,6 @@ use crate::{
 use rune::{Color, Cursor, El, col, el, row, text};
 use std::hash::{DefaultHasher, Hash, Hasher};
 
-const REMINDER_LEAD: i64 = 48 * 3600;
-
 #[derive(Default)]
 pub(crate) struct NoticeCache {
     revision: u64,
@@ -76,24 +74,11 @@ fn fingerprint(g: &GradeValue) -> u64 {
 }
 impl RustZone {
     fn grade_notice_time(&self, cid: u64, g: &GradeValue) -> Option<i64> {
-        let feedback = g.comments.as_ref().is_some_and(|c| {
-            !c.text.trim().is_empty() || !api::strip_html_plain(&c.html).trim().is_empty()
-        });
+        let feedback = crate::alerts::has_feedback(g);
         (feedback || g.display_score() != "—").then(|| self.grade_time(cid, g))
     }
     fn grade_time(&self, cid: u64, g: &GradeValue) -> i64 {
-        [g.last_modified.as_deref(), g.released_date.as_deref()]
-            .into_iter()
-            .flatten()
-            .filter_map(api::parse_iso_unix)
-            .max()
-            .or_else(|| {
-                self.state
-                    .grade_updates
-                    .get(&format!("{cid}/{}", g.grade_object_identifier))
-                    .copied()
-            })
-            .unwrap_or_default()
+        crate::alerts::grade_time(&self.state, cid, g)
     }
     pub(crate) fn observe_grades(&mut self, id: u64, grades: &[GradeValue]) {
         let Some(old) = self.grades_cache.get(&id) else {
@@ -133,6 +118,7 @@ impl RustZone {
         std::cell::Ref::map(self.notice_cache.borrow(), |cache| &cache.items)
     }
     fn build_notices(&self, now: i64) -> NoticeCache {
+        let lead = self.state.reminder_window();
         let mut expires = i64::MAX;
         let mut out = Vec::new();
         for course in &self.courses {
@@ -148,7 +134,7 @@ impl RustZone {
                 if due <= now {
                     continue;
                 }
-                let time = due - REMINDER_LEAD;
+                let time = due - lead;
                 if time > now {
                     expires = expires.min(time);
                     continue;
@@ -350,6 +336,7 @@ impl RustZone {
             return summary.unread;
         }
         // Short-circuit scan without building or sorting NoticeCache.
+        let lead = self.state.reminder_window();
         let mut expires = i64::MAX;
         let mut value = false;
         'scan: for course in &self.courses {
@@ -373,7 +360,7 @@ impl RustZone {
                 if due <= now {
                     continue;
                 }
-                let time = due - REMINDER_LEAD;
+                let time = due - lead;
                 if time > now {
                     expires = expires.min(time);
                     continue;
@@ -921,10 +908,10 @@ mod tests {
         event.kind = DeadlineKind::Event;
         s.deadlines_cache.insert(101, vec![d, quiz, event]);
         s.bump_data_rev();
-        let early = s.build_notices(due - REMINDER_LEAD - 1);
+        let early = s.build_notices(due - s.state.reminder_window() - 1);
         assert!(early.items.is_empty());
-        assert_eq!(early.expires, due - REMINDER_LEAD);
-        let active = s.build_notices(due - REMINDER_LEAD);
+        assert_eq!(early.expires, due - s.state.reminder_window());
+        let active = s.build_notices(due - s.state.reminder_window());
         assert_eq!(active.items.len(), 3);
         assert_eq!(active.expires, due);
         assert_eq!(active.items[0].score.as_deref(), Some("Submitted"));

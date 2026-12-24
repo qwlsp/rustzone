@@ -746,8 +746,13 @@ pub fn send_desktop_notification(title: &str, body: &str) {
         not(target_os = "windows")
     ))]
     {
+        // The notification body is markup, but titles come from course pages.
+        let markup = body
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;");
         if let Ok(child) = Command::new("notify-send")
-            .args(["-a", "RustZone", "-i", "rustzone", "--", title, body])
+            .args(["-a", "RustZone", "-i", "rustzone", "--", title, &markup])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -757,11 +762,35 @@ pub fn send_desktop_notification(title: &str, body: &str) {
         }
     }
 }
+
+/// Lets notifications leave a process that is about to exit.
+pub fn flush_desktop_notifications() {
+    #[cfg(target_os = "linux")]
+    for task in std::mem::take(&mut *REAPING.lock().unwrap_or_else(|e| e.into_inner())) {
+        let _ = task.join();
+    }
+    // Windows and macOS hand them over on another thread, with no way to wait for it.
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    std::thread::sleep(std::time::Duration::from_secs(2));
+}
+
+#[cfg(target_os = "linux")]
+static REAPING: std::sync::Mutex<Vec<std::thread::JoinHandle<()>>> =
+    std::sync::Mutex::new(Vec::new());
+
 #[cfg(not(target_os = "android"))]
 fn reap(mut child: std::process::Child) {
-    std::thread::spawn(move || {
+    let task = std::thread::spawn(move || {
         let _ = child.wait();
     });
+    #[cfg(target_os = "linux")]
+    {
+        let mut tasks = REAPING.lock().unwrap_or_else(|e| e.into_inner());
+        tasks.retain(|t| !t.is_finished());
+        tasks.push(task);
+    }
+    #[cfg(not(target_os = "linux"))]
+    drop(task);
 }
 
 pub fn cache_dir() -> PathBuf {

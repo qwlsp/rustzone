@@ -50,14 +50,17 @@ object WebAuthAutomation {
                 const u = document.querySelector('#Ecom_User_ID, input[name="Ecom_User_ID"]');
                 const p = document.querySelector('#Ecom_Password, input[name="Ecom_Password"]');
                 if (!u || !p) return 'no-form';
-                u.focus();
-                u.value = $userJson;
-                u.dispatchEvent(new Event('input', { bubbles: true }));
-                u.dispatchEvent(new Event('change', { bubbles: true }));
-                p.focus();
-                p.value = $passJson;
-                p.dispatchEvent(new Event('input', { bubbles: true }));
-                p.dispatchEvent(new Event('change', { bubbles: true }));
+                if (typeof window.submitForm !== 'function' && document.readyState !== 'complete') return 'loading';
+                const setVal = (el, v) => {
+                    el.focus();
+                    el.value = v;
+                    el.dispatchEvent(new Event('input', { bubbles: true }));
+                    el.dispatchEvent(new Event('change', { bubbles: true }));
+                };
+                setVal(u, $userJson);
+                setVal(p, $passJson);
+                // #loginButton2 is a <span> bound late by jQuery, so call its handler directly.
+                if (typeof window.submitForm === 'function') { window.submitForm(); return 'submitted'; }
                 const btn = document.querySelector('input[type="submit"], button[type="submit"], #loginButton2, .btn-primary');
                 if (btn) { btn.click(); return 'submitted'; }
                 const form = u.form || document.querySelector('#IDPLogin') || document.forms[0];
@@ -70,7 +73,7 @@ object WebAuthAutomation {
     const val IDP_CHECK_ERROR_JS: String = """
         (() => {
             if (document.readyState === 'loading') return 'waiting';
-            const text = (document.body && document.body.textContent || '').toLowerCase();
+            const text = (document.body && document.body.innerText || '').toLowerCase();
             const hasError = text.includes('failed') || text.includes('invalid') || text.includes('incorrect') || text.includes('denied') || text.includes('locked');
             const p = document.querySelector('#Ecom_Password, input[name="Ecom_Password"]');
             if (hasError && p) return 'invalid';
@@ -92,28 +95,43 @@ object WebAuthAutomation {
             (() => {
                 if (location.origin !== 'https://login.microsoftonline.com') return 'wrong-origin';
                 if (document.readyState === 'loading') return 'loading';
-                const text = (document.body && document.body.textContent || '');
-                const lower = text.toLowerCase();
-
-                // 1. "Stay signed in?" (KMSI) prompt — always accept so MFA stays remembered.
-                const kmsiBox = document.querySelector('#KmsiCheckboxField');
+                // Only what the user could see counts: these pages keep hidden templates and scripts.
+                // Box sizes are unreliable in an offscreen WebView, so check for rendered boxes.
+                const isVisible = el => {
+                    if (!el || el.getClientRects().length === 0) return false;
+                    const s = window.getComputedStyle(el);
+                    return s.visibility !== 'hidden' && s.opacity !== '0';
+                };
+                const shown = sel => isVisible(document.querySelector(sel));
+                const lower = (document.body && document.body.innerText || '').toLowerCase();
                 const yesBtn = document.querySelector('#idSIButton9');
-                if ($clickKmsi && yesBtn && (kmsiBox || lower.includes('stay signed in'))) {
-                    if (kmsiBox && !kmsiBox.checked) kmsiBox.click();
+
+                // 1. MFA. An Authenticator request can be approved without touching this page.
+                if (shown('#idDiv_SAASTO_Title') || shown('#idDiv_SAASDS_Title')) return 'mfa';
+                if (shown('#idRichContext_DisplaySign') || shown('#idDiv_SAOTCAS_Title')) {
+                    const number = document.querySelector('#idRichContext_DisplaySign');
+                    const digits = isVisible(number) ? number.innerText.replace(/[^0-9]/g, '') : '';
+                    return 'mfa-push:' + digits;
+                }
+                const heading = Array.from(document.querySelectorAll('#loginHeader, h1, [role="heading"]'))
+                    .filter(isVisible).map(el => (el.innerText || '').toLowerCase()).join(' ');
+                if (shown('#idTxtBx_SAOTCC_OTC') || shown('#idDiv_SAOTCS_Title') || shown('#idDiv_SAOTCC_Description') ||
+                    heading.includes('approve sign in') || heading.includes('enter code') || heading.includes('verify your identity')) {
+                    return 'mfa';
+                }
+
+                // 2. "Stay signed in?" (KMSI) prompt — always accept so MFA stays remembered.
+                const kmsiBox = document.querySelector('#KmsiCheckboxField');
+                if ($clickKmsi && isVisible(yesBtn) && (isVisible(kmsiBox) || lower.includes('stay signed in'))) {
+                    if (isVisible(kmsiBox) && !kmsiBox.checked) kmsiBox.click();
                     yesBtn.click();
                     return 'kmsi-clicked';
                 }
 
-                // 2. MFA / Authenticator / OTP prompt — requires human approval.
-                const mfaEl = document.querySelector('#idDiv_SAOTCAS_Title, #idRichContext_DisplaySign, #idTxtBx_SAOTCC_OTC, #idDiv_SAOTCS_Title');
-                if (mfaEl || lower.includes('approve sign in request') || lower.includes('enter code') || lower.includes('verify your identity')) {
-                    return 'mfa';
-                }
-
                 // 3. Account picker tile (match saved username, or auto-pick the sole signed-in tile).
                 if ($clickTile) {
-                    const tiles = Array.from(document.querySelectorAll('.table[role="button"], div.tile[data-test-id], [data-test-id]'))
-                        .filter(t => t.id !== 'otherTile' && !(t.innerText || '').toLowerCase().includes('use another account') && t.offsetParent !== null);
+                    const tiles = Array.from(document.querySelectorAll('.table[role="button"], div.tile[data-test-id], [data-test-id][role="button"], .tile-container [role="button"]'))
+                        .filter(t => t.id !== 'otherTile' && !(t.innerText || '').toLowerCase().includes('use another account') && isVisible(t));
                     const hint = ($hintJson).toLowerCase();
                     let match = hint ? tiles.find(t => (t.innerText || '').toLowerCase().includes(hint)) : null;
                     if (!match && tiles.length === 1) {
@@ -123,9 +141,9 @@ object WebAuthAutomation {
                 }
 
                 // 4. Microsoft email / UPN input (#i0116)
-                if ($fillEmail && yesBtn) {
+                if ($fillEmail && isVisible(yesBtn)) {
                     const email = document.querySelector('#i0116, input[name="loginfmt"]');
-                    if (email && email.offsetParent !== null) {
+                    if (isVisible(email)) {
                         email.focus();
                         email.value = $upnJson;
                         email.dispatchEvent(new Event('input', { bubbles: true }));
@@ -136,9 +154,9 @@ object WebAuthAutomation {
                 }
 
                 // 5. Microsoft password input (#i0118)
-                if ($fillPass && yesBtn) {
+                if ($fillPass && isVisible(yesBtn)) {
                     const pass = document.querySelector('#i0118, input[name="passwd"]');
-                    if (pass && pass.offsetParent !== null) {
+                    if (isVisible(pass)) {
                         pass.focus();
                         pass.value = $passJson;
                         pass.dispatchEvent(new Event('input', { bubbles: true }));
@@ -148,6 +166,7 @@ object WebAuthAutomation {
                     }
                 }
 
+                if (shown('#passwordError')) return 'ms-invalid';
                 return 'waiting';
             })()
         """.trimIndent()
@@ -195,6 +214,9 @@ object WebAuthAutomation {
         }
     }
 
+    /** How long a silent sign-in waits for an Authenticator approval. */
+    private const val MFA_WAIT_MS = 90_000L
+
     private val running = java.util.concurrent.atomic.AtomicBoolean()
     private var cancel: (() -> Unit)? = null
     fun cancelSilent() { cancel?.invoke() }
@@ -208,6 +230,9 @@ object WebAuthAutomation {
         context: Context,
         startUrl: String,
         useSaved: Boolean,
+        supplied: String,
+        waitForMfa: Boolean,
+        onMfa: (code: String) -> Unit,
         onResult: (status: String, cookieHeader: String) -> Unit,
     ) {
         val handler = Handler(Looper.getMainLooper())
@@ -215,7 +240,8 @@ object WebAuthAutomation {
         val origin = "https://$lzHost"
         if (!running.compareAndSet(false, true)) { onResult("needs_interactive", ""); return }
         RustZoneBridge.io.execute {
-            val creds = if (useSaved) CredentialStore.loadParsed(context) else null
+            val creds = CredentialStore.parse(supplied)
+                ?: if (useSaved) CredentialStore.loadParsed(context) else null
             handler.post {
             var finished = false
             var clickedLzSso = false
@@ -225,6 +251,9 @@ object WebAuthAutomation {
             var submittedMsPass = false
             var idpSeenWithoutCredsAtMs = 0L
             var clickedKmsi = false
+            var visitedIdp = false
+            var mfaSinceMs = 0L
+            var mfaCode: String? = null
             var clickedTile = false
             var lastUrl = ""
             val startedAtMs = SystemClock.uptimeMillis()
@@ -259,6 +288,8 @@ object WebAuthAutomation {
                     settings.useWideViewPort = true
                     settings.loadWithOverviewMode = true
                     settings.setSupportMultipleWindows(false)
+                    // Never attached to a window, so give the page a real size to lay out in.
+                    layout(0, 0, 1080, 1920)
                 }
                 val cm = CookieManager.getInstance()
                 cm.setAcceptCookie(true)
@@ -299,13 +330,14 @@ object WebAuthAutomation {
                 }
 
                 if (host == "idpedir.dmu.ac.uk") {
+                    visitedIdp = true
                     val c = creds
                     if (c == null) {
                         val now = SystemClock.uptimeMillis()
                         if (idpSeenWithoutCredsAtMs == 0L) {
                             idpSeenWithoutCredsAtMs = now
                         } else if (now - idpSeenWithoutCredsAtMs > 1800L) {
-                            finish("needs_interactive")
+                            finish("no_credentials")
                         }
                         return
                     }
@@ -316,7 +348,7 @@ object WebAuthAutomation {
                                 submittedAtMs = SystemClock.uptimeMillis()
                             }
                         }
-                    } else if (SystemClock.uptimeMillis() - submittedAtMs > 5000L) {
+                    } else if (SystemClock.uptimeMillis() - submittedAtMs > 2500L) {
                         webView.evaluateJavascript(IDP_CHECK_ERROR_JS) { res ->
                             if (!finished && decodeEvalResult(res) == "invalid") {
                                 finish("invalid_credentials")
@@ -326,19 +358,35 @@ object WebAuthAutomation {
                 } else if (host == "login.microsoftonline.com") {
                     val js = buildMicrosoftStepJs(
                         clickKmsi = !clickedKmsi,
-                        clickTile = !clickedTile,
-                        fillEmail = !submittedMsEmail && creds != null,
-                        fillPass = !submittedMsPass && creds != null,
+                        clickTile = !visitedIdp && !clickedTile,
+                        fillEmail = !visitedIdp && !submittedMsEmail && creds != null,
+                        fillPass = !visitedIdp && !submittedMsPass && creds != null,
                         creds = creds,
                     )
                     webView.evaluateJavascript(js) { res ->
                         if (finished) return@evaluateJavascript
-                        when (decodeEvalResult(res)) {
+                        val step = decodeEvalResult(res)
+                        if (step.startsWith("mfa-push:")) {
+                            val now = SystemClock.uptimeMillis()
+                            if (mfaSinceMs == 0L) mfaSinceMs = now
+                            if (!waitForMfa || now - mfaSinceMs > MFA_WAIT_MS) {
+                                finish("mfa")
+                                return@evaluateJavascript
+                            }
+                            val code = step.removePrefix("mfa-push:")
+                            if (code != mfaCode) {
+                                mfaCode = code
+                                onMfa(code)
+                            }
+                            return@evaluateJavascript
+                        }
+                        when (step) {
                             "kmsi-clicked" -> clickedKmsi = true
                             "tile-clicked" -> clickedTile = true
                             "email-submitted" -> submittedMsEmail = true
                             "pass-submitted" -> submittedMsPass = true
-                            "mfa" -> finish("needs_interactive")
+                            "ms-invalid" -> if (submittedMsPass) finish("invalid_credentials")
+                            "mfa" -> finish("mfa")
                         }
                     }
                 }
@@ -347,8 +395,15 @@ object WebAuthAutomation {
             pollRunnable = object : Runnable {
                 override fun run() {
                     if (finished) return
-                    if (SystemClock.uptimeMillis() - startedAtMs > 42_000L) {
-                        finish("needs_interactive")
+                    val now = SystemClock.uptimeMillis()
+                    // Leave time for the redirects that follow an approval.
+                    val timedOut = if (mfaSinceMs != 0L) {
+                        now - mfaSinceMs > MFA_WAIT_MS + 30_000L
+                    } else {
+                        now - startedAtMs > 42_000L
+                    }
+                    if (timedOut) {
+                        finish("timeout")
                         return
                     }
                     val curUrl = webView.url ?: lastUrl
@@ -382,7 +437,14 @@ object WebAuthAutomation {
                     error: WebResourceError?,
                 ) {
                     if (request?.isForMainFrame == true) {
-                        finish("needs_interactive")
+                        val offline = when (error?.errorCode) {
+                            WebViewClient.ERROR_HOST_LOOKUP,
+                            WebViewClient.ERROR_CONNECT,
+                            WebViewClient.ERROR_TIMEOUT,
+                            WebViewClient.ERROR_IO -> true
+                            else -> false
+                        }
+                        finish(if (offline) "offline" else "needs_interactive")
                     }
                 }
             }
