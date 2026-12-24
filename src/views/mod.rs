@@ -16,6 +16,7 @@ mod preview;
 pub mod quiz;
 pub(crate) mod release_conditions;
 mod settings;
+mod shortcuts;
 pub mod submission;
 
 use crate::theme::palette;

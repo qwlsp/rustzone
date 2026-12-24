@@ -173,7 +173,7 @@ pub(super) fn dropdown_trigger(
     accent_icon: bool,
 ) -> El {
     let p = palette();
-    motion::interactive(
+    motion::interactive(crate::ui::button_surface(
         row()
             .key(key.into())
             .role("button")
@@ -181,34 +181,16 @@ pub(super) fn dropdown_trigger(
             .min_h(38.0)
             .px(12.0)
             .py(8.0)
-            .items_center()
             .gap(10.0)
-            .radius(r_md())
-            .continuous_corners()
-            .fill(rgb(p.raised))
-            .border(
-                1.0,
-                if open {
-                    tint(p.accent, 0x88)
-                } else {
-                    divider_color()
-                },
-            )
-            .hover_fill(tint(p.foreground, 0x10))
-            .hover_border(if open {
-                tint(p.accent, 0xaa)
-            } else {
-                tint(p.foreground, 0x2c)
-            })
-            .cursor(Cursor::Pointer)
+            .items_center()
             .child(icon(
                 icon_name,
                 14.5,
-                rgb(if accent_icon || open {
-                    p.accent
+                if accent_icon || open {
+                    rgb(p.accent)
                 } else {
-                    p.muted
-                }),
+                    tint(p.foreground, 0xb0)
+                },
             ))
             .child(
                 text(value.into())
@@ -218,16 +200,9 @@ pub(super) fn dropdown_trigger(
                     .min_w(0.0)
                     .truncate(),
             )
-            .child(
-                icon("chevron", 12.5, rgb(p.muted))
-                    .icon_rotation(if open {
-                        -std::f32::consts::FRAC_PI_2
-                    } else {
-                        std::f32::consts::FRAC_PI_2
-                    })
-                    .motion(motion::snappy()),
-            ),
-    )
+            .child(crate::ui::dropdown_arrow(open)),
+        open,
+    ))
 }
 
 pub(super) fn compact_dropdown_trigger(
@@ -237,35 +212,22 @@ pub(super) fn compact_dropdown_trigger(
     open: bool,
 ) -> El {
     let p = palette();
-    motion::interactive(
+    motion::interactive(crate::ui::button_surface(
         row()
             .key(key.into())
             .role("button")
-            .h(36.0)
+            .h(34.0)
             .px(12.0)
-            .items_center()
             .gap(8.0)
-            .radius(r_md())
-            .continuous_corners()
-            .fill(if open {
-                tint(p.accent, 0x1e)
-            } else {
-                rgb(p.raised)
-            })
-            .border(
-                1.0,
-                if open {
-                    tint(p.accent, 0x77)
-                } else {
-                    divider_color()
-                },
-            )
-            .hover_fill(tint(p.foreground, 0x14))
-            .cursor(Cursor::Pointer)
+            .items_center()
             .child(icon(
                 icon_name,
                 14.5,
-                rgb(if open { p.accent } else { p.foreground }),
+                if open {
+                    rgb(p.accent)
+                } else {
+                    tint(p.foreground, 0xb0)
+                },
             ))
             .child(
                 text(label.into())
@@ -274,16 +236,9 @@ pub(super) fn compact_dropdown_trigger(
                     .min_w(0.0)
                     .truncate(),
             )
-            .child(
-                icon("chevron", 11.5, rgb(p.muted))
-                    .icon_rotation(if open {
-                        -std::f32::consts::FRAC_PI_2
-                    } else {
-                        std::f32::consts::FRAC_PI_2
-                    })
-                    .motion(motion::snappy()),
-            ),
-    )
+            .child(crate::ui::dropdown_arrow(open)),
+        open,
+    ))
 }
 
 pub(super) fn title_dropdown(
@@ -293,41 +248,14 @@ pub(super) fn title_dropdown(
     open: bool,
 ) -> El {
     let p = palette();
-    motion::interactive(
+    motion::interactive(crate::ui::button_surface(
         row()
             .key(key.into())
             .role("button")
             .h(38.0)
             .px(12.0)
-            .items_center()
             .gap(10.0)
-            .radius(r_md())
-            .continuous_corners()
-            .fill(if open {
-                tint(p.accent, 0x1a)
-            } else {
-                rgb(p.panel)
-            })
-            .border(
-                1.0,
-                if open {
-                    tint(p.accent, 0x88)
-                } else {
-                    divider_color()
-                },
-            )
-            .hover_fill(if open {
-                tint(p.accent, 0x24)
-            } else {
-                rgb(p.raised)
-            })
-            .hover_border(if open {
-                tint(p.accent, 0xaa)
-            } else {
-                tint(p.foreground, 0x2c)
-            })
-            .press_fill(tint(p.foreground, 0x16))
-            .cursor(Cursor::Pointer)
+            .items_center()
             .child(icon(icon_name, 16.5, rgb(p.accent)))
             .child(
                 text(label.into())
@@ -335,20 +263,9 @@ pub(super) fn title_dropdown(
                     .color(rgb(p.foreground))
                     .truncate(),
             )
-            .child(
-                icon(
-                    "chevron",
-                    13.0,
-                    rgb(if open { p.accent } else { p.foreground }),
-                )
-                .icon_rotation(if open {
-                    -std::f32::consts::FRAC_PI_2
-                } else {
-                    std::f32::consts::FRAC_PI_2
-                })
-                .motion(motion::snappy()),
-            ),
-    )
+            .child(crate::ui::dropdown_arrow(open)),
+        open,
+    ))
 }
 
 pub(super) fn header_badge(icon_name: &str) -> El {

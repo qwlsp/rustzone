@@ -1036,6 +1036,7 @@ pub fn clear_file_cache(root: &Path) -> Result<u64> {
             let name = name.to_string_lossy();
             if (name.starts_with("page-image-")
                 || name == "fulltext_index.json"
+                || name == crate::offline::FILE_NAME
                 || course_media(&name))
                 && let Ok(meta) = entry.metadata()
                 && meta.is_file()
@@ -1856,6 +1857,40 @@ mod tests {
     }
 
     #[test]
+    fn eviction_spares_files_saved_for_offline_use() {
+        let root = unique_temp_path(&std::env::temp_dir().join("rustzone-evict-test"));
+        let dir = root.join("resources");
+        fs::create_dir_all(&dir).unwrap();
+        for name in ["kept", "old", "new"] {
+            fs::write(dir.join(name), b"abcd").unwrap();
+        }
+        let age = |name: &str, secs| {
+            let file = fs::File::options()
+                .write(true)
+                .open(dir.join(name))
+                .unwrap();
+            file.set_modified(SystemTime::now() - std::time::Duration::from_secs(secs))
+                .unwrap();
+        };
+        age("kept", 300);
+        age("old", 200);
+        age("new", 100);
+        fs::write(
+            root.join(crate::offline::FILE_NAME),
+            r#"{"101":{"files":["kept"],"missing":[]}}"#,
+        )
+        .unwrap();
+        let protected = crate::offline::protected_files(&root);
+        evict_dir_lru(None, std::slice::from_ref(&dir), None, &protected, 4);
+        assert!(dir.join("kept").is_file());
+        assert!(!dir.join("old").exists());
+        assert!(dir.join("new").is_file());
+        clear_file_cache(&root).unwrap();
+        assert!(!dir.exists() && !root.join(crate::offline::FILE_NAME).exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn clear_removes_cached_originals_and_previews_only() {
         let root = unique_temp_path(&std::env::temp_dir().join("rustzone-cache-test"));
         fs::create_dir(&root).unwrap();
@@ -2253,6 +2288,8 @@ fn evict_dir_lru(
     media_root: Option<&Path>,
     dirs: &[PathBuf],
     skip: Option<&Path>,
+    // Neither deleted nor counted towards the limit.
+    protected: &HashSet<PathBuf>,
     limit_bytes: u64,
 ) {
     let now = SystemTime::now();
@@ -2268,7 +2305,10 @@ fn evict_dir_lru(
             if let Ok(meta) = e.metadata() {
                 if meta.is_dir() {
                     stack.push(e.path());
-                } else if meta.is_file() && !e.file_name().to_string_lossy().contains(".part-") {
+                } else if meta.is_file()
+                    && !e.file_name().to_string_lossy().contains(".part-")
+                    && !protected.contains(&e.path())
+                {
                     bytes += meta.len();
                     files.push((meta.modified().unwrap_or(now), meta.len(), e.path()));
                 }
@@ -2329,6 +2369,7 @@ pub(crate) fn touch_download(root: &Path, target: &Path) {
                     root.join("partial"),
                 ],
                 Some(&target),
+                &crate::offline::protected_files(&root),
                 DOWNLOAD_CAP,
             );
             evict_dir_lru(
@@ -2341,6 +2382,7 @@ pub(crate) fn touch_download(root: &Path, target: &Path) {
                     root.clone(),
                 ],
                 Some(&target),
+                &HashSet::new(),
                 MEDIA_CAP,
             );
         });

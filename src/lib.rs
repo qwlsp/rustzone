@@ -39,6 +39,7 @@ mod motion;
 mod note_editor;
 mod notifications;
 mod office;
+mod offline;
 mod platform;
 mod preview;
 mod preview_controller;
@@ -83,8 +84,7 @@ use std::{
 };
 use theme::palette;
 use ui::{
-    contrast_text, divider_color, font_mono, font_ui, icon, icon_button, icon_control, kbd, r_md,
-    rgb, tint,
+    divider_color, font_mono, font_ui, icon, icon_button, icon_control, kbd, r_md, r_sm, rgb, tint,
 };
 
 pub use note_editor::NoteEditor;
@@ -282,6 +282,8 @@ pub struct CourseSyncState {
     pub course_id: u64,
     pub completed: usize,
     pub total: usize,
+    /// Includes the finished part of files still downloading.
+    pub fraction: f32,
     pub cancel: Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -921,14 +923,21 @@ pub enum AppMsg {
         error: Option<String>,
         cancelled: bool,
     },
+    SyncPlanned {
+        course_id: u64,
+        files: std::collections::BTreeSet<String>,
+        missing: std::collections::BTreeSet<String>,
+        total: usize,
+    },
     SyncProgress {
         course_id: u64,
         completed: usize,
-        total: usize,
-        topic_id: Option<(u64, PathBuf, String)>,
+        fraction: f32,
+        saved: Option<(u64, PathBuf, String)>,
     },
     SyncDone {
         course_id: u64,
+        files: std::collections::BTreeSet<String>,
         completed: usize,
         cancelled: bool,
         failed: usize,
@@ -1122,6 +1131,7 @@ pub struct RustZone {
     pub onboarding_error: Option<String>,
     pub settings_account_error: Option<String>,
     pub help_open: bool,
+    pub help_edit: TextEdit,
     pub cache_stats: cache::CacheStats,
     clearing_file_cache: bool,
     pub deadline_filter: DeadlineFilter,
@@ -1155,6 +1165,7 @@ pub struct RustZone {
     pub font_override_edit: TextEdit,
 
     pub course_sync: Option<CourseSyncState>,
+    offline_files: offline::OfflineFiles,
     /// Set while "Download all" is running.
     batch_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
     pub new_topics: HashSet<u64>,
@@ -1411,6 +1422,7 @@ impl RustZone {
             onboarding_error: None,
             settings_account_error: None,
             help_open: false,
+            help_edit: TextEdit::default(),
             cache_stats: cache::CacheStats::default(),
             clearing_file_cache: false,
             deadline_filter: DeadlineFilter::All,
@@ -1440,6 +1452,7 @@ impl RustZone {
             cred_password_edit: TextEdit::default(),
             font_override_edit: TextEdit::default(),
             course_sync: None,
+            offline_files: Default::default(),
             batch_cancel: None,
             new_topics: HashSet::new(),
             new_announcements: HashSet::new(),
@@ -1880,6 +1893,8 @@ impl RustZone {
             self.spawn_bulk(|tx, w| {
                 let _s = crate::prof_span!("DownloadManifest::load");
                 let downloads = cache::DownloadManifest::load();
+                let offline = offline::OfflineFiles::load();
+                let _ = tx.send_blocking(AppMsg::Ui(Box::new(move |s| s.offline_files = offline)));
                 let _ = tx.send_blocking(AppMsg::StartupDownloads(downloads));
                 if let Some(w) = w {
                     w();
@@ -2366,6 +2381,8 @@ impl RustZone {
         }
         self.cancel_browser_login();
         self.cancel_course_offline_sync();
+        // Its last message goes to the channel dropped below.
+        self.course_sync = None;
         self.cancel_batch_download();
         if let Some(p) = &self.doc_preview {
             p.active_render_gen.store(0, Ordering::Relaxed);
@@ -3054,6 +3071,9 @@ impl RustZone {
         if let Some(client) = &self.client {
             client.cancel_prefetch();
         }
+        self.cancel_course_offline_sync();
+        self.course_sync = None;
+        self.offline_files.clear();
         self.clearing_file_cache = true;
         self.index_epoch += 1;
         self.index_revision += 1;
@@ -4099,7 +4119,6 @@ impl RustZone {
         self.clear_active_scroll();
         self.remember_assessment(course_id, api::DeadlineKind::Quiz, quiz_id);
         self.navigation += 1;
-        let nav = self.navigation;
         self.assessment_load_progress = None;
         self.reader = None;
         self.close_doc_preview();
@@ -4123,6 +4142,7 @@ impl RustZone {
             .flatten();
         let has_cached = cached_summary.is_some();
         self.quiz = Some(views::quiz::QuizSession {
+            pending: None,
             nav: None,
             course_id,
             quiz_id,
@@ -4147,17 +4167,54 @@ impl RustZone {
         if has_cached {
             return;
         }
-        let Some(client) = self.client.clone() else {
-            if let Some(q) = &mut self.quiz {
-                q.loading = false;
-                q.error = Some("Offline. Sign in to take quizzes.".into());
-            }
+        match review {
+            Some(id) => self.open_quiz_attempt_result(id),
+            None => self.load_quiz_summary(),
+        }
+    }
+
+    /// The client for quiz work. Without one, the work waits if the app is still connecting.
+    fn quiz_client(&mut self, work: views::quiz::PendingQuiz, offline: &str) -> Option<Client> {
+        if self.client.is_some() {
+            return self.client.clone();
+        }
+        let connecting = self.fetches.listing || self.auth_in_progress || self.checking_reauth;
+        let q = self.quiz.as_mut()?;
+        q.loading = connecting;
+        q.pending = connecting.then_some((self.navigation, work));
+        q.error = (!connecting).then(|| offline.to_owned());
+        None
+    }
+
+    fn resume_pending_quiz(&mut self) {
+        use views::quiz::PendingQuiz;
+        let Some(q) = &mut self.quiz else { return };
+        let Some((nav, work)) = q.pending.take() else {
             return;
         };
-        if let Some(id) = review {
-            self.open_quiz_attempt_result(id);
+        if nav != self.navigation {
             return;
         }
+        // Each of these waits again if there's still no connection.
+        q.loading = false;
+        match work {
+            PendingQuiz::Summary => self.load_quiz_summary(),
+            PendingQuiz::Result(id) => self.open_quiz_attempt_result(id),
+            PendingQuiz::Page(page) => self.start_or_continue_quiz(page),
+        }
+    }
+
+    fn load_quiz_summary(&mut self) {
+        let Some(client) = self.quiz_client(
+            views::quiz::PendingQuiz::Summary,
+            "Offline. Sign in to take quizzes.",
+        ) else {
+            return;
+        };
+        let nav = self.navigation;
+        let Some(q) = &mut self.quiz else { return };
+        q.loading = true;
+        let (course_id, quiz_id) = (q.course_id, q.quiz_id);
         self.spawn_dedicated(move |tx, waker| {
             let res = client
                 .quiz_summary(
@@ -4186,11 +4243,13 @@ impl RustZone {
     }
 
     pub fn open_quiz_attempt_result(&mut self, attempt_id: u64) {
-        let Some(qs) = &mut self.quiz else { return };
-        let Some(client) = self.client.clone() else {
-            qs.error = Some("Offline. Cannot load attempt results.".into());
+        let Some(client) = self.quiz_client(
+            views::quiz::PendingQuiz::Result(attempt_id),
+            "Offline. Cannot load attempt results.",
+        ) else {
             return;
         };
+        let Some(qs) = &mut self.quiz else { return };
         let course_id = qs.course_id;
         let quiz_id = qs.quiz_id;
         qs.loading = true;
@@ -4238,11 +4297,13 @@ impl RustZone {
         }
         self.sync_quiz_inputs();
         self.quiz_pending.clear();
-        let Some(qs) = &mut self.quiz else { return };
-        let Some(client) = self.client.clone() else {
-            qs.error = Some("Offline. Cannot load quiz attempt.".into());
+        let Some(client) = self.quiz_client(
+            views::quiz::PendingQuiz::Page(page),
+            "Offline. Cannot load quiz attempt.",
+        ) else {
             return;
         };
+        let Some(qs) = &mut self.quiz else { return };
         let course_id = qs.course_id;
         let quiz_id = qs.quiz_id;
         let attempt_id = qs
@@ -4887,162 +4948,105 @@ impl RustZone {
         });
     }
 
-    pub fn start_course_offline_sync(&mut self) {
-        if self.course_sync.is_some() {
-            return;
-        }
-        let Some(course) = &self.course else { return };
-        let Some(toc) = self.toc.clone() else { return };
-        let Some(client) = self.client.clone() else {
-            self.push_toast("Offline. Sign in to sync course.");
-            return;
-        };
-        let course_id = course.id;
-        let mut topics = Vec::new();
-        fn collect(ms: &[Module], out: &mut Vec<Topic>) {
-            for m in ms {
-                for t in &m.topics {
-                    if t.file() && !t.is_locked {
-                        out.push(t.clone());
-                    }
-                }
-                collect(&m.modules, out);
-            }
-        }
-        collect(&toc.modules, &mut topics);
-        let total = topics.len();
-        if total == 0 {
-            self.push_toast("No downloadable files in this course");
-            return;
-        }
-        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        self.course_sync = Some(CourseSyncState {
-            course_id,
-            completed: 0,
-            total,
-            cancel: Arc::clone(&cancel),
-        });
-        self.spawn_dedicated(move |tx, waker| {
-            let send = |m: AppMsg| {
-                let _ = tx.send_blocking(m);
-                if let Some(w) = &waker {
-                    w();
-                }
-            };
-            let work = Mutex::new(topics.into_iter());
-            let attempted = std::sync::atomic::AtomicUsize::new(0);
-            let failures = Mutex::new((0, None));
-            std::thread::scope(|scope| {
-                for _ in 0..total.min(4) {
-                    scope.spawn(|| {
-                        while !cancel.load(Ordering::Relaxed) {
-                            let Some(t) = work.lock().unwrap_or_else(|e| e.into_inner()).next()
-                            else {
-                                break;
-                            };
-                            let result =
-                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                    client.download_with_progress_cancel(
-                                        &t,
-                                        Some(&cancel),
-                                        |_, _| {},
-                                    )
-                                }))
-                                .unwrap_or_else(|_| {
-                                    Err(anyhow::anyhow!("Something went wrong inside RustZone."))
-                                });
-                            let saved = match result {
-                                Ok(path) => Some((t.topic_id, path, cache::topic_revision(&t))),
-                                Err(e) => {
-                                    let mut failures =
-                                        failures.lock().unwrap_or_else(|e| e.into_inner());
-                                    failures.0 += 1;
-                                    failures.1.get_or_insert(e.to_string());
-                                    None
-                                }
-                            };
-                            let count = attempted.fetch_add(1, Ordering::Relaxed) + 1;
-                            send(AppMsg::SyncProgress {
-                                course_id,
-                                completed: count,
-                                total,
-                                topic_id: saved,
-                            });
-                        }
-                    });
-                }
-            });
-            let (failed, error) = failures.into_inner().unwrap_or_else(|e| e.into_inner());
-            let completed = attempted.into_inner() - failed;
-            send(AppMsg::SyncDone {
-                course_id,
-                completed,
-                cancelled: completed < total && cancel.load(Ordering::Relaxed),
-                failed,
-                error,
-            });
-        });
-    }
-
-    pub fn cancel_course_offline_sync(&mut self) {
-        if let Some(sync) = &self.course_sync {
-            sync.cancel
-                .store(true, std::sync::atomic::Ordering::Relaxed);
-        }
-    }
-
     fn header(
         &self,
         is_mobile: bool,
+        viewport_w: f32,
         safe_top: f32,
         safe_left: f32,
         safe_right: f32,
         chrome_insets: rune::ChromeInsets,
     ) -> El {
         let p = palette();
-        let nav_pill = |key: &str, label: &str, icon_name: &str, active: bool, target: View| {
-            let fg = if active {
-                contrast_text(p.accent)
-            } else {
-                rgb(p.muted)
-            };
-            let mut pill = row()
-                .key(key)
-                .role("tab")
-                .px(12.0)
-                .py(6.5)
-                .items_center()
-                .gap(6.0)
+        // Below this the search field and sign-in collapse to icons so the tabs keep their labels.
+        let show_signin = self.offline && !self.session_pending();
+        // Tab widths are set here so one thumb can glide between them.
+        let tab_w = |label: &str| (44.0 + label.len() as f32 * ui::fs(12.5) * 0.62).round();
+        let tabs_w: f32 = ["Courses", "Deadlines", "News", "Grades"]
+            .map(tab_w)
+            .iter()
+            .sum();
+        let compact = viewport_w
+            < tabs_w
+                + 550.0
+                + chrome_insets.leading
+                + chrome_insets.trailing
+                + if show_signin { 100.0 } else { 0.0 };
+        // Utility icons sit back on desktop so the tabs lead.
+        let action_fg = if is_mobile {
+            rgb(p.foreground)
+        } else {
+            tint(p.foreground, 0xb4)
+        };
+        let nav_tabs = || {
+            const TABS: [(&str, &str, &str, View); 4] = [
+                ("nav/courses", "Courses", "grid", View::Courses),
+                ("nav/deadlines", "Deadlines", "calendar", View::Deadlines),
+                ("nav/announcements", "News", "news", View::Announcements),
+                ("nav/grades", "Grades", "grade", View::Grades),
+            ];
+            const PAD: f32 = 3.0;
+            const TAB_H: f32 = 28.0;
+            let mut tabs = row().items_center();
+            let mut thumb = None;
+            let mut x = PAD;
+            for (key, label, icon_name, target) in TABS {
+                let active = self.view == target;
+                let w = tab_w(label);
+                if active {
+                    thumb = Some((x, w));
+                }
+                x += w;
+                let fg = if active { rgb(p.accent) } else { rgb(p.muted) };
+                let mut tab = row()
+                    .key(key)
+                    .role("tab")
+                    .size(w, TAB_H)
+                    .shrink_by(0.0)
+                    .center()
+                    .gap(7.0)
+                    .radius(r_sm())
+                    .continuous_corners()
+                    .cursor(Cursor::Pointer)
+                    .on_press(move |s: &mut RustZone| s.set_view(target))
+                    .on_double_press_tx(move |_: &mut RustZone, tx: &mut Tx| {
+                        if let Some(sk) = Destination::Page(target).scroll_key() {
+                            tx.scroll_to(sk, 0.0, 0.0);
+                        }
+                    })
+                    .child(icon(icon_name, 14.0, fg))
+                    .child(
+                        text(label)
+                            .font(font_ui(12.5, if active { 600.0 } else { 500.0 }))
+                            .color(fg),
+                    );
+                if !active {
+                    tab = tab.hover_fill(tint(p.foreground, 0x0c));
+                }
+                tabs = tabs.child(motion::interactive(tab));
+            }
+            let mut track = el()
+                .key("header/tabs")
+                .h(TAB_H + PAD * 2.0)
+                .padding(PAD)
+                .shrink_by(0.0)
                 .radius(r_md())
                 .continuous_corners()
-                .fill(if active {
-                    rgb(p.accent)
-                } else {
-                    Color::TRANSPARENT
-                })
-                .hover_fill(if active {
-                    rgb(p.accent)
-                } else {
-                    tint(p.foreground, 0x10)
-                })
-                .motion(motion::snappy())
-                .cursor(Cursor::Pointer)
-                .on_press(move |s: &mut RustZone| s.set_view(target))
-                .on_double_press_tx(move |_: &mut RustZone, tx: &mut Tx| {
-                    if let Some(sk) = Destination::Page(target).scroll_key() {
-                        tx.scroll_to(sk, 0.0, 0.0);
-                    }
-                })
-                .child(icon(icon_name, 14.0, fg))
-                .child(
-                    text(label)
-                        .font(font_ui(12.5, if active { 600.0 } else { 500.0 }))
-                        .color(fg),
+                .fill(rgb(p.panel))
+                .border(1.0, ui::divider_subtle());
+            if let Some((left, w)) = thumb {
+                track = track.child(
+                    el().key("header/tab-thumb")
+                        .absolute(left, PAD)
+                        .size(w, TAB_H)
+                        .radius(r_sm())
+                        .continuous_corners()
+                        .fill(tint(p.accent, 0x22))
+                        .border(1.0, tint(p.accent, 0x50))
+                        .motion(motion::glide()),
                 );
-            if active {
-                pill = pill.border_gradient(1.0, tint(0xffffff, 0x38), tint(0x000000, 0x22));
             }
-            motion::interactive(pill)
+            track.child(tabs)
         };
 
         let has_subview = self.doc_preview.is_some()
@@ -5104,16 +5108,7 @@ impl RustZone {
                     ui::glass_capsule(group)
                 }
             } else {
-                group
-                    .h(34.0)
-                    .padding(2.0)
-                    .gap(2.0)
-                    .items_center()
-                    .shrink_by(0.0)
-                    .radius(r_md())
-                    .continuous_corners()
-                    .fill(tint(p.foreground, 0x09))
-                    .border(1.0, ui::divider_subtle())
+                group.h(34.0).gap(2.0).items_center().shrink_by(0.0)
             };
             for item in items {
                 controls = controls.child(item);
@@ -5226,37 +5221,7 @@ impl RustZone {
                 .grow(1.0)
                 .min_w(0.0)
         } else {
-            row()
-                .items_center()
-                .gap(4.0)
-                .child(nav_pill(
-                    "nav/courses",
-                    "Courses",
-                    "grid",
-                    self.view == View::Courses,
-                    View::Courses,
-                ))
-                .child(nav_pill(
-                    "nav/deadlines",
-                    "Deadlines",
-                    "calendar",
-                    self.view == View::Deadlines,
-                    View::Deadlines,
-                ))
-                .child(nav_pill(
-                    "nav/announcements",
-                    "News",
-                    "news",
-                    self.view == View::Announcements,
-                    View::Announcements,
-                ))
-                .child(nav_pill(
-                    "nav/grades",
-                    "Grades",
-                    "grade",
-                    self.view == View::Grades,
-                    View::Grades,
-                ))
+            nav_tabs()
         };
 
         let left = if self.view != View::Course
@@ -5319,28 +5284,38 @@ impl RustZone {
             if is_mobile {
                 wrap = wrap.w_full();
             } else {
-                wrap = wrap.w(240.0);
+                wrap = wrap.w(248.0);
             }
             wrap
-        } else if is_mobile {
-            icon_button("topbar/palette-trigger", "search", "Search").on_press_tx(
-                |s: &mut RustZone, tx: &mut Tx| {
-                    s.open_palette(tx);
-                },
+        } else if is_mobile || compact {
+            let mut btn = icon_control(
+                "topbar/palette-trigger",
+                "Search",
+                icon("search", 16.0, action_fg),
             )
+            .on_press_tx(|s: &mut RustZone, tx: &mut Tx| {
+                s.open_palette(tx);
+            });
+            if !is_mobile {
+                btn = btn.help_keys([ui::cmd_key(), "K"]);
+            }
+            btn
         } else {
             motion::interactive(
                 row()
                     .key("topbar/palette-trigger")
-                    .h(32.0)
-                    .px(10.0)
+                    .w(248.0)
+                    .h(34.0)
+                    .pl(11.0)
+                    .pr(7.0)
                     .items_center()
                     .gap(8.0)
                     .radius(r_md())
                     .continuous_corners()
                     .fill(rgb(p.panel))
-                    .border(1.0, tint(p.foreground, 0x16))
-                    .hover_fill(tint(p.foreground, 0x10))
+                    .border(1.0, ui::divider_subtle())
+                    .hover_fill(rgb(p.raised))
+                    .hover_border(tint(p.foreground, 0x26))
                     .cursor(Cursor::Pointer)
                     .on_press_tx(|s: &mut RustZone, tx: &mut Tx| {
                         s.open_palette(tx);
@@ -5348,15 +5323,17 @@ impl RustZone {
                     .child(icon("search", 13.5, rgb(p.muted)))
                     .child(
                         text("Jump or search…")
-                            .font(font_ui(12.0, 400.0))
-                            .color(rgb(p.muted)),
+                            .font(font_ui(12.5, 400.0))
+                            .color(rgb(p.muted))
+                            .truncate()
+                            .grow(1.0)
+                            .min_w(0.0),
                     )
                     .child(kbd(format!("{}K", platform::MOD_PREFIX))),
             )
         };
 
         let fetch = self.visible_fetch();
-        let show_signin = self.offline && !self.session_pending();
         let is_refreshing = fetch.is_some()
             || self.session_pending()
             || self.reader.as_ref().is_some_and(|r| r.loading)
@@ -5388,18 +5365,18 @@ impl RustZone {
             }
             spinner.label(&refresh_hint)
         } else {
-            icon("refresh", 16.0, rgb(p.foreground)).key("header/refresh-icon")
+            icon("refresh", 16.0, action_fg).key("header/refresh-icon")
         };
 
         let unread = self.has_notifications();
         let mut bell = el().size(22., 22.).center().child(icon(
             "bell",
-            20.,
-            rgb(if self.notification_limit > 0 {
-                p.accent
+            if is_mobile { 20. } else { 17. },
+            if self.notification_limit > 0 {
+                rgb(p.accent)
             } else {
-                p.foreground
-            }),
+                action_fg
+            },
         ));
         if unread {
             bell = bell.child(
@@ -5473,8 +5450,17 @@ impl RustZone {
                 search_row,
             )
         } else {
-            let mut r = row().items_center().gap(6.0).child(search_box);
-            if show_signin {
+            let mut r = row().items_center().gap(4.0).child(search_box);
+            if !compact {
+                r = r.child(el().w(4.0));
+            }
+            if show_signin && compact {
+                r = r.child(
+                    icon_control("header/signin", "Sign in", icon("key", 15.0, rgb(p.yellow)))
+                        .fill(tint(p.yellow, 0x22))
+                        .on_press(|s: &mut RustZone| s.cookie_modal = true),
+                );
+            } else if show_signin {
                 r = r.child(motion::interactive(
                     row()
                         .key("header/signin")
@@ -5500,14 +5486,22 @@ impl RustZone {
                 r.child(notifications)
                     .child(refresh.help_keys([ui::cmd_key(), "R"]))
                     .child(
-                        icon_button("header/settings", "settings", "Settings")
-                            .help_keys([ui::cmd_key(), ","])
-                            .on_press(|s: &mut RustZone| s.open_settings()),
+                        icon_control(
+                            "header/settings",
+                            "Settings",
+                            icon("settings", 16.0, action_fg),
+                        )
+                        .help_keys([ui::cmd_key(), ","])
+                        .on_press(|s: &mut RustZone| s.open_settings()),
                     )
                     .child(
-                        icon_button("header/help", "help", "Keyboard shortcuts")
-                            .help_keys(["?"])
-                            .on_press(|s: &mut RustZone| s.help_open = !s.help_open),
+                        icon_control(
+                            "header/help",
+                            "Keyboard shortcuts",
+                            icon("help", 16.0, action_fg),
+                        )
+                        .help_keys(["?"])
+                        .on_press_tx(|s: &mut RustZone, tx: &mut Tx| s.toggle_help(tx)),
                     ),
                 None,
             )
@@ -5519,54 +5513,19 @@ impl RustZone {
             && let Some(course) = &self.course
         {
             let course_id = course.id;
-            let sync_btn = if let Some(sync) = &self.course_sync
-                && sync.course_id == course_id
-            {
-                let pct = if sync.total > 0 {
-                    (sync.completed as f32 / sync.total as f32).clamp(0.0, 1.0)
-                } else {
-                    0.0
-                };
+            Some(
                 row()
-                    .key("header/course-sync-progress")
-                    .px(10.0)
-                    .py(5.0)
                     .items_center()
-                    .gap(8.0)
-                    .radius(r_md())
-                    .continuous_corners()
-                    .fill(tint(p.accent, 0x1a))
-                    .border(1.0, tint(p.accent, 0x44))
+                    .gap(4.0)
+                    .child(self.offline_button(course_id))
                     .child(
-                        text(format!("Syncing {}/{}", sync.completed, sync.total))
-                            .font(font_ui(11.5, 600.0))
-                            .color(rgb(p.accent)),
-                    )
-                    .child(
-                        el().w(48.0)
-                            .h(4.0)
-                            .radius(2.0)
-                            .fill(tint(p.foreground, 0x1a))
-                            .child(
-                                el().h(4.0)
-                                    .w_frac(pct)
-                                    .radius(2.0)
-                                    .fill(rgb(p.accent))
-                                    .motion(motion::smooth()),
-                            ),
-                    )
-            } else {
-                icon_button("course/sync", "download", "Sync course offline")
-                    .on_press(|s: &mut RustZone| s.start_course_offline_sync())
-            };
-
-            Some(row().items_center().gap(4.0).child(sync_btn).child(
-                icon_button("course/web", "external", "Open in LearningZone").on_press(
-                    move |s: &mut RustZone| {
-                        s.open_url(&format!("/d2l/home/{course_id}"));
-                    },
-                ),
-            ))
+                        icon_button("course/web", "external", "Open in LearningZone").on_press(
+                            move |s: &mut RustZone| {
+                                s.open_url(&format!("/d2l/home/{course_id}"));
+                            },
+                        ),
+                    ),
+            )
         } else {
             None
         };
@@ -6442,8 +6401,14 @@ impl RustZone {
             .fill(rgb(p.background))
             .motion(motion::smooth());
         if !(is_mobile && has_subview) && !subview_has_own_bar {
-            root =
-                root.child(self.header(is_mobile, safe_top, safe_left, safe_right, chrome_insets));
+            root = root.child(self.header(
+                is_mobile,
+                viewport_w,
+                safe_top,
+                safe_left,
+                safe_right,
+                chrome_insets,
+            ));
         }
 
         // Dismissible update banner when a newer GitHub Release is available
@@ -6753,7 +6718,7 @@ impl RustZone {
             shell = shell.child(safe_pad(self.flashcard_drill_modal()));
         }
         if self.help_open {
-            shell = shell.child(safe_pad(self.help_modal()));
+            shell = shell.child(safe_pad(self.help_modal(viewport_w)));
         }
         if self.onboarding_open {
             shell = shell.child(safe_pad(self.onboarding_modal()));
@@ -7217,6 +7182,7 @@ fn demo_scene_quiz_attempts(s: &mut RustZone) {
     demo_scene_populate(s);
     let scores = [55, 76, 79, 87, 100, 0, 0, 0, 0, 96, 100, 92, 100, 84];
     s.quiz = Some(views::quiz::QuizSession {
+        pending: None,
         nav: None,
         course_id: 101,
         quiz_id: 443997,
@@ -7757,6 +7723,28 @@ fn build_app_spec() -> AppSpec<RustZone> {
                 demo_scene_populate(s);
                 s.palette_open = true;
             }),
+            ("course-downloading", |s| {
+                demo_scene_content(s);
+                s.open_course(s.courses[0].clone());
+                if let Some(id) = s.course.as_ref().map(|c| c.id) {
+                    s.course_sync = Some(CourseSyncState {
+                        course_id: id,
+                        completed: 12,
+                        total: 40,
+                        fraction: 0.34,
+                        cancel: Default::default(),
+                    });
+                }
+            }),
+            ("course-offline", |s| {
+                demo_scene_content(s);
+                s.open_course(s.courses[0].clone());
+                s.mark_course_offline_for_demo();
+            }),
+            ("shortcuts", |s| {
+                demo_scene_populate(s);
+                s.help_open = true;
+            }),
             ("settings", |s| {
                 demo_scene_populate(s);
                 s.open_settings();
@@ -7766,6 +7754,7 @@ fn build_app_spec() -> AppSpec<RustZone> {
             ("quiz", |s| {
                 demo_scene_populate(s);
                 s.quiz = Some(views::quiz::QuizSession {
+                    pending: None,
                     nav: None,
                     course_id: 101,
                     quiz_id: 443997,
@@ -9431,6 +9420,55 @@ mod assignment_submission_tests {
                 assert!(a.loading && a.error.is_none() && a.pending_nav.is_none());
             }
         }
+    }
+
+    #[test]
+    fn quiz_waits_for_the_connection_unless_closed() {
+        use views::quiz::PendingQuiz;
+        for review in [None, Some(7)] {
+            let mut rt = runtime();
+            let s = &mut rt.state;
+            s.client = None;
+            s.fetches.listing = true;
+            s.open_quiz_view(101, 42, review);
+            // Still connecting, first to the course list and then by signing in.
+            s.fetches.listing = false;
+            s.auth_in_progress = true;
+            s.resume_pending_quiz();
+            let q = s.quiz.as_ref().unwrap();
+            assert!(q.loading && q.error.is_none() && q.pending.is_some());
+            // Signing in failed.
+            s.auth_in_progress = false;
+            s.resume_pending_quiz();
+            let q = s.quiz.as_ref().unwrap();
+            assert!(!q.loading && q.error.is_some() && q.pending.is_none());
+        }
+        for close in [false, true] {
+            let mut rt = runtime();
+            let s = &mut rt.state;
+            s.client = None;
+            s.fetches.listing = true;
+            s.open_quiz(101, 42);
+            if close {
+                s.close_quiz();
+            }
+            s.fetches.listing = false;
+            s.client = Some(Client::test_with_teaching_courses(&[]));
+            s.resume_pending_quiz();
+            assert_eq!(s.quiz.is_none(), close);
+            if let Some(q) = &s.quiz {
+                assert!(q.loading && q.error.is_none() && q.pending.is_none());
+            }
+        }
+        // Starting from a cached page waits too.
+        let mut rt = runtime();
+        let s = &mut rt.state;
+        demo_scene_quiz_attempts(s);
+        s.client = None;
+        s.fetches.listing = true;
+        s.start_or_continue_quiz(1);
+        let q = s.quiz.as_ref().unwrap();
+        assert!(q.loading && matches!(q.pending, Some((_, PendingQuiz::Page(1)))));
     }
 
     #[test]

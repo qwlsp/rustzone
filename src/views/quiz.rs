@@ -136,7 +136,17 @@ struct OrderDrag {
     position: usize,
 }
 
+/// What to do once the app has connected.
+#[derive(Clone, Copy)]
+pub enum PendingQuiz {
+    Summary,
+    Result(u64),
+    Page(usize),
+}
+
 pub struct QuizSession {
+    /// Work waiting for a connection, and the navigation it belongs to.
+    pub pending: Option<(u64, PendingQuiz)>,
     /// The list of questions, while it's open.
     pub nav: Option<QuizNavFilter>,
     pub export_open: bool,
@@ -799,7 +809,11 @@ impl RustZone {
         let body = if qs.loading {
             assessment_loading_state(
                 "loading/quiz",
-                "Loading quiz…",
+                if qs.pending.is_some() {
+                    "Connecting to LearningZone…"
+                } else {
+                    "Loading quiz…"
+                },
                 self.assessment_load_progress.as_ref(),
             )
         } else if let Some(res) = &qs.attempt_result {
@@ -1331,6 +1345,11 @@ impl RustZone {
             );
         }
 
+        let has_details = note.is_some() || s.retake_incorrect_only;
+        let is_wide = !is_mobile && viewport_w >= 900.0;
+        // With nothing to sit beside, the button takes the space right of the title.
+        let button_in_header = is_wide && !has_details;
+
         let mut work = panel(padding).key("quiz/work").gap(20.0);
         if let Some(err) = error {
             work = work.child(
@@ -1348,46 +1367,57 @@ impl RustZone {
         } else {
             "Start Quiz"
         };
-        if s.can_take && !s.requires_password {
-            work = work.child(
-                button_accent("quiz/start", primary_label)
-                    .w_full()
-                    .justify_center()
-                    .py(11.0)
-                    .on_press(|s: &mut RustZone| s.start_or_continue_quiz(1)),
-            );
+        let start = if s.can_take && !s.requires_password {
+            button_accent("quiz/start", primary_label)
+                .py(11.0)
+                .on_press(|s: &mut RustZone| s.start_or_continue_quiz(1))
         } else {
             let web_clone = web_url.to_owned();
-            work = work.child(
-                button_icon("quiz/summary-web", "external", "Open in Browser")
-                    .w_full()
-                    .justify_center()
-                    .on_press(move |s: &mut RustZone| s.open_url(&web_clone)),
-            );
+            button_icon("quiz/summary-web", "external", "Open in Browser")
+                .on_press(move |s: &mut RustZone| s.open_url(&web_clone))
         }
-        if !s.attempts.is_empty() || s.overall_grade.is_some() {
+        .justify_center();
+        let has_history = !s.attempts.is_empty() || s.overall_grade.is_some();
+        if button_in_header {
+            header = row()
+                .w_full()
+                .items_center()
+                .gap(20.0)
+                .child(header.w(0.0).grow(1.0))
+                .child(start.min_w(220.0).shrink_by(0.0));
+        } else {
+            work = work.child(start.w_full());
+        }
+        if has_history {
             work = work.child(attempt_history(s));
         }
 
-        let has_details = note.is_some() || s.retake_incorrect_only;
-        let mut inner = col()
-            .key("quiz/summary-body")
-            .w_full()
-            .gap(if is_mobile { 18.0 } else { 26.0 })
-            .child(header);
-        inner = if has_details && !is_mobile && viewport_w >= 900.0 {
+        let gap = if is_mobile { 18.0 } else { 26.0 };
+        let mut inner = col().key("quiz/summary-body").w_full().gap(gap);
+        inner = if has_details && is_wide {
+            // The work starts level with the title, so the corner beside it isn't left empty.
             inner.child(
                 row()
                     .w_full()
                     .items_start()
                     .gap(20.0)
-                    .child(details.w(0.0).grow(1.0))
+                    .child(
+                        col()
+                            .w(0.0)
+                            .min_w(0.0)
+                            .grow(1.0)
+                            .gap(gap)
+                            .child(header)
+                            .child(details.w_full()),
+                    )
                     .child(work.w(380.0).shrink_by(0.0)),
             )
         } else if has_details {
-            inner.child(work).child(details.w_full())
+            inner.child(header).child(work).child(details.w_full())
+        } else if button_in_header && !has_history && error.is_none() {
+            inner.child(header)
         } else {
-            inner.child(work)
+            inner.child(header).child(work)
         };
 
         col()
@@ -3015,6 +3045,9 @@ fn attempts_become_columns_as_tall_as_their_scores() {
         });
         rt.frame(0.0);
         let rect = |key: String| rt.presented(&key).unwrap().0;
+        // Beside the title when there's room, else under it.
+        let (work, facts) = (rect("quiz/work".into()), rect("quiz/facts".into()));
+        assert_eq!(work[1] < facts[1], width > 900.0, "{width}");
         let bar = |id: u64| rect(format!("quiz/attempt/{id}/bar"));
         assert!(bar(1)[3] < bar(2)[3] && bar(2)[3] < bar(5)[3], "{width}");
         // A zero still leaves something to see and press.

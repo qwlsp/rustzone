@@ -1953,42 +1953,28 @@ impl RustZone {
                         format!("Downloaded {count} files")
                     });
                 }
+                AppMsg::SyncPlanned {
+                    course_id,
+                    files,
+                    missing,
+                    total,
+                } => self.sync_planned(course_id, files, missing, total),
                 AppMsg::SyncProgress {
                     course_id,
                     completed,
-                    total,
-                    topic_id,
-                } => {
-                    if let Some((tid, path, rev)) = topic_id {
-                        self.downloads.record_unsaved(tid, path, rev);
-                    }
-                    if let Some(sync) = &mut self.course_sync
-                        && sync.course_id == course_id
-                    {
-                        sync.completed = sync.completed.max(completed);
-                        sync.total = total;
-                    }
-                }
+                    fraction,
+                    saved,
+                } => self.sync_progress(course_id, completed, fraction, saved),
                 AppMsg::SyncDone {
                     course_id,
+                    files,
                     completed,
                     cancelled,
                     failed,
                     error,
                 } => {
-                    if self.course_sync.as_ref().map(|s| s.course_id) != Some(course_id) {
-                        continue;
-                    }
-                    self.downloads.save();
-                    self.course_sync = None;
-                    rows_dirty = true;
-                    self.push_toast(if cancelled {
-                        format!("Sync cancelled after {completed} files")
-                    } else if let Some(error) = error {
-                        format!("Synced {completed} files, {failed} failed: {error}")
-                    } else {
-                        format!("Offline sync complete ({completed} files)")
-                    });
+                    rows_dirty |=
+                        self.sync_done(course_id, files, completed, cancelled, failed, error);
                 }
                 AppMsg::UpdateChecked { manual, result } => {
                     self.update_checking = false;
@@ -2184,6 +2170,7 @@ impl RustZone {
         }
         if changed {
             self.resume_pending_assignment();
+            self.resume_pending_quiz();
             self.resume_pending_preview();
         }
         if let Some(a) = &mut self.assignment

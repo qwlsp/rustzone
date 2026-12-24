@@ -343,27 +343,50 @@ pub fn rim_colors() -> (Color, Color) {
     }
 }
 
+/// The flat, borderless fill every plain button and dropdown shares. An open dropdown is tinted.
+pub fn button_surface(node: El, open: bool) -> El {
+    let p = palette();
+    let (color, [rest, hover, press]) = if open {
+        (p.accent, [0x26, 0x30, 0x3a])
+    } else {
+        (p.foreground, [0x14, 0x20, 0x2a])
+    };
+    node.radius(r_md())
+        .continuous_corners()
+        .fill(tint(color, rest))
+        .hover_fill(tint(color, hover))
+        .press_fill(tint(color, press))
+        .cursor(Cursor::Pointer)
+}
+
+/// A dropdown's arrow, which turns over while it's open.
+pub fn dropdown_arrow(open: bool) -> El {
+    let p = palette();
+    let turn = std::f32::consts::FRAC_PI_2;
+    let color = if open {
+        rgb(p.accent)
+    } else {
+        tint(p.foreground, 0x90)
+    };
+    icon("chevron", 12.0, color)
+        .shrink_by(0.0)
+        .icon_rotation(if open { -turn } else { turn })
+        .motion(motion::snappy())
+}
+
 pub fn button(key: impl Into<String>, label: impl Into<String>) -> El {
     let p = palette();
-    let (rim_top, rim_bot) = rim_colors();
     let label = label.into();
-    let mut b = motion::interactive(
+    let mut b = motion::interactive(button_surface(
         row()
             .key(key.into())
             .role("button")
-            .px(13.0)
-            .py(7.0)
+            .px(14.0)
+            .py(8.0)
             .items_center()
-            .gap(7.0)
-            .radius(r_md())
-            .continuous_corners()
-            .fill(rgb(p.raised))
-            .border_gradient(1.0, rim_top, rim_bot)
-            .hover_fill(tint(p.foreground, 0x16))
-            .hover_border(tint(p.foreground, 0x2e))
-            .press_fill(tint(p.foreground, 0x22))
-            .cursor(Cursor::Pointer),
-    );
+            .gap(8.0),
+        false,
+    ));
     if !label.is_empty() {
         b = b.child(
             text(label)
@@ -382,13 +405,12 @@ pub fn button_accent(key: impl Into<String>, label: impl Into<String>) -> El {
             .key(key.into())
             .role("button")
             .px(14.0)
-            .py(7.5)
+            .py(8.0)
             .items_center()
             .gap(7.0)
             .radius(r_md())
             .continuous_corners()
             .fill(rgb(p.accent))
-            .border_gradient(1.0, tint(0xffffff, 0x38), tint(0x000000, 0x22))
             .hover_brightness(1.08)
             .press_brightness(0.92)
             .cursor(Cursor::Pointer)
@@ -416,13 +438,12 @@ pub fn button_icon_accent(key: impl Into<String>, icon_name: &str, label: impl I
             .key(key.into())
             .role("button")
             .px(14.0)
-            .py(7.5)
+            .py(8.0)
             .items_center()
             .gap(7.0)
             .radius(r_md())
             .continuous_corners()
             .fill(rgb(p.accent))
-            .border_gradient(1.0, tint(0xffffff, 0x38), tint(0x000000, 0x22))
             .hover_brightness(1.08)
             .press_brightness(0.92)
             .cursor(Cursor::Pointer)

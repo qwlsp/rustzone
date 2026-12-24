@@ -139,6 +139,15 @@ impl RustZone {
             }
         }
 
+        // The panel's search field has focus, so `?` has to close it before it is typed.
+        if self.help_open
+            && self.help_edit.text.is_empty()
+            && matches!(&event.key, Key::Text(t) if t == "?")
+        {
+            self.toggle_help(tx);
+            return true;
+        }
+
         // Handle result navigation before the focused search field consumes arrows
         // or Rune moves focus on Tab.
         if self.palette_open {
@@ -761,9 +770,13 @@ impl RustZone {
             return false;
         }
 
+        // Page shortcuts must not act behind the shortcuts panel.
+        if self.help_open {
+            return false;
+        }
+
         let modal_open = self.settings_modal
             || self.cookie_modal
-            || self.help_open
             || self.onboarding_open
             || self.lightbox_image.is_some()
             || self.note_editor.is_some();
@@ -969,7 +982,7 @@ impl RustZone {
                 true
             }
             Key::Text(t) if t == "?" => {
-                self.help_open = !self.help_open;
+                self.toggle_help(tx);
                 true
             }
             Key::Text(t) if t == "1" => {

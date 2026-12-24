@@ -195,17 +195,6 @@ fn percent_label(percent: f64) -> String {
     format!("{}%", label.strip_suffix(".0").unwrap_or(&label))
 }
 
-fn score_meter(fraction: f64, color: u32) -> El {
-    let filled = fraction.clamp(0., 1.) as f32;
-    row()
-        .w_full()
-        .h(6.)
-        .radius(3.)
-        .clip_rounded(3.)
-        .fill(tint(palette().foreground, 0x14))
-        .child(el().w_frac(filled).h_full().radius(3.).fill(rgb(color)))
-}
-
 /// An icon, a number and one or two words. The full story is in the tooltip.
 fn stat_tile(glyph: &'static str, value: String, label: &str, detail: String) -> El {
     let p = palette();
@@ -499,42 +488,22 @@ fn quiz_summary(quizzes: &[crate::quiz::QuizListItem]) -> El {
 }
 
 fn grade_summary(grades: &[crate::api::GradeValue], is_mobile: bool) -> Option<El> {
-    let p = palette();
     let items = crate::grade_calc::build_items(grades, &Default::default());
     let average = crate::grade_calc::summarize(&items).current_pct?;
-    let hero = col()
-        .key("grades/average")
-        .px(16.)
-        .py(12.)
-        .gap(8.)
-        .radius(r_lg())
-        .continuous_corners()
-        .fill(rgb(p.panel))
-        .border(1., divider_subtle())
-        .child(
-            row()
-                .w_full()
-                .items_center()
-                .gap(12.)
-                .child(
-                    text(percent_label(average))
-                        .font(font_ui(28., 700.))
-                        .color(rgb(p.foreground)),
-                )
-                .child(small("Average").w(0.).grow(1.).min_w(0.).truncate())
-                .child(
-                    if average >= 40. {
-                        pill("Passing", p.green)
-                    } else {
-                        pill("Below pass", p.red)
-                    }
-                    .help("The pass mark is 40%")
-                    .shrink_by(0.),
-                ),
+    let standing = if average >= 40. {
+        "Passing"
+    } else {
+        "Below pass"
+    };
+    let mut tiles = vec![
+        stat_tile(
+            "grade",
+            percent_label(average),
+            "Average",
+            format!("{standing}. The pass mark is 40%"),
         )
-        .child(score_meter(average / 100., percent_color(average)));
-
-    let mut tiles = Vec::new();
+        .key("grades/average"),
+    ];
     if let Some(best) = items
         .iter()
         .filter(|i| i.actual_pct.is_some())
@@ -569,22 +538,13 @@ fn grade_summary(grades: &[crate::api::GradeValue], is_mobile: bool) -> Option<E
             latest.grade_object_name.clone(),
         ));
     }
-    Some(if is_mobile {
-        hero.w_full()
-    } else {
-        row()
-            .w_full()
-            .gap(12.)
-            .items_stretch()
-            .child(hero.w(0.).min_w(0.).grow(1.))
-            .child(col().w(0.).min_w(0.).grow(1.6).child({
-                let mut line = row().w_full().h_full().gap(12.).items_stretch();
-                for tile in tiles {
-                    line = line.child(tile.justify_center());
-                }
-                line
-            }))
-    })
+    // A phone only has room for the average.
+    tiles.truncate(if is_mobile { 1 } else { 3 });
+    let mut line = row().w_full().items_stretch().gap(12.);
+    for tile in tiles {
+        line = line.child(tile);
+    }
+    Some(line)
 }
 
 fn grade_pair(n: Option<f64>, d: Option<f64>) -> Option<String> {
@@ -715,11 +675,6 @@ impl RustZone {
         let sync_control = if let Some(sync) = &self.course_sync
             && sync.course_id == course_id
         {
-            let pct = if sync.total > 0 {
-                (sync.completed as f32 / sync.total as f32).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
             row()
                 .items_center()
                 .gap(10.0)
@@ -728,7 +683,7 @@ impl RustZone {
                         .w(140.0)
                         .gap(4.0)
                         .child(caption(format!(
-                            "Syncing {}/{}…",
+                            "Downloading {} of {}",
                             sync.completed, sync.total
                         )))
                         .child(
@@ -738,7 +693,7 @@ impl RustZone {
                                 .fill(tint(p.foreground, 0x18))
                                 .child(
                                     el().h(4.0)
-                                        .w_frac(pct)
+                                        .w_frac(sync.fraction.clamp(0.0, 1.0))
                                         .radius(2.0)
                                         .fill(rgb(p.accent))
                                         .motion(motion::smooth()),
