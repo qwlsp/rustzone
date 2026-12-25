@@ -101,6 +101,20 @@ impl RustZone {
             tx.scroll_to("scroll/content-list", 0., 0.);
             tx.scroll_to("scroll/resources", 0., 0.);
             changed = true;
+            // So files saved since the last search can be searched inside too.
+            let course = self.course.as_ref().map(|c| c.id);
+            if self.course_search.searching()
+                && self.course_search.read_inside != course
+                && !self.index_loading
+                && !self.full_text_indexing
+                && !self.is_demo_scene
+            {
+                self.course_search.read_inside = course;
+                self.rebuild_full_text_index(false);
+            }
+            if !self.course_search.searching() {
+                self.course_search.read_inside = None;
+            }
         }
         let has_subview = self.doc_preview.is_some()
             || self.reader.is_some()
@@ -1021,6 +1035,7 @@ impl RustZone {
                             self.record_file_read(id);
                             self.state.updated_files.remove(&id);
                         }
+                        self.place_preview_highlights();
                         if let Some(page_ix) = pending_jump
                             && total_pages > 0
                         {
@@ -1069,6 +1084,7 @@ impl RustZone {
                         }
                         prev.bottoms.get_mut().take();
                         prev.page_layouts = layouts;
+                        self.place_preview_highlights();
                     }
                 }
                 AppMsg::DocPreviewPage {

@@ -23,6 +23,7 @@ mod flashcards;
 mod full_text;
 mod grade_calc;
 mod gradebook;
+mod highlights;
 mod hosted;
 mod html;
 mod instance;
@@ -52,6 +53,7 @@ mod reader_ui;
 mod risk;
 mod rubric;
 mod scroll;
+mod search_rank;
 mod startup;
 mod study;
 mod sync;
@@ -622,6 +624,12 @@ pub struct DocPreview {
     last_page: Arc<std::sync::atomic::AtomicUsize>,
     pub selection: Option<PdfSelection>,
     pub drag_anchor: Option<(usize, usize)>,
+    /// Whether a finger made the selection, so it has handles to change it with.
+    touch_selection: bool,
+    /// Saved highlights matched to words in `page_layouts`.
+    placed_highlights: Vec<highlights::PlacedHighlight>,
+    /// The highlight being edited.
+    active_highlight: Option<u64>,
     pub zoom: f32,
     pub zoom_target: f32,
     pub zoom_anchor: Option<(f32, f32)>,
@@ -1242,6 +1250,8 @@ pub struct RustZone {
     // Cross-document full-text search index
     note_request: u64,
     index_query: std::cell::RefCell<IndexQuery>,
+    /// The same for the course page's search, which stays in its course.
+    course_index_query: std::cell::RefCell<IndexQuery>,
     index_revision: u64,
     index_loading: bool,
     pending_note_edits: HashSet<(u64, u64)>,
@@ -1530,6 +1540,7 @@ impl RustZone {
             dashboard_cache: std::cell::RefCell::new(None),
             note_request: 0,
             index_query: Default::default(),
+            course_index_query: Default::default(),
             index_revision: 0,
             index_loading: false,
             pending_note_edits: HashSet::new(),
@@ -8162,6 +8173,25 @@ fn build_app_spec() -> AppSpec<RustZone> {
             }),
             ("grades", demo_scene_grades),
             ("files", demo_scene_files),
+            ("files-search", |s| {
+                demo_scene_files(s);
+                s.course_search.edit.text = "week sort".into();
+                let (course, inside) = (s.courses[0].id, s.rows[0].topic.topic_id);
+                s.full_text.upsert_doc(full_text::IndexedDoc {
+                    course_id: course,
+                    topic_id: inside,
+                    title: s.rows[0].title.clone(),
+                    kind: s.rows[0].kind.clone(),
+                    is_note: false,
+                    modified_secs: 0,
+                    byte_len: 0,
+                    pages: vec![
+                        String::new(),
+                        "By the end of the week you can compare a merge sort with a quick sort."
+                            .into(),
+                    ],
+                });
+            }),
             ("files-picked", |s| {
                 demo_scene_files(s);
                 let files = s.rows.iter().filter(|r| r.topic.file()).take(2);
@@ -10823,6 +10853,7 @@ type PaletteCache = (u64, String, Vec<PaletteScope>, Arc<Vec<PaletteItem>>);
 #[derive(Default)]
 struct IndexQuery {
     text: String,
+    course: Option<u64>,
     limit: usize,
     revision: u64,
     marker: Arc<()>,

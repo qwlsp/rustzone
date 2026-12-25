@@ -1,4 +1,7 @@
-use crate::api::{Topic, percent_decode};
+use crate::{
+    api::{Topic, percent_decode},
+    search_rank::{Query, Searchable},
+};
 use rune::TextEdit;
 use std::{cell::RefCell, collections::HashMap, sync::Arc};
 
@@ -11,12 +14,16 @@ pub(crate) struct CourseSearch {
     by_id: HashMap<u64, usize>,
     file_order: Vec<usize>,
     files: RefCell<Option<(String, Arc<Vec<usize>>)>>,
+    /// What's typed, taken apart once for every name it's compared with.
+    parsed: RefCell<(String, Arc<Query>)>,
+    /// The course whose saved files were last read for searching inside them.
+    pub read_inside: Option<u64>,
 }
 
 pub(crate) struct SearchTopic {
     pub topic: Arc<Topic>,
     pub folder: Arc<str>,
-    key: String,
+    text: Searchable,
 }
 
 impl CourseSearch {
@@ -34,26 +41,58 @@ impl CourseSearch {
         } else {
             String::new()
         };
-        let key = format!("{} {name} {kind} {folder}", topic.title).to_lowercase();
+        let text = Searchable::new(&topic.title, &name, kind, &folder);
         self.by_id.insert(topic.topic_id, self.topics.len());
-        self.topics.push(SearchTopic { topic, folder, key });
+        self.topics.push(SearchTopic {
+            topic,
+            folder,
+            text,
+        });
     }
 
     pub fn query(&self) -> &str {
         self.edit.text.trim()
     }
 
-    pub fn matcher(&self) -> impl Fn(&SearchTopic) -> bool + use<> {
-        let words: Vec<_> = self
-            .query()
-            .to_lowercase()
-            .split_whitespace()
-            .map(str::to_owned)
-            .collect();
-        move |item| words.iter().all(|word| item.key.contains(word))
+    pub fn searching(&self) -> bool {
+        !self.query().is_empty()
     }
 
-    // Keep the Files tab's sort order and active type filter.
+    fn parsed(&self) -> Arc<Query> {
+        let q = self.query();
+        let mut parsed = self.parsed.borrow_mut();
+        if parsed.0 != q {
+            *parsed = (q.to_owned(), Arc::new(Query::new(q)));
+        }
+        Arc::clone(&parsed.1)
+    }
+
+    /// The topics that match, best first. Ranks them all, so keep the result.
+    pub fn best_topics(&self) -> impl Iterator<Item = &Arc<Topic>> {
+        let found = self
+            .parsed()
+            .rank(self.topics.iter().map(|t| Some(&t.text)));
+        found.into_iter().map(|at| &self.topics[at].topic)
+    }
+
+    /// Lights up what was typed in `shown`.
+    pub fn highlights(&self, shown: &str) -> Vec<rune::Span> {
+        if !self.searching() {
+            return Vec::new();
+        }
+        let accent = crate::ui::rgb(crate::theme::palette().accent);
+        let ranges = self.parsed().highlights(shown);
+        ranges
+            .into_iter()
+            .map(|(start, end)| {
+                let mut span = rune::Span::new(start, end);
+                span.color = Some(accent);
+                span
+            })
+            .collect()
+    }
+
+    // Keep the Files tab's active type filter, and its sort order between equal matches.
     pub fn set_file_order(&mut self, rows: &[crate::ResourceRow]) {
         self.files.get_mut().take();
         self.file_order.clear();
@@ -77,15 +116,10 @@ impl CourseSearch {
         let indices: Arc<Vec<usize>> = if q.is_empty() {
             Arc::new((0..rows.len()).collect())
         } else {
-            let matches = self.matcher();
+            let rows = self.file_order.iter();
             Arc::new(
-                self.file_order
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, &topic)| {
-                        self.topics.get(topic).is_some_and(&matches).then_some(i)
-                    })
-                    .collect(),
+                self.parsed()
+                    .rank(rows.map(|&at| Some(&self.topics.get(at)?.text))),
             )
         };
         *cache = Some((q.to_owned(), indices.clone()));
@@ -175,6 +209,116 @@ mod tests {
         }
     }
 
+    /// A frame, with whatever the background has sent first.
+    fn pump(rt: &mut rune::Runtime<crate::RustZone>) {
+        rt.update(|s, _| {
+            while let Ok(msg) = s.rx_msg.try_recv() {
+                if let crate::AppMsg::Ui(apply) = msg {
+                    apply(s);
+                }
+            }
+        });
+        rt.frame(0.1);
+    }
+
+    #[test]
+    fn best_matches_then_inside_files() {
+        for width in [390., 1280.] {
+            let mut rt = runtime();
+            rt.set_viewport((width, 800.), 1.);
+            let toc: crate::api::Toc = serde_json::from_str(r#"{"Modules":[{"ModuleId":1,"Title":"Labs","Topics":[
+                {"TopicId":1,"Title":"Alpha Weel 4","TypeIdentifier":"File","Url":"/content/a.pdf"},
+                {"TopicId":2,"Title":"Zulu Week 4","TypeIdentifier":"File","Url":"/content/z.pdf"},
+                {"TopicId":3,"Title":"Reading","TypeIdentifier":"File","Url":"/content/r.docx"}]}]}"#).unwrap();
+            rt.update(|s, _| {
+                // Or the documents below, which have no files, are tidied away.
+                s.is_demo_scene = true;
+                s.open_course(s.courses[0].clone());
+                s.set_course_tab(CourseTab::Files);
+                let toc = Arc::new(toc);
+                s.content_cache.insert(s.courses[0].id, Arc::clone(&toc));
+                s.toc = Some(toc);
+                s.state.resource_sort = ResourceSort::Name;
+                s.rebuild_rows();
+                let course_id = s.course.as_ref().unwrap().id;
+                for (course_id, topic_id) in [(course_id, 2), (course_id, 3), (course_id + 1, 1)] {
+                    s.full_text.upsert_doc(crate::full_text::IndexedDoc {
+                        course_id,
+                        topic_id,
+                        title: "Reading".into(),
+                        kind: "DOCX".into(),
+                        is_note: false,
+                        modified_secs: 0,
+                        byte_len: 0,
+                        pages: vec!["Read this in week 4.".into()],
+                    });
+                }
+                s.course_search.edit.text = "week 4".into();
+            });
+            let titles = |s: &crate::RustZone| -> Vec<u64> {
+                let found = s.course_search.file_indices(&s.rows);
+                found.iter().map(|&ix| s.rows[ix].topic.topic_id).collect()
+            };
+            assert_eq!(titles(&rt.state), [2, 1]);
+            for _ in 0..100 {
+                pump(&mut rt);
+                if rt.presented("inside/3/false").is_some() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            // Below the names, and only what they don't already list from this course.
+            let (inside, _) = rt.presented("inside/3/false").expect("inside files");
+            let (last, _) = rt.presented("file-row/1").unwrap();
+            assert!(inside[1] >= last[1] + last[3], "{last:?} {inside:?}");
+            assert!(rt.presented("inside/2/false").is_none());
+            assert!(rt.presented("inside/1/false").is_none());
+
+            // With no names to list, Enter opens the first of these.
+            rt.update(|s, _| s.course_search.edit.text = "read this".into());
+            for _ in 0..100 {
+                pump(&mut rt);
+                if rt.presented("inside/2/false").is_some() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            rt.frame(2.);
+            assert!(titles(&rt.state).is_empty());
+            rt.click("course/search");
+            rt.frame(0.1);
+            rt.key(rune::KeyEvent {
+                key: rune::Key::Enter,
+                mods: Default::default(),
+            });
+            rt.frame(0.1);
+            let opened = rt.state.doc_preview.as_ref().map(|p| p.topic.topic_id);
+            assert!(matches!(opened, Some(2 | 3)), "{opened:?}");
+            rt.update(|s, _| {
+                s.doc_preview = None;
+                s.course_search.edit.text = "week 4".into();
+            });
+            rt.frame(1.);
+
+            rt.update(|s, _| {
+                s.resource_filter = Some("PDF".into());
+                s.rebuild_rows();
+            });
+            rt.frame(1.);
+            assert!(rt.presented("inside/3/false").is_none());
+
+            rt.update(|s, _| {
+                s.resource_filter = None;
+                s.rebuild_rows();
+                s.course_search.edit.clear();
+            });
+            // The chosen sort is back. The demo course adds an assignment of its own.
+            let mut all = titles(&rt.state);
+            all.retain(|id| *id <= 3);
+            assert_eq!(all, [1, 3, 2]);
+        }
+    }
+
     #[test]
     #[ignore = "manual search timing"]
     fn course_search_timing() {
@@ -191,5 +335,12 @@ mod tests {
             assert!(!s.course_search.file_indices(&s.rows).is_empty());
         }
         eprintln!("10k files per query {:?}", start.elapsed() / 100);
+        s.course_search.edit.text = "semaphroes week 4".into();
+        let title = "The Bridge Problem — General Semaphores- Weel 4 Day 4";
+        let start = std::time::Instant::now();
+        for _ in 0..1000 {
+            assert!(!s.course_search.highlights(title).is_empty());
+        }
+        eprintln!("highlights per title {:?}", start.elapsed() / 1000);
     }
 }

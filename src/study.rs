@@ -156,34 +156,6 @@ impl RustZone {
         });
     }
 
-    /// Saves the currently selected PDF/Office text as a local highlight.
-    pub fn highlight_current_preview_selection(&mut self) {
-        let Some(selected) = self.preview_selected_text() else {
-            self.push_toast("Select text in the document first to highlight it");
-            return;
-        };
-        let Some(prev) = &self.doc_preview else {
-            return;
-        };
-        let Some(course_id) = prev.course_id else {
-            return;
-        };
-        let topic_id = prev.topic.topic_id;
-        let page_ix = prev
-            .selection
-            .as_ref()
-            .map(|sel| sel.anchor.0.min(sel.focus.0))
-            .or_else(|| self.current_preview_page())
-            .unwrap_or(0);
-        let id = self
-            .annotations
-            .add_highlight(course_id, topic_id, page_ix, selected, "accent");
-        if id != 0 {
-            self.annotations_drawer_open = true;
-            self.push_toast(format!("Saved highlight on page {}", page_ix + 1));
-        }
-    }
-
     /// Rebuilds/updates the local cross-document full-text index in the background.
     /// Runs filesystem probing and document extraction completely off the UI thread
     /// on `spawn_bulk` so interactive API requests on `spawn_bg` are never starved.

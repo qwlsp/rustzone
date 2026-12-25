@@ -975,7 +975,20 @@ impl RustZone {
                     .color(rgb(p.foreground))
                     .placeholder("Search files", rgb(p.muted))
                     .on_edit(|s: &mut RustZone| &mut s.course_search.edit)
-                    .on_submit(|_: &mut RustZone, tx| tx.blur()),
+                    .on_submit(|s: &mut RustZone, tx| {
+                        tx.blur();
+                        // Enter opens the best match.
+                        if s.course_tab == CourseTab::Files && s.course_search.searching() {
+                            let named = s.course_search.file_indices(&s.rows);
+                            if let Some(&best) = named.first() {
+                                s.open_topic(Arc::clone(&s.rows[best].topic));
+                            } else if let Some(course_id) = s.course.as_ref().map(|c| c.id)
+                                && let Some(hit) = s.inside_files(course_id, &named).first()
+                            {
+                                s.run_palette_action(hit.action());
+                            }
+                        }
+                    }),
             );
         if active {
             bar = bar
@@ -1037,8 +1050,15 @@ impl RustZone {
             Modified | DateNewest => DateNewest,
             DateOldest => DateOldest,
         };
-        let mut items = col().w_full().gap(2.).child(heading("Sort by"));
-        for sort in [DateNewest, DateOldest, CourseOrder, Name, Type] {
+        let mut items = col().w_full().gap(2.);
+        // A search puts the best matches first.
+        let sorts: &[ResourceSort] = if self.course_search.searching() {
+            &[]
+        } else {
+            items = items.child(heading("Sort by"));
+            &[DateNewest, DateOldest, CourseOrder, Name, Type]
+        };
+        for &sort in sorts {
             let key = format!("files/sort-{sort:?}");
             items = items.child(menu_option(key, sort.label(), sort == current).on_press(
                 move |s: &mut RustZone| {
@@ -1139,10 +1159,12 @@ impl RustZone {
     fn file_cards(&self, course_id: u64, indices: &[usize], is_mobile: bool) -> El {
         use super::courses::{CARD_GAP, day_group, group_heading, local_day, section_card};
         let sort = self.state.resource_sort;
-        let by_folder = matches!(
-            sort,
-            ResourceSort::CourseOrder | ResourceSort::Folder | ResourceSort::FolderDesc
-        );
+        let searching = self.course_search.searching();
+        let by_folder = !searching
+            && matches!(
+                sort,
+                ResourceSort::CourseOrder | ResourceSort::Folder | ResourceSort::FolderDesc
+            );
         let created = sort != ResourceSort::Modified && self.has_creation_dates();
         let today = local_day(now_unix_secs()).unwrap_or_default();
         let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
@@ -1150,6 +1172,7 @@ impl RustZone {
         for &row_ix in indices {
             let r = &self.rows[row_ix];
             let label = match sort {
+                _ if searching => "Best matches".to_owned(),
                 _ if by_folder => r.folder.trim().to_owned(),
                 ResourceSort::Name | ResourceSort::NameDesc => "All files".to_owned(),
                 ResourceSort::Type | ResourceSort::TypeDesc => kind_label(&r.kind).to_owned(),
@@ -1262,12 +1285,14 @@ impl RustZone {
         };
         let topic = Arc::clone(&r.topic);
         let url = r.topic.url.clone();
+        let shown = crate::ui::breakable_name(&r.title);
         let lines = col()
             .grow(1.0)
             .min_w(0.0)
             .gap(2.0)
             .child(
-                text(crate::ui::breakable_name(&r.title))
+                text(shown.as_str())
+                    .spans(self.course_search.highlights(&shown))
                     .key(format!("file-title/{tid}"))
                     .w_full()
                     .font(font_ui(13.5, 500.0))
@@ -1333,17 +1358,21 @@ impl RustZone {
     fn course_files_view(&self, course_id: u64, is_mobile: bool, viewport_w: f32) -> El {
         let p = palette();
         let indices = self.course_search.file_indices(&self.rows);
+        let inside = self.inside_files(course_id, &indices);
+        let found = indices.len() + inside.len();
         let grid = !is_mobile && self.state.resource_view_mode == ResourceViewMode::Grid;
         // In the condensed list, whether there's room for a folder column.
         let folders = (!is_mobile && self.state.resource_view_mode == ResourceViewMode::Compact)
             .then_some(viewport_w >= 960.);
         let panel = col().w_full().grow(1.).min_h(0.).child(if is_mobile {
-            self.course_search_bar(indices.len(), true)
+            self.course_search_bar(found, true)
         } else {
-            self.files_toolbar(&indices, folders == Some(true), grid)
+            self.files_toolbar(&indices, found, folders == Some(true), grid)
         });
 
-        let body = if indices.is_empty() {
+        let body = if indices.is_empty() && !inside.is_empty() {
+            self.inside_files_section(&inside, is_mobile, false)
+        } else if indices.is_empty() {
             col()
                 .w_full()
                 .py(56.0)
@@ -1353,6 +1382,7 @@ impl RustZone {
                 .child(caption("No matching files"))
         } else if grid {
             let cols = ((viewport_w - 72.0) / 154.0).floor().max(1.0) as usize;
+            let indices = Arc::clone(&indices);
             self.windowed_rows(
                 col().w_full().gap(8.0),
                 format!("files/grid/{course_id}/{cols}"),
@@ -1371,6 +1401,7 @@ impl RustZone {
                         let (file_icon, _) = state.topic_icon(&r.topic, &r.kind, 48.0);
                         let topic = Arc::clone(&r.topic);
                         let title = display_file_title(&r.title, &r.kind, r.topic.file());
+                        let shown = crate::ui::breakable_name(&title);
                         let tile = cell
                             .key(format!("file-grid/{}", topic.topic_id))
                             .on_secondary_press_local(crate::context_menu::topic_handler(
@@ -1392,7 +1423,8 @@ impl RustZone {
                             .gap(9.0)
                             .child(file_icon)
                             .child(
-                                text(crate::ui::breakable_name(&title))
+                                text(shown.as_str())
+                                    .spans(state.course_search.highlights(&shown))
                                     .w_full()
                                     .font(font_ui(12.0, 500.0))
                                     .color(rgb(p.foreground))
@@ -1409,6 +1441,19 @@ impl RustZone {
             self.condensed_files(course_id, &indices, folders == Some(true))
         } else {
             self.file_cards(course_id, &indices, is_mobile)
+        };
+        let body = if inside.is_empty() || indices.is_empty() {
+            body
+        } else {
+            col()
+                .w_full()
+                .gap(if is_mobile {
+                    super::courses::CARD_GAP
+                } else {
+                    8.0
+                })
+                .child(body)
+                .child(self.inside_files_section(&inside, is_mobile, true))
         };
         let body = if is_mobile {
             body
@@ -1444,9 +1489,108 @@ impl RustZone {
         panel.child(list)
     }
 
+    /// Saved files and notes with the search in their text, for those whose names don't match.
+    fn inside_files(&self, course_id: u64, named: &[usize]) -> Vec<crate::full_text::FullTextHit> {
+        const MOST: usize = 8;
+        let q = self.course_search.query();
+        if q.chars().count() < 3 {
+            return Vec::new();
+        }
+        let named: std::collections::HashSet<u64> = named
+            .iter()
+            .map(|&ix| self.rows[ix].topic.topic_id)
+            .collect();
+        let listed: std::collections::HashSet<u64> =
+            self.rows.iter().map(|r| r.topic.topic_id).collect();
+        let mut hits = self.indexed_hits(|s| &s.course_index_query, q, Some(course_id), usize::MAX);
+        hits.retain(|hit| {
+            listed.contains(&hit.topic_id) && (hit.is_note || !named.contains(&hit.topic_id))
+        });
+        hits.truncate(MOST);
+        hits
+    }
+
+    fn inside_files_section(
+        &self,
+        hits: &[crate::full_text::FullTextHit],
+        is_mobile: bool,
+        follows: bool,
+    ) -> El {
+        use super::courses::{group_heading, section_card};
+        let p = palette();
+        let rows = hits.iter().enumerate().map(|(ix, hit)| {
+            let row_for = self.rows.iter().find(|r| r.topic.topic_id == hit.topic_id);
+            let art = match row_for {
+                Some(r) if !hit.is_note => self.topic_icon(&r.topic, &r.kind, 30.0).0,
+                _ => icon("edit", 20.0, rgb(p.accent)),
+            };
+            let snippet = hit.snippet.split_whitespace().collect::<Vec<_>>().join(" ");
+            let found = text(snippet.as_str())
+                .spans(self.course_search.highlights(&snippet))
+                .w_full()
+                .font(font_ui(12.0, 400.0))
+                .color(tint(p.foreground, 0x98));
+            let action = hit.action();
+            motion::interactive(
+                row()
+                    .key(format!("inside/{}/{}", hit.topic_id, hit.is_note))
+                    .role("button")
+                    .focusable(true)
+                    .label(format!("{}, {}", hit.title, hit.place()))
+                    .w_full()
+                    .px(8.0)
+                    .py(8.0)
+                    .gap(12.0)
+                    .items_center()
+                    .radius(r_sm())
+                    .continuous_corners()
+                    .fill(file_stripe(ix))
+                    .hover_fill(rgb(p.raised))
+                    .cursor(Cursor::Pointer)
+                    .on_press(move |s: &mut RustZone| s.run_palette_action(action.clone()))
+                    .child(el().size(34.0, 34.0).shrink_by(0.0).center().child(art))
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .gap(3.0)
+                            .child(
+                                text(hit.title.as_str())
+                                    .font(font_ui(13.5, 500.0))
+                                    .color(rgb(p.foreground))
+                                    .truncate(),
+                            )
+                            .child(if is_mobile {
+                                found.wrap().max_lines(2)
+                            } else {
+                                found.truncate()
+                            }),
+                    )
+                    .child(
+                        text(hit.place())
+                            .font(font_ui(12.0, 400.0))
+                            .color(tint(p.foreground, 0x90))
+                            .shrink_by(0.0),
+                    ),
+            )
+        });
+        let rows = col().w_full().gap(2.0).children(rows);
+        let heading = group_heading("Inside files").px(8.0);
+        if is_mobile {
+            return section_card(heading, vec![rows]);
+        }
+        let mut section = col().key("files/inside").w_full().pt(6.0).gap(6.0);
+        if follows {
+            section = section
+                .pt(14.0)
+                .border_sides([1.0, 0.0, 0.0, 0.0], divider_subtle());
+        }
+        section.child(heading).child(rows)
+    }
+
     /// Everything about the desktop list in one panel: searching, sorting and layout, over
     /// the list's column headings.
-    fn files_toolbar(&self, indices: &[usize], folders: bool, grid: bool) -> El {
+    fn files_toolbar(&self, indices: &[usize], found: usize, folders: bool, grid: bool) -> El {
         let mut panel = col()
             .key("files/toolbar")
             .w_full()
@@ -1455,7 +1599,7 @@ impl RustZone {
             .continuous_corners()
             .fill(rgb(palette().panel))
             .border(1.0, crate::ui::divider_color())
-            .child(self.files_bar(indices.len()));
+            .child(self.files_bar(found));
         let strip = self
             .files_selection(indices)
             .or_else(|| (!grid && !indices.is_empty()).then(|| self.files_header(folders)));
@@ -1490,7 +1634,11 @@ impl RustZone {
         let options = super::lecturer::compact_dropdown_trigger(
             "files/filter",
             "filter",
-            kind.unwrap_or(self.state.resource_sort.label()),
+            kind.unwrap_or(if self.course_search.searching() {
+                "Best match"
+            } else {
+                self.state.resource_sort.label()
+            }),
             self.resource_filters_open,
         )
         .shrink_by(0.)
@@ -1560,7 +1708,13 @@ impl RustZone {
             Modified => DateNewest,
             other => other,
         };
+        let searching = self.course_search.searching();
         let heading = |label: &'static str, first: ResourceSort, second: ResourceSort| {
+            if searching {
+                return text(label)
+                    .font(font_ui(12., 550.))
+                    .color(tint(p.foreground, 0x90));
+            }
             let next = if sort == first { second } else { first };
             let active = sort == first || sort == second;
             let color = if active {
@@ -1784,6 +1938,7 @@ impl RustZone {
         let pinned = self.state.is_topic_pinned(course_id, tid);
         let mut name = row().w_full().min_w(0.0).items_center().gap(7.0).child(
             text(r.title.as_str())
+                .spans(self.course_search.highlights(&r.title))
                 .font(font_ui(13.5, 500.0))
                 .color(rgb(p.foreground))
                 .min_w(0.0)

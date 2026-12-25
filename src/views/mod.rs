@@ -12,11 +12,13 @@ mod lecturer;
 mod lecturer_manage;
 mod modals;
 mod onboarding;
+pub mod ordering;
 mod preview;
 pub mod quiz;
 pub(crate) mod release_conditions;
 mod settings;
 mod shortcuts;
+mod status_badge;
 pub mod submission;
 
 use crate::theme::palette;

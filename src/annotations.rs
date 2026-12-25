@@ -18,6 +18,12 @@ pub struct TextHighlight {
     pub text: String,
     pub color: String,
     pub created_at: i64,
+    /// First page and word, then last page and word. Missing on older highlights.
+    #[serde(default)]
+    pub range: Option<[usize; 4]>,
+    /// A few words before the highlight, to find it again if the document changes.
+    #[serde(default)]
+    pub before: String,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -102,8 +108,9 @@ impl AnnotationStore {
         &mut self,
         course_id: u64,
         topic_id: u64,
-        page_ix: usize,
+        range: [usize; 4],
         text: String,
+        before: String,
         color: &str,
     ) -> u64 {
         let trimmed = text.trim();
@@ -119,14 +126,30 @@ impl AnnotationStore {
         let entry = std::sync::Arc::make_mut(entry);
         entry.highlights.push(TextHighlight {
             id,
-            page_ix,
+            page_ix: range[0],
             text: trimmed.to_owned(),
             color: color.to_owned(),
             created_at: crate::api::now_unix_secs(),
+            range: Some(range),
+            before,
         });
-        entry.highlights.sort_by_key(|h| (h.page_ix, h.id));
+        entry
+            .highlights
+            .sort_by_key(|h| (h.page_ix, h.range.map_or(0, |r| r[1]), h.id));
         self.save();
         id
+    }
+
+    pub fn set_highlight_color(&mut self, course_id: u64, topic_id: u64, id: u64, color: &str) {
+        if let Some(entry) = self.topics.get_mut(&Self::key(course_id, topic_id))
+            && let Some(h) = std::sync::Arc::make_mut(entry)
+                .highlights
+                .iter_mut()
+                .find(|h| h.id == id)
+        {
+            h.color = color.to_owned();
+            self.save();
+        }
     }
 
     pub fn remove_highlight(&mut self, course_id: u64, topic_id: u64, id: u64) {
@@ -259,6 +282,8 @@ mod tests {
                     text: "Every finite-dimensional vector space has a basis.".into(),
                     color: "accent".into(),
                     created_at: 1,
+                    range: None,
+                    before: String::new(),
                 }],
             }
             .into(),

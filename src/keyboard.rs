@@ -687,9 +687,8 @@ impl RustZone {
                 tx.blur();
                 return true;
             }
-            if let Some(prev) = &mut self.doc_preview {
-                if prev.selection.take().is_some() {
-                    prev.drag_anchor = None;
+            if self.doc_preview.is_some() {
+                if self.dismiss_preview_marks() {
                     return true;
                 }
                 self.navigate_back();

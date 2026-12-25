@@ -257,7 +257,8 @@ impl RustZone {
                             ));
                         }
                         let can_text = !(cfg!(target_os = "android")
-                            && matches!(prev.document, Some(crate::preview::PageDocument::Pdf(_))));
+                            && matches!(prev.document, Some(crate::preview::PageDocument::Pdf(_))))
+                            || prev.page_layouts.iter().any(|l| !l.words.is_empty());
                         if can_text {
                             entries.push(Entry::new(
                                 ToggleTextMode,
@@ -448,7 +449,7 @@ impl RustZone {
                         self.push_toast("Copied text");
                     }
                 }
-                HighlightSelection => self.highlight_current_preview_selection(),
+                HighlightSelection => self.highlight_preview("yellow"),
                 ToggleBookmark => self.toggle_current_preview_bookmark(),
                 ToggleMarks => self.annotations_drawer_open = !self.annotations_drawer_open,
                 ToggleTextMode => self.toggle_preview_text(),

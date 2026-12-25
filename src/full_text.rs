@@ -46,6 +46,29 @@ pub struct FullTextHit {
     pub score: i32,
 }
 
+impl FullTextHit {
+    /// Where in the document it is, or what the document is if it's all one page.
+    pub fn place(&self) -> String {
+        if self.is_note {
+            "Note".to_owned()
+        } else if self.total_pages > 1 {
+            let slides = self.kind.eq_ignore_ascii_case("PPTX");
+            let unit = if slides { "Slide" } else { "Page" };
+            format!("{unit} {}", self.page_ix + 1)
+        } else {
+            self.kind.clone()
+        }
+    }
+
+    pub fn action(&self) -> crate::PaletteAction {
+        if self.is_note {
+            crate::PaletteAction::OpenNote(self.course_id, self.topic_id)
+        } else {
+            crate::PaletteAction::TopicAtPage(self.course_id, self.topic_id, self.page_ix)
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct FullTextIndex {
     /// Keyed by `(course_id, topic_id, is_note)`
@@ -334,23 +357,29 @@ impl FullTextIndex {
                     let hay = page_text.as_bytes();
                     if !tokens
                         .iter()
-                        .all(|tok| find_ascii_ci(hay, tok.as_bytes()).is_some())
+                        .all(|tok| find_word(hay, tok.as_bytes()).is_some())
                     {
                         continue;
                     }
-                    let exact = find_ascii_ci(hay, q.as_bytes());
+                    let exact = find_word(hay, q.as_bytes());
                     let first = exact
-                        .or_else(|| find_ascii_ci(hay, tokens[0].as_bytes()))
+                        .or_else(|| find_word(hay, tokens[0].as_bytes()))
                         .unwrap_or(0);
                     let cnt = count_ascii_ci(hay, tokens[0].as_bytes(), 10) as i32;
                     (exact, first, cnt)
                 } else {
                     let lower = page_text.to_lowercase();
-                    if !tokens.iter().all(|tok| lower.contains(tok)) {
+                    let hay = lower.as_bytes();
+                    if !tokens
+                        .iter()
+                        .all(|tok| find_word(hay, tok.as_bytes()).is_some())
+                    {
                         continue;
                     }
-                    let exact = lower.find(&q);
-                    let lower_pos = exact.or_else(|| lower.find(tokens[0])).unwrap_or(0);
+                    let exact = find_word(hay, q.as_bytes());
+                    let lower_pos = exact
+                        .or_else(|| find_word(hay, tokens[0].as_bytes()))
+                        .unwrap_or(0);
                     let char_idx = lower[..lower_pos].chars().count();
                     let orig_pos = page_text
                         .char_indices()
@@ -393,6 +422,22 @@ impl FullTextIndex {
         });
         hits.truncate(limit);
         hits
+    }
+}
+
+/// [`find_ascii_ci`], but a number has to be the whole number: "1" isn't in "2711".
+fn find_word(haystack: &[u8], needle_lower: &[u8]) -> Option<usize> {
+    let digit = |at: Option<&u8>| at.is_some_and(u8::is_ascii_digit);
+    let (first, last) = (digit(needle_lower.first()), digit(needle_lower.last()));
+    let mut from = 0;
+    loop {
+        let at = from + find_ascii_ci(&haystack[from..], needle_lower)?;
+        let before = at.checked_sub(1).and_then(|ix| haystack.get(ix));
+        let after = haystack.get(at + needle_lower.len());
+        if !(first && digit(before) || last && digit(after)) {
+            return Some(at);
+        }
+        from = at + 1;
     }
 }
 
@@ -621,5 +666,17 @@ mod tests {
         assert_eq!(note_hits[0].topic_id, 101);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn numbers_inside_files_are_whole() {
+        let mut index = FullTextIndex::default();
+        index.upsert_note(1, 1, "Paris", "The café in CTEC2711");
+        index.upsert_note(1, 2, "Paris", "The café in week 1");
+        let hits = index.search("café 1", None, 9);
+        assert_eq!(hits.iter().map(|h| h.topic_id).collect::<Vec<_>>(), [2]);
+        assert_eq!(find_word(b"CTEC2711 task 1", b"1"), Some(14));
+        assert_eq!(find_word(b"CTEC2711", b"1"), None);
+        assert_eq!(find_word(b"Week 41, week 4", b"week 4"), Some(9));
     }
 }

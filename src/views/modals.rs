@@ -1,4 +1,5 @@
 //! Animated frosted-backdrop modals: Command Palette, Settings, Sign-in/Cookie, Note Editor, Lightbox, and Help.
+use super::ordering::{Reorder, grip};
 use crate::{
     NoteEditor, PaletteAction, PaletteItem, PaletteScope, RustZone, View, motion, platform,
     theme::{self, palette},
@@ -614,11 +615,26 @@ impl RustZone {
     }
 
     fn index_hits(&self, q: &str, limit: usize) -> Vec<crate::full_text::FullTextHit> {
+        self.indexed_hits(|s| &s.index_query, q, None, limit)
+    }
+
+    /// Looks inside saved files and notes in the background. Nothing until that's done.
+    pub(super) fn indexed_hits(
+        &self,
+        kept_in: fn(&RustZone) -> &std::cell::RefCell<crate::IndexQuery>,
+        q: &str,
+        course: Option<u64>,
+        limit: usize,
+    ) -> Vec<crate::full_text::FullTextHit> {
         if self.full_text.is_empty() || q.len() < 2 {
             return Vec::new();
         }
-        let mut cached = self.index_query.borrow_mut();
-        if cached.text == q && cached.limit == limit && cached.revision == self.index_revision {
+        let mut cached = kept_in(self).borrow_mut();
+        if cached.text == q
+            && cached.course == course
+            && cached.limit == limit
+            && cached.revision == self.index_revision
+        {
             return cached.hits.clone();
         }
         let revision = self.index_revision;
@@ -627,6 +643,7 @@ impl RustZone {
         let weak = std::sync::Arc::downgrade(&marker);
         *cached = crate::IndexQuery {
             text: query.clone(),
+            course,
             limit,
             revision,
             marker,
@@ -638,16 +655,17 @@ impl RustZone {
                 return;
             }
             let wanted = || weak.strong_count() > 0;
-            let hits = index.search_while(&query, None, limit, wanted);
+            let hits = index.search_while(&query, course, limit, wanted);
             if !wanted() {
                 return;
             }
             let _ = tx.send_blocking(crate::AppMsg::Ui(Box::new(move |s| {
-                let cached = s.index_query.get_mut();
+                let mut cached = kept_in(s).borrow_mut();
                 if weak.ptr_eq(&std::sync::Arc::downgrade(&cached.marker))
                     && revision == s.index_revision
                 {
                     cached.hits = hits;
+                    drop(cached);
                     s.palette_cache.get_mut().0 = s.palette_rev.wrapping_sub(1);
                 }
             })));
@@ -1070,28 +1088,13 @@ impl RustZone {
                     .find(|c| c.id == hit.course_id)
                     .map(|c| c.title().to_owned())
                     .unwrap_or_default();
-                let loc = if hit.is_note {
-                    "Note".to_owned()
-                } else if hit.total_pages > 1 {
-                    let unit = if hit.kind.eq_ignore_ascii_case("PPTX") {
-                        "Slide"
-                    } else {
-                        "Page"
-                    };
-                    format!("{unit} {}", hit.page_ix + 1)
-                } else {
-                    hit.kind.clone()
-                };
+                let loc = hit.place();
                 let subtitle = if cname.is_empty() {
                     hit.snippet.clone()
                 } else {
                     format!("{cname}   {}", hit.snippet)
                 };
-                let action = if hit.is_note {
-                    PaletteAction::OpenNote(hit.course_id, hit.topic_id)
-                } else {
-                    PaletteAction::TopicAtPage(hit.course_id, hit.topic_id, hit.page_ix)
-                };
+                let action = hit.action();
                 scored.push((
                     hit.score.saturating_sub(if mode == '?' { 0 } else { 25 }),
                     4,
@@ -2393,27 +2396,42 @@ impl RustZone {
 
                 // Interactive ordering items matching quiz-taking UX (drag-and-drop + rank picker)
                 if !q.order_items.is_empty() {
-                    #[derive(Clone, Copy)]
-                    struct DrillOrderDrag {
-                        pos: usize,
-                    }
                     let count = q.order_items.len();
                     let perm: Vec<usize> = if drill.order_perm.len() == count {
                         drill.order_perm.clone()
                     } else {
                         (0..count).collect()
                     };
-                    let mut ord_col = col().w_full().gap(6.0);
+                    let held = drill.order_target.as_ref().filter(|held| held.moving);
+                    let reorder = Reorder {
+                        list: 0,
+                        key: format!("drill/order-list/{seq}"),
+                        rows: perm
+                            .iter()
+                            .map(|item| format!("drill/ord/{seq}/{item}"))
+                            .collect(),
+                        held_in: |s| Some(&mut s.flashcard_drill.as_mut()?.order_target),
+                        on_lift: |s| {
+                            if let Some(d) = &mut s.flashcard_drill {
+                                d.order_picker = None;
+                            }
+                        },
+                        on_drop: |s, held| {
+                            if let Some(d) = &mut s.flashcard_drill {
+                                d.reorder_item(held.from, held.to);
+                            }
+                        },
+                    };
+                    let mut rows = Vec::with_capacity(count);
                     for (pos, &orig_ix) in perm.iter().enumerate() {
                         let item = &q.order_items[orig_ix];
-                        let number = pos + 1;
+                        let number = held.map_or(pos, |h| h.position_of(pos)) + 1;
                         let expected_num = item
                             .expected_rank
                             .as_deref()
                             .and_then(|s| s.parse::<usize>().ok());
                         let is_right = revealed && expected_num == Some(number);
-                        let target = drill.order_target.filter(|&(t_pos, _)| t_pos == pos);
-                        let open = !revealed && drill.order_picker == Some(pos);
+                        let open = !revealed && held.is_none() && drill.order_picker == Some(pos);
 
                         if !revealed {
                             let color = if open { p.accent } else { p.muted };
@@ -2450,16 +2468,12 @@ impl RustZone {
                                     }
                                 });
 
-                            let mut grip = col().gap(3.0).shrink_by(0.0);
-                            for _ in 0..3 {
-                                grip = grip.child(
-                                    row()
-                                        .gap(3.0)
-                                        .child(el().size(3.0, 3.0).radius(1.5).fill(rgb(p.muted)))
-                                        .child(el().size(3.0, 3.0).radius(1.5).fill(rgb(p.muted))),
-                                );
-                            }
-
+                            let label = text(item.label.as_str())
+                                .font(font_ui(14.0, 500.0))
+                                .color(rgb(p.foreground))
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .wrap();
                             let drag = row()
                                 .key(format!("drill/drag/{seq}/{orig_ix}"))
                                 .grow(1.0)
@@ -2468,82 +2482,14 @@ impl RustZone {
                                 .gap(12.0)
                                 .py(8.0)
                                 .cursor(Cursor::Grab)
-                                .drag_payload(DrillOrderDrag { pos })
-                                .drag_preview_label(item.label.chars().take(60).collect::<String>())
-                                .on_payload_drag_start(|s: &mut RustZone, _, _| {
-                                    if let Some(d) = &mut s.flashcard_drill {
-                                        d.order_picker = None;
-                                    }
-                                })
-                                .on_payload_drag_end(|s: &mut RustZone, _, _| {
-                                    if let Some(d) = &mut s.flashcard_drill {
-                                        d.order_target = None;
-                                    }
-                                })
-                                .child(grip)
-                                .child(
-                                    text(item.label.as_str())
-                                        .font(font_ui(14.0, 500.0))
-                                        .color(rgb(p.foreground))
-                                        .grow(1.0)
-                                        .min_w(0.0)
-                                        .wrap(),
-                                );
-
-                            let below = target.is_some_and(|(_, b)| b);
-                            let row_el = row()
-                                .key(format!("drill/ord/{seq}/{pos}/{orig_ix}"))
-                                .w_full()
-                                .px(10.0)
-                                .py(5.0)
-                                .gap(12.0)
-                                .items_center()
-                                .radius(r_sm())
-                                .fill(if target.is_some() || open {
-                                    tint(p.accent, 0x16)
-                                } else {
-                                    rgb(p.background)
-                                })
-                                .hover_fill(rgb(p.raised))
-                                .border_sides(
-                                    if target.is_none() {
-                                        [1.0; 4]
-                                    } else if below {
-                                        [0.0, 0.0, 3.0, 0.0]
-                                    } else {
-                                        [3.0, 0.0, 0.0, 0.0]
-                                    },
-                                    if target.is_some() {
-                                        rgb(p.accent)
-                                    } else {
-                                        divider_subtle()
-                                    },
-                                )
-                                .motion(motion::snappy())
-                                .on_payload_hover(move |s: &mut RustZone, hover, _| {
-                                    let Some(d) = &mut s.flashcard_drill else {
-                                        return;
-                                    };
-                                    if hover.left() {
-                                        if d.order_target.is_some_and(|(t, _)| t == pos) {
-                                            d.order_target = None;
-                                        }
-                                    } else if let Some(src) = hover.downcast_ref::<DrillOrderDrag>()
-                                        && src.pos != pos
-                                    {
-                                        d.order_target = Some((pos, src.pos < pos));
-                                    }
-                                })
-                                .on_payload_drop_as::<RustZone, DrillOrderDrag>(
-                                    move |s, src, _, _| {
-                                        if let Some(d) = &mut s.flashcard_drill {
-                                            d.reorder_item(src.pos, pos);
-                                        }
-                                    },
-                                )
-                                .child(picker)
-                                .child(drag);
-                            ord_col = ord_col.child(row_el);
+                                .child(label)
+                                .child(grip(rgb(p.muted)).pr(6.0));
+                            rows.push(
+                                reorder
+                                    .row(pos, held, open)
+                                    .child(picker)
+                                    .child(reorder.handle(drag, orig_ix, pos)),
+                            );
                         } else {
                             let (row_fill, row_border, badge_color) = if is_right {
                                 (tint(p.green, 0x14), tint(p.green, 0x55), p.green)
@@ -2574,10 +2520,10 @@ impl RustZone {
                             } else if is_right {
                                 r = r.child(icon("check", 14.0, rgb(p.green)).shrink_by(0.));
                             }
-                            ord_col = ord_col.child(r);
+                            rows.push(r);
                         }
                     }
-                    content = content.child(ord_col);
+                    content = content.child(reorder.list(held, rows));
                 }
 
                 // Interactive Fill-in-the-Blanks inputs before reveal
@@ -2810,6 +2756,9 @@ impl RustZone {
                         .min_h(0.0)
                         .padding(20.0)
                         .scroll(scroll_spec())
+                        .scroll_drag_auto_scroll(super::ordering::edge_scroll(
+                            drill.order_target.as_ref(),
+                        ))
                         .child(content),
                     Some(action_bar),
                 )

@@ -1,5 +1,8 @@
 //! The assignment page's "Your work" panel: attach, upload, confirm, then show the new entry.
-use super::assignment::{assignment_date, submission_timestamp};
+use super::{
+    assignment::{assignment_date, submission_timestamp},
+    status_badge::{Stage, status_badge},
+};
 use crate::{
     AppMsg, AssignmentView, RustZone, api, cache, motion,
     motion::MotionExt as _,
@@ -515,16 +518,23 @@ impl RustZone {
             let id = path.display();
             let done = sent[ix] >= 1.0;
             let trailing = if a.submitting {
-                let state = if done {
-                    text("Sent").font(font_ui(11.5, 600.0)).color(rgb(p.green))
+                let (label, state) = if done {
+                    ("Sent", icon("send", 16.0, rgb(p.accent)))
                 } else if sent[ix] > 0.0 {
-                    text(format!("{:.0}%", (sent[ix] * 100.0).floor()))
-                        .font(font_ui(11.5, 600.0))
-                        .color(rgb(p.accent))
+                    (
+                        "Uploading",
+                        icon("loader", 15.0, rgb(p.accent))
+                            .animate_if_enabled(rune::LoopSpec::rotation(0.85)),
+                    )
                 } else {
-                    quiet("Waiting")
+                    ("Waiting", icon("clock", 15.0, tint(p.foreground, 0x70)))
                 };
-                swapped(el().key(format!("assign/state/{id}")).px(6.0).child(state))
+                swapped(
+                    el().key(format!("assign/state/{label}/{id}"))
+                        .label(label)
+                        .px(6.0)
+                        .child(state),
+                )
             } else {
                 let path = path.clone();
                 swapped(
@@ -552,7 +562,7 @@ impl RustZone {
                         .w_frac(sent[ix])
                         .radius(r_md())
                         .continuous_corners()
-                        .fill(tint(if done { p.green } else { p.accent }, 0x20))
+                        .fill(tint(p.accent, 0x20))
                         .motion(Spring::new(0.35, 0.0))
                         .a11y_hidden(),
                 );
@@ -571,55 +581,39 @@ impl RustZone {
             .and_then(|id| self.transfers.progress(id))
             .unwrap_or((None, vec!["Connecting…".into()]));
         let finishing = fraction == Some(1.0);
-        let title = if finishing {
-            "Finishing up"
-        } else {
-            "Uploading"
+        // Once everything is sent the wait is the server's, so the ring stops claiming a value.
+        let shown = fraction.filter(|_| !finishing);
+        let (label, title) = match shown {
+            Some(value) => ("Uploading", format!("{:.0}%", (value * 100.0).floor())),
+            None if finishing => ("Finishing up", "Finishing up".into()),
+            None => ("Uploading", "Uploading".into()),
         };
-        let mut heading = row().w_full().items_center().justify_between().child(
+        let name = if finishing { "send" } else { "upload" };
+        let mut badge = status_badge("assign/progress", name, Stage::Busy(shown), 60.0)
+            .role("progressbar")
+            .label(label);
+        if let Some(value) = shown {
+            badge = badge.range_value(f64::from(value), 0.0, 1.0);
+        }
+        let mut words = col().key("assign/uploading").grow(1.0).min_w(0.0).gap(3.0);
+        words = words.child(
             text(title)
-                .font(font_ui(13.5, 600.0))
+                .key("assign/percent")
+                .frame_motion(rune::Anim::INSTANT)
+                .font(font_ui(20.0, 700.0))
                 .color(rgb(p.foreground)),
         );
-        if let Some(value) = fraction {
-            heading = heading.child(
-                text(format!("{:.0}%", (value * 100.0).floor()))
-                    .key("assign/percent")
-                    .frame_motion(rune::Anim::INSTANT)
-                    .font(font_ui(20.0, 700.0))
-                    .color(rgb(p.accent)),
-            );
-        }
-        // Once everything is sent the wait is the server's, so the bar stops claiming a value.
-        let shown = fraction.filter(|_| !finishing);
-        let mut bar = ui::progress_bar("assign/progress", shown, 6.0)
-            .role("progressbar")
-            .label(title);
-        if let Some(value) = shown {
-            bar = bar.range_value(f64::from(value), 0.0, 1.0);
-        }
-        let mut stats = row()
-            .w_full()
-            .items_center()
-            .justify_between()
-            .flex_wrap()
-            .gap(10.0);
-        if finishing {
-            stats = stats.child(quiet("Waiting for LearningZone to confirm"));
-        } else {
-            for fact in facts {
-                stats = stats.child(quiet(fact));
-            }
+        if !finishing {
+            words = words.children(facts.into_iter().next().map(quiet));
         }
         arriving(
-            col()
-                .key("assign/uploading")
+            row()
+                .key("assign/sending")
                 .w_full()
-                .pt(4.0)
-                .gap(10.0)
-                .child(heading)
-                .child(bar)
-                .child(stats),
+                .items_center()
+                .gap(16.0)
+                .child(badge)
+                .child(words),
             0.0,
         )
     }
@@ -744,39 +738,40 @@ impl RustZone {
 
     fn confirmation(&self, a: &AssignmentView, message: &str) -> El {
         let p = palette();
-        let mut status = row().w_full().items_center().gap(8.0);
+        let mut words = col().key("assign/success").grow(1.0).min_w(0.0).gap(3.0);
+        words = words.child(
+            text("Submitted")
+                .font(font_ui(20.0, 700.0))
+                .color(rgb(p.foreground)),
+        );
+        // The new entry in the list says the rest, unless it isn't there.
+        if !a.flow.refreshing && a.flow.fresh.is_none() {
+            words = words.child(quiet(message).key("assign/success-status").wrap());
+        }
+        // An element is known by its key and all its parents', so these are the upload's own and
+        // its circle carries on and fills.
+        let mut line = row()
+            .key("assign/sending")
+            .w_full()
+            .items_center()
+            .gap(16.0)
+            .child(status_badge("assign/progress", "send", Stage::Done, 60.0))
+            .child(words);
         if a.flow.refreshing {
-            status = status.child(swapped(
-                icon("loader", 13.0, rgb(p.accent))
+            line = line.child(swapped(
+                icon("loader", 15.0, tint(p.foreground, 0x90))
                     .key("assign/refreshing")
+                    .shrink_by(0.0)
                     .animate_if_enabled(rune::LoopSpec::rotation(0.85)),
             ));
         }
-        status = status.child(
-            quiet(message)
-                .key("assign/success-status")
-                .min_w(0.0)
-                .wrap(),
-        );
-        // Laid out like the upload it follows, so its bar simply finishes.
         let mut body = col()
-            .key("assign/success")
+            .key("assign/form")
             .role("status")
             .label(format!("Submitted. {message}"))
             .w_full()
-            .gap(10.0)
-            .child(
-                text("Submitted")
-                    .font(font_ui(20.0, 700.0))
-                    .color(rgb(p.green)),
-            )
-            .child(ui::progress_bar_colored(
-                "assign/progress",
-                Some(1.0),
-                6.0,
-                p.green,
-            ))
-            .child(status);
+            .gap(14.0)
+            .child(line);
         if !a.flow.refreshing && a.flow.landed.is_none() {
             body = body.child(ui::button("assign/success-done", "Done").on_press(
                 |s: &mut RustZone| {
@@ -1026,7 +1021,7 @@ impl RustZone {
                 .child(
                     el().key(format!("assign/glow/{sub_id}"))
                         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                        .fill(tint(p.green, 0x18))
+                        .fill(tint(p.accent, 0x18))
                         .a11y_hidden()
                         .sequence(Sequence::new(HIGHLIGHT)),
                 );
@@ -1383,7 +1378,12 @@ mod tests {
             }
             s.poll(1.0, tx);
         });
+        // The badge carries on in place, neither fading out nor in.
+        let opaque = |rt: &rune::Runtime<RustZone>| rt.presented("assign/progress").unwrap().1;
         rt.frame(1.0);
+        assert_eq!(opaque(&rt), 1.0);
+        rt.frame(1.05);
+        assert_eq!(opaque(&rt), 1.0);
         rt.frame(3.0);
         assert!(rt.find("assign/success").is_some());
         assert!(rt.find("assign/refreshing").is_some());

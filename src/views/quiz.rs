@@ -14,6 +14,8 @@ use crate::{
     },
     views::{
         assignment::assignment_date,
+        ordering::{Reorder, grip},
+        status_badge::{Stage, status_badge},
         submission::{
             Fact, arriving, fact_strip, fact_value, section_title, swapped, titled_panel,
         },
@@ -131,13 +133,6 @@ fn quiz_progress(data: &QuizPageData) -> (usize, usize) {
     (slots.len() - left, slots.len())
 }
 
-#[derive(Clone, Copy)]
-struct OrderDrag {
-    question: usize,
-    item: usize,
-    position: usize,
-}
-
 /// What to do once the app has connected.
 #[derive(Clone, Copy)]
 pub enum PendingQuiz {
@@ -179,7 +174,8 @@ pub struct QuizSession {
     pub export_open: bool,
     /// Every past attempt is listed, not just the latest.
     pub all_attempts: bool,
-    pub order_target: Option<(usize, usize, bool)>,
+    /// The answer being dragged into order. Its list is the question.
+    pub order_target: Option<super::ordering::HeldRow>,
     pub course_id: u64,
     pub quiz_id: u64,
     pub summary: Option<QuizSummary>,
@@ -511,7 +507,15 @@ fn quiz_question_list(
     max_h: Option<f32>,
 ) -> El {
     let p = palette();
-    let mut filters = row().w_full().gap(4.0);
+    let mut filters = el()
+        .w_full()
+        .shrink_by(0.0)
+        .equal_columns(3)
+        .gap(2.0)
+        .padding(3.0)
+        .radius(r_md())
+        .continuous_corners()
+        .fill(tint(p.foreground, 0x0c));
     for (target, label) in [
         (QuizNavFilter::All, "All"),
         (QuizNavFilter::Unanswered, "Unanswered"),
@@ -523,16 +527,16 @@ fn quiz_question_list(
                 .key(format!("quiz/nav-filter/{label}"))
                 .role("button")
                 .focusable(true)
-                .px(9.0)
-                .py(6.0)
+                .h(28.0)
+                .center()
                 .radius(r_sm())
                 .continuous_corners()
                 .fill(if active {
-                    tint(p.foreground, 0x18)
+                    tint(p.foreground, 0x1c)
                 } else {
                     Color::TRANSPARENT
                 })
-                .hover_fill(tint(p.foreground, 0x12))
+                .hover_fill(tint(p.foreground, if active { 0x1c } else { 0x0c }))
                 .cursor(Cursor::Pointer)
                 .on_press(move |s: &mut RustZone| {
                     if let Some(q) = &mut s.quiz {
@@ -541,7 +545,7 @@ fn quiz_question_list(
                 })
                 .child(
                     text(label)
-                        .font(font_ui(12.0, if active { 650.0 } else { 500.0 }))
+                        .font(font_ui(12.0, if active { 600.0 } else { 500.0 }))
                         .color(if active {
                             rgb(p.foreground)
                         } else {
@@ -551,15 +555,17 @@ fn quiz_question_list(
         ));
     }
 
-    let mut grid = row().w_full().gap(6.0).flex_wrap();
+    // As many columns as fit, sharing the full width so the edges line up with the rest.
+    let mut grid = el().w_full().gap(6.0).auto_fill_columns(40.0);
     let mut shown = 0;
     for slot in quiz_nav_slots(data).iter() {
         let number = slot.number;
         let tile = el()
-            .size(36.0, 36.0)
+            .h(36.0)
             .center()
-            .radius(r_md())
-            .continuous_corners();
+            .radius(r_sm())
+            .continuous_corners()
+            .fill(tint(p.foreground, 0x0c));
         let Some((ix, q)) = slot
             .question_ix
             .and_then(|ix| Some((ix, data.questions.get(ix)?)))
@@ -590,31 +596,23 @@ fn quiz_question_list(
             (false, true) => "not answered, flagged",
             (false, false) => "not answered",
         };
-        let mut mark = col().items_center().child(
-            text(number.to_string())
-                .font(font_ui(12.5, if answered { 650.0 } else { 500.0 }))
-                .color(if answered {
-                    rgb(p.accent)
-                } else {
-                    tint(p.foreground, 0xb0)
-                }),
-        );
-        if q.flagged {
-            mark = mark.child(icon("star_filled", 8.0, rgb(p.yellow)));
-        }
+        let current = ix == focused;
+        let flag = q
+            .flagged
+            .then(|| icon("star_filled", 8.0, rgb(p.yellow)).pin(None, Some(4.0), Some(4.0), None));
         grid = grid.child(motion::interactive(
             tile.key(format!("quiz/nav/{ix}"))
                 .role("button")
                 .focusable(true)
                 .label(format!("Question {number}, {state}"))
                 .fill(if answered {
-                    tint(p.accent, 0x24)
+                    tint(p.accent, 0x2c)
                 } else {
-                    Color::TRANSPARENT
+                    tint(p.foreground, 0x0c)
                 })
                 .border(
                     1.5,
-                    if ix == focused {
+                    if current {
                         rgb(p.foreground)
                     } else {
                         Color::TRANSPARENT
@@ -631,7 +629,18 @@ fn quiz_question_list(
                     }
                     tx.scroll_center_in("scroll/quiz-questions", format!("quiz/q/{ix}"));
                 })
-                .child(mark),
+                .child(
+                    text(number.to_string())
+                        .font(font_ui(12.5, 600.0))
+                        .color(if answered {
+                            rgb(p.accent)
+                        } else if current {
+                            rgb(p.foreground)
+                        } else {
+                            tint(p.foreground, 0xb0)
+                        }),
+                )
+                .children(flag),
         ));
     }
     let body = if shown == 0 {
@@ -768,7 +777,7 @@ fn submit_question(qs: &QuizSession) -> El {
     )
 }
 
-/// Follows the submission with one bar per step, each turning green once it's done.
+/// Follows the submission along its three steps, each filling up once it's done.
 fn submit_progress(step: SubmitStep) -> El {
     let p = palette();
     let (title, note) = match step {
@@ -776,39 +785,28 @@ fn submit_progress(step: SubmitStep) -> El {
         SubmitStep::Sending => ("Submitting", "Keep RustZone open"),
         SubmitStep::Results => ("Submitted", "Getting your results"),
     };
-    let sent = step == SubmitStep::Results;
-    let mut bars = row().w_full().gap(6.0);
-    for (ix, (bar, label)) in [
-        (SubmitStep::Saving, "Save"),
-        (SubmitStep::Sending, "Submit"),
-        (SubmitStep::Results, "Results"),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let fraction = match bar.cmp(&step) {
-            std::cmp::Ordering::Less => Some(1.0),
-            std::cmp::Ordering::Equal => None,
-            std::cmp::Ordering::Greater => Some(0.0),
+    let mut steps = row().w_full().items_center().justify_center().gap(8.0);
+    for (at, name) in [
+        (SubmitStep::Saving, "save"),
+        (SubmitStep::Sending, "send"),
+        (SubmitStep::Results, "grade"),
+    ] {
+        if at != SubmitStep::Saving {
+            // The way to a step fills in as it's reached.
+            steps = steps.child(el().w(36.0).shrink().child(crate::ui::progress_bar_colored(
+                format!("quiz/submit-way/{name}"),
+                Some(if at <= step { 1.0 } else { 0.0 }),
+                3.0,
+                p.accent,
+            )));
+        }
+        let stage = match at.cmp(&step) {
+            std::cmp::Ordering::Less => Stage::Done,
+            std::cmp::Ordering::Equal => Stage::Busy(None),
+            std::cmp::Ordering::Greater => Stage::Waiting,
         };
-        let color = if bar < step { p.green } else { p.accent };
-        bars = bars.child(
-            col()
-                .w(0.0)
-                .grow(1.0)
-                .gap(7.0)
-                .child(crate::ui::progress_bar_colored(
-                    format!("quiz/submit-step/{ix}"),
-                    fraction,
-                    6.0,
-                    color,
-                ))
-                .child(
-                    text(label)
-                        .font(font_ui(11.0, 500.0))
-                        .color(tint(p.foreground, if bar <= step { 0xd0 } else { 0x70 })),
-                ),
-        );
+        let key = format!("quiz/submit-step/{name}");
+        steps = steps.child(status_badge(&key, name, stage, 60.0));
     }
     swapped(
         col()
@@ -816,23 +814,16 @@ fn submit_progress(step: SubmitStep) -> El {
             .role("status")
             .label(format!("{title}. {note}"))
             .w_full()
+            .items_center()
             .gap(16.0)
+            .py(8.0)
+            .child(steps)
             .child(swapped(
-                col()
+                text(title)
                     .key(format!("quiz/submit-title/{title}"))
-                    .gap(4.0)
-                    .child(text(title).font(font_ui(20.0, 700.0)).color(rgb(if sent {
-                        p.green
-                    } else {
-                        p.foreground
-                    })))
-                    .child(
-                        text(note)
-                            .font(font_ui(12.0, 400.0))
-                            .color(tint(p.foreground, 0x9c)),
-                    ),
-            ))
-            .child(bars),
+                    .font(font_ui(17.0, 700.0))
+                    .color(rgb(p.foreground)),
+            )),
     )
 }
 
@@ -1650,6 +1641,34 @@ impl RustZone {
             )
     }
 
+    /// What an item to put in order says.
+    fn quiz_order_label(&self, q_ix: usize, item: usize) -> El {
+        let question = self
+            .quiz
+            .as_ref()
+            .and_then(|q| q.page_data.as_ref()?.questions.get(q_ix));
+        let Some((q, field)) = question.and_then(|q| Some((q, q.inputs.get(item)?))) else {
+            return el();
+        };
+        if let Some(doc) = &field.label_doc {
+            let scope = format!("quiz/order/{q_ix}/{item}");
+            return col()
+                .grow(1.)
+                .min_w(0.)
+                .child(self.render_scoped_doc_blocks(doc, 14., &scope));
+        }
+        text(field.label.as_str())
+            .font(if ordering_looks_like_code(&q.inputs) {
+                font_mono(13., 500.)
+            } else {
+                font_prose(14., 400.)
+            })
+            .color(rgb(palette().foreground))
+            .grow(1.)
+            .min_w(0.)
+            .wrap()
+    }
+
     /// Whether the answers have reached Brightspace; only trouble stands out.
     fn quiz_save_state(&self, saving: bool, compact: bool) -> El {
         let p = palette();
@@ -2033,16 +2052,30 @@ impl RustZone {
                         card = card.child(opts_col);
                     }
                     QuestionKind::Ordering => {
-                        let code = ordering_looks_like_code(&q.inputs);
-                        let mut list = col().w_full().gap(6.);
-                        for (position, item) in q.display_order().into_iter().enumerate() {
+                        let order = q.display_order();
+                        let held = qs
+                            .order_target
+                            .as_ref()
+                            .filter(|held| held.moving && held.list == q_ix);
+                        let reorder = Reorder {
+                            list: q_ix,
+                            key: format!("quiz/order-list/{q_ix}"),
+                            rows: order
+                                .iter()
+                                .map(|item| format!("quiz/order-item/{q_ix}/{item}"))
+                                .collect(),
+                            held_in: |s| Some(&mut s.quiz.as_mut()?.order_target),
+                            on_lift: |s| s.quiz_picker = None,
+                            on_drop: |s, held| {
+                                s.assign_quiz_rank(held.list, held.item, held.to + 1)
+                            },
+                        };
+                        let mut rows = Vec::with_capacity(order.len());
+                        for (position, item) in order.into_iter().enumerate() {
                             let field = &q.inputs[item];
                             let rank = q.rank(item);
-                            let number = position + 1;
-                            let target = qs
-                                .order_target
-                                .filter(|&(question, index, _)| question == q_ix && index == item);
-                            let open = s.quiz_picker == Some((q_ix, item));
+                            let number = held.map_or(position, |h| h.position_of(position)) + 1;
+                            let open = held.is_none() && s.quiz_picker == Some((q_ix, item));
                             let color = if open || rank.is_some() {
                                 p.accent
                             } else {
@@ -2077,33 +2110,6 @@ impl RustZone {
                                 .on_press(move |s: &mut RustZone| {
                                     s.quiz_picker = (!open).then_some((q_ix, item));
                                 });
-                            let label = if let Some(doc) = &field.label_doc {
-                                col().grow(1.).min_w(0.).child(s.render_scoped_doc_blocks(
-                                    doc,
-                                    14.,
-                                    &format!("quiz/order/{q_ix}/{item}"),
-                                ))
-                            } else {
-                                text(field.label.as_str())
-                                    .font(if code {
-                                        font_mono(13., 500.)
-                                    } else {
-                                        font_prose(14., 400.)
-                                    })
-                                    .color(rgb(p.foreground))
-                                    .grow(1.)
-                                    .min_w(0.)
-                                    .wrap()
-                            };
-                            let mut grip = col().gap(3.).shrink_by(0.);
-                            for _ in 0..3 {
-                                grip = grip.child(
-                                    row()
-                                        .gap(3.)
-                                        .child(el().size(3., 3.).radius(1.5).fill(rgb(p.muted)))
-                                        .child(el().size(3., 3.).radius(1.5).fill(rgb(p.muted))),
-                                );
-                            }
                             let drag = row()
                                 .key(format!("quiz/drag/{q_ix}/{item}"))
                                 .grow(1.)
@@ -2112,83 +2118,16 @@ impl RustZone {
                                 .gap(12.)
                                 .py(8.)
                                 .cursor(Cursor::Grab)
-                                .drag_payload(OrderDrag {
-                                    question: q_ix,
-                                    item,
-                                    position,
-                                })
-                                .drag_preview_label(
-                                    field.label.chars().take(60).collect::<String>(),
-                                )
-                                .on_payload_drag_start(|s: &mut RustZone, _, _| {
-                                    s.quiz_picker = None;
-                                })
-                                .on_payload_drag_end(|s: &mut RustZone, _, _| {
-                                    if let Some(q) = &mut s.quiz {
-                                        q.order_target = None;
-                                    }
-                                })
-                                .child(label)
-                                .child(grip.pr(6.));
-                            let below = target.is_some_and(|(_, _, below)| below);
-                            list = list.child(
-                                row()
-                                    .key(format!("quiz/order-item/{q_ix}/{item}"))
-                                    .w_full()
-                                    .px(8.)
-                                    .py(5.)
-                                    .gap(12.)
-                                    .items_center()
-                                    .radius(r_md())
-                                    .fill(if target.is_some() || open {
-                                        tint(p.accent, 0x16)
-                                    } else {
-                                        rgb(p.background)
-                                    })
-                                    .hover_fill(rgb(p.raised))
-                                    .border_sides(
-                                        if target.is_none() {
-                                            [1.; 4]
-                                        } else if below {
-                                            [0., 0., 3., 0.]
-                                        } else {
-                                            [3., 0., 0., 0.]
-                                        },
-                                        if target.is_some() {
-                                            rgb(p.accent)
-                                        } else {
-                                            divider_subtle()
-                                        },
-                                    )
-                                    .motion(motion::snappy())
-                                    .on_payload_hover(move |s: &mut RustZone, hover, _| {
-                                        let Some(q) = &mut s.quiz else { return };
-                                        if hover.left() {
-                                            if q.order_target
-                                                .is_some_and(|(i, j, _)| (i, j) == (q_ix, item))
-                                            {
-                                                q.order_target = None;
-                                            }
-                                        } else if let Some(src) = hover.downcast_ref::<OrderDrag>()
-                                            && src.question == q_ix
-                                            && src.item != item
-                                        {
-                                            q.order_target =
-                                                Some((q_ix, item, src.position < position));
-                                        }
-                                    })
-                                    .on_payload_drop_as::<RustZone, OrderDrag>(
-                                        move |s, src, _, _| {
-                                            if src.question == q_ix && src.item != item {
-                                                s.assign_quiz_rank(q_ix, src.item, number);
-                                            }
-                                        },
-                                    )
+                                .child(s.quiz_order_label(q_ix, item))
+                                .child(grip(rgb(p.muted)).pr(6.));
+                            rows.push(
+                                reorder
+                                    .row(position, held, open)
                                     .child(picker)
-                                    .child(drag),
+                                    .child(reorder.handle(drag, item, position)),
                             );
                         }
-                        card = card.child(list);
+                        card = card.child(reorder.list(held, rows));
                         if !q.is_answered() {
                             card = card.child(caption("Drag into order, or tap a number"));
                         }
@@ -2533,6 +2472,7 @@ impl RustZone {
             .h_full()
             .min_h(0.0)
             .scroll(scroll_spec())
+            .scroll_drag_auto_scroll(super::ordering::edge_scroll(qs.order_target.as_ref()))
             .child(
                 col()
                     .w_full()
@@ -3593,6 +3533,60 @@ fn quiz_typing_drag_rank_picker_and_submit_dialog() {
         rt.frame(1.3);
         let page = rt.state.quiz.as_ref().unwrap().page_data.as_ref().unwrap();
         assert_eq!(page.questions[1].display_order(), [0, 1, 2]);
+
+        // The row keeps to its list however far sideways the pointer goes, and lands by height.
+        let held = |rt: &rune::Runtime<RustZone>| {
+            let held = rt.state.quiz.as_ref().unwrap().order_target.clone();
+            held.map(|h| (h.from, h.to))
+        };
+        let row = |rt: &rune::Runtime<RustZone>, item| {
+            rt.presented(&format!("quiz/order-item/1/{item}"))
+                .unwrap()
+                .0
+        };
+        rt.frame(1.);
+        let first = rt.presented("quiz/drag/1/0").unwrap().0;
+        let (home, end) = (row(&rt, 0), row(&rt, 2));
+        let (x, y) = (first[0] + 5., first[1] + first[3] * 0.5);
+        rt.pointer_down(x, y);
+        rt.frame(0.02);
+        for (x, dy, to) in [
+            (x, 14., 0),
+            (width + 300., end[1] - home[1], 2),
+            (-200., end[1] - home[1] + 500., 2),
+            (width + 300., home[3] * 0.6 + 6., 1),
+            (x, -500., 0),
+            (width - 1., 900., 2),
+        ] {
+            rt.pointer_move(x, y + dy);
+            rt.frame(0.016);
+            assert_eq!(held(&rt), Some((0, to)), "{x} {dy}");
+            let at = row(&rt, 0);
+            assert_eq!(at[0], home[0]);
+            assert!(at[1] >= home[1] - 0.6 && at[1] <= end[1] + 0.6, "{at:?}");
+        }
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Escape,
+            mods: Default::default(),
+        });
+        rt.frame(0.02);
+        rt.pointer_up(x, y);
+        rt.frame(1.);
+        assert_eq!(held(&rt), None);
+        let shown = |rt: &rune::Runtime<RustZone>| {
+            let page = rt.state.quiz.as_ref().unwrap().page_data.as_ref();
+            page.unwrap().questions[1].display_order()
+        };
+        assert_eq!(shown(&rt), [0, 1, 2]);
+        assert_eq!(row(&rt, 0), home);
+        // Let go well outside the list, it still lands where the list showed it.
+        rt.pointer_down(x, y);
+        rt.frame(0.02);
+        rt.pointer_move(width + 300., y + 900.);
+        rt.frame(0.02);
+        rt.pointer_up(width + 300., y + 900.);
+        rt.frame(1.);
+        assert_eq!(shown(&rt), [1, 2, 0]);
         rt.click("quiz/open-submit");
         rt.frame(1.5);
         rt.frame(2.);

@@ -32,7 +32,7 @@ pub struct FlashcardDrill {
     pub flipped: bool,
     pub picked_options: HashSet<usize>,
     pub order_perm: Vec<usize>,
-    pub order_target: Option<(usize, bool)>,
+    pub order_target: Option<crate::views::ordering::HeldRow>,
     pub order_picker: Option<usize>,
     pub blank_edits: Vec<rune::TextEdit>,
     pub card_seq: u64,

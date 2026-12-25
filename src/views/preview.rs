@@ -1,6 +1,6 @@
 //! Document previewer for PDF, Word, PowerPoint (via MuPDF -> Rune `Pixels`), and native Excel/ODS workbooks.
 use crate::{
-    PdfSelection, RustZone, motion, office, platform,
+    PdfSelection, RustZone, highlights, motion, office, platform,
     theme::palette,
     ui::{
         button, button_icon, caption, contrast_text, divider_color, divider_subtle, font_mono,
@@ -142,17 +142,6 @@ impl RustZone {
                     })
                     .on_press(|s: &mut RustZone| s.toggle_current_preview_bookmark()),
                 );
-                if prev.selection.is_some() {
-                    zoom_tools = zoom_tools.child(
-                        icon_control(
-                            "preview/highlight",
-                            "Save selected text as highlight",
-                            icon("edit", 16.0, rgb(p.accent)),
-                        )
-                        .fill(tint(p.accent, 0x1c))
-                        .on_press(|s: &mut RustZone| s.highlight_current_preview_selection()),
-                    );
-                }
                 let marks_active = self.annotations_drawer_open;
                 let marks_tip = if ann_count > 0 {
                     format!("Bookmarks and highlights ({ann_count})")
@@ -625,17 +614,20 @@ impl RustZone {
                     if ix > 0 {
                         pg = pg.border_sides([1.0, 0.0, 0.0, 0.0], page_sep);
                     }
-                    if let Some(sel) = prev.selection
-                        && let Some(layout) = prev.page_layouts.get(ix)
-                        && let Some((start, end)) = sel.page_range(ix, layout.words.len())
-                    {
-                        let hl = tint(p.accent, 0x48);
-                        for [x0, y0, x1, y1] in layout.selection_rects(start, end) {
-                            let rx = (x0 * page_w - 2.0).max(0.0);
-                            let ry = (y0 * page_h - 1.5).max(0.0);
-                            let rw = ((x1 - x0) * page_w + 4.0).min(page_w - rx).max(2.0);
-                            let rh = ((y1 - y0) * page_h + 3.0).min(page_h - ry).max(4.0);
-                            pg = pg.child(el().absolute(rx, ry).size(rw, rh).radius(2.5).fill(hl));
+                    if let Some(layout) = prev.page_layouts.get(ix) {
+                        let size = (page_w, page_h);
+                        for h in &prev.placed_highlights {
+                            let alpha = if prev.active_highlight == Some(h.id) {
+                                0x70
+                            } else {
+                                0x4a
+                            };
+                            let color = highlights::ink(h.color, alpha);
+                            pg = highlights::paint_range(pg, layout, ix, h.range, size, color);
+                        }
+                        if let Some(sel) = prev.selection {
+                            let color = highlights::ink(p.accent, 0x4a);
+                            pg = highlights::paint_range(pg, layout, ix, sel, size, color);
                         }
                     }
                     pages_col = pages_col.child(pg);
@@ -664,44 +656,63 @@ impl RustZone {
                     pages_col.child(el().size(page_w, page_bottoms[prev.total_pages - 1] - before));
             }
             let page_x0 = (content_w - page_w) * 0.5;
-            let drag_bottoms = page_bottoms.clone();
-            if !is_mobile && !drag_bottoms.is_empty() {
+            let map = highlights::PageMap {
+                x0: page_x0,
+                page_w,
+                bottoms: Arc::clone(&page_bottoms),
+            };
+            let toolbar_h = if is_mobile { safe_top + 52.0 } else { 52.0 };
+            // A finger drags to scroll, so it selects by holding, then moving the handles.
+            let touch_select = is_mobile || cfg!(target_os = "android");
+            if !page_bottoms.is_empty() {
+                let hold_map = map.clone();
+                pages_col = pages_col.on_secondary_press_local(
+                    move |s: &mut RustZone, point: rune::PointerEvent, tx: &mut Tx| {
+                        if !(point.touch() && s.hold_preview_word(&hold_map, point.x, point.y)) {
+                            s.open_workspace_context(point, tx);
+                        }
+                    },
+                );
+            }
+            let edges = [toolbar_h + 56.0, viewport_h - safe_bottom - 90.0];
+            if touch_select && !page_bottoms.is_empty() {
+                let tap_map = map.clone();
+                pages_col = pages_col
+                    .focusable(false)
+                    .on_press_tx(move |s: &mut RustZone, tx: &mut Tx| {
+                        if let Some(point) = tx.press_point() {
+                            s.tap_preview(&tap_map, [point.x, point.y], false, tx);
+                        }
+                    })
+                    .children(self.selection_handles(&map, edges));
+            } else if !page_bottoms.is_empty() {
+                // A desktop's touchscreen holds to select too.
+                if prev.touch_selection {
+                    pages_col = pages_col.children(self.selection_handles(&map, edges));
+                }
                 pages_col = pages_col.cursor(Cursor::Text).on_drag(
                     move |s: &mut RustZone, drag: &mut Drag, tx: &mut Tx| {
                         let Some(prev) = &mut s.doc_preview else {
                             return;
                         };
-                        let total = drag_bottoms.len();
-                        let max_y = drag_bottoms[total - 1];
-                        let map_point = |x: f32, y: f32| -> Option<(usize, f32, f32)> {
-                            if total == 0 {
-                                return None;
-                            }
-                            let cy = y.clamp(0.0, (max_y - 0.5).max(0.0));
-                            let page_ix = drag_bottoms.partition_point(|&b| b <= cy).min(total - 1);
-                            let page_top = if page_ix == 0 {
-                                0.0
-                            } else {
-                                drag_bottoms[page_ix - 1]
-                            };
-                            let page_h = (drag_bottoms[page_ix] - page_top).max(1.0);
-                            let nx = ((x - page_x0) / page_w).clamp(0.0, 1.0);
-                            let ny = ((cy - page_top) / page_h).clamp(0.0, 1.0);
-                            Some((page_ix, nx, ny))
-                        };
-
                         match drag.phase {
                             Phase::Down => {
-                                let in_page = drag.x >= page_x0
-                                    && drag.x <= page_x0 + page_w
-                                    && drag.y >= 0.0
-                                    && drag.y <= max_y;
+                                let in_page = map.contains(drag.x, drag.y);
                                 prev.drag_anchor = None;
+                                prev.touch_selection = false;
+                                // Kept until the release, which only dismisses it.
+                                let had = f32::from(u8::from(prev.selection.is_some()));
+                                drag.set_data_rect([had, 0.0, 0.0, 0.0]);
+                                // A single click may be the second on a highlighted link, so
+                                // that one is left for the release or a drag to clear.
+                                if !in_page || drag.clicks >= 2 {
+                                    prev.active_highlight = None;
+                                }
                                 if !in_page {
                                     prev.selection = None;
                                     return;
                                 }
-                                let Some((page_ix, nx, ny)) = map_point(drag.x, drag.y) else {
+                                let Some((page_ix, nx, ny)) = map.locate(drag.x, drag.y) else {
                                     prev.selection = None;
                                     return;
                                 };
@@ -745,6 +756,9 @@ impl RustZone {
                                     return;
                                 }
                                 let moved = drag.dx.hypot(drag.dy);
+                                if moved >= 3.0 {
+                                    prev.active_highlight = None;
+                                }
                                 let anchor = match prev.drag_anchor {
                                     Some(a) => a,
                                     None => return,
@@ -752,7 +766,7 @@ impl RustZone {
                                 if prev.selection.is_none() && moved < 3.0 {
                                     return;
                                 }
-                                let Some((page_ix, nx, ny)) = map_point(drag.x, drag.y) else {
+                                let Some((page_ix, nx, ny)) = map.locate(drag.x, drag.y) else {
                                     return;
                                 };
                                 let Some(layout) = prev.page_layouts.get(page_ix) else {
@@ -778,29 +792,8 @@ impl RustZone {
                                 }
                                 let moved = drag.dx.hypot(drag.dy);
                                 if drag.clicks == 1 && moved < 3.0 {
-                                    prev.selection = None;
-                                    prev.drag_anchor = None;
-                                    if drag.x >= page_x0
-                                        && drag.x <= page_x0 + page_w
-                                        && drag.y >= 0.0
-                                        && drag.y <= max_y
-                                        && let Some((page_ix, nx, ny)) = map_point(drag.x, drag.y)
-                                        && let Some(link) = prev
-                                            .page_layouts
-                                            .get(page_ix)
-                                            .and_then(|l| l.hit_link(nx, ny))
-                                    {
-                                        if let Some(dest) = link.dest_page.filter(|&d| d < total) {
-                                            let top = if dest == 0 {
-                                                0.0
-                                            } else {
-                                                drag_bottoms[dest - 1]
-                                            };
-                                            tx.scroll_to("scroll/preview", 0.0, top);
-                                        } else if !link.uri.is_empty() {
-                                            let _ = platform::open_target(&link.uri);
-                                        }
-                                    }
+                                    let dismissed = drag.data_rect()[0] > 0.0;
+                                    s.tap_preview(&map, [drag.x, drag.y], dismissed, tx);
                                     return;
                                 }
                                 prev.drag_anchor = None;
@@ -902,7 +895,6 @@ impl RustZone {
                 let (glass_fill, glass_rim, glass_shadow) = glass_tokens();
                 let digits = prev.total_pages.to_string().len().max(1);
                 let wide_sample = format!("{} / {}", "8".repeat(digits), "8".repeat(digits));
-                let toolbar_h = if is_mobile { safe_top + 52.0 } else { 52.0 };
                 let update_banner_h = if self.update_available.is_some() && !self.update_dismissed {
                     42.0
                 } else {
@@ -1002,11 +994,14 @@ impl RustZone {
                         ))
                 };
 
+                let overlay = self
+                    .highlight_bar(body_vp[0], pill_top + pill_h)
+                    .unwrap_or(floating_pill);
                 el().w_full()
                     .grow(1.0)
                     .min_h(0.0)
                     .child(scroll_el)
-                    .child(floating_pill)
+                    .child(overlay)
             } else {
                 scroll_el
             }
@@ -1088,6 +1083,7 @@ impl RustZone {
                     for h in highlights {
                         let target_ix = h.page_ix;
                         let hid = h.id;
+                        let color = highlights::color_hex(&h.color);
                         drawer_body =
                             drawer_body.child(
                                 col()
@@ -1096,8 +1092,8 @@ impl RustZone {
                                     .padding(9.0)
                                     .gap(4.0)
                                     .radius(r_sm())
-                                    .fill(tint(p.accent, 0x12))
-                                    .border(1.0, tint(p.accent, 0x30))
+                                    .fill(tint(color, 0x20))
+                                    .border(1.0, tint(color, 0x50))
                                     .cursor(Cursor::Pointer)
                                     .on_press_tx(move |s: &mut RustZone, tx: &mut Tx| {
                                         s.jump_preview_to_page(target_ix, Some(tx));
@@ -1122,8 +1118,7 @@ impl RustZone {
                                                     "Remove",
                                                 )
                                                 .on_press(move |s: &mut RustZone| {
-                                                    s.annotations
-                                                        .remove_highlight(course_id, tid, hid);
+                                                    s.remove_preview_highlight(course_id, tid, hid);
                                                 }),
                                             ),
                                     ),

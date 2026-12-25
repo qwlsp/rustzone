@@ -130,6 +130,8 @@ code, .mono { font-family: var(--mono); font-size: 0.9em; }
 }
 .hero-copy strong { color: var(--fg); font-weight: 600; }
 .hero-copy .platforms { margin: 16px 0 0; font-size: 13px; color: #76767e; }
+.hero-copy .platforms a { text-decoration: underline; text-underline-offset: 2px; transition: color 140ms var(--ease); }
+.hero-copy .platforms a:hover { color: var(--fg); }
 
 .hero-stage { position: absolute; inset: 0; pointer-events: none; }
 .hero-stage .shot { pointer-events: auto; }

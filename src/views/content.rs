@@ -274,13 +274,10 @@ impl RustZone {
         let mut rows = Vec::new();
         let mut path = Vec::new();
         if !self.course_search.query().is_empty() {
-            let matches = self.course_search.matcher();
             rows.extend(
                 self.course_search
-                    .topics
-                    .iter()
-                    .filter(|item| matches(item))
-                    .map(|item| Entry::Topic(item.topic.clone())),
+                    .best_topics()
+                    .map(|topic| Entry::Topic(topic.clone())),
             );
         } else {
             let parent = self
@@ -436,7 +433,14 @@ fn content_header(index: &ContentIndex) -> El {
 
 /// Finished files have a dimmer name.
 // Reserve the suffix so a long filename still shows its type on narrow screens.
-fn content_filename(tid: u64, title: &str, kind: &str, file: bool, done: bool) -> El {
+fn content_filename(
+    tid: u64,
+    title: &str,
+    kind: &str,
+    file: bool,
+    done: bool,
+    search: &crate::course_search::CourseSearch,
+) -> El {
     let p = palette();
     let (stem, suffix) = if file
         && title
@@ -455,6 +459,7 @@ fn content_filename(tid: u64, title: &str, kind: &str, file: bool, done: bool) -
     let label = |name: &str| text(name).font(font_ui(13., 500.)).color(color);
     let mut line = row().w_full().items_center().child(
         label(stem)
+            .spans(search.highlights(stem))
             .shrink()
             .min_w(0.)
             .truncate()
@@ -1528,7 +1533,7 @@ impl RustZone {
                                 .grow(1.)
                                 .min_w(0.)
                                 .gap(2.)
-                                .child(content_filename(tid, &title, &kind, topic.file(), done && !selected));
+                                .child(content_filename(tid, &title, &kind, topic.file(), done && !selected, &s.course_search));
                             if searching {
                                 let folder = s.course_search.folder(tid);
                                 let name = folder.rsplit(" / ").next().unwrap_or(folder);
