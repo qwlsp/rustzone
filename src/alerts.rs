@@ -55,6 +55,8 @@ struct Candidate {
 pub struct Batch {
     candidates: Vec<Candidate>,
     scopes: Vec<String>,
+    /// Every course that was checked, including those with nothing to announce.
+    courses: HashSet<u64>,
     /// When the next deadline reminder becomes due.
     pub next: Option<i64>,
 }
@@ -120,6 +122,7 @@ pub fn collect(now: i64, state: &AppState, courses: &[CourseData]) -> Batch {
     leads.dedup();
     for data in courses {
         let cid = data.course.id;
+        batch.courses.insert(cid);
         let course = data.course.title();
         if let Some(news) = data.news {
             let scope = format!("news/{cid}");
@@ -281,6 +284,18 @@ impl Ledger {
             }
         }
         self.primed.extend(batch.scopes);
+        // Last year's courses are no longer checked. If one returns it counts as unseen, so
+        // its first sync stays quiet.
+        if !batch.courses.is_empty() {
+            let current = |id: Option<&str>| {
+                id.and_then(|id| id.parse().ok())
+                    .is_none_or(|id| batch.courses.contains(&id))
+            };
+            self.primed.retain(|key| current(key.split('/').nth(1)));
+            self.sent.retain(|key| current(key.split('/').nth(1)));
+            self.grade_updates
+                .retain(|key, _| current(key.split('/').next()));
+        }
         // A deadline that has passed is never announced again.
         self.sent.retain(|key| {
             !key.starts_with("deadline/")
@@ -332,16 +347,30 @@ fn with_ledger_at<T>(path: &Path, change: impl FnOnce(&mut Ledger) -> T) -> Opti
     Some(result)
 }
 
-/// Records everything in the batch and announces what is new. Returns the number announced.
-pub fn announce(batch: Batch, user: Option<u64>, enabled: bool, background: bool) -> usize {
+/// Records everything in the batch and announces what is new. Returns the number announced,
+/// and for the open app the times of undated grades that a background sync noticed.
+pub fn announce(
+    batch: Batch,
+    user: Option<u64>,
+    enabled: bool,
+    background: bool,
+) -> (usize, HashMap<String, i64>) {
     let now = api::now_unix_secs();
-    let alerts = with_ledger(|ledger| ledger.settle(batch, user, now, enabled, background))
-        .unwrap_or_default();
+    let (alerts, found) = with_ledger(|ledger| {
+        let alerts = ledger.settle(batch, user, now, enabled, background);
+        let found = if background {
+            HashMap::new()
+        } else {
+            std::mem::take(&mut ledger.grade_updates)
+        };
+        (alerts, found)
+    })
+    .unwrap_or_default();
     let count = alerts.len();
     for alert in summarize(alerts) {
         cache::send_desktop_notification(&alert.title, &alert.body);
     }
-    count
+    (count, found)
 }
 
 fn summarize(alerts: Vec<Alert>) -> Vec<Alert> {
@@ -466,6 +495,22 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[test]
+    fn courses_that_are_no_longer_checked_leave_the_ledger() {
+        let state = AppState::default();
+        let mut ledger = Ledger::default();
+        ledger.settle(grades_batch(&state, &[]), Some(1), NOW, true, true);
+        let list = [grade("1", Some("60 %"), "")];
+        ledger.settle(grades_batch(&state, &list), Some(1), NOW, true, true);
+        ledger.primed.insert("grades/99".into());
+        ledger.grade_updates.insert("99/1".into(), NOW);
+        ledger.settle(grades_batch(&state, &list), Some(1), NOW, true, true);
+        assert!(!ledger.primed.contains("grades/99"));
+        assert!(!ledger.grade_updates.contains_key("99/1"));
+        assert!(ledger.primed.contains("grades/7"));
+        assert!(ledger.grade_updates.contains_key("7/1"));
     }
 
     #[test]

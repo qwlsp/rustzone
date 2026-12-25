@@ -771,7 +771,11 @@ impl PdfBuilder {
         let Ok(bytes) = std::fs::read(path) else {
             return false;
         };
-        let Ok(mut img) = image::load_from_memory(&bytes) else {
+        let Some(mut img) = image::ImageReader::new(std::io::Cursor::new(&bytes))
+            .with_guessed_format()
+            .ok()
+            .and_then(crate::api::decode_image)
+        else {
             return false;
         };
         if img.width() == 0 || img.height() == 0 {

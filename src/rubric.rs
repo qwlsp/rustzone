@@ -30,7 +30,7 @@ impl Criterion {
                 .flatten()
                 .enumerate()
             {
-                let label = format!("Rubric {} · Criterion {}", r["RubricId"], c["CriterionId"]);
+                let label = format!("Rubric {}, criterion {}", r["RubricId"], c["CriterionId"]);
                 let original_score = c["Score"]
                     .as_f64()
                     .map(|v| v.to_string())
@@ -142,7 +142,7 @@ impl Report {
         .into_iter()
         .filter(|s| !s.is_empty())
         .collect::<Vec<_>>()
-        .join(" · ");
+        .join(", ");
         let mut report = Self {
             name: name(def),
             overall,
@@ -294,24 +294,36 @@ impl crate::api::Client {
     }
 }
 
-use crate::{RustZone, theme::palette, ui::*};
-use rune::{El, col, el, row, text};
+use crate::{
+    RustZone,
+    theme::palette,
+    ui::*,
+    views::submission::{banded_panel, section_title},
+};
+use rune::{Color, El, col, row, text};
 
-fn label(value: &str, size: f32, weight: f32, color: u32) -> El {
+fn label(value: &str, size: f32, weight: f32, color: Color) -> El {
     text(value.to_owned())
         .font(font_ui(size, weight).lh(size * 1.43))
-        .color(rgb(color))
+        .color(color)
         .wrap()
 }
 fn column() -> El {
-    col().w(0.).min_w(0.).grow(1.).padding(13.).gap(7.)
+    col().w(0.).min_w(0.).grow(1.).px(16.).py(14.).gap(6.)
 }
+/// The narrowest a rubric's levels can sit side by side.
+pub(crate) fn table_width(report: &Report) -> f32 {
+    let levels = report.rows.iter().map(|r| r.levels.len()).max();
+    (levels.unwrap_or(0) + 1) as f32 * 132.
+}
+/// One level. The one awarded is lit and its text full strength; the rest stay quiet.
 fn level_view(level: &Level, wide: bool) -> El {
     let p = palette();
-    let color = if level.selected {
-        p.accent
+    let quiet = tint(p.foreground, 0xa0);
+    let (title, body) = if level.selected {
+        (rgb(p.accent), rgb(p.foreground))
     } else {
-        p.foreground
+        (quiet, quiet)
     };
     let mut cell = if wide {
         column().border_sides([0., 0., 0., 1.], divider_subtle())
@@ -321,30 +333,46 @@ fn level_view(level: &Level, wide: bool) -> El {
             .padding(12.)
             .gap(6.)
             .radius(r_sm())
-            .fill(rgb(p.raised))
+            .continuous_corners()
+            .fill(tint(p.foreground, 0x09))
     };
     if level.selected {
-        cell = cell
-            .fill(tint(p.accent, 0x14))
-            .border(1., tint(p.accent, 0xa0));
+        cell = cell.fill(tint(p.accent, 0x1a));
     }
     let mut head = row().w_full().items_center().gap(6.);
-    if level.selected {
-        head = head.child(icon("check", 16., rgb(p.accent)))
+    if !wide {
+        head = head.child(label(&level.label, 13., 600., title).min_w(0.).grow(1.));
     }
     if let Some(points) = level.points {
-        head = head.child(label(&format!("{points} pts"), 13., 600., color))
+        head = head.child(label(&format!("{points} pts"), 13., 600., title).shrink_by(0.))
     }
-    if level.selected || level.points.is_some() {
+    if !wide || level.selected || level.points.is_some() {
         cell = cell.child(head)
     }
-    if !wide {
-        cell = cell.child(label(&level.label, 14., 600., color))
-    }
     if !level.description.is_empty() {
-        cell = cell.child(label(&level.description, 13., 400., color).selectable(true))
+        cell = cell.child(label(&level.description, 12.5, 400., body).selectable(true))
     }
     cell
+}
+/// A criterion's mark over a bar of how much of it was earned.
+fn score_view(key: &str, score: &str) -> El {
+    let p = palette();
+    let ratio = score.split_once('/').and_then(|(earned, total)| {
+        let (earned, total): (f32, f32) = (earned.trim().parse().ok()?, total.trim().parse().ok()?);
+        (total > 0.).then(|| (earned / total).clamp(0., 1.))
+    });
+    let color = match ratio {
+        Some(r) if r >= 0.7 => p.green,
+        Some(r) if r >= 0.4 => p.yellow,
+        Some(_) => p.red,
+        None => p.foreground,
+    };
+    let view = col()
+        .w_full()
+        .max_w(180.)
+        .gap(6.)
+        .child(row().child(crate::views::courses::grade_mark(key, score, color)));
+    view.children(ratio.map(|ratio| crate::ui::meter(ratio, color)))
 }
 pub(crate) fn report_view(
     report: &Report,
@@ -353,30 +381,39 @@ pub(crate) fn report_view(
     expanded: Option<&std::collections::HashSet<(usize, usize)>>,
 ) -> El {
     let p = palette();
-    let mut view = col().w_full().gap(12.).key(format!("rubric/{index}"));
+    let side = if width <= 600. { 14. } else { 20. };
     let mut header = row()
         .w_full()
         .items_center()
-        .gap(10.)
-        .child(icon("grade", 21., rgb(p.accent)))
-        .child(
-            label(&report.name, 17., 650., p.foreground)
-                .min_w(0.)
-                .grow(1.),
-        );
-    if !report.overall.is_empty() && width > 600. {
-        header = header.child(label(&report.overall, 15., 600., p.accent).max_w(width * 0.4))
+        .flex_wrap()
+        .gap(9.)
+        .child(icon("grade", 16., rgb(p.accent)))
+        .child(section_title(&report.name).min_w(0.).grow(1.).wrap());
+    if !report.overall.is_empty() {
+        header =
+            header.child(label(&report.overall, 13., 600., rgb(p.foreground)).max_w(width * 0.4));
     }
-    view = view.child(header);
-    if width <= 600. && !report.overall.is_empty() {
-        view = view.child(label(&report.overall, 15., 600., p.accent))
-    }
+    let mut body = col().w_full();
     if !report.feedback.is_empty() {
-        view = view.child(label(&report.feedback, 14., 450., p.foreground).selectable(true))
+        body = body.child(
+            label(&report.feedback, 14., 450., rgb(p.foreground))
+                .w_full()
+                .px(side)
+                .py(14.)
+                .selectable(true),
+        )
     }
     if report.incomplete {
-        view = view.child(caption("Brightspace did not return all criterion descriptions.").wrap())
+        body = body.child(
+            caption("Brightspace did not return all criterion descriptions.")
+                .px(side)
+                .py(12.)
+                .wrap(),
+        )
     }
+    // A lone group only repeats that these are the criteria.
+    let grouped = report.rows.iter().any(|r| r.group != report.rows[0].group);
+    let last = report.rows.len().saturating_sub(1);
     for (i, r) in report.rows.iter().enumerate() {
         let wide = !r.levels.is_empty() && width >= (r.levels.len() + 1) as f32 * 132.;
         let first = i == 0
@@ -386,98 +423,125 @@ pub(crate) fn report_view(
                 .iter()
                 .map(|l| &l.label)
                 .eq(r.levels.iter().map(|l| &l.label));
-        if first && !r.group.is_empty() {
-            view = view.child(label(&r.group, 14., 600., p.muted))
+        if first && grouped && !r.group.is_empty() {
+            body = body.child(
+                label(&r.group, 12.5, 600., tint(p.foreground, 0xb0))
+                    .w_full()
+                    .px(side)
+                    .pt(16.)
+                    .pb(8.),
+            )
         }
-        let mut card = col()
-            .w_full()
-            .radius(r_md())
-            .clip_rounded(r_md())
-            .fill(rgb(p.panel))
-            .border(1., divider_color());
         if wide && first {
-            let mut headings = row()
-                .w_full()
-                .fill(rgb(p.raised))
-                .child(column().child(label("Criteria", 13., 600., p.foreground)));
-            for l in &r.levels {
-                headings = headings.child(
-                    column()
-                        .border_sides([0., 0., 0., 1.], divider_subtle())
-                        .child(label(&l.label, 13., 600., p.foreground)),
-                )
-            }
-            card = card
-                .child(headings)
-                .child(el().h(1.).w_full().fill(divider_color()));
+            let quiet = tint(p.foreground, 0xb0);
+            let heading = |name: &str| column().py(10.).child(label(name, 12., 600., quiet));
+            body = body.child(
+                row()
+                    .w_full()
+                    .items_stretch()
+                    .border_sides([0., 0., 1., 0.], divider_subtle())
+                    .child(heading("Criteria").pl(side))
+                    .children(r.levels.iter().map(|l| {
+                        heading(&l.label).border_sides([0., 0., 0., 1.], divider_subtle())
+                    })),
+            );
         }
-        let mut criterion = if wide {
-            column()
-        } else {
-            col().w_full().padding(14.).gap(8.)
+        let key = format!("rubric/{index}/{i}");
+        // The card's bottom corners are its last row's to round.
+        let ends = i == last && r.feedback.is_empty();
+        let round = |el: El, ends: bool| {
+            if ends {
+                el.corners([0., 0., r_lg(), r_lg()]).continuous_corners()
+            } else {
+                el
+            }
         };
-        criterion = criterion.child(label(&r.name, 15., 600., p.foreground));
-        if !r.score.is_empty() {
-            criterion = criterion.child(label(&r.score, 16., 650., p.accent))
-        }
-        if wide {
-            let mut line = row().w_full().child(criterion);
-            for l in &r.levels {
-                line = line.child(level_view(l, true))
+        let name = label(&r.name, 14., 600., rgb(p.foreground));
+        let mut line = if wide {
+            let mut criterion = column().pl(side).gap(8.).child(name);
+            if !r.score.is_empty() {
+                criterion = criterion.child(score_view(&key, &r.score))
             }
-            card = card.child(line);
+            let end = r.levels.len() - 1;
+            row().w_full().items_stretch().child(criterion).children(
+                r.levels.iter().enumerate().map(|(ix, l)| {
+                    let cell = level_view(l, true);
+                    if ends && ix == end {
+                        cell.corners([0., 0., r_lg(), 0.]).continuous_corners()
+                    } else {
+                        cell
+                    }
+                }),
+            )
         } else {
+            let mut criterion = col().w_full().px(side).py(14.).gap(10.).child(name);
+            if !r.score.is_empty() {
+                criterion = criterion.child(score_view(&key, &r.score))
+            }
             let toggle =
                 expanded.is_some() && r.levels.len() > 1 && r.levels.iter().any(|l| l.selected);
             let open = expanded.is_some_and(|set| set.contains(&(index, i)));
             for l in r.levels.iter().filter(|l| l.selected) {
                 criterion = criterion.child(level_view(l, false))
             }
-            if toggle {
-                criterion = criterion.child(
-                    button(
-                        format!("rubric/{index}/{i}/levels"),
-                        if open {
-                            "Hide other levels"
-                        } else {
-                            "Compare levels"
-                        },
-                    )
-                    .on_press(move |s: &mut RustZone| {
-                        if let Some(a) = &mut s.assignment
-                            && !a.expanded_rubrics.remove(&(index, i))
-                        {
-                            a.expanded_rubrics.insert((index, i));
-                        }
-                    }),
-                );
-            }
             if !toggle || open {
                 for l in r.levels.iter().filter(|l| !l.selected) {
                     criterion = criterion.child(level_view(l, false))
                 }
             }
-            card = card.child(criterion);
+            if toggle {
+                criterion = criterion.child(
+                    row().child(
+                        button(
+                            format!("rubric/{index}/{i}/levels"),
+                            if open {
+                                "Hide other levels"
+                            } else {
+                                "Compare levels"
+                            },
+                        )
+                        .on_press(move |s: &mut RustZone| {
+                            if let Some(a) = &mut s.assignment
+                                && !a.expanded_rubrics.remove(&(index, i))
+                            {
+                                a.expanded_rubrics.insert((index, i));
+                            }
+                        }),
+                    ),
+                );
+            }
+            criterion
+        };
+        if crate::ui::striped(i) {
+            line = line.fill(tint(p.foreground, 0x07));
         }
+        line = round(line, ends).key(key);
+        if !first || !wide {
+            let top = if i == 0 { 0. } else { 1. };
+            line = line.border_sides([top, 0., 0., 0.], divider_subtle());
+        }
+        body = body.child(line);
         if !r.feedback.is_empty() {
-            card = card.child(
+            body = body.child(round(
                 row()
                     .w_full()
-                    .padding(13.)
+                    .px(side)
+                    .py(12.)
                     .gap(10.)
-                    .fill(tint(p.blue, 0x10))
-                    .child(icon("discussion", 16., rgb(p.blue)))
+                    .fill(tint(p.green, 0x10))
+                    .border_sides([1., 0., 0., 0.], divider_subtle())
+                    .child(icon("discussion", 15., rgb(p.green)).shrink_by(0.))
                     .child(
-                        label(&r.feedback, 14., 450., p.foreground)
+                        label(&r.feedback, 13., 450., rgb(p.foreground))
                             .min_w(0.)
                             .grow(1.)
                             .selectable(true),
                     ),
-            );
+                i == last,
+            ));
         }
-        view = view.child(card);
     }
-    view
+    banded_panel(side, header, body).key(format!("rubric/{index}"))
 }
 
 pub(crate) fn demo_report() -> Report {

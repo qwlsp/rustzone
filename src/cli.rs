@@ -5,6 +5,9 @@ use crate::{
 use anyhow::Result;
 use std::path::PathBuf;
 
+/// Passed by the updater to the version it starts, which then waits for the old one to close.
+pub const AFTER_UPDATE: &str = "--after-update";
+
 pub struct CliOptions {
     pub cookie: PathBuf,
     pub initial_course: Option<u64>,
@@ -130,7 +133,7 @@ Keep the cookie file private. Refresh rereads it when your session changes."#
     }
 
     if args.iter().any(|a| a == "--sync") {
-        println!("{}", crate::sync::run(&cookie)?);
+        println!("{}", crate::sync::run(&cookie, &Default::default())?);
         return Ok(CliAction::Exit);
     }
 

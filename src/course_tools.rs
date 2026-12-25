@@ -121,7 +121,7 @@ impl Tool {
                 data[key]
                     .as_u64()
                     .filter(|n| *n > 0)
-                    .map(|n| json!({"Name":format!("{label} · {n}")}))
+                    .map(|n| json!({"Name":format!("{label}: {n}")}))
             })
             .collect());
         }
@@ -584,10 +584,15 @@ impl RustZone {
                         .child(button("grades/export", "Export CSV").on_press(
                             move |s: &mut RustZone| {
                                 if let Some(c) = &s.course {
-                                    let message =
-                                        crate::gradebook::export(c.id, id, &s.course_tools.rows)
-                                            .unwrap_or_else(|e| e.to_string());
-                                    s.push_toast(message);
+                                    let course = c.id;
+                                    let rows = s.course_tools.rows.clone();
+                                    s.bulk_result(
+                                        move || {
+                                            crate::gradebook::export(course, id, &rows)
+                                                .unwrap_or_else(|e| e.to_string())
+                                        },
+                                        |s, message| s.push_toast(message),
+                                    );
                                 }
                             },
                         )),
@@ -655,7 +660,7 @@ impl RustZone {
                             &if matches!(child, Thread(..)) {
                                 let count = r["PostCount"].as_u64().unwrap_or(1);
                                 format!(
-                                    "{} · {count} {}",
+                                    "{}, {count} {}",
                                     r["PostingUserDisplayName"].as_str().unwrap_or("Anonymous"),
                                     if count == 1 { "post" } else { "posts" }
                                 )
@@ -674,7 +679,7 @@ impl RustZone {
             }
             let body = match tool {
                 Thread(..) => format!(
-                    "{} · {}\n{}",
+                    "{}, {}\n{}",
                     r["PostingUserDisplayName"].as_str().unwrap_or("Anonymous"),
                     r["DatePosted"]
                         .as_str()

@@ -83,6 +83,7 @@ impl RustZone {
         }
         if let Some(prev) = &self.doc_preview {
             prev.active_render_gen.store(0, Ordering::Relaxed);
+            prev.download_cancel.store(true, Ordering::Release);
             #[cfg(target_os = "android")]
             if let Some(preview::PageDocument::Pdf(path)) = &prev.document {
                 android_bridge::close_pdf(path);
@@ -107,6 +108,7 @@ impl RustZone {
             image: None,
             archive_parent,
             zip: None,
+            closed_folders: HashSet::new(),
             topic: Arc::clone(&topic),
             kind: kind.clone(),
             local_path: None,
@@ -147,6 +149,7 @@ impl RustZone {
             zoom_gen: 1,
             render_gen: 1,
             active_render_gen: Arc::clone(&active_render_gen),
+            download_cancel: Default::default(),
             match_index: 0,
             pending_page_jump: None,
             pending_media_seek: None,
@@ -218,8 +221,10 @@ impl RustZone {
         let kind = prev.kind.clone();
         let initial_raster_width = prev.raster_width;
         let active_render_gen = Arc::clone(&prev.active_render_gen);
+        let download_cancel = Arc::clone(&prev.download_cancel);
         let client = self.client.clone();
         let cache_limit = self.state.preview_cache_limit_mb;
+        let colors = preview::listing::source_colors();
         self.spawn_dedicated(move |tx, waker| {
             let send = |m: AppMsg| {
                 let _ = tx.send_blocking(m);
@@ -247,6 +252,7 @@ impl RustZone {
                 && let Some(c) = &client
             {
                 send_prog("Starting video…".into(), None, None);
+                preview::media::prepare();
                 if let Ok(stream) = c.video_stream(&topic) {
                     if active_render_gen.load(Ordering::Relaxed) != 0 {
                         send(AppMsg::VideoStream {
@@ -295,13 +301,17 @@ impl RustZone {
                         Some(c) => {
                             let k = kind.clone();
                             let mut meter = crate::DownloadMeter::default();
-                            c.download_with_progress(&topic, |dl, total| {
-                                let detail = meter.detail(dl, total);
-                                let frac = total
-                                    .filter(|&t| t > 0)
-                                    .map(|t| (dl as f32 / t as f32).clamp(0.0, 1.0));
-                                send_prog(format!("Downloading {k}…"), detail, frac);
-                            })
+                            c.download_with_progress_cancel(
+                                &topic,
+                                Some(&download_cancel),
+                                |dl, total| {
+                                    let detail = meter.detail(dl, total);
+                                    let frac = total
+                                        .filter(|&t| t > 0)
+                                        .map(|t| (dl as f32 / t as f32).clamp(0.0, 1.0));
+                                    send_prog(format!("Downloading {k}…"), detail, frac);
+                                },
+                            )
                         }
                         None => Err(anyhow::anyhow!("Offline and file not cached locally")),
                     },
@@ -334,7 +344,12 @@ impl RustZone {
                     std::fs::File::open(&local_path)
                         .map_err(anyhow::Error::from)
                         .and_then(preview::listing::read_source)
-                        .map(|source| AppMsg::SourceReady { nav, source })
+                        .map(|source| {
+                            // Ready before the first frame needs it.
+                            let lang = preview::listing::source_lang(&topic.title, &kind);
+                            source.highlighted_chunks(lang, colors);
+                            AppMsg::SourceReady { nav, source }
+                        })
                 };
                 let error = result.map(send).err().map(|e| e.to_string());
                 send(AppMsg::DocPreviewReady {
@@ -349,6 +364,9 @@ impl RustZone {
                 return;
             }
             if preview::media::supported(&kind) || preview::archive::image_kind(&kind) {
+                if preview::media::supported(&kind) {
+                    preview::media::prepare();
+                }
                 send(AppMsg::DocPreviewReady {
                     nav,
                     local_path,
@@ -876,6 +894,7 @@ impl RustZone {
         self.save_current_media_position();
         if let Some(prev) = &self.doc_preview {
             prev.active_render_gen.store(0, Ordering::Relaxed);
+            prev.download_cancel.store(true, Ordering::Release);
             #[cfg(target_os = "android")]
             if let Some(preview::PageDocument::Pdf(path)) = &prev.document {
                 android_bridge::close_pdf(path);

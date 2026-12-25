@@ -19,7 +19,7 @@ class SyncJobService : JobService() {
             try {
                 System.loadLibrary("rustzone")
                 RustZoneBridge.attach(this)
-                RustZoneBridge.nativeSync()
+                RustZoneBridge.nativeSync(params.jobId)
             } catch (_: Throwable) {
                 // The next scheduled check tries again.
             } finally {
@@ -30,8 +30,16 @@ class SyncJobService : JobService() {
         return true
     }
 
-    // The check cannot be interrupted. It finishes on its own or ends with the process.
-    override fun onStopJob(params: JobParameters): Boolean = false
+    // Android wants the time back, or the network went away. A check that was cut short
+    // announces nothing, so ask for another go.
+    override fun onStopJob(params: JobParameters): Boolean {
+        try {
+            RustZoneBridge.nativeStopSync(params.jobId)
+        } catch (_: Throwable) {
+            // The library had not loaded yet.
+        }
+        return true
+    }
 
     companion object {
         private const val HOURLY = 1

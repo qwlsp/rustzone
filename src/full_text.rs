@@ -54,7 +54,7 @@ pub struct FullTextIndex {
 
 impl FullTextIndex {
     pub fn path() -> PathBuf {
-        cache::cache_dir().join("fulltext_index.json")
+        cache::cache_dir().join(cache::SEARCH_INDEX)
     }
 
     pub fn load() -> Self {
@@ -294,6 +294,17 @@ impl FullTextIndex {
         course_filter: Option<u64>,
         limit: usize,
     ) -> Vec<FullTextHit> {
+        self.search_while(query, course_filter, limit, || true)
+    }
+
+    /// Gives up with no results once `wanted` is false.
+    pub fn search_while(
+        &self,
+        query: &str,
+        course_filter: Option<u64>,
+        limit: usize,
+        wanted: impl Fn() -> bool,
+    ) -> Vec<FullTextHit> {
         let q = query.trim().to_lowercase();
         if q.len() < 2 {
             return Vec::new();
@@ -306,6 +317,9 @@ impl FullTextIndex {
 
         let mut hits = Vec::new();
         for doc in self.docs.values() {
+            if !wanted() {
+                return Vec::new();
+            }
             if let Some(cid) = course_filter
                 && doc.course_id != cid
             {

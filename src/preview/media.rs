@@ -11,6 +11,13 @@ pub use linux::Player;
 #[cfg(not(target_os = "linux"))]
 pub use rune::Player;
 
+/// Loads the media library. The first time scans its plugins, so call this off the UI thread.
+/// A failure is reported when the player starts.
+pub fn prepare() {
+    #[cfg(target_os = "linux")]
+    let _ = gstreamer::init();
+}
+
 pub fn start_stream(
     stream: crate::api::video::Stream,
     waker: Option<rune::Waker>,

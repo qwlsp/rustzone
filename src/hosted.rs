@@ -39,7 +39,11 @@ pub(crate) fn youtube_watch_url(link: &str) -> Option<String> {
         return None;
     }
     let id = url.path().strip_prefix("/embed/")?.split('/').next()?;
-    if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+    if id.is_empty()
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
         return None;
     }
     Some(format!("https://www.youtube.com/watch?v={id}"))
@@ -110,7 +114,7 @@ impl RustZone {
                 "{}/d2l/lms/dropbox/admin/folders_manage.d2l?ou={course}",
                 instance::origin()
             ),
-            format!("Edit assignment · Attach brief · #{folder}"),
+            format!("Attach brief to assignment #{folder}"),
             title.to_string(),
         );
     }

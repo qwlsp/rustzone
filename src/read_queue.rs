@@ -74,7 +74,9 @@ impl RustZone {
                                         break;
                                     }
                                     // Retrying cannot help, but do not hide it either.
-                                    eprintln!("LearningZone refused progress for topic {t}: {message}");
+                                    eprintln!(
+                                        "LearningZone refused progress for topic {t}: {message}"
+                                    );
                                 }
                                 done.lock()
                                     .unwrap_or_else(|e| e.into_inner())

@@ -24,11 +24,13 @@ impl Default for SnippetStore {
                 },
                 FeedbackSnippet {
                     label: "Add citations".into(),
-                    body: "Please include references to support your claims and methodology.".into(),
+                    body: "Please include references to support your claims and methodology."
+                        .into(),
                 },
                 FeedbackSnippet {
                     label: "Edge cases".into(),
-                    body: "Good core solution, but consider handling boundary and error cases.".into(),
+                    body: "Good core solution, but consider handling boundary and error cases."
+                        .into(),
                 },
                 FeedbackSnippet {
                     label: "More depth".into(),

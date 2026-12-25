@@ -168,8 +168,8 @@ impl SplitNode {
         self.normalize();
         let mut found = Vec::new();
         self.leaves(&mut found);
-        let valid = found.len() == required.len()
-            && required.iter().all(|r| found.iter().any(|f| f == r));
+        let valid =
+            found.len() == required.len() && required.iter().all(|r| found.iter().any(|f| f == r));
         if !valid {
             *self = default.clone();
             self.normalize();
@@ -189,7 +189,12 @@ impl SplitNode {
     }
 
     /// Reads the saved `(pct_a, pct_b)` pair of two children under `parent_path`.
-    pub fn child_pair_pct(&self, parent_path: &[usize], idx_a: usize, idx_b: usize) -> Option<(f32, f32)> {
+    pub fn child_pair_pct(
+        &self,
+        parent_path: &[usize],
+        idx_a: usize,
+        idx_b: usize,
+    ) -> Option<(f32, f32)> {
         let mut cur = self;
         for &ix in parent_path {
             match cur {
@@ -464,24 +469,6 @@ pub fn pane_drag_handle(
         })
 }
 
-/// Draggable column divider for table headers (7px hit target over a centered 1px hairline).
-pub fn col_resize_handle(key: &'static str) -> El {
-    let p = palette();
-    motion::interactive_row(
-        el().key(key)
-            .size(7.0, 22.0)
-            .shrink_by(0.0)
-            .center()
-            .radius(3.0)
-            .cursor(Cursor::ResizeColumn)
-            .help("Resize column (double-click to reset)")
-            .fill(Color::TRANSPARENT)
-            .hover_fill(tint(p.accent, 0x26))
-            .press_fill(tint(p.accent, 0x48))
-            .child(el().size(1.0, 14.0).fill(divider_subtle())),
-    )
-}
-
 /// Translucent raddebugger-style drop preview + floating docking compass overlay.
 fn dock_overlay(zone: DockZone) -> El {
     let p = palette();
@@ -703,10 +690,14 @@ fn project_visible(
             let (min_w, min_h) = match axis {
                 SplitAxis::Horizontal => (
                     kept.iter().map(|(_, _, n)| n.min().w).sum::<f32>() + splitter_total,
-                    kept.iter().map(|(_, _, n)| n.min().h).fold(0.0f32, f32::max),
+                    kept.iter()
+                        .map(|(_, _, n)| n.min().h)
+                        .fold(0.0f32, f32::max),
                 ),
                 SplitAxis::Vertical => (
-                    kept.iter().map(|(_, _, n)| n.min().w).fold(0.0f32, f32::max),
+                    kept.iter()
+                        .map(|(_, _, n)| n.min().w)
+                        .fold(0.0f32, f32::max),
                     kept.iter().map(|(_, _, n)| n.min().h).sum::<f32>() + splitter_total,
                 ),
             };
@@ -846,10 +837,7 @@ fn render_visible_node(
                     }
                     if hover.left() {
                         if let Some(active) = s.pane_drag.active.as_mut()
-                            && active
-                                .target
-                                .as_ref()
-                                .is_some_and(|(t, _)| t == &hover_id)
+                            && active.target.as_ref().is_some_and(|(t, _)| t == &hover_id)
                         {
                             active.target = None;
                         }
@@ -931,24 +919,18 @@ fn render_visible_node(
                         .min_h(0.0)
                         .shrink_by(0.0)
                         .child(inner),
-                    (SplitAxis::Horizontal, true) => el()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .h_full()
-                        .min_h(0.0)
-                        .child(inner),
+                    (SplitAxis::Horizontal, true) => {
+                        el().grow(1.0).min_w(0.0).h_full().min_h(0.0).child(inner)
+                    }
                     (SplitAxis::Vertical, false) => el()
                         .w_full()
                         .h(sizes[i].round())
                         .min_w(0.0)
                         .shrink_by(0.0)
                         .child(inner),
-                    (SplitAxis::Vertical, true) => el()
-                        .w_full()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .min_h(0.0)
-                        .child(inner),
+                    (SplitAxis::Vertical, true) => {
+                        el().w_full().grow(1.0).min_w(0.0).min_h(0.0).child(inner)
+                    }
                 };
                 container = container.child(slot);
 
@@ -962,71 +944,70 @@ fn render_visible_node(
                     let min_b = mins[i + 1];
                     let vis_sum = *visible_sum;
                     let split_axis = *axis;
-                    let key = format!(
-                        "split/{workspace}/{:?}/{idx_a}-{idx_b}",
-                        saved_path
-                    );
+                    let key = format!("split/{workspace}/{:?}/{idx_a}-{idx_b}", saved_path);
                     let splitter = splitter_el(
                         key,
                         split_axis,
                         SplitterStyle::Flush,
                         "Resize (double-click to equalize)",
                     )
-                        .on_drag(move |s: &mut RustZone, drag: &mut rune::Drag, tx: &mut rune::Tx| {
-                            match drag.phase {
-                                rune::Phase::Down => {
-                                    if let Some((a0, b0)) =
-                                        mut_tree(s).child_pair_pct(&path_drag, idx_a, idx_b)
-                                    {
-                                        drag.set_data_xy([a0, b0]);
-                                    }
-                                }
-                                rune::Phase::Move => {
-                                    let [a0, b0] = drag.data_xy();
-                                    let delta = match split_axis {
-                                        SplitAxis::Horizontal => drag.dx,
-                                        SplitAxis::Vertical => drag.dy,
-                                    };
-                                    mut_tree(s).resize_pair(
-                                        &path_drag,
-                                        idx_a,
-                                        idx_b,
-                                        a0,
-                                        b0,
-                                        vis_sum,
-                                        delta,
-                                        total_axis_px,
-                                        min_a,
-                                        min_b,
-                                    );
-                                    tx.instant();
-                                }
-                                rune::Phase::Up => {
-                                    let [a0, b0] = drag.data_xy();
-                                    let delta = match split_axis {
-                                        SplitAxis::Horizontal => drag.dx,
-                                        SplitAxis::Vertical => drag.dy,
-                                    };
-                                    mut_tree(s).resize_pair(
-                                        &path_drag,
-                                        idx_a,
-                                        idx_b,
-                                        a0,
-                                        b0,
-                                        vis_sum,
-                                        delta,
-                                        total_axis_px,
-                                        min_a,
-                                        min_b,
-                                    );
-                                    s.state.save();
+                    .on_drag(
+                        move |s: &mut RustZone, drag: &mut rune::Drag, tx: &mut rune::Tx| match drag
+                            .phase
+                        {
+                            rune::Phase::Down => {
+                                if let Some((a0, b0)) =
+                                    mut_tree(s).child_pair_pct(&path_drag, idx_a, idx_b)
+                                {
+                                    drag.set_data_xy([a0, b0]);
                                 }
                             }
-                        })
-                        .on_double_press(move |s: &mut RustZone| {
-                            mut_tree(s).equalize_pair(&path_dbl, idx_a, idx_b);
-                            s.state.save();
-                        });
+                            rune::Phase::Move => {
+                                let [a0, b0] = drag.data_xy();
+                                let delta = match split_axis {
+                                    SplitAxis::Horizontal => drag.dx,
+                                    SplitAxis::Vertical => drag.dy,
+                                };
+                                mut_tree(s).resize_pair(
+                                    &path_drag,
+                                    idx_a,
+                                    idx_b,
+                                    a0,
+                                    b0,
+                                    vis_sum,
+                                    delta,
+                                    total_axis_px,
+                                    min_a,
+                                    min_b,
+                                );
+                                tx.instant();
+                            }
+                            rune::Phase::Up => {
+                                let [a0, b0] = drag.data_xy();
+                                let delta = match split_axis {
+                                    SplitAxis::Horizontal => drag.dx,
+                                    SplitAxis::Vertical => drag.dy,
+                                };
+                                mut_tree(s).resize_pair(
+                                    &path_drag,
+                                    idx_a,
+                                    idx_b,
+                                    a0,
+                                    b0,
+                                    vis_sum,
+                                    delta,
+                                    total_axis_px,
+                                    min_a,
+                                    min_b,
+                                );
+                                s.state.save();
+                            }
+                        },
+                    )
+                    .on_double_press(move |s: &mut RustZone| {
+                        mut_tree(s).equalize_pair(&path_dbl, idx_a, idx_b);
+                        s.state.save();
+                    });
                     container = container.child(splitter);
                 }
             }
@@ -1145,7 +1126,8 @@ pub fn two_pane_horizontal_splitter(
         style,
         "Resize (double-click to reset)",
     )
-        .on_drag(move |s: &mut RustZone, drag: &mut rune::Drag, tx: &mut rune::Tx| {
+    .on_drag(
+        move |s: &mut RustZone, drag: &mut rune::Drag, tx: &mut rune::Tx| {
             let apply = |s: &mut RustZone, r0: f32, dx: f32| {
                 let min_sum = min_left + min_right;
                 let (eff_l, eff_r) = if min_sum > usable && min_sum > 0.0 {
@@ -1177,11 +1159,12 @@ pub fn two_pane_horizontal_splitter(
                     s.state.save();
                 }
             }
-        })
-        .on_double_press(move |s: &mut RustZone| {
-            set_ratio(s, default_ratio);
-            s.state.save();
-        });
+        },
+    )
+    .on_double_press(move |s: &mut RustZone| {
+        set_ratio(s, default_ratio);
+        s.state.save();
+    });
 
     (left_w, right_w, splitter)
 }

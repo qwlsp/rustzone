@@ -96,7 +96,10 @@ fn parse_note_link(inner: &str) -> Option<NoteLink> {
     }
     let parts: Vec<&str> = inner.split(':').collect();
     if parts.len() == 2
-        && let (Ok(m), Ok(s)) = (parts[0].trim().parse::<u64>(), parts[1].trim().parse::<u64>())
+        && let (Ok(m), Ok(s)) = (
+            parts[0].trim().parse::<u64>(),
+            parts[1].trim().parse::<u64>(),
+        )
         && s < 60
     {
         return Some(NoteLink::Timestamp {

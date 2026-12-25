@@ -130,9 +130,12 @@ impl Client {
         let head = format!("--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{safe}\"\r\nContent-Type: application/octet-stream\r\n\r\n").into_bytes();
         let tail = format!("\r\n--{boundary}--\r\n").into_bytes();
         let total = head.len() as u64 + length + tail.len() as u64;
-        let mut body = Cursor::new(head).chain(file).chain(Cursor::new(tail));
+        let mut body = Cursor::new(head)
+            .chain(crate::api::ExactReader::new(file, length))
+            .chain(Cursor::new(tail));
         let token = self.oauth_token()?;
         let csrf = self.csrf_token()?;
+        self.wait_for_rate_limit()?;
         let response = self
             .agent
             .post(format!(

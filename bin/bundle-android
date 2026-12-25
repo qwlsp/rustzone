@@ -211,7 +211,9 @@ if command -v rsvg-convert >/dev/null 2>&1 || command -v resvg >/dev/null 2>&1; 
   done
 else
   echo "warning: rsvg-convert/resvg not found; building APK without custom launcher icon" >&2
-  sed -i 's/android:icon="@mipmap\/ic_launcher"//g' "$MANIFEST"
+  # BSD sed on macOS needs a suffix after -i.
+  sed -i.bak 's/android:icon="@mipmap\/ic_launcher"//g' "$MANIFEST"
+  rm -f "$MANIFEST.bak"
 fi
 "$BUILD_TOOLS/aapt2" compile --dir "$OUT/res" -o "$OUT/res.zip"
 

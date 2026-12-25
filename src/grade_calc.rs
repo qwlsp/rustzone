@@ -43,7 +43,8 @@ pub fn build_items(grades: &[GradeValue], overrides: &HashMap<String, f64>) -> V
     grades
         .iter()
         .map(|g| {
-            let actual_pct = if let (Some(n), Some(d)) = (g.weighted_numerator, g.weighted_denominator)
+            let actual_pct = if let (Some(n), Some(d)) =
+                (g.weighted_numerator, g.weighted_denominator)
                 && d > 0.0
             {
                 Some((n / d) * 100.0)
@@ -52,15 +53,11 @@ pub fn build_items(grades: &[GradeValue], overrides: &HashMap<String, f64>) -> V
             {
                 Some((n / d) * 100.0)
             } else {
-                g.displayed_grade
-                    .as_deref()
-                    .and_then(parse_percentage_str)
+                g.displayed_grade.as_deref().and_then(parse_percentage_str)
             };
 
             let weight = if any_weighted {
-                g.weighted_denominator
-                    .filter(|d| *d > 0.0)
-                    .unwrap_or(10.0)
+                g.weighted_denominator.filter(|d| *d > 0.0).unwrap_or(10.0)
             } else {
                 g.points_denominator.filter(|d| *d > 0.0).unwrap_or(100.0)
             };
@@ -154,7 +151,8 @@ pub fn needed_for_target(items: &[WhatIfItem], target_pct: f64) -> TargetOutcome
     if needed <= 0.0 {
         TargetOutcome::AlreadyMet
     } else if needed > 100.0 {
-        let max_possible = (earned_points + 100.0 * summary.remaining_weight) / summary.total_weight;
+        let max_possible =
+            (earned_points + 100.0 * summary.remaining_weight) / summary.total_weight;
         TargetOutcome::Unreachable { max_possible }
     } else {
         TargetOutcome::NeededPct(needed)
@@ -197,7 +195,10 @@ mod tests {
         let items = build_items(&grades, &HashMap::new());
         let summary = summarize(&items);
         assert!((summary.current_pct.unwrap() - 60.0).abs() < 0.01);
-        assert_eq!(needed_for_target(&items, 70.0), TargetOutcome::NeededPct(80.0));
+        assert_eq!(
+            needed_for_target(&items, 70.0),
+            TargetOutcome::NeededPct(80.0)
+        );
 
         let mut overrides = HashMap::new();
         overrides.insert("2".into(), 80.0);

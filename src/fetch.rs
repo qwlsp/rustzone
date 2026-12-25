@@ -126,8 +126,10 @@ impl Pool {
                                     break Some(task);
                                 }
                                 g.idle += 1;
-                                let (guard, timeout) =
-                                    state.1.wait_timeout(g, IDLE_TIMEOUT).unwrap();
+                                let (guard, timeout) = state
+                                    .1
+                                    .wait_timeout(g, IDLE_TIMEOUT)
+                                    .unwrap_or_else(|e| e.into_inner());
                                 g = guard;
                                 g.idle = g.idle.saturating_sub(1);
                                 if let Some(task) = g.queue.pop_front() {
@@ -614,11 +616,8 @@ impl RustZone {
                 .deadlines_cache
                 .get(&id)
                 .filter(|_| kind == Deadlines)
-                .into_iter()
-                .flatten()
-                .filter(|d| d.kind == api::DeadlineKind::Assignment && d.submitted == Some(true))
-                .map(|d| d.id)
-                .collect();
+                .map(|known| api::confirmed_submissions(known))
+                .unwrap_or_default();
             if !self.fetches.pending.iter().any(|job| job.1 == Deadlines) {
                 self.fetches.calendar = None;
             }

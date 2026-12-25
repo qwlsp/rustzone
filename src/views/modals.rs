@@ -196,9 +196,9 @@ fn could_match(title: &str, tokens: &[&str]) -> bool {
 
 /// Whether every word of the query is spelled out in one of the texts. Scattered letters
 /// don't count here: in a long description they turn up in anything.
-fn spelled_out(texts: &[&str], tokens: &[&str]) -> bool {
+fn spelled_out(title: &str, context: &[&str], tokens: &[&str]) -> bool {
     tokens.iter().all(|token| {
-        texts.iter().any(|text| {
+        std::iter::once(&title).chain(context).any(|text| {
             text.as_bytes()
                 .windows(token.len())
                 .any(|part| part.eq_ignore_ascii_case(token.as_bytes()))
@@ -233,11 +233,11 @@ fn match_with_context(
             return Some((score, ranges));
         }
     }
-    let mut texts = vec![title];
-    texts.extend_from_slice(context);
-    if !spelled_out(&texts, tokens) {
+    if !spelled_out(title, context, tokens) {
         return None;
     }
+    let mut texts = vec![title];
+    texts.extend_from_slice(context);
     fuzzy_match(&texts.join(" "), q).map(|(score, _)| (score - penalty, Vec::new()))
 }
 
@@ -637,7 +637,11 @@ impl RustZone {
             if weak.strong_count() == 0 {
                 return;
             }
-            let hits = index.search(&query, None, limit);
+            let wanted = || weak.strong_count() > 0;
+            let hits = index.search_while(&query, None, limit, wanted);
+            if !wanted() {
+                return;
+            }
             let _ = tx.send_blocking(crate::AppMsg::Ui(Box::new(move |s| {
                 let cached = s.index_query.get_mut();
                 if weak.ptr_eq(&std::sync::Arc::downgrade(&cached.marker))

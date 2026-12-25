@@ -46,6 +46,8 @@ impl Frame {
     }
 }
 
+const MAX_BROKEN_TAGS: usize = 64;
+
 pub fn parse_document(html: &str) -> Dom {
     let mut stack = vec![Frame {
         data: NodeData::Document,
@@ -53,6 +55,10 @@ pub fn parse_document(html: &str) -> Dom {
     }];
     let bytes = html.as_bytes();
     let mut pos = 0usize;
+    // Looking for the end of a broken tag reads the rest of the page. Stop doing that when
+    // there is no `>` left, or after many broken tags.
+    let last_gt = html.rfind('>').unwrap_or(0);
+    let mut broken_tags = 0;
 
     while pos < bytes.len() {
         if bytes[pos] == b'<' {
@@ -73,6 +79,11 @@ pub fn parse_document(html: &str) -> Dom {
                 } else {
                     break;
                 }
+                continue;
+            }
+            if pos > last_gt || broken_tags >= MAX_BROKEN_TAGS {
+                push_text(stack.last_mut().unwrap(), "<");
+                pos += 1;
                 continue;
             }
             // Closing tag: </name ...>
@@ -159,6 +170,9 @@ pub fn parse_document(html: &str) -> Dom {
                 continue;
             }
             // Stray '<' — treat as literal text
+            if rest.starts_with(|c: char| c == '/' || c.is_ascii_alphabetic()) {
+                broken_tags += 1;
+            }
             push_text(stack.last_mut().unwrap(), "<");
             pos += 1;
         } else {
@@ -446,12 +460,11 @@ pub fn decode_entities(s: &str) -> String {
     while let Some(amp) = rest.find('&') {
         out.push_str(&rest[..amp]);
         rest = &rest[amp + 1..];
-        let Some(semi) = rest.find(';') else {
+        let Some(semi) = rest.bytes().take(17).position(|b| b == b';') else {
             out.push('&');
-            out.push_str(rest);
-            return out;
+            continue;
         };
-        if semi > 16 || rest[..semi].contains(|c: char| c.is_ascii_whitespace() || c == '&') {
+        if rest[..semi].contains(|c: char| c.is_ascii_whitespace() || c == '&') {
             out.push('&');
             continue;
         }
@@ -522,4 +535,17 @@ fn decode_named_or_numeric(ent: &str) -> Option<String> {
         _ => return None,
     };
     Some(s.to_owned())
+}
+
+#[test]
+fn broken_markup_takes_no_longer_than_its_length() {
+    let start = std::time::Instant::now();
+    parse_document(&"<a ".repeat(200_000));
+    decode_entities(&"&".repeat(400_000));
+    decode_entities(&format!("{};", "&x".repeat(200_000)));
+    assert!(start.elapsed() < std::time::Duration::from_secs(5));
+    assert_eq!(
+        decode_entities("a &amp; b &#233; &nope; &"),
+        "a & b é &nope; &"
+    );
 }

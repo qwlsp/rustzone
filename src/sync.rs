@@ -8,13 +8,21 @@ use crate::{
 };
 use anyhow::{Context, Result};
 use rune::Tx;
-use std::{path::Path, sync::Mutex, time::Duration};
+use std::{
+    path::Path,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 /// How often the open app checks for updates.
 const INTERVAL: i64 = 30 * 60;
 /// Wake at least this often, so a reminder is not hours late after the computer slept.
 const MAX_WAKE: i64 = 5 * 60;
 const WORKERS: usize = 4;
+const STOPPED: &str = "The check was stopped.";
 
 pub enum SessionError {
     /// Nobody has signed in on this device, or they signed out.
@@ -27,9 +35,15 @@ pub enum SessionError {
 /// Opens the saved session, renewing an expired one without showing a window. A failed
 /// renewal is not repeated until the session changes, so a rejected password or an MFA prompt
 /// cannot come back every half hour.
-pub fn open_session(cookie: &Path, notify: bool) -> Result<(Client, Vec<Course>), SessionError> {
-    let connect = || {
-        let client = Client::connect(cookie)?;
+/// `previous` is used again if it belongs to the same session.
+pub fn open_session(
+    cookie: &Path,
+    previous: Option<Client>,
+    notify: bool,
+    cancel: &Arc<AtomicBool>,
+) -> Result<(Client, Vec<Course>), SessionError> {
+    let connect = |previous| {
+        let client = Client::connect_reusing(cookie, previous)?;
         let courses = client.courses()?;
         anyhow::Ok((client, courses))
     };
@@ -40,7 +54,7 @@ pub fn open_session(cookie: &Path, notify: bool) -> Result<(Client, Vec<Course>)
         }
         Err(e) => return Err(SessionError::Unreachable(e.to_string())),
     };
-    let error = match connect() {
+    let error = match connect(previous) {
         Ok(session) => {
             alerts::with_ledger(|l| l.failed_session = None);
             return Ok(session);
@@ -49,6 +63,9 @@ pub fn open_session(cookie: &Path, notify: bool) -> Result<(Client, Vec<Course>)
     };
     if !crate::looks_like_auth_error(&error) {
         return Err(SessionError::Unreachable(error));
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return Err(SessionError::Unreachable(STOPPED.into()));
     }
     let fingerprint = fingerprint(&saved);
     // Claim the attempt before making it. If that cannot be saved, do not try at all.
@@ -59,7 +76,13 @@ pub fn open_session(cookie: &Path, notify: bool) -> Result<(Client, Vec<Course>)
         return Err(SessionError::Expired);
     }
     let outcome = (auth::has_saved_profile() || auth::has_saved_credentials())
-        .then(|| auth::browser_login_with_options(cookie, auth::LoginOptions::silent()).ok())
+        .then(|| {
+            let options = auth::LoginOptions {
+                cancel: Some(cancel.clone()),
+                ..auth::LoginOptions::silent()
+            };
+            auth::browser_login_with_options(cookie, options).ok()
+        })
         .flatten()
         .map(|report| report.outcome);
     if outcome == Some(auth::LoginOutcome::Offline) {
@@ -69,8 +92,13 @@ pub fn open_session(cookie: &Path, notify: bool) -> Result<(Client, Vec<Course>)
             "Could not reach the sign-in page.".into(),
         ));
     }
+    if outcome == Some(auth::LoginOutcome::Cancelled) {
+        // Stopped part way, which says nothing about the saved login.
+        alerts::with_ledger(|l| l.failed_session = None);
+        return Err(SessionError::Unreachable(STOPPED.into()));
+    }
     if outcome == Some(auth::LoginOutcome::SignedIn)
-        && let Ok(session) = connect()
+        && let Ok(session) = connect(None)
     {
         alerts::with_ledger(|l| l.failed_session = None);
         return Ok(session);
@@ -100,26 +128,38 @@ struct Fetched {
     grades: Option<Vec<GradeValue>>,
 }
 
-fn fetch(client: &Client, courses: Vec<Course>) -> Vec<Fetched> {
+/// `None` if the check was stopped. A request that has started is allowed to finish.
+fn fetch(client: &Client, courses: Vec<Course>, cancel: &AtomicBool) -> Option<Vec<Fetched>> {
+    let stopped = || cancel.load(Ordering::Relaxed);
     let batch = CalendarBatch::new(courses.iter().map(|c| c.id).collect());
     let queue = Mutex::new(courses.into_iter());
     let done = Mutex::new(Vec::new());
     std::thread::scope(|scope| {
         for _ in 0..WORKERS {
             scope.spawn(|| {
-                loop {
+                while !stopped() {
                     let next = queue.lock().unwrap_or_else(|e| e.into_inner()).next();
                     let Some(course) = next else { break };
                     let id = course.id;
-                    let update = client.deadlines_batch(id, Some(&batch));
+                    let known = cache::load_deadlines(id).unwrap_or_default();
+                    // Work that was handed in stays so, and needs no lookup of its own.
+                    let confirmed = api::confirmed_submissions(&known);
+                    let update = client.progressive_deadlines(id, Some(&batch), &confirmed, |_| {});
                     let complete = update.complete();
-                    let deadlines = update.merge(&cache::load_deadlines(id).unwrap_or_default());
+                    let deadlines = update.merge(&known);
                     if complete {
                         cache::save_deadlines(id, &deadlines);
                     }
+                    if stopped() {
+                        break;
+                    }
+                    let news = client.news(id).ok();
+                    if stopped() {
+                        break;
+                    }
                     let fetched = Fetched {
                         deadlines: Some(deadlines),
-                        news: client.news(id).ok(),
+                        news,
                         grades: client.grades(id).ok(),
                         course,
                     };
@@ -128,7 +168,7 @@ fn fetch(client: &Client, courses: Vec<Course>) -> Vec<Fetched> {
             });
         }
     });
-    done.into_inner().unwrap_or_else(|e| e.into_inner())
+    (!stopped()).then(|| done.into_inner().unwrap_or_else(|e| e.into_inner()))
 }
 
 /// This year's courses, as on the dashboard.
@@ -137,8 +177,10 @@ fn current(courses: &[Course]) -> impl Iterator<Item = &Course> {
     courses.iter().filter(move |c| c.year() == year)
 }
 
-/// One complete check without a window. Returns a line describing what happened.
-pub fn run(cookie: &Path) -> Result<String> {
+/// One complete check without a window. Returns a line describing what happened. Setting
+/// `cancel` ends it early without announcing anything: some courses would be missing, and the
+/// next check would then treat them as new.
+pub fn run(cookie: &Path, cancel: &Arc<AtomicBool>) -> Result<String> {
     let dir = cache::state_dir();
     api::private_dir(&dir)?;
     let state: cache::AppState = cache::read_json(&dir.join("state.json")).unwrap_or_default();
@@ -168,13 +210,21 @@ pub fn run(cookie: &Path) -> Result<String> {
         }
     }
 
-    let session = open_session(cookie, state.notifications_enabled);
+    let session = open_session(cookie, None, state.notifications_enabled, cancel);
+    if cancel.load(Ordering::Relaxed) {
+        cache::flush_writes();
+        return Ok(STOPPED.into());
+    }
     let mut user = state.read_user;
     let (fetched, problem) = match session {
         Ok((client, courses)) => {
             user = client.whoami_user_id().or(user);
             cache::save_courses(&courses);
-            (fetch(&client, current(&courses).cloned().collect()), None)
+            let Some(fetched) = fetch(&client, current(&courses).cloned().collect(), cancel) else {
+                cache::flush_writes();
+                return Ok(STOPPED.into());
+            };
+            (fetched, None)
         }
         Err(SessionError::NeverSignedIn) => {
             return Ok("Sign in to RustZone before checking for updates.".into());
@@ -203,7 +253,7 @@ pub fn run(cookie: &Path) -> Result<String> {
             grades: f.grades.as_deref(),
         })
         .collect();
-    let count = alerts::announce(
+    let (count, _) = alerts::announce(
         alerts::collect(now, &state, &data),
         user,
         state.notifications_enabled,
@@ -217,7 +267,9 @@ pub fn run(cookie: &Path) -> Result<String> {
         problem.is_none(),
     )));
     cache::flush_writes();
-    crate::platform::flush_desktop_notifications();
+    if count > 0 || matches!(problem, Some(SessionError::Expired)) {
+        crate::platform::flush_desktop_notifications();
+    }
     let updates = format!("{count} new update{}", if count == 1 { "" } else { "s" });
     match problem {
         None => Ok(format!("Checked {} courses, {updates}.", fetched.len())),
@@ -290,15 +342,31 @@ impl RustZone {
         self.schedule.checking = true;
         let cookie = self.cookie_file.clone();
         let notify = self.state.notifications_enabled;
+        let previous = self.client.clone();
         self.spawn_dedicated(move |tx, waker| {
             let before = std::fs::read(&cookie).ok();
-            let result = open_session(&cookie, notify).map(|_| ());
+            let result = open_session(&cookie, previous, notify, &Default::default()).map(
+                |(client, courses)| {
+                    let user = client.whoami_user_id();
+                    (client, courses, user)
+                },
+            );
             let renewed = std::fs::read(&cookie).ok() != before;
             let _ = tx.send_blocking(AppMsg::Ui(Box::new(move |s| {
                 s.schedule.checking = false;
+                // The user refreshed or signed in meanwhile, and that result counts.
+                if s.session_pending() || s.fetches.refreshing {
+                    return;
+                }
                 match result {
-                    Ok(()) if renewed || s.offline => s.refresh(),
-                    Ok(()) => s.refresh_updates(),
+                    Ok((client, courses, user)) if renewed || s.offline => {
+                        client.save_hint(user);
+                        cache::save_courses(&courses);
+                        let _ = s
+                            .tx_msg
+                            .try_send(AppMsg::CoursesLoaded(client, courses, user));
+                    }
+                    Ok(_) => s.refresh_updates(),
                     Err(SessionError::Expired) => {
                         s.offline = true;
                         s.error = Some("Your session expired. Sign in to continue.".into());
@@ -342,12 +410,11 @@ impl RustZone {
         let user = self.state.read_user;
         let enabled = self.state.notifications_enabled;
         self.spawn_bulk(move |tx, waker| {
-            alerts::announce(batch, user, enabled, false);
+            let (_, found) = alerts::announce(batch, user, enabled, false);
             if payload.is_some() {
                 widget::publish(payload.as_deref());
             }
-            let found = alerts::with_ledger(|l| std::mem::take(&mut l.grade_updates));
-            if let Some(found) = found.filter(|f| !f.is_empty()) {
+            if !found.is_empty() {
                 let _ = tx.send_blocking(AppMsg::Ui(Box::new(move |s| s.adopt_grade_times(found))));
                 if let Some(w) = waker {
                     w();
@@ -407,9 +474,25 @@ mod tests {
     }
 
     #[test]
+    fn a_stopped_check_reports_no_courses() {
+        let client = Client::test_with_teaching_courses(&[]);
+        let course: Course = serde_json::from_value(
+            serde_json::json!({"Id": 1, "Name": "A - CTEC_2026", "Code": "", "ImageUrl": ""}),
+        )
+        .unwrap();
+        assert!(fetch(&client, vec![course], &AtomicBool::new(true)).is_none());
+        assert!(fetch(&client, vec![], &AtomicBool::new(false)).is_some());
+    }
+
+    #[test]
     fn a_missing_session_is_not_an_expired_one() {
         assert!(matches!(
-            open_session(Path::new("/nonexistent/rustzone-cookie"), true),
+            open_session(
+                Path::new("/nonexistent/rustzone-cookie"),
+                None,
+                true,
+                &Default::default()
+            ),
             Err(SessionError::NeverSignedIn)
         ));
     }

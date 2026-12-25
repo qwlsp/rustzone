@@ -1264,7 +1264,7 @@ impl RustZone {
         let publish_icon = if s.kind != Kind::Quiz && s.hidden {
             "eye-off"
         } else {
-            "upload"
+            "send"
         };
 
         let mut header_right = row().items_center().gap(8.0).shrink_by(0.0).child(

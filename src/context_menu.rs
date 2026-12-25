@@ -1090,7 +1090,8 @@ mod tests {
                 assert!(matches!(&menu.target, Target::Topic(101, topic) if topic.topic_id == 201));
                 assert!(menu.entries.iter().any(|e| e.action == Action::Notes));
             } else {
-                for action in ["pin", "note", "dl"] {
+                assert!(rt.find("file-dl/201").is_some() && rt.find("file-dl/202").is_none());
+                for action in ["pin", "note"] {
                     let (x, _) = rt.find(&format!("file-{action}/201")).unwrap();
                     let (other, _) = rt.find(&format!("file-{action}/202")).unwrap();
                     assert!((x - other).abs() < 1.0, "{action} at {x} and {other}");

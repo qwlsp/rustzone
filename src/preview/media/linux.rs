@@ -61,32 +61,34 @@ impl Player {
                 .build();
             let slot_preroll = latest_frame.clone();
             let slot_sample = latest_frame.clone();
+            let spare_preroll: Spare = Default::default();
+            let spare_sample = spare_preroll.clone();
             let wake_preroll = waker.clone();
             let wake_sample = waker;
             sink.set_callbacks(
                 gstreamer_app::AppSinkCallbacks::builder()
                     .new_preroll(move |appsink| {
                         if let Ok(sample) = appsink.pull_preroll()
-                            && let Some(px) = decode_frame(&sample)
+                            && let Some(px) = decode_frame(&sample, &spare_preroll)
                         {
                             let old = slot_preroll.lock().ok().and_then(|mut g| g.replace(px));
                             drop(old);
-                        }
-                        if let Some(w) = &wake_preroll {
-                            w();
+                            if let Some(w) = &wake_preroll {
+                                w();
+                            }
                         }
                         Ok(gst::FlowSuccess::Ok)
                     })
                     .new_sample(move |appsink| {
                         if let Ok(sample) = appsink.pull_sample()
                             && slot_sample.lock().is_ok_and(|g| g.is_none())
-                            && let Some(px) = decode_frame(&sample)
+                            && let Some(px) = decode_frame(&sample, &spare_sample)
                         {
                             let old = slot_sample.lock().ok().and_then(|mut g| g.replace(px));
                             drop(old);
-                        }
-                        if let Some(w) = &wake_sample {
-                            w();
+                            if let Some(w) = &wake_sample {
+                                w();
+                            }
                         }
                         Ok(gst::FlowSuccess::Ok)
                     })
@@ -149,6 +151,8 @@ impl Player {
                     gst::MessageView::Error(_) => {
                         self.playing = false;
                         self.error = Some("Could not play this media. Try downloading it.".into());
+                        // Otherwise the rest of it keeps downloading and decoding.
+                        stop(&self.pipeline);
                         changed = true;
                     }
                     gst::MessageView::Eos(_) => {
@@ -286,7 +290,20 @@ impl Player {
     }
 }
 
-fn decode_frame(sample: &gst::Sample) -> Option<Pixels> {
+/// The buffers of the last few frames. A 1080p frame takes 8 MB, so one that is no longer
+/// on screen is filled again instead of allocating another.
+type Spare = Arc<Mutex<Vec<Arc<[u8]>>>>;
+
+fn spare_buffer(spare: &Spare, len: usize) -> Arc<[u8]> {
+    let mut spare = spare.lock().unwrap_or_else(|e| e.into_inner());
+    spare.retain(|buf| buf.len() == len);
+    match spare.iter_mut().position(|buf| Arc::get_mut(buf).is_some()) {
+        Some(free) => spare.swap_remove(free),
+        None => std::iter::repeat_n(0, len).collect(),
+    }
+}
+
+fn decode_frame(sample: &gst::Sample, spare: &Spare) -> Option<Pixels> {
     let caps = sample.caps()?.structure(0)?;
     let width = caps.get::<i32>("width").ok()? as u32;
     let height = caps.get::<i32>("height").ok()? as u32;
@@ -296,22 +313,39 @@ fn decode_frame(sample: &gst::Sample) -> Option<Pixels> {
     let map = sample.buffer()?.map_readable().ok()?;
     let row_bytes = width as usize * 4;
     let expected = row_bytes.checked_mul(height as usize)?;
-    if map.len() == expected {
-        return Some(Pixels::from_shared(width, height, map.as_slice().into()));
+    if map.len() < expected || !map.len().is_multiple_of(height as usize) {
+        return None;
     }
-    if map.len() > expected && map.len().is_multiple_of(height as usize) {
-        let stride = map.len() / height as usize;
-        if stride >= row_bytes {
-            let mut packed = Vec::with_capacity(expected);
-            let src = map.as_slice();
-            for y in 0..height as usize {
-                let start = y * stride;
-                packed.extend_from_slice(&src[start..start + row_bytes]);
-            }
-            return Some(Pixels::from_shared(width, height, packed.into()));
+    let stride = map.len() / height as usize;
+    let mut frame = spare_buffer(spare, expected);
+    let out = Arc::get_mut(&mut frame)?;
+    if stride == row_bytes {
+        out.copy_from_slice(map.as_slice());
+    } else {
+        for (to, from) in out
+            .chunks_exact_mut(row_bytes)
+            .zip(map.as_slice().chunks_exact(stride))
+        {
+            to.copy_from_slice(&from[..row_bytes]);
         }
     }
-    None
+    let mut kept = spare.lock().unwrap_or_else(|e| e.into_inner());
+    if kept.len() < 4 {
+        kept.push(frame.clone());
+    }
+    drop(kept);
+    Some(Pixels::from_shared(width, height, frame))
+}
+
+#[test]
+fn a_frame_buffer_is_reused_only_once_nothing_shows_it() {
+    let spare: Spare = Default::default();
+    let shown = spare_buffer(&spare, 16);
+    spare.lock().unwrap().push(shown.clone());
+    let first = shown.as_ptr();
+    assert_ne!(spare_buffer(&spare, 16).as_ptr(), first);
+    drop(shown);
+    assert_eq!(spare_buffer(&spare, 16).as_ptr(), first);
 }
 
 impl Drop for Player {
@@ -324,11 +358,15 @@ impl Drop for Player {
             sink.set_callbacks(gstreamer_app::AppSinkCallbacks::builder().build());
         }
         // Network teardown may block, especially when closing during a seek.
-        let pipeline = self.pipeline.clone();
-        std::thread::spawn(move || {
-            let _ = pipeline.set_state(State::Null);
-        });
+        stop(&self.pipeline);
     }
+}
+
+fn stop(pipeline: &gst::Element) {
+    let pipeline = pipeline.clone();
+    std::thread::spawn(move || {
+        let _ = pipeline.set_state(State::Null);
+    });
 }
 
 fn configure_source(

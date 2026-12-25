@@ -19,17 +19,16 @@ pub(super) fn save_whole(
 ) -> Result<()> {
     let _span = crate::prof_span!("net::save_whole");
     static POOL: OnceLock<crate::fetch::Pool> = OnceLock::new();
-    let (tx, rx) = std::sync::mpsc::sync_channel::<std::io::Result<Vec<u8>>>(4);
+    let (tx, rx) = std::sync::mpsc::sync_channel::<std::io::Result<(Vec<u8>, usize)>>(4);
+    // Written buffers go back to the reader.
+    let (used, spare) = std::sync::mpsc::channel::<Vec<u8>>();
     POOL.get_or_init(|| crate::fetch::Pool::io(16))
         .submit(move || {
             let mut reader = response.into_body().into_reader();
             loop {
-                let mut buf = vec![0; 64 * 1024];
-                let read = reader.read(&mut buf).map(|n| {
-                    buf.truncate(n);
-                    buf
-                });
-                let last = !matches!(&read, Ok(data) if !data.is_empty());
+                let mut buf = spare.try_recv().unwrap_or_else(|_| vec![0; 64 * 1024]);
+                let read = reader.read(&mut buf).map(|n| (buf, n));
+                let last = !matches!(&read, Ok((_, n)) if *n > 0);
                 if tx.send(read).is_err() || last {
                     return;
                 }
@@ -39,20 +38,21 @@ pub(super) fn save_whole(
     let mut done = 0;
     loop {
         ensure!(!cancelled(), "Download cancelled");
-        let data = match rx.recv_timeout(Duration::from_millis(30)) {
-            Ok(data) => data?,
+        let (buf, n) = match rx.recv_timeout(Duration::from_millis(30)) {
+            Ok(read) => read?,
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
             Err(_) => bail!("Download worker stopped"),
         };
-        if data.is_empty() {
+        if n == 0 {
             break;
         }
-        done += data.len() as u64;
+        done += n as u64;
         ensure!(
             done <= total.unwrap_or(LIMIT).min(LIMIT),
             "File exceeds expected size"
         );
-        file.write_all(&data)?;
+        file.write_all(&buf[..n])?;
+        let _ = used.send(buf);
         if last.elapsed() >= Duration::from_millis(16) {
             progress(done, total);
             last = Instant::now();

@@ -109,9 +109,12 @@ impl Client {
         let head = format!("--{boundary}\r\nContent-Type: application/json\r\n\r\n{metadata}\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"\"; filename=\"{safe_name}\"\r\nContent-Type: application/octet-stream\r\n\r\n").into_bytes();
         let tail = format!("\r\n--{boundary}--\r\n").into_bytes();
         let length = head.len() as u64 + size + tail.len() as u64;
-        let mut body = Cursor::new(head).chain(file).chain(Cursor::new(tail));
+        let mut body = Cursor::new(head)
+            .chain(crate::api::ExactReader::new(file, size))
+            .chain(Cursor::new(tail));
         let token = self.oauth_token()?;
         let csrf = self.csrf_token()?;
+        self.wait_for_rate_limit()?;
         let mut response = self.agent.post(format!("{BASE}/d2l/api/le/{}/{course}/content/modules/{module}/structure/?renameFileIfExists=true", self.le))
             .header("Cookie", &self.cookie).header("Authorization", &format!("Bearer {token}"))
             .header("X-Csrf-Token", csrf.as_str()).header("Origin", crate::instance::origin()).header("Referer", &format!("{BASE}/d2l/home/{course}"))

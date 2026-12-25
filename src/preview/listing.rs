@@ -74,7 +74,7 @@ impl Source {
         {
             return spans.clone();
         }
-        let spans = crate::syntax::highlight(lang, &self.text);
+        let spans = crate::syntax::highlight(lang, &self.text, colors);
         let mut chunks = Vec::new();
         let mut start = 0;
         let mut offset = 0;
@@ -112,6 +112,17 @@ impl Source {
         *cache = Some((lang, colors, chunks.clone()));
         chunks
     }
+}
+
+pub(crate) fn source_lang(title: &str, kind: &str) -> Option<&'static str> {
+    crate::syntax::lang_for_path(title)
+        .or_else(|| crate::syntax::lang_for_path(&format!("file.{}", kind.to_ascii_lowercase())))
+}
+
+/// The palette belongs to the UI thread, so a loader is handed these.
+pub(crate) fn source_colors() -> (u32, u32, u32, u32, u32) {
+    let p = crate::theme::palette();
+    (p.muted, p.green, p.yellow, p.accent, p.blue)
 }
 
 pub(crate) fn read_source(input: impl Read) -> Result<Source> {

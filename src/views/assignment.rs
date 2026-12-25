@@ -1,12 +1,12 @@
 //! Assignment page: title, feedback, rubrics and instructions beside the submission panel.
-use super::submission::{file_list, openable, panel, section_title};
+use super::submission::{fact_strip, fact_value, file_list, openable, section_title, titled_panel};
 use crate::{
     RustZone,
     api::format_iso_short,
     theme::palette,
     ui::{
         assessment_loading_state, caption, font_prose, font_ui, glass_circle_button, icon,
-        icon_button, r_md, rgb, scroll_spec, tint,
+        icon_button, rgb, scroll_spec, tint,
     },
     views::courses::month_name,
 };
@@ -81,7 +81,7 @@ fn assignment_dates_use_full_months_and_preserve_brightspace_text() {
     assert_eq!(assignment_date(human), human);
 }
 
-/// Width of the submission panel, and of the summary lined up above it.
+/// The least width of the submission panel.
 const WORK_WIDTH: f32 = 390.;
 
 pub(super) fn duration_label(secs: i64) -> String {
@@ -103,58 +103,65 @@ fn deadline_figure(due: Option<&str>, submitted: bool, now: i64) -> Option<Strin
     }
 }
 
-/// The figures worth a glance, as tiles above the submission panel.
-fn summary(detail: &crate::api::AssignmentDetail, now: i64) -> El {
+/// Where the work stands, in one strip under the title: whether it's in, when it's due and
+/// what it got. Narrow pages list the same facts down instead of across.
+pub(super) fn summary(
+    detail: &crate::api::AssignmentDetail,
+    feedback_date: Option<&str>,
+    now: i64,
+    padding: f32,
+    width: f32,
+) -> El {
     let p = palette();
-    let mut line = row()
-        .key("assign/summary")
-        .w(WORK_WIDTH)
-        .shrink_by(0.)
-        .items_stretch()
-        .gap(10.);
-    let tile = |glyph: &str, label: &str, value: String, color: u32| {
-        row()
-            .grow(1.)
-            .w(0.)
-            .min_w(0.)
-            .items_center()
-            .gap(10.)
-            .px(14.)
-            .py(12.)
-            .radius(r_md())
-            .continuous_corners()
-            .fill(tint(color, 0x16))
-            .border(1., tint(color, 0x38))
-            .label(format!("{label}: {value}"))
-            .child(icon(glyph, 18., rgb(color)))
-            .child(
-                text(value)
-                    .font(font_ui(15., 700.))
-                    .color(rgb(p.foreground))
-                    .min_w(0.)
-                    .truncate(),
-            )
+    let mut facts = Vec::new();
+    let (status, color) = if detail.submitted {
+        ("Submitted", p.green)
+    } else {
+        ("Not submitted", p.yellow)
     };
-    if let Some(value) = deadline_figure(detail.due_date.as_deref(), detail.submitted, now) {
+    facts.push(("Status", fact_value(status, rgb(color)), None));
+    if let Some(due) = detail.due_date.as_deref() {
         // The colour only gets urgent while there is still something to hand in.
-        let left = detail
-            .due_date
-            .as_deref()
-            .and_then(crate::api::parse_iso_unix)
-            .map_or(0, |due| due - now);
+        let left = crate::api::parse_iso_unix(due).map_or(0, |due| due - now);
         let color = if detail.submitted || left >= 3 * 86_400 {
-            p.green
+            tint(p.foreground, 0x90)
         } else if left >= 86_400 {
-            p.yellow
+            rgb(p.yellow)
         } else {
-            p.red
+            rgb(p.red)
         };
-        line = line.child(tile("clock", "Deadline", value, color));
+        let figure = deadline_figure(Some(due), detail.submitted, now)
+            .map(|label| text(label).font(font_ui(12., 500.)).color(color));
+        facts.push((
+            "Due",
+            fact_value(assignment_date(due), rgb(p.foreground)),
+            figure,
+        ));
     }
     if let Some(score) = &detail.score {
-        line = line.child(tile("grade", "Grade", score.clone(), p.accent));
+        let mark = super::courses::grade_mark("assign", score, p.green);
+        facts.push(("Grade", mark, None));
     }
-    line
+    // The latest hand-in is the one that counts.
+    let latest = detail.submissions.iter().max_by_key(|sub| sub.id);
+    let similarity = latest
+        .into_iter()
+        .flat_map(|sub| &sub.files)
+        .filter_map(|file| file.turnitin.as_ref()?.similarity)
+        .max();
+    if let Some(score) = similarity {
+        let color = rgb(super::submission::similarity_color(score));
+        facts.push(("Similarity", fact_value(format!("{score}%"), color), None));
+    }
+    if let Some(date) = feedback_date {
+        facts.push((
+            "Feedback",
+            fact_value(assignment_date(date), rgb(p.foreground)),
+            None,
+        ));
+    }
+
+    fact_strip(facts, padding, width).key("assign/summary")
 }
 
 #[test]
@@ -170,6 +177,66 @@ fn deadlines_count_down_then_only_flag_missing_work() {
 }
 
 impl RustZone {
+    /// What the marker wrote, and any files they sent back.
+    pub(super) fn feedback_panel(&self, detail: &crate::api::AssignmentDetail, padding: f32) -> El {
+        let p = palette();
+        let mut heading = row()
+            .w_full()
+            .items_center()
+            .flex_wrap()
+            .gap(9.)
+            .child(icon("discussion", 16., rgb(p.green)))
+            .child(section_title("Feedback").grow(1.));
+        if let Some(date) = &detail.feedback_date {
+            heading = heading.child(
+                text(assignment_date(date))
+                    .font(font_ui(11.5, 400.))
+                    .color(tint(p.foreground, 0x9c)),
+            );
+        }
+        let mut fb = col().gap(14.);
+        if let Some(txt) = &detail.feedback_text {
+            fb = fb.child(
+                text(txt.as_str())
+                    .font(font_prose(14.0, 400.0))
+                    .color(rgb(p.foreground))
+                    .wrap()
+                    .selectable(true),
+            );
+        }
+        if !detail.feedback_attachments.is_empty() {
+            let mut files = file_list();
+            for (f_ix, att) in detail.feedback_attachments.iter().enumerate() {
+                let open = |download: bool| {
+                    let (name, url) = (att.name.clone(), att.url.clone());
+                    move |s: &mut RustZone| {
+                        s.open_assignment_file(name.clone(), url.clone(), download);
+                    }
+                };
+                files = files.child(openable(
+                    self.file_row(
+                        format!("assign/fb-att/{f_ix}"),
+                        &att.name,
+                        None,
+                        icon_button(
+                            format!("assign/fb-dl/{f_ix}"),
+                            "download",
+                            "Download to Downloads",
+                        )
+                        .on_press(open(true)),
+                    )
+                    .on_secondary_press_local(crate::context_menu::attachment_handler(
+                        att.name.clone(),
+                        att.url.clone(),
+                    ))
+                    .on_press(open(false)),
+                ));
+            }
+            fb = fb.child(files);
+        }
+        titled_panel(padding, heading, fb).key("assign/feedback")
+    }
+
     pub fn assignment_view(&self, is_mobile: bool, safe_area: [f32; 4], viewport_w: f32) -> El {
         let [safe_top, safe_right, _safe_bottom, safe_left] = safe_area;
         let p = palette();
@@ -234,83 +301,28 @@ impl RustZone {
                 .child(icon("lock", 26.0, rgb(p.red)))
                 .child(caption(err.clone()))
         } else if let Some(detail) = &a.detail {
-            let width = (viewport_w - safe_left - safe_right - if is_mobile { 28. } else { 56. })
-                .min(1540.);
+            let width = viewport_w - safe_left - safe_right - if is_mobile { 28. } else { 64. };
             let has_feedback =
                 detail.feedback_text.is_some() || !detail.feedback_attachments.is_empty();
             let has_instructions =
                 a.instructions_doc.is_some() || !detail.instructions_text.trim().is_empty();
-            self.request_file_icons(a, detail);
+            self.request_file_icons(&a.selected_files, detail);
             let has_details = has_feedback || has_instructions || !detail.rubrics.is_empty();
-            // Rubric tables need the full width, so they keep the work panel below them.
-            let side_by_side = has_details && detail.rubrics.is_empty() && width >= 900.;
-            let max_width = if !detail.rubrics.is_empty() {
-                width.max(1.)
-            } else if side_by_side {
-                1160.
-            } else if has_details {
-                780.
+            let table = (detail.rubrics.iter().map(crate::rubric::table_width)).fold(0., f32::max);
+            // The work panel takes its share of a wide window, so long file names fit, but a
+            // rubric's table comes first. Without room for both, the work goes under it.
+            let share = if table > 0. { 0.28 } else { 0.34 };
+            let work_width = (width * share).clamp(WORK_WIDTH, 720.);
+            let side_by_side = has_details && width >= 900. && width - work_width - 20. >= table;
+            let details_width = if side_by_side {
+                width - work_width - 20.
             } else {
-                560.
+                width
             };
             let padding = if is_mobile { 14. } else { 20. };
-            let page = col()
-                .w_full()
-                .max_w(max_width)
-                .gap(if is_mobile { 18. } else { 26. });
+            let page = col().w_full().gap(16.);
 
-            let fact = |glyph: &str, value: String| {
-                row()
-                    .items_center()
-                    .gap(7.)
-                    .child(icon(glyph, 14., tint(p.foreground, 0x90)))
-                    .child(
-                        text(value)
-                            .font(font_ui(12.5, 500.))
-                            .color(tint(p.foreground, 0xc0)),
-                    )
-            };
-            let (status_icon, status, status_color) = if detail.submitted {
-                ("check", "Submitted", p.green)
-            } else {
-                ("upload", "Not submitted", p.yellow)
-            };
-            let mut meta = row()
-                .key("assign/meta")
-                .items_center()
-                .gap(18.)
-                .flex_wrap()
-                .child(
-                    row()
-                        .items_center()
-                        .gap(7.)
-                        .child(icon(status_icon, 14., rgb(status_color)))
-                        .child(
-                            text(status)
-                                .font(font_ui(12.5, 600.))
-                                .color(rgb(status_color)),
-                        ),
-                );
-            if let Some(date) = &detail.due_date {
-                meta = meta.child(fact("calendar", format!("Due {}", assignment_date(date))));
-            }
-            if let Some(score) = &detail.score
-                && !side_by_side
-            {
-                meta = meta.child(fact("grade", format!("Grade {score}")));
-            }
-            if let Some(date) = &detail.feedback_date
-                && !has_feedback
-            {
-                meta = meta.child(fact(
-                    "discussion",
-                    format!("Feedback {}", assignment_date(date)),
-                ));
-            }
-            let heading = col()
-                .grow(1.)
-                .min_w(0.)
-                .gap(14.)
+            let page = page
                 .child(
                     text(title.as_str())
                         .key("assign/title")
@@ -319,76 +331,23 @@ impl RustZone {
                         .color(rgb(p.foreground))
                         .wrap(),
                 )
-                .child(meta);
-            let mut header = row().w_full().items_end().gap(20.).child(heading);
-            if side_by_side {
-                header = header.child(summary(detail, crate::api::now_unix_secs()));
-            }
-            let page = page.child(header);
+                .child(summary(
+                    detail,
+                    detail.feedback_date.as_deref().filter(|_| !has_feedback),
+                    crate::api::now_unix_secs(),
+                    padding,
+                    width,
+                ));
             let mut inner = col().key("assign/details").w_full().min_w(0.).gap(16.);
 
             if has_feedback {
-                let mut heading = row()
-                    .w_full()
-                    .items_center()
-                    .flex_wrap()
-                    .gap(9.)
-                    .child(icon("discussion", 16., rgb(p.green)))
-                    .child(section_title("Feedback").grow(1.));
-                if let Some(date) = &detail.feedback_date {
-                    heading = heading.child(
-                        text(assignment_date(date))
-                            .font(font_ui(11.5, 400.))
-                            .color(tint(p.foreground, 0x9c)),
-                    );
-                }
-                let mut fb = panel(padding).key("assign/feedback").child(heading);
-                if let Some(txt) = &detail.feedback_text {
-                    fb = fb.child(
-                        text(txt.as_str())
-                            .font(font_prose(14.0, 400.0))
-                            .color(rgb(p.foreground))
-                            .wrap()
-                            .selectable(true),
-                    );
-                }
-                if !detail.feedback_attachments.is_empty() {
-                    let mut files = file_list();
-                    for (f_ix, att) in detail.feedback_attachments.iter().enumerate() {
-                        let open = |download: bool| {
-                            let (name, url) = (att.name.clone(), att.url.clone());
-                            move |s: &mut RustZone| {
-                                s.open_assignment_file(name.clone(), url.clone(), download);
-                            }
-                        };
-                        files = files.child(openable(
-                            self.file_row(
-                                format!("assign/fb-att/{f_ix}"),
-                                &att.name,
-                                None,
-                                icon_button(
-                                    format!("assign/fb-dl/{f_ix}"),
-                                    "download",
-                                    "Download to Downloads",
-                                )
-                                .on_press(open(true)),
-                            )
-                            .on_secondary_press_local(crate::context_menu::attachment_handler(
-                                att.name.clone(),
-                                att.url.clone(),
-                            ))
-                            .on_press(open(false)),
-                        ));
-                    }
-                    fb = fb.child(files);
-                }
-                inner = inner.child(fb);
+                inner = inner.child(self.feedback_panel(detail, padding));
             }
 
             for (i, report) in detail.rubrics.iter().enumerate() {
                 inner = inner.child(crate::rubric::report_view(
                     report,
-                    width,
+                    details_width,
                     i,
                     Some(&a.expanded_rubrics),
                 ));
@@ -420,17 +379,18 @@ impl RustZone {
                         .selectable(true),
                 };
                 inner = inner.child(
-                    panel(padding)
-                        .key("assign/instructions")
-                        .child(section_title("Instructions"))
-                        .child(body),
+                    titled_panel(padding, section_title("Instructions"), col().child(body))
+                        .key("assign/instructions"),
                 );
             }
 
-            let work = col()
-                .key("assign/work")
-                .min_w(0.)
-                .child(self.work_panel(a, detail, is_mobile, padding));
+            let work = col().key("assign/work").min_w(0.).child(self.work_panel(
+                a,
+                detail,
+                is_mobile,
+                padding,
+                !side_by_side && width >= 900.,
+            ));
             let inner = if side_by_side {
                 page.child(
                     row()
@@ -438,7 +398,7 @@ impl RustZone {
                         .items_start()
                         .gap(20.)
                         .child(inner.w(0.).grow(1.))
-                        .child(work.w(WORK_WIDTH).shrink_by(0.)),
+                        .child(work.w(work_width).shrink_by(0.)),
                 )
             } else if has_details {
                 page.child(inner).child(work.w_full())
@@ -456,7 +416,7 @@ impl RustZone {
                     col()
                         .w_full()
                         .items_center()
-                        .px(if is_mobile { 14. } else { 28. })
+                        .px(if is_mobile { 14. } else { 32. })
                         .pt(if is_mobile { 12. } else { 28. })
                         .pb(safe_area[2] + 32.)
                         .child(inner),
@@ -500,7 +460,7 @@ impl RustZone {
 
 #[test]
 fn assignment_layout_keeps_actions_visible_and_newest_first() {
-    for width in [320., 390., 720., 1056., 1280.] {
+    for width in [320., 390., 720., 1056., 1280., 2200.] {
         let mut rt = crate::assignment_submission_tests::runtime();
         rt.set_viewport((width, 1800.), 1.);
         rt.update(|s, tx| {
@@ -526,6 +486,12 @@ fn assignment_layout_keeps_actions_visible_and_newest_first() {
                     submission_date: Some(format!("2026-12-0{id}T12:00:00Z")),
                     comment_text: "A revised version with additional tests.".into(),
                     files: vec![crate::api::SubmissionFile {
+                        turnitin: Some(crate::api::Turnitin {
+                            similarity: Some(21),
+                            report_url: Some("/d2l/report".into()),
+                            grading_url: Some("/d2l/grading".into()),
+                            ..Default::default()
+                        }),
                         file_name: "Data_Structures_and_Algorithms_Project_Final_Submission.zip"
                             .into(),
                         ..Default::default()
@@ -535,7 +501,7 @@ fn assignment_layout_keeps_actions_visible_and_newest_first() {
             tx.instant();
         });
         rt.frame(0.);
-        let bounds = |key| {
+        let bounds = |key: &str| {
             let (r, _) = rt
                 .presented(key)
                 .unwrap_or_else(|| panic!("{width} missing {key}"));
@@ -547,6 +513,7 @@ fn assignment_layout_keeps_actions_visible_and_newest_first() {
         };
         let details = bounds("assign/details");
         let work = bounds("assign/work");
+        assert!(work[0] + work[2] >= width - 48., "{width} {work:?}");
         if width >= 960. {
             assert!(details[0] + details[2] < work[0]);
             assert_eq!(details[1], work[1]);
@@ -557,12 +524,26 @@ fn assignment_layout_keeps_actions_visible_and_newest_first() {
         }
         for key in [
             "assign/title",
+            "assign/summary",
+            "assign/score",
             "assign/fb-dl/0",
             "assign/history-web",
             "assign/show-form",
             "assign/prev-dl/1/0",
+            "assign/turnitin/1/0/report",
+            "assign/turnitin/1/0/grading",
         ] {
             bounds(key);
+        }
+        if width >= 1056. {
+            for fact in ["Status", "Due", "Grade", "Similarity"] {
+                let cell = bounds(&format!("fact/{fact}/cell"));
+                let value = bounds(&format!("fact/{fact}/value"));
+                assert!(
+                    value[0] + value[2] <= cell[0] + cell[2],
+                    "{width} {fact} {value:?} {cell:?}"
+                );
+            }
         }
         assert_eq!(bounds("assign/day/2")[0], bounds("assign/day/1")[0]);
         assert!(bounds("assign/record/2")[1] < bounds("assign/record/1")[1]);

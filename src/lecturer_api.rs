@@ -193,6 +193,7 @@ impl Client {
     ) -> Result<()> {
         let token = self.oauth_token()?;
         let csrf = self.csrf_token()?;
+        self.wait_for_rate_limit()?;
         let url = format!("{BASE}{path}");
         let response = self
             .agent
@@ -239,6 +240,7 @@ impl Client {
     ) -> Result<Value> {
         let token = self.oauth_token()?;
         let csrf = self.csrf_token()?;
+        self.wait_for_rate_limit()?;
         let url = format!("{BASE}{path}");
         let builder = match method {
             "PUT" => self.agent.put(&url),

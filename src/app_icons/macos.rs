@@ -2,6 +2,14 @@ use objc2_app_kit::{NSBitmapImageFileType, NSBitmapImageRep, NSWorkspace};
 use objc2_foundation::{NSDictionary, NSString, NSURL};
 
 pub(super) fn resolve(batch: Vec<String>) -> Vec<(String, Vec<u8>)> {
+    // Worker threads have no run loop to release temporary objects such as the image data.
+    batch
+        .into_iter()
+        .flat_map(|ext| objc2::rc::autoreleasepool(|_| resolve_one(vec![ext])))
+        .collect()
+}
+
+fn resolve_one(batch: Vec<String>) -> Vec<(String, Vec<u8>)> {
     let ws = NSWorkspace::sharedWorkspace();
     batch
         .into_iter()

@@ -1,10 +1,15 @@
 use super::*;
 use serde_json::Value;
 
+/// Events by course.
+type Groups = HashMap<u64, Vec<Value>>;
+
 #[derive(Default)]
 pub(crate) struct CalendarBatch {
     pub ids: Vec<u64>,
-    events: Mutex<Option<HashMap<u64, Vec<Value>>>>,
+    /// Empty until the shared request was made. `Some(None)` means that it was no use, and
+    /// that each course has to ask for its own events.
+    events: Mutex<Option<Option<Groups>>>,
 }
 
 impl CalendarBatch {
@@ -126,11 +131,13 @@ impl Client {
                         .map(u64::to_string)
                         .collect::<Vec<_>>()
                         .join(",");
-                    *events = series(&csv)
-                        .ok()
-                        .and_then(|rows| group_events(&batch.ids, rows));
+                    *events = Some(
+                        series(&csv)
+                            .ok()
+                            .and_then(|rows| group_events(&batch.ids, rows)),
+                    );
                 }
-                if let Some(groups) = events.as_ref() {
+                if let Some(Some(groups)) = events.as_ref() {
                     return Some(Events {
                         rows: groups.get(&course).cloned().unwrap_or_default(),
                         series: true,

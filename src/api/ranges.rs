@@ -16,7 +16,16 @@ const MIB: u64 = 1024 * KIB;
 const MAX_STREAMS: usize = if cfg!(target_os = "android") { 6 } else { 10 };
 const RANGE_WORKERS: usize = if cfg!(target_os = "android") { 8 } else { 14 };
 const STREAM_WORKERS: usize = if cfg!(target_os = "android") { 6 } else { 12 };
-const HEDGE_WORKERS: usize = if cfg!(target_os = "android") { 2 } else { 3 };
+/// Workers for duplicate requests. More than `MAX_HEDGES`, because one that is no longer
+/// needed keeps its worker until its socket answers.
+const HEDGE_WORKERS: usize = if cfg!(target_os = "android") { 4 } else { 8 };
+/// Pieces of one download that may have duplicate requests at the same time.
+const MAX_HEDGES: usize = if cfg!(target_os = "android") { 2 } else { 3 };
+/// Duplicate requests per piece. The first one can get stuck as well.
+const HEDGES_PER_PIECE: u32 = 2;
+/// How long a new connection may take to open and answer. LearningZone needs up to 1.3 s,
+/// compared to 0.35 s on one that is open already.
+pub(super) const COLD_ANSWER: Duration = Duration::from_millis(1500);
 /// Tries per piece after lost connections, and after the server refuses it.
 const LOST_ATTEMPTS: u32 = 5;
 const REFUSED_ATTEMPTS: u32 = 3;
@@ -190,6 +199,8 @@ pub(super) struct Partial {
     record: Option<PathBuf>,
     saved: Option<Progress>,
     synced: Instant,
+    /// The record being written, if it has not finished yet.
+    writing: Option<mpsc::Receiver<()>>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -224,6 +235,7 @@ impl Partial {
                     record: Some(record),
                     saved,
                     synced: Instant::now(),
+                    writing: None,
                 });
             }
         }
@@ -237,6 +249,7 @@ impl Partial {
             record: None,
             saved: None,
             synced: Instant::now(),
+            writing: None,
         })
     }
 
@@ -248,7 +261,8 @@ impl Partial {
             .as_ref()
             .and_then(|saved| {
                 let edges = boundaries(saved.size);
-                let first = (0..edges.len() - 1).find(|i| !saved.done.contains(i))?;
+                let done: HashSet<usize> = saved.done.iter().copied().collect();
+                let first = (0..edges.len() - 1).find(|i| !done.contains(i))?;
                 Some((edges[first], saved.tag.clone()))
             })
             .unwrap_or_default();
@@ -257,6 +271,7 @@ impl Partial {
 
     /// Forgets everything received, for a file that has to start again.
     pub(super) fn reset(&mut self) -> Result<()> {
+        self.finish_writing();
         self.saved = None;
         if let Some(record) = &self.record {
             let _ = fs::remove_file(record);
@@ -266,45 +281,90 @@ impl Partial {
         Ok(())
     }
 
-    fn remember(&mut self, source: &Source, state: &[Piece], now: bool) {
-        if source.size < RESUMABLE || (!now && self.synced.elapsed() < Duration::from_secs(3)) {
+    /// Whether it is time to note what has arrived. Never while the last note is being
+    /// written, so a slow disk cannot build up a queue.
+    fn remember_due(&mut self, source: &Source) -> bool {
+        if self.record.is_none()
+            || source.size < RESUMABLE
+            || self.synced.elapsed() < Duration::from_secs(3)
+        {
+            return false;
+        }
+        if let Some(writing) = &self.writing
+            && matches!(writing.try_recv(), Err(mpsc::TryRecvError::Empty))
+        {
+            return false;
+        }
+        self.writing = None;
+        true
+    }
+
+    /// Notes the finished pieces on another thread. Waiting for the disk here would look
+    /// like silence from every connection, and ask for their pieces again.
+    fn remember(&mut self, source: &Source, state: &[Piece]) {
+        if source.size < RESUMABLE {
             return;
         }
-        let Some(record) = &self.record else { return };
+        let (Some(record), Ok(file)) = (self.record.clone(), self.file.try_clone()) else {
+            return;
+        };
+        self.finish_writing();
         self.synced = Instant::now();
-        let done = (0..state.len())
-            .filter(|&i| state[i] == Piece::Done)
-            .collect();
-        // The record must never claim data that a power cut could lose.
-        if self.file.sync_data().is_ok() {
-            let _ = crate::cache::write_json_atomic(
-                record,
-                &Progress {
-                    size: source.size,
-                    tag: source.tag.clone(),
-                    done,
-                },
-            );
+        let progress = Progress {
+            size: source.size,
+            tag: source.tag.clone(),
+            done: (0..state.len())
+                .filter(|&i| state[i] == Piece::Done)
+                .collect(),
+        };
+        let (finished, writing) = mpsc::channel();
+        self.writing = Some(writing);
+        static POOL: OnceLock<crate::fetch::Pool> = OnceLock::new();
+        POOL.get_or_init(|| crate::fetch::Pool::io(2))
+            .submit(move || {
+                // The record must never claim data that a power cut could lose.
+                if file.sync_data().is_ok() {
+                    let _ = crate::cache::write_json_atomic(&record, &progress);
+                }
+                // Holding on to the file would also hold on to its lock.
+                drop(file);
+                drop(finished);
+            });
+    }
+
+    fn finish_writing(&mut self) {
+        if let Some(writing) = self.writing.take() {
+            let _ = writing.recv();
         }
     }
 
     /// Moves the finished file into place.
     pub(super) fn commit(mut self, target: &Path) -> Result<()> {
+        self.finish_writing();
         self.file.flush()?;
-        if let Some(record) = &self.record {
-            let _ = fs::remove_file(record);
-        }
-        let Self { path, file, .. } = self;
+        let Self {
+            path, file, record, ..
+        } = self;
         drop(file);
+        let recorded = record.filter(|r| r.is_file());
         crate::cache::rename_replacing(&path, target)
             .inspect_err(|_| {
-                let _ = fs::remove_file(&path);
+                // Something may only be holding the target open. With a record the next
+                // attempt continues from what is here.
+                if recorded.is_none() {
+                    let _ = fs::remove_file(&path);
+                }
             })
-            .with_context(|| format!("Could not save downloaded file {}", target.display()))
+            .with_context(|| format!("Could not save downloaded file {}", target.display()))?;
+        if let Some(record) = recorded {
+            let _ = fs::remove_file(record);
+        }
+        Ok(())
     }
 
     /// Cleans up after a failure, unless there is something to continue from.
-    pub(super) fn abandon(self) {
+    pub(super) fn abandon(mut self) {
+        self.finish_writing();
         let Self {
             path, file, record, ..
         } = self;
@@ -342,7 +402,7 @@ enum Who {
 struct Shared {
     edges: Vec<u64>,
     state: Mutex<Vec<Piece>>,
-    /// Furthest byte seen per piece. Retries and duplicates count once.
+    /// Furthest byte seen per piece. Duplicates count once, and retries start again.
     bytes: Vec<AtomicU64>,
     /// Pieces whose request has a worker. Others wait their turn behind other downloads.
     begun: Vec<AtomicBool>,
@@ -498,11 +558,44 @@ struct Flight {
     retry_at: Instant,
     /// Range requests currently covering this piece.
     copies: u32,
-    hedged: bool,
+    /// How many of those are duplicates.
+    hedges: u32,
+    /// Its request has not been answered yet.
+    unanswered: bool,
     /// Its request is still busy with an earlier piece.
     queued: bool,
     /// Whether `began` is real. The stream claims its pieces without telling us.
     timed: bool,
+}
+
+/// How quickly the range requests of one download are answered.
+#[derive(Default)]
+struct Answers {
+    asked: u32,
+    answered: u32,
+    slowest: Duration,
+}
+
+impl Answers {
+    fn note(&mut self, flight: &mut Flight, now: Instant) {
+        if std::mem::take(&mut flight.unanswered) {
+            self.answered += 1;
+            // With duplicates around it is unclear which request this answers.
+            if flight.hedges == 0 {
+                self.slowest = self.slowest.max(now - flight.began);
+            }
+        }
+    }
+
+    /// How long silence is normal. While most requests are waiting they are probably still
+    /// connecting. Once most have an answer, the others should not take much longer.
+    fn patience(&self) -> Duration {
+        if self.answered * 2 > self.asked {
+            (self.slowest * 3 / 2).min(COLD_ANSWER)
+        } else {
+            COLD_ANSWER
+        }
+    }
 }
 
 /// Saves `response`, which must match `source`, and whatever `partial` still lacks.
@@ -588,7 +681,8 @@ pub(super) fn save(
             attempts: 0,
             retry_at: began,
             copies: 0,
-            hedged: false,
+            hedges: 0,
+            unanswered: false,
             queued: false,
             timed: false,
         };
@@ -621,11 +715,11 @@ pub(super) fn save(
     let mut spread = false;
     let mut ranges = 0usize;
     let mut runs = HEDGE + 1;
-    let mut hedges = 0usize;
     let mut total_hedges = 0u32;
+    let mut answers = Answers::default();
     let mut reported = 0;
     let mut last_report = began;
-    let mut times = Vec::new();
+    let mut times: Vec<f64> = Vec::new();
     let outcome = loop {
         if left == 0 {
             break Ok(());
@@ -638,6 +732,7 @@ pub(super) fn save(
                 let now = Instant::now();
                 let flight = &mut flights[i];
                 flight.copies = flight.copies.saturating_sub(1);
+                answers.note(flight, now);
                 if shared.state()[i] != Piece::Done {
                     let written = partial
                         .file
@@ -646,17 +741,18 @@ pub(super) fn save(
                     if let Err(e) = written {
                         break Err(e.into());
                     }
-                    let state = {
-                        let mut state = shared.state();
-                        state[i] = Piece::Done;
-                        state.clone()
-                    };
+                    shared.state()[i] = Piece::Done;
+                    shared.bytes[i].store(data.len() as u64, Ordering::Relaxed);
                     left -= 1;
                     if flight.timed {
-                        times.push((now - flight.began).as_secs_f64() / data.len() as f64);
+                        let time = (now - flight.began).as_secs_f64() / data.len() as f64;
+                        // Kept in order, for the median below.
+                        let at = times.partition_point(|t| *t < time);
+                        times.insert(at, time);
                     }
-                    if left > 0 {
-                        partial.remember(source, &state, false);
+                    if left > 0 && partial.remember_due(source) {
+                        let state = shared.state().clone();
+                        partial.remember(source, &state);
                     }
                 }
                 if let Some(next) = flights.get_mut(i + 1).filter(|next| next.queued) {
@@ -675,8 +771,7 @@ pub(super) fn save(
                         Some(last)
                     }
                     Who::Hedge(last) => {
-                        hedges -= 1;
-                        flights[last].hedged = false;
+                        flights[last].hedges -= 1;
                         Some(last)
                     }
                 };
@@ -697,6 +792,12 @@ pub(super) fn save(
                     let mut state = shared.state();
                     if state[i] == Piece::Taken && flight.copies == 0 {
                         state[i] = Piece::Free;
+                        // The next request for it starts from nothing.
+                        shared.bytes[i].store(0, Ordering::Relaxed);
+                        flight.seen = 0;
+                        if std::mem::take(&mut flight.unanswered) {
+                            answers.asked -= 1;
+                        }
                     }
                 }
                 if who == Who::Stream || shared.state()[at] != Piece::Free {
@@ -789,15 +890,16 @@ pub(super) fn save(
             for (i, flight) in flights.iter_mut().enumerate().take(last + 1).skip(first) {
                 (flight.began, flight.moved, flight.timed) = (now, now, true);
                 flight.queued = i > first;
+                flight.unanswered = i == first;
                 flight.copies += 1;
                 shared.begun[i].store(false, Ordering::Relaxed);
                 shared.run[i].store(runs, Ordering::Release);
             }
             ranges += 1;
+            answers.asked += 1;
             request(first, last, runs);
             runs += 1;
         }
-        times.sort_unstable_by(f64::total_cmp);
         let usual = (times.len() >= 3).then(|| times[times.len() / 2]);
         // On a slow line every connection waits its turn, which is not the same as being
         // stuck. Asking twice would only slow it down further.
@@ -807,31 +909,57 @@ pub(super) fn save(
         .unwrap_or(LONGEST_TURN)
         .min(LONGEST_TURN);
         let patience = patience.max(turn);
-        let state = shared.state().clone();
-        for i in (0..count).filter(|&i| state[i] == Piece::Taken) {
+        let taken: Vec<usize> = {
+            let state = shared.state();
+            (0..count).filter(|&i| state[i] == Piece::Taken).collect()
+        };
+        let mut hedged = taken.iter().filter(|&&i| flights[i].hedges > 0).count();
+        for i in taken {
+            // Given up just now, along with the stuck connection it was queued on.
+            if shared.state()[i] != Piece::Taken {
+                continue;
+            }
             let seen = shared.bytes[i].load(Ordering::Relaxed);
             let flight = &mut flights[i];
             if flight.queued {
                 continue;
             }
+            // All here, and about to be written.
+            if seen >= shared.edges[i + 1] - shared.edges[i] {
+                continue;
+            }
             if seen != flight.seen {
                 (flight.seen, flight.moved) = (seen, now);
+                if flight.unanswered {
+                    answers.note(flight, now);
+                    // Connecting says nothing about how fast the data arrives.
+                    flight.began = now;
+                }
             }
             let waiting = flight.copies > 0 && !shared.begun[i].load(Ordering::Acquire);
             if waiting || !flight.timed {
                 (flight.began, flight.moved, flight.timed) = (now, now, true);
             }
+            let patience = if flight.unanswered {
+                patience.max(answers.patience())
+            } else {
+                patience
+            };
             let stuck = now - flight.moved >= patience;
             // With nothing else to fetch, a piece far slower than the others gets help.
             let running = (now - flight.began).as_secs_f64();
             let slow = idle
                 && now - flight.began > patience * 2
                 && usual.is_some_and(|usual| running > 3.0 * usual * (seen + 16 * KIB) as f64);
-            if (stuck || slow) && !flight.hedged && hedges < HEDGE_WORKERS {
-                flight.hedged = true;
+            let allowed = match flight.hedges {
+                0 => (stuck || slow) && hedged < MAX_HEDGES,
+                n => stuck && n < HEDGES_PER_PIECE,
+            };
+            if allowed {
+                hedged += usize::from(flight.hedges == 0);
+                flight.hedges += 1;
                 flight.moved = now;
                 flight.copies += 1;
-                hedges += 1;
                 total_hedges += 1;
                 request(i, i, HEDGE);
                 // Pieces queued behind this one go to connections that are moving.
@@ -860,7 +988,7 @@ pub(super) fn save(
     if outcome.is_err() {
         let state = shared.state().clone();
         if state.contains(&Piece::Done) {
-            partial.remember(source, &state, true);
+            partial.remember(source, &state);
         }
         return outcome;
     }
@@ -926,12 +1054,22 @@ mod tests {
         }
     }
 
-    struct Dir(PathBuf);
+    /// Downloads running at the same time share the range workers. A test that needs all of
+    /// them takes this for itself. Held from the start, so that no test times the wait.
+    static WORKERS: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+    struct Dir(PathBuf, #[allow(dead_code)] Box<dyn std::any::Any>);
     impl Dir {
         fn new() -> Self {
+            Self::with(Box::new(WORKERS.read().unwrap_or_else(|e| e.into_inner())))
+        }
+        fn alone() -> Self {
+            Self::with(Box::new(WORKERS.write().unwrap_or_else(|e| e.into_inner())))
+        }
+        fn with(workers: Box<dyn std::any::Any>) -> Self {
             let dir = crate::cache::unique_temp_path(&std::env::temp_dir().join("rz-ranges"));
             fs::create_dir_all(&dir).unwrap();
-            Self(dir)
+            Self(dir, workers)
         }
         fn open(&self) -> Partial {
             Partial::open(&self.0.join("file"), 0o600, Some(&self.0.join("partial"))).unwrap()
@@ -1079,6 +1217,109 @@ mod tests {
     }
 
     #[test]
+    fn connections_that_are_still_opening_are_not_asked_twice() {
+        let (dir, size) = (Dir::alone(), 4 * MIB);
+        let mut partial = dir.open();
+        let stream = part(size, &format!("bytes=0-{}", OPENING - 1));
+        let calls = AtomicUsize::new(0);
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        run(&mut partial, stream, &|| false, move |r| {
+            let (a, b) = r[6..].split_once('-').unwrap();
+            seen.lock()
+                .unwrap()
+                .push((a.parse::<u64>().unwrap(), b.parse::<u64>().unwrap()));
+            let open = calls.fetch_add(1, Ordering::Relaxed) < 3;
+            std::thread::sleep(Duration::from_millis(if open { 50 } else { 700 }));
+            Ok(part(size, r))
+        })
+        .unwrap();
+        dir.check(partial, size);
+        let mut asked = asked.lock().unwrap().clone();
+        asked.sort_unstable();
+        assert!(asked.windows(2).all(|w| w[0].1 < w[1].0), "{asked:?}");
+    }
+
+    #[test]
+    fn failed_requests_do_not_count_as_unanswered() {
+        let (dir, size) = (Dir::new(), 3 * MIB);
+        let mut partial = dir.open();
+        let stream = part(size, &format!("bytes=0-{}", OPENING - 1));
+        let calls = Arc::new(Mutex::new(HashMap::<u64, Vec<Instant>>::new()));
+        let seen = calls.clone();
+        run(&mut partial, stream, &|| false, move |r| {
+            let start: u64 = r[6..].split_once('-').unwrap().0.parse().unwrap();
+            let call = {
+                let mut seen = seen.lock().unwrap();
+                let times = seen.entry(start).or_default();
+                times.push(Instant::now());
+                times.len()
+            };
+            if call <= 2 {
+                return Err(network::Unreachable("offline".into()).into());
+            }
+            if start == OPENING && call == 3 {
+                std::thread::sleep(Duration::from_secs(4));
+            }
+            Ok(part(size, r))
+        })
+        .unwrap();
+        dir.check(partial, size);
+        let calls = calls.lock().unwrap();
+        let stuck = &calls[&OPENING];
+        let waited = stuck[3] - stuck[2];
+        assert!(waited < Duration::from_millis(1200), "{waited:?}");
+    }
+
+    #[test]
+    fn a_stuck_retry_of_a_fully_received_piece_is_asked_for_again() {
+        let (dir, size) = (Dir::new(), 4 * OPENING);
+        let mut partial = dir.open();
+        let stream = part(size, &format!("bytes=0-{}", OPENING - 1));
+        let calls = AtomicUsize::new(0);
+        let began = Instant::now();
+        run(&mut partial, stream, &|| false, move |r| {
+            let mut response = part(size, r);
+            if r.starts_with(&format!("bytes={OPENING}-")) {
+                match calls.fetch_add(1, Ordering::Relaxed) {
+                    // One byte too many, which only shows after the whole piece.
+                    0 => {
+                        *response.body_mut() =
+                            Body::builder().reader(data(OPENING..2 * OPENING + 1));
+                    }
+                    1 => std::thread::sleep(Duration::from_secs(5)),
+                    _ => {}
+                }
+            }
+            Ok(response)
+        })
+        .unwrap();
+        assert!(began.elapsed() < Duration::from_secs(3));
+        dir.check(partial, size);
+    }
+
+    #[test]
+    fn a_stuck_duplicate_is_asked_for_again() {
+        let (dir, size) = (Dir::new(), 3 * MIB);
+        let mut partial = dir.open();
+        let stream = part(size, &format!("bytes=0-{}", OPENING - 1));
+        let last = size - OPENING;
+        let calls = AtomicUsize::new(0);
+        let began = Instant::now();
+        run(&mut partial, stream, &|| false, move |r| {
+            let (a, b) = r[6..].split_once('-').unwrap();
+            let covers = a.parse::<u64>().unwrap() <= last && b.parse::<u64>().unwrap() >= last;
+            if covers && calls.fetch_add(1, Ordering::Relaxed) < 2 {
+                std::thread::sleep(Duration::from_secs(4));
+            }
+            Ok(part(size, r))
+        })
+        .unwrap();
+        assert!(began.elapsed() < Duration::from_secs(2));
+        dir.check(partial, size);
+    }
+
+    #[test]
     fn a_broken_stream_and_failing_pieces_recover_without_starting_again() {
         let (dir, size) = (Dir::new(), 3 * MIB);
         let mut partial = dir.open();
@@ -1135,6 +1376,28 @@ mod tests {
         })
         .unwrap();
         dir.check(partial, size);
+    }
+
+    #[test]
+    fn a_finished_download_survives_a_target_that_cannot_be_replaced() {
+        let (dir, size) = (Dir::new(), 3 * MIB);
+        let mut partial = dir.open();
+        run(
+            &mut partial,
+            whole(size, data(0..size)),
+            &|| false,
+            move |r| Ok(part(size, r)),
+        )
+        .unwrap();
+        let path = partial.path.clone();
+        partial.record = Some(path.with_extension("test-record"));
+        fs::write(partial.record.as_ref().unwrap(), "{}").unwrap();
+        // A folder with something in it cannot be renamed over.
+        let target = path.with_extension("taken");
+        fs::create_dir_all(target.join("inside")).unwrap();
+        partial.commit(&target).unwrap_err();
+        assert_eq!(fs::metadata(&path).unwrap().len(), size);
+        assert!(path.with_extension("test-record").is_file());
     }
 
     #[test]

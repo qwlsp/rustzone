@@ -101,13 +101,17 @@ pub fn parse_office_file(
 
 fn read_zip_entry(zip: &mut ZipArchive<BufReader<File>>, name: &str) -> Option<String> {
     let mut entry = zip.by_name(name).ok()?;
-    let mut out = String::new();
+    let mut out = Vec::new();
     entry
         .by_ref()
         .take(MAX_XML_BYTES)
-        .read_to_string(&mut out)
+        .read_to_end(&mut out)
         .ok()?;
-    Some(out)
+    // The limit can cut a character in half. Keep everything before it.
+    Some(match String::from_utf8(out) {
+        Ok(text) => text,
+        Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+    })
 }
 
 fn parse_xlsx_file(source: &Path) -> Result<Vec<Sheet>> {
@@ -754,7 +758,9 @@ fn parse_cell_ref(cell_ref: &str) -> Option<(usize, u32)> {
     let mut has_row = false;
     for b in cell_ref.bytes() {
         if b.is_ascii_alphabetic() {
-            col = col * 26 + usize::from(b.to_ascii_uppercase() - b'A' + 1);
+            col = col
+                .saturating_mul(26)
+                .saturating_add(usize::from(b.to_ascii_uppercase() - b'A' + 1));
             has_col = true;
         } else if b.is_ascii_digit() {
             row = row.saturating_mul(10).saturating_add(u32::from(b - b'0'));
@@ -769,7 +775,9 @@ fn col_index_from_ref(cell_ref: &str) -> Option<usize> {
     let mut any = false;
     for b in cell_ref.bytes() {
         if b.is_ascii_alphabetic() {
-            col = col * 26 + usize::from(b.to_ascii_uppercase() - b'A' + 1);
+            col = col
+                .saturating_mul(26)
+                .saturating_add(usize::from(b.to_ascii_uppercase() - b'A' + 1));
             any = true;
         } else {
             break;
@@ -841,7 +849,7 @@ fn parse_xlsx_sheet(
                     && c0 < MAX_COLS
                 {
                     let end_c = c1.min(MAX_COLS - 1);
-                    for rn in r0..=r1.min(r0 + 16) {
+                    for rn in r0..=r1.min(r0.saturating_add(16)) {
                         merges.push((rn, c0, end_c));
                     }
                 }
@@ -857,7 +865,7 @@ fn parse_xlsx_sheet(
                 in_row = true;
                 cur_row_num = get_attr(attrs, "r")
                     .and_then(|v| v.parse::<u32>().ok())
-                    .unwrap_or(cur_row_num + 1);
+                    .unwrap_or(cur_row_num.saturating_add(1));
                 cur_row.clear();
                 next_col = 0;
             }
@@ -880,7 +888,7 @@ fn parse_xlsx_sheet(
                 let col = get_attr(attrs, "r")
                     .and_then(|r| col_index_from_ref(&r))
                     .unwrap_or(next_col);
-                next_col = col + 1;
+                next_col = col.saturating_add(1);
                 if !empty && col < MAX_COLS {
                     in_cell = true;
                     cell_col = col;
@@ -1262,6 +1270,21 @@ pub(crate) fn demo_workbook() -> NativeOfficeDoc {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn absurd_cell_references_do_not_overflow() {
+        for cell in [
+            "ZZZZZZZZZZZZZZZZZZZZZZZZ1",
+            "A99999999999999999999",
+            "",
+            "1",
+            "é",
+        ] {
+            parse_cell_ref(cell);
+            col_index_from_ref(cell);
+        }
+        assert_eq!(col_index_from_ref("AB3"), Some(27));
+    }
 
     #[test]
     fn ods_repetitions_respect_the_combined_workbook_limit() {

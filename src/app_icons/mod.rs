@@ -129,10 +129,12 @@ use macos::resolve;
 fn resolve(batch: Vec<String>) -> Vec<(String, Vec<u8>)> {
     let mut cmd = std::process::Command::new("python3");
     cmd.args(["-I", "-c", include_str!("linux.py")]);
-    let Ok(output) = cmd.env("RUSTZONE_EXTENSIONS", batch.join(" ")).output() else {
+    cmd.env("RUSTZONE_EXTENSIONS", batch.join(" "));
+    let limit = std::time::Duration::from_secs(20);
+    let Some(output) = crate::platform::output_within(&mut cmd, limit) else {
         return vec![];
     };
-    String::from_utf8_lossy(&output.stdout)
+    String::from_utf8_lossy(&output)
         .lines()
         .filter_map(|line| {
             let (ext, png) = line.split_once(' ')?;

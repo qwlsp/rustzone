@@ -413,23 +413,6 @@ impl PageSource {
 }
 
 impl PageDocument {
-    #[cfg(not(target_os = "android"))]
-    pub fn inline_page_count(&self) -> Result<usize> {
-        match self {
-            Self::Pdf(path) => {
-                init_pdf_worker()?;
-                Ok(open_pdf(path.as_path())?.page_count()?.max(0) as usize)
-            }
-            Self::Slides(slides) => Ok(slides.len()),
-            Self::Word(doc) => Ok(doc.len()),
-        }
-    }
-
-    #[cfg(target_os = "android")]
-    pub fn inline_page_count(&self) -> Result<usize> {
-        self.aspects().map(|(count, _)| count)
-    }
-
     pub fn aspects(&self) -> Result<(usize, Vec<f32>)> {
         match self {
             Self::Pdf(path) => inspect_pdf_aspects(path),
@@ -497,25 +480,25 @@ impl PageDocument {
                         if !active() {
                             break;
                         }
-                        let results: Result<Vec<(usize, Pixels)>> = std::thread::scope(|scope| {
+                        // Each page is shown as soon as it and those before it are ready.
+                        let more = std::thread::scope(|scope| {
                             let tasks: Vec<_> = chunk
                                 .iter()
                                 .copied()
                                 .map(|i| (i, scope.spawn(move || s.render(i, width))))
                                 .collect();
-                            let mut out = Vec::with_capacity(tasks.len());
                             for (i, task) in tasks {
                                 let px = task
                                     .join()
                                     .map_err(|_| anyhow::anyhow!("Slide renderer failed"))??;
-                                out.push((i, px));
+                                if !active() || !on_page(i, px, s.aspect) {
+                                    return Ok(false);
+                                }
                             }
-                            Ok(out)
-                        });
-                        for (i, px) in results? {
-                            if !active() || !on_page(i, px, s.aspect) {
-                                return Ok(());
-                            }
+                            anyhow::Ok(true)
+                        })?;
+                        if !more {
+                            return Ok(());
                         }
                     }
                     return Ok(());
@@ -540,32 +523,26 @@ impl PageDocument {
                         if !active() {
                             break;
                         }
-                        let results: Result<Vec<(usize, Pixels, f32)>> =
-                            std::thread::scope(|scope| {
-                                let tasks: Vec<_> = chunk
-                                    .iter()
-                                    .copied()
-                                    .map(|i| {
-                                        (
-                                            i,
-                                            doc.aspect(i),
-                                            scope.spawn(move || doc.render(i, width)),
-                                        )
-                                    })
-                                    .collect();
-                                let mut out = Vec::with_capacity(tasks.len());
-                                for (i, aspect, task) in tasks {
-                                    let px = task
-                                        .join()
-                                        .map_err(|_| anyhow::anyhow!("Word renderer failed"))??;
-                                    out.push((i, px, aspect));
+                        let more = std::thread::scope(|scope| {
+                            let tasks: Vec<_> = chunk
+                                .iter()
+                                .copied()
+                                .map(|i| {
+                                    (i, doc.aspect(i), scope.spawn(move || doc.render(i, width)))
+                                })
+                                .collect();
+                            for (i, aspect, task) in tasks {
+                                let px = task
+                                    .join()
+                                    .map_err(|_| anyhow::anyhow!("Word renderer failed"))??;
+                                if !active() || !on_page(i, px, aspect) {
+                                    return Ok(false);
                                 }
-                                Ok(out)
-                            });
-                        for (i, px, aspect) in results? {
-                            if !active() || !on_page(i, px, aspect) {
-                                return Ok(());
                             }
+                            anyhow::Ok(true)
+                        })?;
+                        if !more {
+                            return Ok(());
                         }
                     }
                     return Ok(());

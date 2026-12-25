@@ -4,20 +4,21 @@
 //! - Calendar + Upcoming Deadlines & Recent Marks
 //! - Latest News
 use crate::{
-    CalendarFor, CourseTab, DashboardItem, DeadlineTab, RustZone, View,
+    CalendarFor, CourseTab, DashboardItem, RustZone, View,
     api::{
-        Course, Deadline, DeadlineKind, DeadlineUrgency, Module, Topic, format_iso_short,
-        now_unix_secs, today_local_ymd,
+        Course, Deadline, DeadlineKind, DeadlineUrgency, Module, Topic, now_unix_secs,
+        today_local_ymd,
     },
-    cache::CourseViewMode,
     motion,
     theme::palette,
     ui::{
-        button, button_accent, caption, card_shadow, contrast_text, divider_subtle, font_mono,
-        font_ui, h_divider, icon, icon_button, pill, r_lg, r_md, r_pill, r_sm, rgb, scroll_spec,
+        button, button_accent, caption, card_shadow, contrast_text, divider_color, divider_subtle,
+        font_mono, font_ui, icon, icon_button, pill, r_lg, r_md, r_pill, r_sm, rgb, scroll_spec,
         tint,
     },
-    views::{display_file_title, feeds::format_compact_due, kind_icon_and_color},
+    views::{
+        course::file_stripe, display_file_title, feeds::format_compact_due, kind_icon_and_color,
+    },
 };
 use rune::{Color, Cursor, El, SurfaceFit, col, el, row, spacer, text};
 use std::sync::Arc;
@@ -44,8 +45,7 @@ fn course_color(id: u64) -> u32 {
 
 /// Days since 1970 of the local date `ts` falls on.
 pub(super) fn local_day(ts: i64) -> Option<i64> {
-    let local = format_iso_short(&crate::api::utc_iso(ts));
-    crate::api::parse_iso_unix(local.get(..10)?).map(|t| t.div_euclid(86_400))
+    Some(crate::api::local_day(ts))
 }
 
 /// Heading for content published on `day`, both in days since 1970.
@@ -62,26 +62,12 @@ pub(super) fn day_group(day: Option<i64>, today: i64) -> String {
         _ if week(day) == week(today) => "This week".into(),
         _ if week(day) + 1 == week(today) => "Last week".into(),
         _ => {
-            let iso = |d: i64| crate::api::utc_iso(d * 86_400);
-            let (then, now) = (iso(day), iso(today));
-            let month = match &then[5..7] {
-                "01" => "January",
-                "02" => "February",
-                "03" => "March",
-                "04" => "April",
-                "05" => "May",
-                "06" => "June",
-                "07" => "July",
-                "08" => "August",
-                "09" => "September",
-                "10" => "October",
-                "11" => "November",
-                _ => "December",
-            };
-            if then[..4] == now[..4] {
+            let (year, month, _) = crate::api::civil_from_days(day);
+            let month = month_name(month as u32);
+            if year == crate::api::civil_from_days(today).0 {
                 month.into()
             } else {
-                format!("{month} {}", &then[..4])
+                format!("{month} {year:04}")
             }
         }
     }
@@ -94,6 +80,21 @@ pub(super) fn course_line(name: &str) -> El {
         .color(tint(palette().foreground, 0x88))
         .min_w(0.)
         .truncate()
+}
+
+/// The course under a piece of work, after an icon for what kind of work it is.
+pub(super) fn work_line(glyph: &str, kind: &str, course: &str) -> El {
+    row()
+        .w_full()
+        .min_w(0.0)
+        .items_center()
+        .gap(6.0)
+        .child(el().shrink_by(0.0).help(kind).child(icon(
+            glyph,
+            13.0,
+            tint(palette().foreground, 0x90),
+        )))
+        .child(course_line(course))
 }
 
 pub(super) fn group_heading(label: &str) -> El {
@@ -111,7 +112,7 @@ fn lead_icon(glyph: &str, size: f32, color: Color) -> El {
 }
 
 /// What a dashboard list holds, in large type over its rows.
-fn panel_title(glyph: &str, color: u32, label: &str) -> El {
+pub(super) fn panel_title(glyph: &str, color: u32, label: &str) -> El {
     row()
         .w_full()
         .pl(8.0)
@@ -129,20 +130,70 @@ fn panel_title(glyph: &str, color: u32, label: &str) -> El {
         )
 }
 
-/// A row's icon, in the color of the course it belongs to.
-fn course_tile(cid: u64, glyph: &str) -> El {
-    let color = course_color(cid);
-    el().size(32.0, 32.0)
-        .shrink_by(0.0)
-        .center()
-        .radius(r_sm())
+/// The space above a main page's title, the same on each so it stays put between them.
+pub(super) const PAGE_TOP: f32 = 14.0;
+
+/// A main page's title, as tall as the controls beside it on any of them.
+pub(super) fn page_title(label: &str) -> El {
+    row().min_h(34.0).items_center().child(
+        text(label)
+            .font(font_ui(22.0, 700.0))
+            .color(rgb(palette().foreground)),
+    )
+}
+
+/// The space between dashboard and deadline cards, the same both ways.
+pub(super) const CARD_GAP: f32 = 16.0;
+
+/// A faint band across the top of a card, which sets its heading apart from what's under it.
+pub(super) fn card_band(heading: El) -> El {
+    heading
+        .fill(tint(palette().foreground, 0x07))
+        .border_sides([0.0, 0.0, 1.0, 0.0], divider_subtle())
+}
+
+/// A dashboard or deadlines card: one section, its heading over its rows. The rows add their own side padding,
+/// which their hover fill needs.
+pub(super) fn section_card(heading: El, rows: Vec<El>) -> El {
+    section_card_inset(heading, rows, 12.0)
+}
+
+/// [`section_card`] with its own side padding.
+fn section_card_inset(heading: El, rows: Vec<El>, side: f32) -> El {
+    let card = col()
+        .w_full()
+        .radius(r_lg())
         .continuous_corners()
-        .fill(tint(color, 0x22))
-        .child(icon(glyph, 17.0, rgb(color)))
+        .fill(rgb(palette().panel))
+        .border(1.0, divider_color());
+    let heading = col()
+        .w_full()
+        .min_h(44.0)
+        .px(side)
+        .py(6.0)
+        .justify_center()
+        .child(heading);
+    if rows.is_empty() {
+        // Nothing under the heading to set it apart from.
+        return card.child(heading.py(12.0));
+    }
+    // Rounded itself, as clipping the card would lose clicks on a list that just grew.
+    let band = card_band(heading)
+        .corners([r_lg(), r_lg(), 0.0, 0.0])
+        .continuous_corners();
+    card.child(band).child(
+        col()
+            .w_full()
+            .px(side)
+            .pt(10.0)
+            .pb(12.0)
+            .gap(4.0)
+            .children(rows),
+    )
 }
 
 /// A score as marked: the marks earned stand out from the marks available.
-pub(super) fn grade_mark(key: &str, score: &str, color: u32) -> El {
+pub(crate) fn grade_mark(key: &str, score: &str, color: u32) -> El {
     let p = palette();
     let short = score.split(" (").next().unwrap_or(score).trim();
     let (earned, total) = match short.split_once('/') {
@@ -723,115 +774,6 @@ impl RustZone {
         motion::interactive_card(card_body)
     }
 
-    fn course_list_row(&self, course: &Course) -> El {
-        let p = palette();
-        let id = course.id;
-        let pinned = self.state.is_course_pinned(id);
-        let (done, total) = self
-            .content_cache
-            .get(&id)
-            .map_or((0, 0), |t| t.completion(&self.state.completed_topics));
-        let course_open = course.clone();
-
-        motion::interactive(
-            row()
-                .key(format!("course-row/{id}"))
-                .on_secondary_press_local(crate::context_menu::course_handler(course.clone()))
-                .has_popup(rune::HasPopup::Menu)
-                .w_full()
-                .px(14.0)
-                .py(11.0)
-                .items_center()
-                .justify_between()
-                .gap(12.0)
-                .radius(r_md())
-                .continuous_corners()
-                .fill(rgb(p.panel))
-                .border(1.0, divider_subtle())
-                .hover_fill(rgb(p.raised))
-                .hover_border(tint(p.accent, 0x55))
-                .cursor(Cursor::Pointer)
-                .on_hover_change(move |s: &mut RustZone, inside, tx: &mut rune::Tx| {
-                    s.course_interest(id, inside, tx)
-                })
-                .on_focus_change(move |s: &mut RustZone, inside, tx: &mut rune::Tx| {
-                    s.course_interest(id, inside, tx)
-                })
-                .on_press(move |s: &mut RustZone| s.open_course(course_open.clone()))
-                .child(
-                    row()
-                        .items_center()
-                        .gap(12.0)
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .child(
-                            el().size(32.0, 32.0)
-                                .radius(r_sm())
-                                .continuous_corners()
-                                .fill(tint(p.accent, 0x22))
-                                .center()
-                                .child(icon("book", 16.0, rgb(p.accent))),
-                        )
-                        .child(
-                            col()
-                                .grow(1.0)
-                                .min_w(0.0)
-                                .gap(2.0)
-                                .child(
-                                    text(course.title())
-                                        .font(font_ui(13.5, 600.0))
-                                        .color(rgb(p.foreground))
-                                        .truncate(),
-                                )
-                                .child(
-                                    text(course.label())
-                                        .font(font_ui(11.5, 400.0))
-                                        .color(rgb(p.muted))
-                                        .truncate(),
-                                ),
-                        ),
-                )
-                .child(
-                    row()
-                        .items_center()
-                        .gap(10.0)
-                        .child(if total > 0 {
-                            caption(format!("{done}/{total}"))
-                        } else {
-                            el()
-                        })
-                        .child(motion::interactive(
-                            el().key(format!("course-row/{id}/pin"))
-                                .role("button")
-                                .label(if pinned { "Unpin course" } else { "Pin course" })
-                                .help(if pinned { "Unpin course" } else { "Pin course" })
-                                .size(26.0, 26.0)
-                                .center()
-                                .radius(r_sm())
-                                .continuous_corners()
-                                .fill(if pinned {
-                                    tint(p.yellow, 0x26)
-                                } else {
-                                    Color::TRANSPARENT
-                                })
-                                .hover_fill(tint(p.foreground, 0x18))
-                                .cursor(Cursor::Pointer)
-                                .on_press(move |s: &mut RustZone| {
-                                    s.state.toggle_pin_course(id);
-                                    s.state.save();
-                                    s.rebuild_visible_courses();
-                                })
-                                .child(icon(
-                                    if pinned { "star_filled" } else { "star" },
-                                    13.5,
-                                    if pinned { rgb(p.yellow) } else { rgb(p.muted) },
-                                )),
-                        ))
-                        .child(icon("chevron", 14.0, rgb(p.muted))),
-                ),
-        )
-    }
-
     pub(super) fn calendar_grid(&self, now: i64, year: i32, month: u32, owner: CalendarFor) -> El {
         let p = palette();
         let (today_y, today_m, today_d) = today_local_ymd();
@@ -865,7 +807,7 @@ impl RustZone {
         let day_events = &grouped.days;
 
         let color = |&(cid, _, ix): &(u64, usize, usize)| {
-            let deadline = &index.records[&cid][ix];
+            let deadline = &index.records(cid)[ix];
             if course.is_some() && self.deadline_status(cid, deadline).1.is_some() {
                 p.green
             } else {
@@ -928,7 +870,7 @@ impl RustZone {
 
                     let tip = if let Some(list) = evs {
                         list.iter()
-                            .map(|&(cid, _, ix)| index.records[&cid][ix].title.as_str())
+                            .map(|&(cid, _, ix)| index.records(cid)[ix].title.as_str())
                             .collect::<Vec<_>>()
                             .join("\n")
                     } else {
@@ -1039,13 +981,13 @@ impl RustZone {
             .map(|group| group.all.as_slice())
             .unwrap_or_default();
 
-        // Every list in the panel shares this row: an icon in the course's color, the work
+        // Every list in the panel shares this row: the course's picture, the work
         // over its course, and how it stands.
         let list_row = |key: String, cid: u64, cname: &str, d: &Deadline, tip: String, end: El| {
-            let glyph = match d.kind {
-                DeadlineKind::Quiz => "clipboard-check",
-                DeadlineKind::Assignment => "file_text",
-                DeadlineKind::Event => "calendar",
+            let (glyph, kind) = match d.kind {
+                DeadlineKind::Quiz => ("clipboard-check", "Quiz"),
+                DeadlineKind::Assignment => ("file_text", "Assignment"),
+                DeadlineKind::Event => ("calendar", "Event"),
             };
             motion::interactive(
                 row()
@@ -1061,7 +1003,7 @@ impl RustZone {
                     .cursor(Cursor::Pointer)
                     .help(tip)
                     .on_press(Self::deadline_action(cid, d))
-                    .child(course_tile(cid, glyph))
+                    .child(self.course_thumb(cid, 52.0, 36.0))
                     .child(
                         col()
                             .key(format!("{key}/title"))
@@ -1074,7 +1016,7 @@ impl RustZone {
                                     .color(rgb(p.foreground))
                                     .truncate(),
                             )
-                            .child(course_line(cname)),
+                            .child(work_line(glyph, kind, cname)),
                     )
                     .child(row().key(format!("{key}/badge")).shrink_by(0.0).child(end)),
             )
@@ -1098,7 +1040,7 @@ impl RustZone {
             let status = if let Some(score) = &score {
                 grade_mark(&key, score, p.green)
             } else if submitted == Some(true) {
-                status_icon("upload", p.green, "Submitted")
+                status_icon("send", p.green, "Submitted")
             } else {
                 match left {
                     Some(left) if left > 0 => text(match left {
@@ -1130,7 +1072,8 @@ impl RustZone {
             list_row(key, cid, cname, d, tip, status)
         };
 
-        let mut list_col = col().w_full().gap(4.0);
+        let mut cards: Vec<El> = Vec::new();
+        let mut rows: Vec<El> = Vec::new();
         if let Some((sy, sm, sd)) = self.cal_selected_day {
             // Selected-day detail view
             let is_sel_today = sy == today_y && sm == today_m && sd == today_d;
@@ -1144,8 +1087,6 @@ impl RustZone {
                     .mr(-4.0)
                     .on_press(|s: &mut RustZone| s.cal_selected_day = None),
             );
-            list_col = list_col.child(sel_hdr);
-
             let selected_items = index
                 .calendar
                 .get(&format!("{sy:04}-{sm:02}-"))
@@ -1153,7 +1094,7 @@ impl RustZone {
                 .map(Vec::as_slice)
                 .unwrap_or_default();
             if selected_items.is_empty() {
-                list_col = list_col.child(
+                rows.push(
                     row()
                         .w_full()
                         .px(8.0)
@@ -1165,19 +1106,18 @@ impl RustZone {
             } else {
                 for (ix, (cid, pos, di)) in selected_items.iter().enumerate() {
                     let cname = self.courses[*pos].title();
-                    let d = &index.records[cid][*di];
-                    list_col = list_col.child(make_dl_row(
-                        format!("dash/cal-sel/{sy}-{sm}-{sd}/{ix}"),
-                        *cid,
-                        cname,
-                        d,
-                    ));
+                    let d = &index.records(*cid)[*di];
+                    rows.push(
+                        make_dl_row(format!("dash/cal-sel/{sy}-{sm}-{sd}/{ix}"), *cid, cname, d)
+                            .fill(file_stripe(ix)),
+                    );
                 }
             }
+            cards.push(section_card(sel_hdr, rows));
         } else if self.cal_month_offset != 0 {
             // Browsing another month without a specific day selected: show that month's deadlines
             if month_deadlines.is_empty() {
-                list_col = list_col.child(
+                rows.push(
                     row()
                         .w_full()
                         .px(8.0)
@@ -1192,15 +1132,15 @@ impl RustZone {
             } else {
                 for (ix, (cid, pos, di)) in month_deadlines.iter().enumerate() {
                     let cname = self.courses[*pos].title();
-                    let d = &index.records[cid][*di];
-                    list_col = list_col.child(make_dl_row(
-                        format!("dash/cal-mo/{year}-{month}/{ix}"),
-                        *cid,
-                        cname,
-                        d,
-                    ));
+                    let d = &index.records(*cid)[*di];
+                    rows.push(
+                        make_dl_row(format!("dash/cal-mo/{year}-{month}/{ix}"), *cid, cname, d)
+                            .fill(file_stripe(ix)),
+                    );
                 }
             }
+            let heading = panel_title("clock", p.accent, "Deadlines");
+            cards.push(section_card(heading, rows));
         } else {
             let clear = upcoming_deadlines.is_empty();
             let mut heading = if clear {
@@ -1217,26 +1157,33 @@ impl RustZone {
                 heading = heading.child(
                     icon_button(
                         "dash/cal-done",
-                        if clear { "chevron" } else { "upload" },
+                        if clear { "chevron" } else { "send" },
                         &hint,
                     )
                     .mr(if more == 0 { -6.0 } else { 0.0 })
-                    .on_press(|s: &mut RustZone| s.show_deadlines(DeadlineTab::Done)),
+                    .on_press_tx(|s: &mut RustZone, tx: &mut rune::Tx| {
+                        s.show_done_deadlines = true;
+                        s.show_deadlines();
+                        tx.scroll_center("dl/toggle-done");
+                    }),
                 );
             }
             if more > 0 {
                 heading = heading.child(
                     icon_button("dash/cal-more", "chevron", &format!("{more} more"))
                         .mr(-6.0)
-                        .on_press(|s: &mut RustZone| s.show_deadlines(DeadlineTab::Todo)),
+                        .on_press(|s: &mut RustZone| s.show_deadlines()),
                 );
             }
-            list_col = list_col.child(heading);
             for (ix, (cid, cname, d)) in upcoming_deadlines.iter().enumerate() {
-                list_col = list_col.child(make_dl_row(format!("dash/cal-dl/{ix}"), *cid, cname, d));
+                rows.push(
+                    make_dl_row(format!("dash/cal-dl/{ix}"), *cid, cname, d).fill(file_stripe(ix)),
+                );
             }
+            cards.push(section_card(heading, rows));
             if !open_quizzes.is_empty() {
-                let mut heading = panel_title("clipboard-check", p.accent, "Quizzes").mt(14.0);
+                let mut rows = Vec::new();
+                let mut heading = panel_title("clipboard-check", p.accent, "Quizzes");
                 if open_quizzes.len() > 3 {
                     heading = heading.child(
                         icon_button(
@@ -1245,10 +1192,9 @@ impl RustZone {
                             &format!("{} more", open_quizzes.len() - 3),
                         )
                         .mr(-6.0)
-                        .on_press(|s: &mut RustZone| s.show_deadlines(DeadlineTab::Todo)),
+                        .on_press(|s: &mut RustZone| s.show_deadlines()),
                     );
                 }
-                list_col = list_col.child(heading);
                 for (ix, (cid, cname, d)) in open_quizzes.iter().take(3).enumerate() {
                     let (submitted, score) = self.deadline_status(*cid, d);
                     let taken = submitted == Some(true) || score.is_some();
@@ -1257,39 +1203,52 @@ impl RustZone {
                     } else {
                         status_icon("play", p.accent, "Open")
                     };
-                    list_col = list_col.child(list_row(
-                        format!("dash/quiz/{ix}"),
-                        *cid,
-                        cname,
-                        d,
-                        format!("{}\n{cname}", d.title),
-                        status,
-                    ));
+                    rows.push(
+                        list_row(
+                            format!("dash/quiz/{ix}"),
+                            *cid,
+                            cname,
+                            d,
+                            format!("{}\n{cname}", d.title),
+                            status,
+                        )
+                        .fill(file_stripe(ix)),
+                    );
                 }
+                cards.push(section_card(heading, rows));
             }
             if !recent_graded.is_empty() {
-                list_col = list_col.child(
-                    panel_title("grade", p.green, "Marks").mt(14.0).child(
-                        icon_button("dash/marks-all", "chevron", "View all grades")
-                            .mr(-6.0)
-                            .on_press(|s: &mut RustZone| s.set_view(View::Grades)),
-                    ),
+                let heading = panel_title("grade", p.green, "Marks").child(
+                    icon_button("dash/marks-all", "chevron", "View all grades")
+                        .mr(-6.0)
+                        .on_press(|s: &mut RustZone| s.set_view(View::Grades)),
                 );
+                let mut rows = Vec::new();
                 for (ix, (cid, cname, d)) in recent_graded.iter().enumerate() {
                     let score = d.score.as_deref().unwrap_or_default();
                     let key = format!("dash/mark/{ix}");
                     let mark = grade_mark(&key, score, p.green);
-                    list_col = list_col.child(list_row(
-                        key,
-                        *cid,
-                        cname,
-                        d,
-                        format!("{}\n{cname}\n{score}", d.title),
-                        mark,
-                    ));
+                    rows.push(
+                        list_row(
+                            key,
+                            *cid,
+                            cname,
+                            d,
+                            format!("{}\n{cname}\n{score}", d.title),
+                            mark,
+                        )
+                        .fill(file_stripe(ix)),
+                    );
                 }
+                cards.push(section_card(heading, rows));
             }
         }
+
+        let last_has_rows = self.cal_month_offset != 0
+            || self.cal_selected_day.is_some()
+            || !(upcoming_deadlines.is_empty()
+                && open_quizzes.is_empty()
+                && recent_graded.is_empty());
 
         // The last slot changes while browsing, so the arrows stay under the pointer.
         let last = if self.cal_month_offset == 0 {
@@ -1314,53 +1273,51 @@ impl RustZone {
             )
             .child(last.mr(-3.0));
 
+        let header = row()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .gap(8.0)
+            .child(motion::interactive(
+                row()
+                    .key("dash/cal-title")
+                    .items_center()
+                    .gap(12.0)
+                    .pl(8.0)
+                    .min_w(0.0)
+                    .shrink()
+                    .radius(r_sm())
+                    .hover_fill(rgb(p.raised))
+                    .cursor(Cursor::Pointer)
+                    .help("View all deadlines")
+                    .on_press(|s: &mut RustZone| s.set_view(View::Deadlines))
+                    .child(lead_icon("calendar", 18.0, rgb(p.accent)))
+                    .child(
+                        text(if self.cal_month_offset == 0 {
+                            month_name(month).to_owned()
+                        } else {
+                            format!("{} {year}", &month_name(month)[..3])
+                        })
+                        .font(font_ui(16.0, 700.0))
+                        .color(rgb(p.foreground))
+                        .min_w(0.0)
+                        .truncate(),
+                    ),
+            ))
+            .child(nav_controls.shrink_by(0.0));
+        // The last list reaches down to the bottom of the column beside it.
+        let filled = cards.len().checked_sub(1).filter(|_| last_has_rows);
         col()
             .w_full()
-            // The rows add the rest, which their hover fill needs.
-            .px(12.0)
-            .py(20.0)
-            .gap(14.0)
-            .radius(r_lg())
-            .continuous_corners()
-            .fill(rgb(p.panel))
-            .border(1.0, divider_subtle())
-            .child(
-                row()
-                    .w_full()
-                    .items_center()
-                    .justify_between()
-                    .gap(8.0)
-                    .child(motion::interactive(
-                        row()
-                            .key("dash/cal-title")
-                            .items_center()
-                            .gap(12.0)
-                            .pl(8.0)
-                            .min_w(0.0)
-                            .shrink()
-                            .radius(r_sm())
-                            .hover_fill(rgb(p.raised))
-                            .cursor(Cursor::Pointer)
-                            .help("View all deadlines")
-                            .on_press(|s: &mut RustZone| s.set_view(View::Deadlines))
-                            .child(lead_icon("calendar", 18.0, rgb(p.accent)))
-                            .child(
-                                text(if self.cal_month_offset == 0 {
-                                    month_name(month).to_owned()
-                                } else {
-                                    format!("{} {year}", &month_name(month)[..3])
-                                })
-                                .font(font_ui(16.0, 700.0))
-                                .color(rgb(p.foreground))
-                                .min_w(0.0)
-                                .truncate(),
-                            ),
-                    ))
-                    .child(nav_controls.shrink_by(0.0)),
-            )
-            .child(cal_grid)
-            .child(col().w_full().px(8.0).child(h_divider()))
-            .child(list_col)
+            .gap(CARD_GAP)
+            .child(section_card(header, vec![cal_grid]))
+            .children(cards.into_iter().enumerate().map(|(ix, card)| {
+                if Some(ix) == filled {
+                    card.grow(1.0)
+                } else {
+                    card
+                }
+            }))
     }
 
     pub(crate) fn dashboard_type_menu(&self) -> El {
@@ -1413,7 +1370,7 @@ impl RustZone {
                 let mut open_quizzes: Vec<(u64, String, Deadline)> = Vec::new();
                 let newest = self.courses.iter().filter_map(Course::year).max();
                 let mut upcoming_done = 0;
-                for (cid, list) in &index.records {
+                for (cid, list) in index.course_records() {
                     let Some(course) = self.courses.iter().find(|c| c.id == *cid) else {
                         continue;
                     };
@@ -1491,7 +1448,7 @@ impl RustZone {
                         if let Some(toc) = self.content_cache.get(&c.id) {
                             collect(&toc.modules, &mut topics);
                         }
-                        for d in index.records.get(&c.id).into_iter().flatten() {
+                        for d in index.records(c.id) {
                             if d.kind != DeadlineKind::Event && include(d.kind.label()) {
                                 entries.push((c.id, c.title(), Source::Assessment(d)));
                             }
@@ -1520,7 +1477,7 @@ impl RustZone {
                             }
                         }
                         Source::Assessment(d) => {
-                            let ts = index.assessment_dates.get(&(*cid, d.kind, d.id)).copied();
+                            let ts = index.assessment_date(*cid, d);
                             let due = d
                                 .due_date
                                 .as_deref()
@@ -1541,8 +1498,8 @@ impl RustZone {
                                 .and_then(|toc| toc.modules.iter().find_map(|m| m.find_topic(tid)))
                                 .or_else(|| {
                                     index
+                                        .course(cid)?
                                         .standalone
-                                        .get(&cid)?
                                         .iter()
                                         .find(|t| t.topic_id == tid)
                                         .map(Arc::as_ref)
@@ -1575,9 +1532,7 @@ impl RustZone {
                                 .last_modified_date
                                 .as_deref()
                                 .and_then(crate::api::parse_iso_unix),
-                            Source::Assessment(d) => {
-                                index.assessment_dates.get(&(cid, d.kind, d.id)).copied()
-                            }
+                            Source::Assessment(d) => index.assessment_date(cid, d),
                         });
                         (
                             cid,
@@ -1863,25 +1818,6 @@ impl RustZone {
             s.rebuild_visible_courses();
         });
 
-        let view_toggle = icon_button(
-            "courses/view-mode",
-            match self.state.course_view_mode {
-                CourseViewMode::Grid => "list",
-                CourseViewMode::List => "grid",
-            },
-            match self.state.course_view_mode {
-                CourseViewMode::Grid => "List view",
-                CourseViewMode::List => "Grid view",
-            },
-        )
-        .on_press(|s: &mut RustZone| {
-            s.state.course_view_mode = match s.state.course_view_mode {
-                CourseViewMode::Grid => CourseViewMode::List,
-                CourseViewMode::List => CourseViewMode::Grid,
-            };
-            s.state.save();
-        });
-
         let courses_header = if is_narrow {
             row()
                 .w_full()
@@ -1900,8 +1836,7 @@ impl RustZone {
                         .fill(glass_fill)
                         .border(1.0, glass_rim)
                         .shadow(4.0, 14.0, glass_shadow)
-                        .child(sort_btn)
-                        .child(view_toggle),
+                        .child(sort_btn),
                 )
         } else {
             row()
@@ -1909,24 +1844,13 @@ impl RustZone {
                 .items_center()
                 .justify_between()
                 .gap(12.0)
-                .child(
-                    row()
-                        .items_center()
-                        .gap(8.0)
-                        .child(icon("book", 15.5, rgb(p.accent)))
-                        .child(
-                            text("Courses")
-                                .font(font_ui(15.5, 700.0))
-                                .color(rgb(p.foreground)),
-                        ),
-                )
+                .child(page_title("Courses"))
                 .child(
                     row()
                         .items_center()
                         .gap(6.0)
                         .child(year_bar)
-                        .child(sort_btn)
-                        .child(view_toggle),
+                        .child(sort_btn),
                 )
         };
 
@@ -2001,45 +1925,31 @@ impl RustZone {
                     .child(actions)
             }
         } else {
-            let list_el = match self.state.course_view_mode {
-                CourseViewMode::Grid => self.windowed_rows(
-                    col().w_full().gap(if is_narrow { 10. } else { 16. }),
-                    "dashboard/course-grid".into(),
-                    (0..self.visible_courses_cache.len())
-                        .step_by(card_cols)
-                        .collect(),
-                    240.,
-                    |_, i, _| format!("dashboard/grid/{i}"),
-                    move |s, _, &start| {
-                        let mut r = row().w_full().gap(16.);
-                        let Some(chunk) = s.visible_courses_cache.get(start..) else {
-                            return el();
-                        };
-                        for c in chunk.iter().take(card_cols) {
-                            r = r.child(s.course_card(c, is_narrow));
-                        }
-                        if card_cols == 2 && chunk.len() == 1 {
-                            r = r.child(el().grow(1.).min_w(0.));
-                        }
-                        r
-                    },
-                ),
-                CourseViewMode::List => self.windowed_rows(
-                    col().w_full().gap(8.),
-                    "dashboard/course-list".into(),
-                    (0..self.visible_courses_cache.len()).collect(),
-                    84.,
-                    |_, i, _| format!("dashboard/list/{i}"),
-                    |s, i, _| {
-                        s.visible_courses_cache
-                            .get(i)
-                            .map_or_else(el, |c| s.course_list_row(c))
-                    },
-                ),
-            };
+            let list_el = self.windowed_rows(
+                col().w_full().gap(if is_narrow { 10. } else { 16. }),
+                "dashboard/course-grid".into(),
+                (0..self.visible_courses_cache.len())
+                    .step_by(card_cols)
+                    .collect(),
+                240.,
+                |_, i, _| format!("dashboard/grid/{i}"),
+                move |s, _, &start| {
+                    let mut r = row().w_full().gap(16.);
+                    let Some(chunk) = s.visible_courses_cache.get(start..) else {
+                        return el();
+                    };
+                    for c in chunk.iter().take(card_cols) {
+                        r = r.child(s.course_card(c, is_narrow));
+                    }
+                    if card_cols == 2 && chunk.len() == 1 {
+                        r = r.child(el().grow(1.).min_w(0.));
+                    }
+                    r
+                },
+            );
             col()
                 .w_full()
-                .gap(12.0)
+                .gap(if is_narrow { 12.0 } else { 18.0 })
                 .child(courses_header)
                 .child(list_el)
         };
@@ -2104,6 +2014,8 @@ impl RustZone {
         let mut files_list = col().w_full().gap(2.0);
         let today = local_day(now).unwrap_or_default();
         let mut group = String::new();
+        // Where the group starts, as its rows alternate from there.
+        let mut group_start = 0;
         for (ix, (cid, cname, item)) in derived.content_items.iter().enumerate() {
             let cid = *cid;
             let (tid, title, kind, topic, assessment) = match item {
@@ -2133,6 +2045,7 @@ impl RustZone {
                             .pb(4.),
                     );
                     group = heading;
+                    group_start = ix;
                 }
             }
             // Web pages would all get the browser's icon, so say what they are instead.
@@ -2295,6 +2208,7 @@ impl RustZone {
                     .items_center()
                     .gap(12.)
                     .radius(r_sm())
+                    .fill(file_stripe(ix - group_start))
                     .hover_fill(rgb(p.raised))
                     .cursor(Cursor::Pointer)
                     .on_press(move |s: &mut RustZone| match action {
@@ -2357,50 +2271,38 @@ impl RustZone {
         } else {
             header.gap(10.).flex_wrap()
         };
-        let files_panel = col()
-            .w_full()
-            .px(if is_narrow { 2. } else { 10. })
-            .py(if is_narrow { 12. } else { 20. })
-            .gap(14.0)
-            .radius(r_lg())
-            .continuous_corners()
-            .fill(rgb(p.panel))
-            .border(1.0, divider_subtle())
+        let header = header
             .child(
-                header
-                    .child(
-                        super::lecturer::compact_dropdown_trigger(
-                            "dash/filter",
-                            "filter",
-                            self.dashboard_filter
-                                .as_deref()
-                                .map(super::course::kind_label)
-                                .unwrap_or(if viewport_w < 380. {
-                                    "All"
-                                } else {
-                                    "All content"
-                                }),
-                            self.dashboard_filter_open,
-                        )
-                        .px(if is_narrow { 6. } else { 12. })
-                        .gap(if is_narrow { 4. } else { 8. })
-                        .min_w(0.)
-                        .focusable(true)
-                        .on_press(|s: &mut RustZone| {
-                            s.dashboard_filter_open = !s.dashboard_filter_open
+                super::lecturer::compact_dropdown_trigger(
+                    "dash/filter",
+                    "filter",
+                    self.dashboard_filter
+                        .as_deref()
+                        .map(super::course::kind_label)
+                        .unwrap_or(if viewport_w < 380. {
+                            "All"
+                        } else {
+                            "All content"
                         }),
-                    )
-                    .child(
-                        row()
-                            .items_center()
-                            .shrink_by(0.)
-                            .gap(if is_narrow { 2. } else { 4. })
-                            .child(files_tab_btn(0, "file_text", "New"))
-                            .child(files_tab_btn(1, "clock", "Recent"))
-                            .child(files_tab_btn(2, "star", "Pinned")),
-                    ),
+                    self.dashboard_filter_open,
+                )
+                .px(if is_narrow { 6. } else { 12. })
+                .gap(if is_narrow { 4. } else { 8. })
+                .min_w(0.)
+                .focusable(true)
+                .on_press(|s: &mut RustZone| s.dashboard_filter_open = !s.dashboard_filter_open),
             )
-            .child(files_list);
+            .child(
+                row()
+                    .items_center()
+                    .shrink_by(0.)
+                    .gap(if is_narrow { 2. } else { 4. })
+                    .child(files_tab_btn(0, "file_text", "New"))
+                    .child(files_tab_btn(1, "clock", "Recent"))
+                    .child(files_tab_btn(2, "star", "Pinned")),
+            );
+        let files_panel =
+            section_card_inset(header, vec![files_list], if is_narrow { 2. } else { 10. });
 
         // ── Calendar + Deadlines & Marks panel ───────────────────────────────
         let cal_panel = self.mini_calendar_panel(
@@ -2442,10 +2344,11 @@ impl RustZone {
                         .justify_between()
                         .gap(12.0)
                         .radius(r_sm())
+                        .fill(file_stripe(ix))
                         .hover_fill(rgb(p.raised))
                         .cursor(Cursor::Pointer)
                         .on_press(move |s: &mut RustZone| s.open_announcement(cid, id))
-                        .child(course_tile(cid, "bell"))
+                        .child(self.course_thumb(cid, 52.0, 36.0))
                         .child(
                             col()
                                 .grow(1.0)
@@ -2473,32 +2376,15 @@ impl RustZone {
             }
         }
 
-        let news_panel = col()
-            .w_full()
-            .px(12.0)
-            .py(20.0)
-            .gap(14.0)
-            .radius(r_lg())
-            .continuous_corners()
-            .fill(rgb(p.panel))
-            .border(1.0, divider_subtle())
-            .child(
-                panel_title("news", p.accent, "News").child(
-                    icon_button("dash/all-news", "chevron", "View all announcements")
-                        .mr(-6.0)
-                        .on_press(|s: &mut RustZone| s.set_view(View::Announcements)),
-                ),
-            )
-            .child(news_list);
+        let heading = panel_title("news", p.accent, "News").child(
+            icon_button("dash/all-news", "chevron", "View all announcements")
+                .mr(-6.0)
+                .on_press(|s: &mut RustZone| s.set_view(View::Announcements)),
+        );
+        let news_panel = section_card(heading, vec![news_list]);
 
         // ── Responsive layout: 2-column on wide, clean stack on narrow/half ──
-        let pad_x = if is_narrow {
-            18.0
-        } else if is_wide {
-            32.0
-        } else {
-            24.0
-        };
+        let pad_x = if is_narrow { 18.0 } else { 32.0 };
 
         let content = if is_wide {
             let avail_w = (viewport_w - pad_x * 2.0 - 20.0).max(600.0);
@@ -2522,7 +2408,7 @@ impl RustZone {
                         .w(left_w.round())
                         .shrink_by(0.0)
                         .min_w(0.0)
-                        .gap(22.0)
+                        .gap(CARD_GAP)
                         .child(courses_section)
                         .child(files_panel),
                 )
@@ -2531,27 +2417,27 @@ impl RustZone {
                     col()
                         .grow(1.0)
                         .min_w(0.0)
-                        .gap(22.0)
+                        .gap(CARD_GAP)
                         .child(cal_panel)
                         .child(news_panel),
                 )
         } else {
             col()
                 .w_full()
-                .gap(20.0)
+                .gap(CARD_GAP)
                 .child(courses_section)
                 .child(if !is_narrow {
                     row()
                         .w_full()
                         .items_stretch()
                         // The course cards above split the same way.
-                        .gap(16.0)
+                        .gap(CARD_GAP)
                         .child(
                             col()
                                 .w(0.0)
                                 .grow(1.0)
                                 .min_w(0.0)
-                                .gap(16.0)
+                                .gap(CARD_GAP)
                                 .child(files_panel)
                                 .child(news_panel.grow(1.0)),
                         )
@@ -2559,7 +2445,7 @@ impl RustZone {
                 } else {
                     col()
                         .w_full()
-                        .gap(18.0)
+                        .gap(CARD_GAP)
                         .child(cal_panel)
                         .child(files_panel)
                         .child(news_panel)
@@ -2579,7 +2465,7 @@ impl RustZone {
                     col()
                         .w_full()
                         .px(pad_x)
-                        .pt(if is_narrow { 6.0 } else { 10.0 })
+                        .pt(if is_narrow { 6.0 } else { PAGE_TOP })
                         .pb(if is_narrow { 96.0 } else { 24.0 })
                         .child(content)
                         .child(spacer().h(20.0)),

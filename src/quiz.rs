@@ -992,8 +992,10 @@ impl Client {
     }
 
     /// Saves answers and submits the quiz attempt via Brightspace's `ProcessQuizSubmission` RPC.
-    pub fn quiz_submit(&self, data: &QuizPageData) -> Result<()> {
+    /// `on_saved` runs once the answers are in, just before the attempt itself is submitted.
+    pub fn quiz_submit(&self, data: &QuizPageData, on_saved: impl FnOnce()) -> Result<()> {
         self.quiz_save_page(data, None, true)?;
+        on_saved();
 
         // Brightspace's quiz_confirm_submit_auto.d2l submits via:
         // window.parent.D2L.Rpc.Create('ProcessQuizSubmission', cb)

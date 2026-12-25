@@ -7,11 +7,15 @@ use crate::{
     quiz::{QuizAvailability, QuizSummary},
     theme::palette,
     ui::{
-        breakable_name, button_accent, button_icon_accent, caption, contrast_text, divider_color,
-        divider_subtle, font_ui, glass_tokens, h_divider, icon, icon_button, icon_control, pill,
+        breakable_name, button_accent, button_icon, caption, contrast_text, divider_color,
+        divider_subtle, font_ui, glass_tokens, icon, icon_button, icon_control, pill,
         progress_card, r_lg, r_md, r_sm, rgb, scroll_spec, tint,
     },
-    views::{assignment::assignment_date, display_file_title},
+    views::{
+        assignment::assignment_date,
+        display_file_title,
+        submission::{Fact, banded_panel, fact_strip, fact_value, section_title, titled_panel},
+    },
 };
 use rune::{Color, Cursor, El, SurfaceFit, Tx, col, el, row, text, text_input};
 use std::sync::{Arc, atomic::Ordering};
@@ -192,20 +196,20 @@ impl RustZone {
             .radius(r_md())
             .continuous_corners()
             .fill(if active {
-                tint(p.accent, 0x16)
+                tint(p.foreground, 0x1a)
             } else {
                 rgb(p.panel)
             })
             .border(
                 1.,
                 if active {
-                    tint(p.accent, 0x99)
+                    tint(p.foreground, 0x48)
                 } else {
                     divider_subtle()
                 },
             )
             .hover_fill(rgb(p.raised))
-            .hover_border(tint(p.accent, 0x66))
+            .hover_border(tint(p.foreground, 0x30))
             .cursor(Cursor::Pointer)
             .on_press(move |s: &mut RustZone| {
                 s.content_pane = if sidebar {
@@ -342,84 +346,95 @@ fn pane_icon(id: &'static str, title: &'static str, glyph: El) -> El {
     crate::layout::pane_drag_handle("content", id, title, handle)
 }
 
-fn content_path(index: &ContentIndex, mobile: bool) -> El {
+/// The open folder's name, under the folders it's in.
+fn content_header(index: &ContentIndex) -> El {
     let p = palette();
+    let quiet = tint(p.foreground, 0x98);
     let searching = !index.query.is_empty();
-    let mut trail = row().grow(1.).min_w(0.).items_center().flex_wrap().gap(2.);
-    let root = std::iter::once((None, "All Modules"));
-    let folders = index
-        .path
-        .iter()
-        .rev()
-        .map(|(id, name)| (Some(*id), name.as_str()));
-    for (id, name) in root.chain(folders) {
-        let current = !searching && id == index.module;
-        let key = id.map_or_else(
+    let key = |id: Option<u64>| {
+        id.map_or_else(
             || "content/back-modules".to_owned(),
             |id| format!("content/path/{id}"),
-        );
-        let mut crumb = row()
-            .key(key)
-            .role("button")
-            .focusable(true)
-            .label(name)
-            .help(name)
-            .min_w(0.)
-            .h(if mobile { 34. } else { 28. })
-            .px(5.)
-            .items_center()
-            .gap(6.)
-            .radius(r_sm())
-            .hover_fill(rgb(p.raised))
-            .cursor(Cursor::Pointer)
-            .on_press_tx(move |s: &mut RustZone, tx: &mut rune::Tx| {
-                s.select_module(id);
-                tx.scroll_to_instant("scroll/content-list", 0., 0.);
-            });
-        if id.is_none() {
-            let layers = icon("layers", 13., rgb(p.muted));
-            crumb = crumb.child(if mobile {
-                layers
-            } else {
-                pane_icon("topics", "Topics", layers)
-            });
-        } else {
-            trail = trail.child(icon("chevron", 11., rgb(p.muted)));
-        }
-        trail = trail.child(
-            crumb.child(
-                text(name)
-                    .font(font_ui(12.5, if current { 600. } else { 500. }))
-                    .color(rgb(if current { p.foreground } else { p.muted }))
+        )
+    };
+    let mut folders: Vec<(Option<u64>, &str)> = vec![(None, "All Modules")];
+    folders.extend((index.path.iter().rev()).map(|(id, name)| (Some(*id), name.as_str())));
+    let current = if searching { None } else { folders.pop() };
+
+    let mut header = col().w_full().px(16.).pt(12.).gap(2.);
+    if !folders.is_empty() {
+        let mut trail = row().w_full().mx(-5.).items_center().flex_wrap().gap(1.);
+        for (ix, (id, name)) in folders.into_iter().enumerate() {
+            if ix > 0 {
+                trail = trail.child(icon("chevron", 11., quiet));
+            }
+            trail = trail.child(
+                row()
+                    .key(key(id))
+                    .role("button")
+                    .focusable(true)
+                    .label(name)
+                    .help(name)
                     .min_w(0.)
-                    .truncate(),
-            ),
-        );
+                    .h(26.)
+                    .px(5.)
+                    .items_center()
+                    .radius(r_sm())
+                    .hover_fill(rgb(p.raised))
+                    .cursor(Cursor::Pointer)
+                    .on_press_tx(move |s: &mut RustZone, tx: &mut rune::Tx| s.open_folder(id, tx))
+                    .child(
+                        text(name)
+                            .font(font_ui(12.5, 500.))
+                            .color(quiet)
+                            .min_w(0.)
+                            .truncate(),
+                    ),
+            );
+        }
+        header = header.child(trail);
     }
-    if searching {
-        trail = trail.child(icon("chevron", 11., rgb(p.muted))).child(
-            text("Search results")
-                .font(font_ui(12.5, 600.))
-                .color(rgb(p.foreground)),
-        );
+    let glyph = if searching {
+        "search"
+    } else if index.module.is_some() {
+        "folder_open"
+    } else {
+        "layers"
+    };
+    let name = current.map_or("Search results", |(_, name)| name);
+    let mut title = text(name)
+        .font(font_ui(18., 700.))
+        .color(rgb(p.foreground))
+        .grow(1.)
+        .min_w(0.)
+        .wrap();
+    if let Some((id, _)) = current {
+        title = title.key(key(id));
     }
-    let mut bar = row()
+    let mut line = row()
         .w_full()
+        .min_h(32.)
         .items_center()
-        .pt(8.)
-        .px(if mobile { 7. } else { 11. })
-        .gap(8.)
-        .child(trail);
-    if !mobile && !searching {
+        .gap(10.)
+        .child(pane_icon("topics", "Topics", icon(glyph, 17., quiet)))
+        .child(title);
+    // The search field counts its own results.
+    if !searching && !index.rows.is_empty() {
         let count = index.rows.len();
-        bar = bar.child(crate::ui::count_badge(
-            format!("{count} {}", if count == 1 { "item" } else { "items" }),
-            false,
-        ));
+        line = line.child(
+            text(format!(
+                "{count} {}",
+                if count == 1 { "item" } else { "items" }
+            ))
+            .font(font_ui(12., 400.))
+            .color(quiet)
+            .shrink_by(0.),
+        );
     }
-    bar
+    header.child(line)
 }
 
+/// Finished files have a dimmer name.
 // Reserve the suffix so a long filename still shows its type on narrow screens.
 fn content_filename(tid: u64, title: &str, kind: &str, file: bool, done: bool) -> El {
     let p = palette();
@@ -432,7 +447,12 @@ fn content_filename(tid: u64, title: &str, kind: &str, file: bool, done: bool) -
     } else {
         (title, "")
     };
-    let label = |name: &str| text(name).font(font_ui(13., 500.)).color(rgb(p.foreground));
+    let color = if done {
+        tint(p.foreground, 0xa0)
+    } else {
+        rgb(p.foreground)
+    };
+    let label = |name: &str| text(name).font(font_ui(13., 500.)).color(color);
     let mut line = row().w_full().items_center().child(
         label(stem)
             .shrink()
@@ -447,16 +467,75 @@ fn content_filename(tid: u64, title: &str, kind: &str, file: bool, done: bool) -
                 .shrink_by(0.),
         );
     }
-    if done {
-        line = line.child(
-            el().pl(6.)
-                .shrink_by(0.)
-                .child(icon("check", 12., rgb(p.green))),
-        );
-    }
     line
 }
 
+/// What the panel beside the list is showing.
+fn inspector_header(glyph: El, title: &str) -> El {
+    super::courses::card_band(
+        row()
+            .w_full()
+            .min_h(56.)
+            .shrink_by(0.)
+            .px(16.)
+            .py(10.)
+            .items_center()
+            .gap(10.)
+            .child(pane_icon("inspector", "Preview", glyph))
+            .child(
+                text(breakable_name(title))
+                    .grow(1.)
+                    .min_w(0.)
+                    .font(font_ui(15., 650.))
+                    .color(rgb(palette().foreground))
+                    .wrap(),
+            ),
+    )
+}
+
+/// The bar floating over the bottom of the panel.
+fn inspector_toolbar() -> El {
+    let (fill, rim, shadow) = glass_tokens();
+    row()
+        .key("inspector/toolbar")
+        .h(46.)
+        .px(6.)
+        .items_center()
+        .gap(6.)
+        .radius(23.)
+        .continuous_corners()
+        .fill(fill)
+        .border(1., rim)
+        .shadow(6., 18., shadow)
+}
+
+fn open_button(key: &str) -> El {
+    button_accent(key, "Open")
+        .h(34.)
+        .px(12.)
+        .radius(17.)
+        .justify_center()
+        .child(icon("open", 14., contrast_text(palette().accent)))
+}
+
+/// Plain words from Brightspace on a card of their own.
+fn note_panel(heading: &str, note: &str) -> El {
+    titled_panel(
+        INSPECTOR_PAD,
+        section_title(heading),
+        col().child(
+            text(note)
+                .w_full()
+                .font(font_ui(13., 400.).lh(19.5))
+                .color(rgb(palette().foreground))
+                .wrap()
+                .selectable(true),
+        ),
+    )
+}
+
+/// The space inside the cards beside the list, and around them.
+const INSPECTOR_PAD: f32 = 14.;
 const CONTENT_ROW_HEIGHT: f32 = 55.;
 const PAGE_GAP: f32 = 2.0;
 
@@ -472,6 +551,20 @@ fn inline_raster_width(aspect: f32) -> f32 {
 }
 
 impl RustZone {
+    /// Opens a content folder, or the list of modules, from its top.
+    pub(crate) fn open_folder(&mut self, id: Option<u64>, tx: &mut rune::Tx) {
+        self.select_module(id);
+        tx.scroll_to_instant("scroll/content-list", 0., 0.);
+    }
+
+    /// The open content folder's name and the one it's in, if any.
+    pub(crate) fn open_folder_names(&self) -> Option<(String, Option<String>)> {
+        let mut path = Vec::new();
+        module_path(&self.toc.as_ref()?.modules, self.module?, &mut path)?;
+        let mut names = path.into_iter().map(|(_, name)| name);
+        Some((names.next()?, names.next()))
+    }
+
     pub(crate) fn focus_content_topic(&mut self, tid: u64) {
         fn containing_module(modules: &[crate::api::Module], tid: u64) -> Option<u64> {
             modules.iter().find_map(|m| {
@@ -1211,28 +1304,11 @@ impl RustZone {
                 .radius(r_sm())
                 .continuous_corners()
                 .fill(if all_active {
-                    tint(p.accent, 0x26)
+                    tint(p.foreground, 0x1a)
                 } else {
                     Color::TRANSPARENT
                 })
-                .border(
-                    1.0,
-                    if all_active {
-                        tint(p.accent, 0x55)
-                    } else {
-                        Color::TRANSPARENT
-                    },
-                )
-                .hover_fill(if all_active {
-                    tint(p.accent, 0x30)
-                } else {
-                    tint(p.foreground, 0x10)
-                })
-                .hover_border(if all_active {
-                    tint(p.accent, 0x66)
-                } else {
-                    tint(p.foreground, 0x1c)
-                })
+                .hover_fill(tint(p.foreground, 0x12))
                 .motion(motion::snappy())
                 .cursor(Cursor::Pointer)
                 .on_press(|s: &mut RustZone| s.select_module(None))
@@ -1246,7 +1322,7 @@ impl RustZone {
                             icon(
                                 "layers",
                                 14.,
-                                rgb(if all_active { p.accent } else { p.muted }),
+                                rgb(if all_active { p.foreground } else { p.muted }),
                             ),
                         ))
                         .child(
@@ -1258,11 +1334,7 @@ impl RustZone {
                                     rgb(p.muted)
                                 }),
                         ),
-                )
-                .child(crate::ui::count_badge(
-                    format!("{}", toc.modules.len()),
-                    all_active,
-                )),
+                ),
         ));
 
         let entries = self.content_rows(toc);
@@ -1270,7 +1342,8 @@ impl RustZone {
         let index = index.as_ref().unwrap();
         for m in &toc.modules {
             let mid = m.module_id;
-            let active = !searching && self.module == Some(mid);
+            // The module stays lit while one of its folders is open.
+            let active = !searching && index.path.last().is_some_and(|(id, _)| *id == mid);
             sidebar_items = sidebar_items.child(self.module_tile(
                 mid,
                 &m.title,
@@ -1321,9 +1394,60 @@ impl RustZone {
             )));
         } else {
             let show_tiles = is_mobile || !self.state.sidebar_open;
+            let teaching = self.has_teaching_access(course_id);
+            // Folders with pictures are cards of their own; everything else shares one.
+            let pictured = move |s: &RustZone, id: u64| {
+                show_tiles
+                    && !teaching
+                    && (s.module_banners.contains_key(&id) || s.module_cover(id).is_some())
+            };
+            let cards = entries
+                .iter()
+                .any(|e| matches!(e, Entry::Module(m) if pictured(self, m.module_id)));
+            let last = entries.len() - 1;
+            let look = move |row: El, ix: usize, selected: bool| {
+                let p = palette();
+                let row = row.hover_fill(tint(p.foreground, 0x12));
+                if cards {
+                    return row
+                        .radius(r_md())
+                        .continuous_corners()
+                        .fill(if selected {
+                            tint(p.foreground, 0x1a)
+                        } else {
+                            rgb(p.panel)
+                        })
+                        .border(1.0, divider_subtle());
+                }
+                // Rounded itself, as clipping the card would lose clicks on a list that
+                // just grew.
+                let top = if ix == 0 { r_lg() } else { 0.0 };
+                let bottom = if ix == last { r_lg() } else { 0.0 };
+                let line = if ix == 0 { 0.0 } else { 1.0 };
+                row.corners([top, top, bottom, bottom])
+                    .continuous_corners()
+                    .fill(if selected {
+                        tint(p.foreground, 0x1e)
+                    } else if crate::ui::striped(ix) {
+                        tint(p.foreground, 0x09)
+                    } else {
+                        Color::TRANSPARENT
+                    })
+                    .border_sides([line, 0.0, 0.0, 0.0], divider_subtle())
+            };
+            let sheet = if cards {
+                col().w_full().gap(10.)
+            } else {
+                col()
+                    .w_full()
+                    .radius(r_lg())
+                    .continuous_corners()
+                    .fill(rgb(p.panel))
+                    .border(1.0, divider_subtle())
+            };
             let rows = entries.clone();
             list_col = list_col.child(self.windowed_rows(
-                col().w_full().gap(6.),
+                sheet,
                 format!("content/rows/{course_id}/{:?}", self.module),
                 (0..rows.len()).collect(),
                 CONTENT_ROW_HEIGHT,
@@ -1331,17 +1455,16 @@ impl RustZone {
                 move |s, ix, _| {
                     let entry = &rows[ix];
                     let p = palette();
-                    let selected = ix == s.content_selected;
+                    let selected = !is_mobile && ix == s.content_selected;
                     match entry {
                         Entry::Module(sub) => {
                             let sid = sub.module_id;
-                            if show_tiles && !s.has_teaching_access(course_id)
-                                && (s.module_banners.contains_key(&sid) || s.module_cover(sid).is_some())
+                            if pictured(s, sid)
                             {
                                 return s.module_tile(sid, &sub.title, sub.completion, selected, false);
                             }
                             let count = sub.completion.1;
-                            motion::interactive_row(
+                            motion::interactive_row(look(
                                 row()
                                     .key(format!("entry/mod/{sid}"))
                                     .w_full()
@@ -1350,23 +1473,6 @@ impl RustZone {
                                     .items_center()
                                     .justify_between()
                                     .gap(10.0)
-                                    .radius(r_md())
-                                    .continuous_corners()
-                                    .fill(if selected {
-                                        tint(p.accent, 0x1e)
-                                    } else {
-                                        rgb(p.panel)
-                                    })
-                                    .border(
-                                        1.0,
-                                        if selected {
-                                            tint(p.accent, 0x66)
-                                        } else {
-                                            divider_subtle()
-                                        },
-                                    )
-                                    .hover_fill(rgb(p.raised))
-                                    .hover_border(tint(p.foreground, 0x26))
                                     .cursor(Cursor::Pointer)
                                     .on_press(move |s: &mut RustZone| s.select_module(Some(sid)))
                                     .child(
@@ -1376,12 +1482,7 @@ impl RustZone {
                                             .grow(1.0)
                                             .min_w(0.0)
                                             .child(
-                                                el().size(30.0, 30.0)
-                                                    .radius(r_sm())
-                                                    .continuous_corners()
-                                                    .fill(tint(p.accent, 0x22))
-                                                    .center()
-                                                    .child(icon("folder", 15.0, rgb(p.accent))),
+                                                el().size(30.0, 30.0).shrink_by(0.0).center().child(icon("folder", 18.0, tint(p.foreground, 0xb0))),
                                             )
                                             .child(
                                                 text(sub.title.as_str())
@@ -1400,16 +1501,19 @@ impl RustZone {
                                         row()
                                             .items_center()
                                             .gap(8.0)
-                                            .child(crate::ui::count_badge(
-                                                format!(
+                                            .child(
+                                                text(format!(
                                                     "{count} {}",
                                                     if count == 1 { "item" } else { "items" }
-                                                ),
-                                                selected,
-                                            ))
+                                                ))
+                                                .font(font_ui(12.0, 400.0))
+                                                .color(tint(p.foreground, 0x98)),
+                                            )
                                             .child(icon("chevron", 14.0, rgb(p.muted))),
                                     ),
-                            )
+                                ix,
+                                selected,
+                            ))
                         }
                         Entry::Topic(topic) => {
                             let tid = topic.topic_id;
@@ -1424,7 +1528,7 @@ impl RustZone {
                                 .grow(1.)
                                 .min_w(0.)
                                 .gap(2.)
-                                .child(content_filename(tid, &title, &kind, topic.file(), done));
+                                .child(content_filename(tid, &title, &kind, topic.file(), done && !selected));
                             if searching {
                                 let folder = s.course_search.folder(tid);
                                 let name = folder.rsplit(" / ").next().unwrap_or(folder);
@@ -1459,9 +1563,17 @@ impl RustZone {
                                 || s.content_previews.contains_key(&tid);
                             let peek_has_note = s.note_previews.contains_key(&(course_id, tid));
 
-                            motion::interactive_row(
+                            // Out of the way until the row is pointed at, unless there are notes.
+                            let show_note = is_mobile
+                                || s.note_previews
+                                    .get(&(course_id, tid))
+                                    .and_then(|note| note.as_ref())
+                                    .is_some_and(|note| !note.trim().is_empty());
+
+                            motion::interactive_row(look(
                                 row()
                                     .key(format!("entry/topic/{tid}"))
+                                    .hover_group()
                                     .on_hover_change(move |s: &mut RustZone, inside, tx: &mut rune::Tx| {
                                         if is_mobile {
                                             return;
@@ -1532,23 +1644,6 @@ impl RustZone {
                                     .items_center()
                                     .justify_between()
                                     .gap(10.0)
-                                    .radius(r_md())
-                                    .continuous_corners()
-                                    .fill(if selected {
-                                        tint(p.accent, 0x1e)
-                                    } else {
-                                        rgb(p.panel)
-                                    })
-                                    .border(
-                                        1.0,
-                                        if selected {
-                                            tint(p.accent, 0x66)
-                                        } else {
-                                            divider_subtle()
-                                        },
-                                    )
-                                    .hover_fill(rgb(p.raised))
-                                    .hover_border(tint(p.foreground, 0x26))
                                     .cursor(Cursor::Pointer)
                                     .on_press(move |s: &mut RustZone| {
                                         s.content_pane = ContentPane::Topics;
@@ -1592,6 +1687,7 @@ impl RustZone {
                                             "file_text",
                                             "Topic notes",
                                         )
+                                        .group_opacity(if show_note { 1.0 } else { 0.0 }, 1.0)
                                         .on_press(
                                             move |s: &mut RustZone| {
                                                 s.open_note_editor(
@@ -1602,7 +1698,9 @@ impl RustZone {
                                             },
                                         ),
                                     ),
-                            )
+                                ix,
+                                selected,
+                            ))
                         }
                     }
                 },
@@ -1628,11 +1726,12 @@ impl RustZone {
                 }
             })
             .child(list_col);
-        let middle = col()
-            .grow(1.)
-            .min_h(0.)
-            .child(content_path(index, is_mobile))
-            .child(search);
+        let mut middle = col().grow(1.).min_h(0.);
+        // A phone's header already says which folder is open.
+        if !is_mobile {
+            middle = middle.child(content_header(index));
+        }
+        let middle = middle.child(search);
         if is_mobile {
             return middle.w_full().child(self.attach_pull_to_refresh(list));
         }
@@ -1672,256 +1771,44 @@ impl RustZone {
         )
     }
 
+    /// An assignment beside the list, in the same cards as its own page.
     fn inline_assignment(
         &self,
         tid: u64,
         detail: &api::AssignmentDetail,
         instructions: Option<&Arc<crate::reader::Document>>,
         submit: &AssignmentSubmitState,
+        width: f32,
     ) -> El {
         let p = palette();
+        self.request_file_icons(&submit.selected_files, detail);
         let has_feedback =
             detail.feedback_text.is_some() || !detail.feedback_attachments.is_empty();
-
-        let badge = |glyph: &str, value: &str, color: u32| {
-            row()
-                .items_center()
-                .gap(5.0)
-                .px(8.0)
-                .py(4.0)
-                .radius(r_sm())
-                .fill(tint(color, 0x20))
-                .child(icon(glyph, 12.5, rgb(color)))
-                .child(
-                    text(value.to_owned())
-                        .font(font_ui(11.5, 600.0))
-                        .color(rgb(color)),
-                )
-        };
-
-        let mut badges =
-            row()
-                .w_full()
-                .items_center()
-                .gap(6.0)
-                .flex_wrap()
-                .child(if detail.submitted {
-                    badge("check", "Submitted", p.green)
-                } else {
-                    badge("upload", "Not submitted", p.foreground)
-                });
-        if let Some(date) = &detail.due_date {
-            badges = badges.child(badge(
-                "calendar",
-                &format!("Due {}", assignment_date(date)),
-                p.yellow,
-            ));
-        }
-        if let Some(score) = &detail.score {
-            badges = badges.child(badge("grade", &format!("Grade {score}"), p.accent));
-        }
-        if let Some(date) = &detail.feedback_date
-            && !has_feedback
-        {
-            badges = badges.child(badge(
-                "discussion",
-                &format!("Feedback {}", assignment_date(date)),
-                p.blue,
-            ));
-        }
-
         let mut body = col()
             .key(format!("inspector/assignment/{tid}"))
             .w_full()
-            .gap(12.0)
-            .child(badges);
-
+            .gap(14.0)
+            .child(super::assignment::summary(
+                detail,
+                detail.feedback_date.as_deref().filter(|_| !has_feedback),
+                api::now_unix_secs(),
+                INSPECTOR_PAD,
+                width,
+            ));
         if has_feedback {
-            let mut fb_hdr = row()
-                .w_full()
-                .items_center()
-                .gap(6.0)
-                .flex_wrap()
-                .child(icon("discussion", 14.0, rgb(p.green)))
-                .child(
-                    text("Feedback")
-                        .font(font_ui(13.0, 650.0))
-                        .color(rgb(p.foreground)),
-                );
-            if let Some(date) = &detail.feedback_date {
-                fb_hdr = fb_hdr.child(caption(assignment_date(date)));
-            }
-            let mut fb = col()
-                .w_full()
-                .padding(12.0)
-                .gap(8.0)
-                .radius(r_md())
-                .continuous_corners()
-                .fill(tint(p.green, 0x0c))
-                .border(1.0, tint(p.green, 0x32))
-                .child(fb_hdr);
-            if let Some(txt) = &detail.feedback_text {
-                fb = fb.child(
-                    text(txt.as_str())
-                        .w_full()
-                        .font(font_ui(12.5, 400.0).lh(18.5))
-                        .color(rgb(p.foreground))
-                        .wrap()
-                        .selectable(true),
-                );
-            }
-            if !detail.feedback_attachments.is_empty() {
-                let mut atts = col().w_full().gap(5.0);
-                for (ix, att) in detail.feedback_attachments.iter().enumerate() {
-                    let name = att.name.clone();
-                    let url = att.url.clone();
-                    atts = atts.child(motion::interactive(
-                        row()
-                            .key(format!("inspector/assign-fb/{tid}/{ix}"))
-                            .w_full()
-                            .px(10.0)
-                            .py(7.0)
-                            .items_center()
-                            .gap(8.0)
-                            .radius(r_sm())
-                            .continuous_corners()
-                            .fill(rgb(p.panel))
-                            .border(1.0, tint(p.green, 0x32))
-                            .hover_fill(rgb(p.raised))
-                            .cursor(Cursor::Pointer)
-                            .on_press(move |s: &mut RustZone| {
-                                s.open_assignment_file(name.clone(), url.clone(), false);
-                            })
-                            .child(icon("file_text", 13.5, rgb(p.green)))
-                            .child(
-                                text(breakable_name(&att.name))
-                                    .grow(1.0)
-                                    .min_w(0.0)
-                                    .font(font_ui(12.5, 500.0))
-                                    .color(rgb(p.foreground))
-                                    .wrap(),
-                            ),
-                    ));
-                }
-                fb = fb.child(atts);
-            }
-            body = body.child(fb);
+            body = body.child(self.feedback_panel(detail, INSPECTOR_PAD));
         }
-
-        if !detail.rubrics.is_empty() {
-            let mut rubrics = col().w_full().gap(6.0);
-            for report in &detail.rubrics {
-                let mut hdr = row()
-                    .w_full()
-                    .items_center()
-                    .justify_between()
-                    .gap(8.0)
-                    .child(
-                        text(report.name.as_str())
-                            .grow(1.0)
-                            .min_w(0.0)
-                            .font(font_ui(12.5, 600.0))
-                            .color(rgb(p.foreground))
-                            .wrap(),
-                    );
-                if !report.overall.trim().is_empty() {
-                    hdr = hdr.child(pill(report.overall.trim(), p.accent));
-                }
-                let mut card = col()
-                    .w_full()
-                    .padding(12.0)
-                    .gap(4.0)
-                    .radius(r_md())
-                    .continuous_corners()
-                    .fill(rgb(p.panel))
-                    .border(1.0, divider_subtle())
-                    .child(hdr);
-                if !report.rows.is_empty() {
-                    let n = report.rows.len();
-                    card = card.child(caption(format!(
-                        "{n} {} — click Open to view full rubric",
-                        if n == 1 { "criterion" } else { "criteria" }
-                    )));
-                }
-                rubrics = rubrics.child(card);
-            }
-            body = body.child(rubrics);
+        for (ix, report) in detail.rubrics.iter().enumerate() {
+            body = body.child(crate::rubric::report_view(report, width, ix, None));
         }
-
         if let Some(doc) = instructions {
-            body = body.child(
-                col()
-                    .w_full()
-                    .padding(12.0)
-                    .gap(10.0)
-                    .radius(r_md())
-                    .continuous_corners()
-                    .fill(rgb(p.panel))
-                    .border(1.0, divider_subtle())
-                    .child(caption("Instructions"))
-                    .child(h_divider())
-                    .child(self.render_doc_blocks(doc, 13.0)),
-            );
+            body = body.child(titled_panel(
+                INSPECTOR_PAD,
+                section_title("Instructions"),
+                col().child(self.render_doc_blocks(doc, 13.0)),
+            ));
         } else if !detail.instructions_text.trim().is_empty() {
-            body = body.child(
-                col()
-                    .w_full()
-                    .padding(12.0)
-                    .gap(8.0)
-                    .radius(r_md())
-                    .continuous_corners()
-                    .fill(rgb(p.panel))
-                    .border(1.0, divider_subtle())
-                    .child(caption("Instructions"))
-                    .child(
-                        text(detail.instructions_text.trim())
-                            .w_full()
-                            .font(font_ui(12.5, 400.0).lh(19.0))
-                            .color(rgb(p.foreground))
-                            .wrap()
-                            .selectable(true),
-                    ),
-            );
-        }
-
-        let info_fields: Vec<(&str, &str)> = [
-            ("Submission type", detail.submission_type.trim()),
-            ("Allowed files", detail.allowed_files.trim()),
-            ("Submissions", detail.submissions_rule.trim()),
-        ]
-        .into_iter()
-        .filter(|(_, v)| !v.is_empty())
-        .collect();
-        if !info_fields.is_empty() {
-            let mut card = col()
-                .w_full()
-                .radius(r_md())
-                .continuous_corners()
-                .fill(rgb(p.panel))
-                .border(1.0, divider_subtle())
-                .clip_rounded(r_md());
-            for (ix, (label, value)) in info_fields.into_iter().enumerate() {
-                let mut r = row()
-                    .w_full()
-                    .flex_wrap()
-                    .px(12.0)
-                    .py(9.0)
-                    .items_center()
-                    .justify_between()
-                    .gap(8.0)
-                    .child(text(label).font(font_ui(12.0, 400.0)).color(rgb(p.muted)))
-                    .child(
-                        text(value)
-                            .font(font_ui(12.0, 600.0))
-                            .color(rgb(p.foreground))
-                            .wrap(),
-                    );
-                if ix > 0 {
-                    r = r.border_sides([1.0, 0.0, 0.0, 0.0], divider_subtle());
-                }
-                card = card.child(r);
-            }
-            body = body.child(card);
+            body = body.child(note_panel("Instructions", detail.instructions_text.trim()));
         }
 
         // Submission card (drop zone, file picker, attached files, comment, submit)
@@ -1978,22 +1865,7 @@ impl RustZone {
 
         let mut sub_card = col()
             .key(format!("inspector/assign-form/{tid}"))
-            .w_full()
-            .padding(12.0)
             .gap(10.0)
-            .radius(r_lg())
-            .continuous_corners()
-            .fill(rgb(p.panel))
-            .border(1.0, divider_subtle())
-            .child(
-                text(if detail.submitted {
-                    "New submission"
-                } else {
-                    "Your submission"
-                })
-                .font(font_ui(13.5, 650.0))
-                .color(rgb(p.foreground)),
-            )
             .child(drop_zone);
 
         if !submit.selected_files.is_empty() {
@@ -2102,37 +1974,34 @@ impl RustZone {
             && submit.error.is_none()
             && comment_empty;
         if !collapsed || submit.drop_hover {
-            body = body.child(sub_card);
+            body = body.child(titled_panel(
+                INSPECTOR_PAD,
+                section_title(if detail.submitted {
+                    "New submission"
+                } else {
+                    "Your submission"
+                }),
+                sub_card,
+            ));
         }
 
         if detail.submitted || !detail.submissions.is_empty() {
-            let course_id = detail.course_id;
-            let folder_id = detail.id;
-            let mut sub_hdr = row()
+            let mut heading = row()
                 .w_full()
                 .items_center()
-                .justify_between()
-                .flex_wrap()
                 .gap(8.0)
-                .child(
-                    text(if detail.submissions.is_empty() {
-                        "SUBMISSIONS".to_owned()
-                    } else {
-                        format!("SUBMISSIONS ({})", detail.submissions.len())
-                    })
-                    .font(font_ui(11.0, 700.0))
-                    .color(rgb(p.muted)),
-                );
+                .child(section_title("History").grow(1.0));
             if collapsed {
-                sub_hdr = sub_hdr.child(
-                    button_icon_accent(
+                heading = heading.child(
+                    button_icon(
                         format!("inspector/assign-show-form/{tid}"),
-                        "upload",
+                        "send",
                         "New submission",
                     )
                     .h(30.0)
                     .px(10.0)
                     .justify_center()
+                    .shrink_by(0.0)
                     .on_press(move |s: &mut RustZone| {
                         if let Some(ContentPreview::Assignment { submit, .. }) =
                             s.content_previews.get_mut(&tid)
@@ -2142,466 +2011,189 @@ impl RustZone {
                     }),
                 );
             }
-            let mut history: Vec<_> = detail.submissions.iter().enumerate().collect();
-            let dated = history.iter().all(|(_, sub)| {
-                sub.submission_date
-                    .as_deref()
-                    .and_then(api::parse_iso_unix)
-                    .is_some()
-            });
-            history.sort_by_cached_key(|(_, sub)| {
-                let timestamp = if dated {
-                    sub.submission_date.as_deref().and_then(api::parse_iso_unix)
-                } else {
-                    None
-                };
-                std::cmp::Reverse((timestamp, sub.id))
-            });
-
-            let mut subs = col()
-                .w_full()
-                .radius(r_md())
-                .continuous_corners()
-                .fill(rgb(p.panel))
-                .border(1.0, divider_subtle())
-                .clip_rounded(r_md());
-            for (pos, (s_ix, sub)) in history.into_iter().enumerate() {
-                let sub_id = sub.id;
-                let mut item = col().w_full().px(12.0).py(9.0).gap(6.0);
-                if pos > 0 {
-                    item = item.border_sides([1.0, 0.0, 0.0, 0.0], divider_subtle());
-                }
-                if let Some(date) = &sub.submission_date {
-                    let mut hdr = row()
-                        .w_full()
-                        .items_center()
-                        .gap(6.0)
-                        .flex_wrap()
-                        .child(caption(assignment_date(date)));
-                    if pos == 0 {
-                        hdr = hdr.child(pill("Latest", p.accent));
-                    }
-                    item = item.child(hdr);
-                }
-                if !sub.comment_text.trim().is_empty() {
-                    item = item.child(
-                        text(sub.comment_text.trim())
-                            .w_full()
-                            .font(font_ui(12.0, 400.0))
-                            .color(rgb(p.muted))
-                            .wrap()
-                            .selectable(true),
-                    );
-                }
-                for (f_ix, file) in sub.files.iter().enumerate() {
-                    let fid = file.file_id;
-                    let name_open = file.file_name.clone();
-                    let name_dl = file.file_name.clone();
-                    let url_open = file.download_url.clone();
-                    let url_dl = file.download_url.clone();
-                    let mut file_row = row()
-                        .key(format!("inspector/assign-sub/{tid}/{s_ix}/{f_ix}"))
-                        .on_secondary_press_local(crate::context_menu::submission_handler(
-                            file.file_name.clone(),
-                            file.download_url.clone(),
-                            [course_id, folder_id, sub_id, fid],
-                        ))
-                        .has_popup(rune::HasPopup::Menu)
-                        .w_full()
-                        .px(8.0)
-                        .py(6.0)
-                        .items_center()
-                        .justify_between()
-                        .gap(8.0)
-                        .radius(r_sm())
-                        .fill(rgb(p.raised))
-                        .hover_fill(tint(p.accent, 0x16))
-                        .cursor(Cursor::Pointer)
-                        .on_press(move |s: &mut RustZone| {
-                            if let Some(url) = &url_open {
-                                s.open_assignment_file(name_open.clone(), url.clone(), false);
-                            } else {
-                                s.open_submission_file(
-                                    course_id,
-                                    folder_id,
-                                    sub_id,
-                                    fid,
-                                    name_open.clone(),
-                                    false,
-                                );
-                            }
-                        })
-                        .child(
-                            row()
-                                .grow(1.0)
-                                .min_w(0.0)
-                                .items_center()
-                                .gap(6.0)
-                                .child(icon("file_text", 13.0, rgb(p.accent)))
-                                .child(
-                                    text(breakable_name(&file.file_name))
-                                        .grow(1.0)
-                                        .min_w(0.0)
-                                        .font(font_ui(12.5, 500.0))
-                                        .color(rgb(p.foreground))
-                                        .wrap(),
-                                ),
-                        );
-                    let mut right = row().items_center().gap(4.0);
-                    if file.size > 0 {
-                        right = right.child(caption(cache::format_bytes(file.size)));
-                    }
-                    right = right.child(
-                        icon_button(
-                            format!("inspector/assign-sub-dl/{tid}/{s_ix}/{f_ix}"),
-                            "download",
-                            "Download to Downloads",
-                        )
-                        .on_press(move |s: &mut RustZone| {
-                            if let Some(url) = &url_dl {
-                                s.open_assignment_file(name_dl.clone(), url.clone(), true);
-                            } else {
-                                s.open_submission_file(
-                                    course_id,
-                                    folder_id,
-                                    sub_id,
-                                    fid,
-                                    name_dl.clone(),
-                                    true,
-                                );
-                            }
-                        }),
-                    );
-                    file_row = file_row.child(right);
-                    item = item.child(motion::interactive(file_row));
-                    if let Some(info) = &file.turnitin {
-                        let mut reports = row().w_full().items_center().flex_wrap().gap(6.0).child(
-                            text("Turnitin")
-                                .font(font_ui(11.5, 600.0))
-                                .color(rgb(p.muted)),
-                        );
-                        if let Some(score) = info.similarity {
-                            reports = reports.child(pill(format!("{score}% similarity"), p.blue));
-                        } else if info.pending {
-                            reports = reports.child(pill("Pending", p.muted));
-                        }
-                        item = item.child(reports);
-                    }
-                }
-                subs = subs.child(item);
-            }
-            let mut section = col().w_full().gap(6.0).child(sub_hdr);
-            if !detail.submissions.is_empty() {
-                section = section.child(subs);
-            }
-            body = body.child(section);
+            body = body.child(banded_panel(
+                INSPECTOR_PAD,
+                heading,
+                self.submission_history(None, detail, false, INSPECTOR_PAD),
+            ));
         }
 
+        let details: Vec<_> = [
+            ("Type", detail.submission_type.trim()),
+            ("Allowed files", detail.allowed_files.trim()),
+            ("Submissions", detail.submissions_rule.trim()),
+        ]
+        .into_iter()
+        .filter(|(_, value)| !value.is_empty())
+        .map(|(name, value)| (name, fact_value(value, rgb(p.foreground)), None))
+        .collect();
+        if !details.is_empty() {
+            body = body.child(fact_strip(details, INSPECTOR_PAD, width));
+        }
         body
     }
 
-    fn inline_quiz(&self, tid: u64, s: &QuizSummary) -> El {
+    /// A quiz beside the list, in the same cards as its own page.
+    fn inline_quiz(&self, tid: u64, s: &QuizSummary, width: f32) -> El {
         let p = palette();
-        let time_str = s
-            .time_limit_minutes
-            .map(|m| format!("{m} min"))
-            .unwrap_or_else(|| "Unlimited".into());
-        let attempts_str = if s.unlimited_attempts {
-            format!("{} / ∞", s.completed_attempts)
-        } else {
-            format!(
-                "{} / {}",
-                s.completed_attempts,
-                s.attempts_allowed.unwrap_or(1)
-            )
-        };
-        let due_str = s.due_date.as_deref().map(assignment_date);
-
-        let status_pill = if s.in_progress_attempt_id.is_some() {
-            pill("In progress", p.yellow)
+        let plain = |value: String| fact_value(value, rgb(p.foreground));
+        let (status, color) = if s.in_progress_attempt_id.is_some() {
+            ("In progress", p.yellow)
         } else {
             match s.availability {
-                QuizAvailability::Open => pill("Ready", p.green),
-                QuizAvailability::NotYetOpen => pill("Opens later", p.yellow),
-                QuizAvailability::Closed => pill("Closed", p.red),
-                QuizAvailability::Inactive => pill("Unavailable", p.muted),
-                QuizAvailability::NoAttemptsLeft => pill("Completed", p.muted),
+                QuizAvailability::Open => ("Open", p.green),
+                QuizAvailability::NotYetOpen => ("Opens later", p.yellow),
+                QuizAvailability::Closed => ("Closed", p.red),
+                QuizAvailability::Inactive => ("Unavailable", p.foreground),
+                QuizAvailability::NoAttemptsLeft => ("Completed", p.foreground),
             }
         };
-
-        let mut badges = row()
-            .w_full()
-            .items_center()
-            .gap(6.0)
-            .flex_wrap()
-            .child(status_pill);
-        if s.retake_incorrect_only {
-            badges = badges.child(pill("Retake incorrect only", p.yellow));
+        let mut facts: Vec<Fact> = vec![("Status", fact_value(status, rgb(color)), None)];
+        match (s.start_date.as_deref(), s.end_date.as_deref()) {
+            (Some(start), _) if s.availability == QuizAvailability::NotYetOpen => {
+                facts.push(("Opens", plain(assignment_date(start)), None));
+            }
+            (_, Some(end)) if s.availability == QuizAvailability::Closed => {
+                facts.push(("Closed", plain(assignment_date(end)), None));
+            }
+            _ => {}
         }
-        if s.requires_password {
-            badges = badges.child(pill("Password required", p.red));
+        if let Some(due) = s.due_date.as_deref() {
+            facts.push(("Due", plain(assignment_date(due)), None));
         }
         if let Some(grade) = &s.overall_grade {
-            badges = badges.child(
-                row()
-                    .items_center()
-                    .gap(5.0)
-                    .px(8.0)
-                    .py(4.0)
-                    .radius(r_sm())
-                    .fill(tint(p.accent, 0x20))
-                    .child(icon("grade", 12.5, rgb(p.accent)))
-                    .child(
-                        text(format!("Grade {grade}"))
-                            .font(font_ui(11.5, 600.0))
-                            .color(rgb(p.accent)),
-                    ),
-            );
+            facts.push(("Grade", fact_value(grade.as_str(), rgb(p.green)), None));
         }
-
-        let info_row = |label: &str, value: String, top_border: bool| {
-            let mut r = row()
-                .w_full()
-                .flex_wrap()
-                .px(12.0)
-                .py(9.0)
-                .items_center()
-                .justify_between()
-                .gap(8.0)
-                .child(text(label).font(font_ui(12.0, 400.0)).color(rgb(p.muted)))
-                .child(
-                    text(value)
-                        .font(font_ui(12.0, 600.0))
-                        .color(rgb(p.foreground))
-                        .wrap(),
-                );
-            if top_border {
-                r = r.border_sides([1.0, 0.0, 0.0, 0.0], divider_subtle());
-            }
-            r
+        let taken = s.completed_attempts;
+        let attempts = if s.unlimited_attempts {
+            format!("{taken} taken, unlimited")
+        } else {
+            format!("{taken} of {} taken", s.attempts_allowed.unwrap_or(1))
         };
-
-        let mut meta_card = col()
-            .w_full()
-            .radius(r_md())
-            .continuous_corners()
-            .fill(rgb(p.panel))
-            .border(1.0, divider_subtle())
-            .clip_rounded(r_md())
-            .child(info_row("Time limit", time_str, false))
-            .child(info_row("Attempts", attempts_str, true));
-        if let Some(due) = due_str {
-            meta_card = meta_card.child(info_row("Due", due, true));
+        facts.push(("Attempts", plain(attempts), None));
+        let limit = s
+            .time_limit_minutes
+            .map_or_else(|| "None".into(), |m| format!("{m} min"));
+        facts.push(("Time limit", plain(limit), None));
+        if s.retake_incorrect_only {
+            facts.push(("Retake", plain("Incorrect answers only".into()), None));
         }
         if let Some(n) = s.retake_questions_count {
-            meta_card = meta_card.child(info_row("Questions to answer", n.to_string(), true));
+            facts.push(("Questions to answer", plain(n.to_string()), None));
         }
-        if matches!(
-            s.availability,
-            QuizAvailability::NotYetOpen | QuizAvailability::Closed
-        ) {
-            let avail = match (s.start_date.as_deref(), s.end_date.as_deref()) {
-                (Some(start), _) if s.availability == QuizAvailability::NotYetOpen => {
-                    format!("Opens {}", assignment_date(start))
-                }
-                (_, Some(end)) => format!("Closed {}", assignment_date(end)),
-                _ => String::new(),
-            };
-            if !avail.is_empty() {
-                meta_card = meta_card.child(info_row("Availability", avail, true));
-            }
+        if s.requires_password {
+            facts.push(("Password", fact_value("Required", rgb(p.red)), None));
         }
 
         let mut body = col()
             .key(format!("inspector/quiz/{tid}"))
             .w_full()
-            .gap(12.0)
-            .child(badges)
-            .child(meta_card);
-
-        let desc = s.description.trim();
-        let instr = s.instructions.trim();
+            .gap(14.0)
+            .child(fact_strip(facts, INSPECTOR_PAD, width));
+        let (desc, instr) = (s.description.trim(), s.instructions.trim());
         if !desc.is_empty() && desc != instr {
-            body = body.child(
-                col()
-                    .w_full()
-                    .padding(12.0)
-                    .gap(6.0)
-                    .radius(r_md())
-                    .continuous_corners()
-                    .fill(rgb(p.panel))
-                    .border(1.0, divider_subtle())
-                    .child(caption("Description"))
-                    .child(
-                        text(desc)
-                            .w_full()
-                            .font(font_ui(12.5, 400.0).lh(19.0))
-                            .color(rgb(p.foreground))
-                            .wrap()
-                            .selectable(true),
-                    ),
-            );
+            body = body.child(note_panel("Description", desc));
         }
         if !instr.is_empty() {
-            body = body.child(
-                col()
-                    .w_full()
-                    .padding(12.0)
-                    .gap(6.0)
-                    .radius(r_md())
-                    .continuous_corners()
-                    .fill(rgb(p.panel))
-                    .border(1.0, divider_subtle())
-                    .child(caption("Instructions"))
-                    .child(
-                        text(instr)
-                            .w_full()
-                            .font(font_ui(12.5, 400.0).lh(19.0))
-                            .color(rgb(p.foreground))
-                            .wrap()
-                            .selectable(true),
-                    ),
-            );
+            body = body.child(note_panel("Instructions", instr));
         }
 
         if !s.attempts.is_empty() {
-            let mut att_hdr = row()
-                .w_full()
-                .px(2.0)
-                .items_center()
-                .justify_between()
-                .child(
-                    text("ATTEMPTS")
-                        .font(font_ui(11.0, 700.0))
-                        .color(rgb(p.muted)),
-                );
-            if let Some(overall) = &s.overall_grade {
-                att_hdr = att_hdr.child(
-                    text(overall.as_str())
-                        .font(font_ui(11.5, 700.0))
-                        .color(rgb(p.accent)),
-                );
-            }
-            let mut att_card = col()
-                .w_full()
-                .radius(r_md())
-                .continuous_corners()
-                .fill(rgb(p.panel))
-                .border(1.0, divider_subtle())
-                .clip_rounded(r_md());
             let (course_id, quiz_id) = (s.course_id, s.quiz_id);
-            for (ix, att) in s.attempts.iter().enumerate() {
-                let ai = att.attempt_id;
-                let in_prog = att.in_progress;
-                let mut att_row = row()
-                    .key(format!("inspector/quiz-attempt/{tid}/{ai}"))
+            let mut attempts = col().w_full();
+            for (ix, attempt) in s.attempts.iter().enumerate() {
+                let id = attempt.attempt_id;
+                let running = attempt.in_progress;
+                let (mark, color) = if running {
+                    ("In progress", rgb(p.yellow))
+                } else if attempt.score.is_empty() {
+                    ("Not marked yet", tint(p.foreground, 0x98))
+                } else {
+                    (attempt.score.as_str(), rgb(p.foreground))
+                };
+                let bottom = if ix + 1 == s.attempts.len() {
+                    r_lg()
+                } else {
+                    0.0
+                };
+                let line = if ix > 0 { 1.0 } else { 0.0 };
+                let mut item = row()
+                    .key(format!("inspector/quiz-attempt/{tid}/{id}"))
+                    .role("button")
+                    .focusable(true)
                     .w_full()
-                    .px(12.0)
-                    .py(9.0)
+                    .min_h(44.0)
+                    .px(INSPECTOR_PAD)
+                    .py(8.0)
                     .items_center()
-                    .justify_between()
-                    .gap(8.0)
-                    .hover_fill(rgb(p.raised))
+                    .gap(12.0)
+                    .corners([0.0, 0.0, bottom, bottom])
+                    .continuous_corners()
+                    .border_sides([line, 0.0, 0.0, 0.0], divider_subtle())
+                    .hover_fill(tint(p.foreground, 0x12))
                     .cursor(Cursor::Pointer)
                     .on_press(move |s: &mut RustZone| {
-                        if in_prog {
+                        if running {
                             s.open_quiz(course_id, quiz_id);
                         } else {
-                            s.open_quiz_view(course_id, quiz_id, Some(ai));
+                            s.open_quiz_view(course_id, quiz_id, Some(id));
                         }
                     })
                     .child(
-                        text(att.label.as_str())
+                        text(attempt.label.as_str())
                             .grow(1.0)
                             .min_w(0.0)
-                            .font(font_ui(12.5, 500.0))
+                            .font(font_ui(13.0, 500.0))
                             .color(rgb(p.foreground))
                             .wrap(),
                     )
-                    .child(if in_prog {
-                        pill("In progress", p.yellow)
-                    } else if !att.score.is_empty() {
-                        pill(att.score.as_str(), p.green)
-                    } else {
-                        caption("View")
-                    });
-                if ix > 0 {
-                    att_row = att_row.border_sides([1.0, 0.0, 0.0, 0.0], divider_subtle());
+                    .child(text(mark).font(font_ui(13.0, 600.0)).color(color));
+                if crate::ui::striped(ix) {
+                    item = item.fill(tint(p.foreground, 0x07));
                 }
-                att_card = att_card.child(att_row);
+                attempts = attempts.child(motion::interactive(item));
             }
-            body = body.child(col().w_full().gap(6.0).child(att_hdr).child(att_card));
+            body = body.child(banded_panel(
+                INSPECTOR_PAD,
+                section_title("Attempts"),
+                attempts,
+            ));
         }
-
         body
     }
 
     fn inline_archive(&self, tid: u64, listing: &preview::archive::Listing) -> El {
-        use preview::archive::Entry;
-        let count = listing.files;
-        let summary = row()
-            .w_full()
-            .items_center()
-            .justify_between()
-            .child(caption(format!(
-                "{count} {}",
-                if count == 1 { "file" } else { "files" }
-            )))
-            .child(caption(cache::format_bytes(listing.bytes)));
+        let lines = listing.tree(&Default::default());
+        let last = lines.len().saturating_sub(1);
         let list = self.windowed_rows(
             col().w_full(),
             format!("archive/{tid}"),
-            (0..listing.rows.len()).collect(),
-            34.,
+            lines,
+            36.,
             move |_, ix, _| format!("archive/{tid}/{ix}"),
-            move |s, ix, _| {
+            move |s, ix, line| {
                 let Some(ContentPreview::Archive(listing)) = s.content_previews.get(&tid) else {
                     return el();
                 };
-                let Some(entry) = listing.rows.get(ix) else {
-                    return el();
-                };
-                let p = palette();
-                let line = row()
+                let bottom = if ix == last { r_lg() } else { 0. };
+                let item = super::preview::archive_line(listing, line, INSPECTOR_PAD, false, None)
                     .key(format!("archive/{tid}/{ix}"))
-                    .w_full()
-                    .h(34.)
-                    .gap(8.)
-                    .items_center();
-                match entry {
-                    Entry::Folder(path) => line
-                        .help(path.clone())
-                        .child(icon("folder", 15., rgb(p.accent)))
-                        .child(
-                            text(path.as_str())
-                                .font(font_ui(12., 600.))
-                                .color(rgb(p.foreground))
-                                .min_w(0.)
-                                .truncate(),
-                        ),
-                    Entry::File { name, size, .. } => {
-                        let kind = name
-                            .rsplit_once('.')
-                            .map_or(String::new(), |(_, ext)| ext.to_ascii_uppercase());
-                        let (glyph, color) = super::kind_icon_and_color(&kind);
-                        line.help(name.clone())
-                            .child(icon(glyph, 15., rgb(color)))
-                            .child(
-                                text(name.as_str())
-                                    .font(font_ui(12., 400.))
-                                    .color(rgb(p.foreground))
-                                    .grow(1.)
-                                    .min_w(0.)
-                                    .truncate(),
-                            )
-                            .child(caption(cache::format_bytes(*size)).shrink_by(0.))
-                    }
+                    .h(36.)
+                    .corners([0., 0., bottom, bottom])
+                    .continuous_corners();
+                if crate::ui::striped(ix) {
+                    item.fill(tint(palette().foreground, 0x09))
+                } else {
+                    item
                 }
             },
         );
-        col().w_full().gap(6.).child(summary).child(list)
+        banded_panel(
+            INSPECTOR_PAD,
+            super::preview::archive_summary(listing),
+            list,
+        )
     }
-
     fn content_inspector_pane(
         &self,
         entries: &[Entry],
@@ -2617,7 +2209,7 @@ impl RustZone {
                 .h_full()
                 .min_w(0.0)
                 .min_h(0.0)
-                .fill(rgb(p.panel));
+                .fill(rgb(p.background));
         };
 
         let mut pane = col()
@@ -2626,48 +2218,36 @@ impl RustZone {
             .h_full()
             .min_w(0.0)
             .min_h(0.0)
-            .fill(rgb(p.panel))
+            .fill(rgb(p.background))
             .on_press(|s: &mut RustZone| {
                 s.content_pane = ContentPane::Inspector;
             });
 
+        // Clear the centered course navigation on narrower desktop windows.
+        let nav_width = if self.has_teaching_access(course_id) {
+            612.
+        } else {
+            504.
+        };
+        let bottom = if viewport_w - pane_width - nav_width < 380. {
+            94.
+        } else {
+            20.
+        };
         match entry {
             Entry::Module(m) => {
                 let mid = m.module_id;
-                let open = button_accent("inspector/open-mod", "Open module")
-                    .shrink_by(0.)
+                let open = open_button("inspector/open-mod")
                     .on_press(move |s: &mut RustZone| s.select_module(Some(mid)));
-                let header = row()
-                    .w_full()
-                    .items_center()
-                    .gap(12.)
-                    .child(pane_icon(
-                        "inspector",
-                        "Preview",
-                        el().size(38., 38.)
-                            .shrink_by(0.)
-                            .radius(r_md())
-                            .fill(tint(p.accent, 0x20))
-                            .center()
-                            .child(icon("folder_open", 20., rgb(p.accent))),
-                    ))
-                    .child(
-                        text(breakable_name(&m.title))
-                            .font(font_ui(16., 650.))
-                            .color(rgb(p.foreground))
-                            .grow(1.)
-                            .min_w(0.)
-                            .wrap(),
-                    )
-                    .child(open);
+                let glyph = icon("folder", 20., tint(p.foreground, 0xb0));
+                let glyph = el().size(34., 34.).center().child(glyph);
+                pane = pane.child(inspector_header(glyph, &m.title));
                 let mut body = col()
                     .key(format!("inspector/module/{mid}"))
                     .w_full()
                     .grow(1.)
                     .min_h(0.)
-                    .scroll(scroll_spec())
-                    .child(header.px(20.).py(16.))
-                    .child(h_divider());
+                    .scroll(scroll_spec());
                 if let Some(module) = self
                     .toc
                     .as_ref()
@@ -2678,7 +2258,7 @@ impl RustZone {
                     if module.modules.is_empty() && module.topics.is_empty() {
                         contents = contents.child(caption("This module is empty"));
                     }
-                    let line = |key: String, title: &str, glyph: El| {
+                    let line = |key: String, title: &str, glyph: El, done: bool| {
                         row()
                             .key(key)
                             .role("button")
@@ -2697,37 +2277,49 @@ impl RustZone {
                             .child(
                                 text(title)
                                     .font(font_ui(12.5, 500.))
-                                    .color(rgb(p.foreground))
+                                    .color(if done {
+                                        tint(p.foreground, 0xa0)
+                                    } else {
+                                        rgb(p.foreground)
+                                    })
                                     .grow(1.)
                                     .min_w(0.)
                                     .truncate(),
                             )
                     };
-                    for child in module.modules.iter().take(LIMIT) {
+                    let shade = |item: El, ix: usize| {
+                        if crate::ui::striped(ix) {
+                            item.fill(tint(p.foreground, 0x09))
+                        } else {
+                            item
+                        }
+                    };
+                    for (ix, child) in module.modules.iter().take(LIMIT).enumerate() {
                         let id = child.module_id;
-                        contents = contents.child(
-                            line(
-                                format!("inspector/folder/{id}"),
-                                &child.title,
-                                icon("folder", 17., rgb(p.accent)),
-                            )
-                            .child(icon("chevron", 13., rgb(p.muted)))
-                            .on_press(move |s: &mut RustZone| s.select_module(Some(id))),
-                        );
+                        let folder = line(
+                            format!("inspector/folder/{id}"),
+                            &child.title,
+                            icon("folder", 17., tint(p.foreground, 0xb0)),
+                            false,
+                        )
+                        .child(icon("chevron", 13., rgb(p.muted)))
+                        .on_press(move |s: &mut RustZone| s.select_module(Some(id)));
+                        contents = contents.child(shade(folder, ix));
                     }
-                    for topic in module
+                    for (ix, topic) in module
                         .topics
                         .iter()
                         .take(LIMIT.saturating_sub(module.modules.len()))
+                        .enumerate()
                     {
                         let id = topic.topic_id;
                         let kind = topic.kind();
                         let title = display_file_title(&topic.title, &kind, topic.file());
                         let (glyph, _) = self.topic_icon(topic, &kind, 24.);
-                        let mut item = line(format!("inspector/topic/{id}"), &title, glyph);
-                        if topic.is_completed() || self.state.completed_topics.contains(&id) {
-                            item = item.child(icon("check", 14., rgb(p.green)));
-                        }
+                        let done =
+                            topic.is_completed() || self.state.completed_topics.contains(&id);
+                        let item = line(format!("inspector/topic/{id}"), &title, glyph, done);
+                        let item = shade(item, module.modules.len() + ix);
                         let topic = Arc::new(topic.clone());
                         contents = contents.child(
                             item.on_press(move |s: &mut RustZone| s.open_topic(topic.clone())),
@@ -2735,7 +2327,12 @@ impl RustZone {
                     }
                     body = body.child(contents.pb(104.));
                 }
-                pane = pane.child(body);
+                pane = pane.child(body).child(
+                    row()
+                        .pin(Some(0.), None, Some(0.), Some(bottom))
+                        .justify_center()
+                        .child(inspector_toolbar().child(open)),
+                );
             }
             Entry::Topic(topic) => {
                 let tid = topic.topic_id;
@@ -2830,27 +2427,9 @@ impl RustZone {
                     );
                 }
 
-                let open = button_accent("inspector/open", "Open")
-                    .h(34.)
-                    .px(12.)
-                    .radius(17.)
-                    .justify_center()
-                    .child(icon("open", 14.0, contrast_text(p.accent)))
+                let open = open_button("inspector/open")
                     .on_press(move |s: &mut RustZone| s.open_topic(Arc::clone(&topic_open)));
-                let (fill, rim, shadow) = glass_tokens();
-                let mut toolbar = row()
-                    .key("inspector/toolbar")
-                    .h(46.)
-                    .px(6.)
-                    .items_center()
-                    .gap(6.)
-                    .radius(23.)
-                    .continuous_corners()
-                    .fill(fill)
-                    .border(1., rim)
-                    .shadow(6., 18., shadow)
-                    .child(open)
-                    .child(icon_tools);
+                let mut toolbar = inspector_toolbar().child(open).child(icon_tools);
                 if let Some(ContentPreview::Pages { label, aspects, .. }) =
                     self.content_previews.get(&tid)
                 {
@@ -2868,63 +2447,32 @@ impl RustZone {
                             ),
                         );
                 }
-                // Clear the centered course navigation on narrower desktop windows.
-                let nav_width = if self.has_teaching_access(course_id) {
-                    612.
-                } else {
-                    504.
-                };
-                let bottom = if viewport_w - pane_width - nav_width < 380. {
-                    94.
-                } else {
-                    20.
-                };
                 let actions = row()
                     .pin(Some(0.), None, Some(0.), Some(bottom))
                     .justify_center()
                     .child(toolbar);
 
                 let title = display_file_title(&topic.title, &kind, topic.file());
+                pane = pane.child(inspector_header(file_icon, &title));
+                let has_note = !note_preview.trim().is_empty();
+                let cards_width = pane_width - INSPECTOR_PAD * 2.0;
                 let mut inner = col()
                     .w_full()
-                    .px(18.0)
-                    .pt(18.0)
+                    .px(INSPECTOR_PAD)
+                    .pt(INSPECTOR_PAD)
                     .pb(bottom + 64.)
-                    .gap(12.0)
-                    .child(
-                        row()
-                            .w_full()
-                            .items_center()
-                            .gap(10.0)
-                            .child(pane_icon("inspector", "Preview", file_icon))
-                            .child(
-                                text(breakable_name(&title))
-                                    .grow(1.0)
-                                    .min_w(0.0)
-                                    .font(font_ui(13.5, 600.0))
-                                    .color(rgb(p.foreground))
-                                    .wrap(),
-                            ),
-                    )
-                    .child(h_divider());
-
-                if !note_preview.trim().is_empty() {
-                    inner = inner.child(
-                        col()
-                            .w_full()
-                            .padding(10.0)
-                            .gap(4.0)
-                            .radius(r_sm())
-                            .fill(tint(p.accent, 0x12))
-                            .border(1.0, tint(p.accent, 0x33))
-                            .child(caption("Your notes"))
-                            .child(
-                                text(note_preview)
-                                    .font(font_ui(12.0, 400.0))
-                                    .color(rgb(p.foreground))
-                                    .max_lines(5),
-                            ),
-                    );
+                    .gap(14.0);
+                if has_note {
+                    inner = inner.child(titled_panel(
+                        INSPECTOR_PAD,
+                        section_title("Your notes"),
+                        col().child(
+                            text(note_preview)
+                                .font(font_ui(12.5, 400.0))
+                                .color(rgb(p.foreground))
+                                .max_lines(5),
+                        ),
+                    ));
                 }
 
                 if let Some(prev) = self.content_previews.get(&tid) {
@@ -3017,10 +2565,10 @@ impl RustZone {
                                     }
                                 })
                                 .child(stack.pb(bottom + 64.));
-                            return pane
-                                .child(inner.pb(0.).shrink_by(0.))
-                                .child(scroll)
-                                .child(actions);
+                            if has_note {
+                                pane = pane.child(inner.pb(INSPECTOR_PAD).shrink_by(0.));
+                            }
+                            return pane.child(scroll).child(actions);
                         }
                         ContentPreview::Workbook(office::NativeOfficeDoc::Workbook(sheets)) => {
                             inner = inner.child(
@@ -3052,10 +2600,11 @@ impl RustZone {
                                 detail,
                                 instructions.as_ref(),
                                 submit,
+                                cards_width,
                             ));
                         }
                         ContentPreview::Quiz(summary) => {
-                            inner = inner.child(self.inline_quiz(tid, summary));
+                            inner = inner.child(self.inline_quiz(tid, summary, cards_width));
                         }
                         ContentPreview::Error(e) => {
                             inner = inner.child(caption(format!("Preview error: {e}")));
@@ -3321,6 +2870,24 @@ fn breadcrumbs_navigate_nested_modules_and_clear_search() {
         });
         rt.frame(0.);
         rt.frame(0.8);
+        if width < 500. {
+            // A phone's header names the folder, and its back button goes up one.
+            assert!(rt.presented("content/path/13").is_none());
+            assert_eq!(
+                rt.state.open_folder_names(),
+                Some(("Exercises".into(), Some("Week 1".into())))
+            );
+            assert!(rt.presented("header/folder").is_some());
+            rt.click("header/back");
+            rt.frame(1.);
+            assert_eq!(rt.state.module, Some(12));
+            // Pressing Content again goes back to the modules.
+            rt.click("cmnav/content");
+            rt.frame(1.);
+            assert_eq!(rt.state.module, None);
+            assert!(rt.presented("header/folder").is_none());
+            continue;
+        }
         assert!(rt.presented("content/path/13").is_some());
         rt.click("content/path/11");
         rt.frame(1.);
@@ -3544,7 +3111,7 @@ fn quizzes_and_assignments_render_previews_and_promote_on_open() {
     rt.frame(0.1);
     let (assign_box, _) = rt.presented("inspector/assignment/1001").unwrap();
     assert!(assign_box[2] > 100. && assign_box[3] > 80. && assign_box[0] + assign_box[2] <= 1441.);
-    assert!(rt.presented("inspector/assign-sub/1001/0/0").is_some());
+    assert!(rt.presented("assign/prev/0/0").is_some());
     // Submitted assignment starts with the submission form collapsed behind "New submission"
     assert!(rt.presented("inspector/assign-show-form/1001").is_some());
     assert!(rt.presented("inspector/assign-choose/1001").is_none());

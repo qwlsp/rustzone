@@ -256,10 +256,10 @@ fn write_credentials(username: &str, password: &str) -> Result<()> {
     let username = username.trim();
     ensure!(!username.is_empty(), "DMU username cannot be empty.");
     ensure!(!password.is_empty(), "DMU password cannot be empty.");
-    let payload = serde_json::to_string(&SavedCredentials {
+    let payload = zeroize::Zeroizing::new(serde_json::to_string(&SavedCredentials {
         username: username.to_owned(),
         password: password.to_owned(),
-    })?;
+    })?);
 
     #[cfg(target_os = "android")]
     {
@@ -283,7 +283,7 @@ fn write_credentials(username: &str, password: &str) -> Result<()> {
         };
         let mut target = win_cred_target();
         let mut user: Vec<u16> = username.encode_utf16().chain(std::iter::once(0)).collect();
-        let mut blob = zeroize::Zeroizing::new(payload.into_bytes());
+        let mut blob = zeroize::Zeroizing::new(payload.as_bytes().to_vec());
         anyhow::ensure!(
             blob.len()
                 <= windows_sys::Win32::Security::Credentials::CRED_MAX_CREDENTIAL_BLOB_SIZE
@@ -1206,7 +1206,8 @@ fn run_login(cookie_file: &Path, options: LoginOptions) -> Result<LoginReport> {
         }
         let outcome = match result? {
             WebLoginOutcome::Cookie(cookie_header) => {
-                if verify_cookie_live(&cookie_header) {
+                let agent = crate::api::network::shared_agent();
+                if verify_cookie_live_with(agent, &cookie_header, &cancelled) {
                     if cancelled() {
                         return Ok(LoginOutcome::Cancelled.into());
                     }
@@ -1455,7 +1456,9 @@ fn monitor_cdp_for_cookies(
     cancel: Option<&AtomicBool>,
     on_mfa: Option<&MfaPrompt>,
 ) -> Result<MonitorResult> {
+    // Only for the browser on this computer, so never through a proxy.
     let agent: ureq::Agent = crate::api::network::agent_config_builder()
+        .proxy(None)
         .timeout_global(Some(Duration::from_secs(2)))
         .http_status_as_error(false)
         .build()
@@ -1626,8 +1629,9 @@ fn monitor_cdp_for_cookies(
                     if should_test {
                         last_tested_cookie = header.clone();
                         last_tested_at = Some(Instant::now());
-                        if verify_cookie_live_with(verify_agent, &header) {
-                            if cancel.is_some_and(|v| v.load(Ordering::Relaxed)) {
+                        let cancelled = || cancel.is_some_and(|v| v.load(Ordering::Relaxed));
+                        if verify_cookie_live_with(verify_agent, &header, &cancelled) {
+                            if cancelled() {
                                 return Ok(MonitorResult::Outcome(LoginOutcome::Cancelled));
                             }
                             cache::save_cookie_atomic(cookie_file, &header)?;
@@ -2007,16 +2011,12 @@ fn handle_page_step(
 }
 
 fn shutdown_browser(child: &mut Child, port: u16) {
-    // Give Browser.close enough time to flush the persistent profile & Cookies SQLite DB to disk.
-    let wait_start = Instant::now();
-    while wait_start.elapsed() < Duration::from_millis(3500) {
-        if child.try_wait().ok().flatten().is_some() {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(100));
+    if child.try_wait().ok().flatten().is_some() {
+        return;
     }
-    // Try Browser.close over a fresh socket if not already closed.
+    // Not every way out of a sign-in has asked the browser to close. Asking twice is harmless.
     let agent: ureq::Agent = crate::api::network::agent_config_builder()
+        .proxy(None)
         .timeout_global(Some(Duration::from_millis(500)))
         .http_status_as_error(false)
         .build()
@@ -2029,10 +2029,14 @@ fn shutdown_browser(child: &mut Child, port: u16) {
     {
         let mut id = 9999;
         let _ = ws.close_browser(&mut id);
-        std::thread::sleep(Duration::from_millis(400));
+    }
+    // Leave enough time to flush the persistent profile and its cookie database to disk.
+    let wait_start = Instant::now();
+    while wait_start.elapsed() < Duration::from_millis(3500) {
         if child.try_wait().ok().flatten().is_some() {
             return;
         }
+        std::thread::sleep(Duration::from_millis(50));
     }
     let _ = child.kill();
     let _ = child.wait();
@@ -2076,13 +2080,19 @@ fn build_learningzone_cookie_header(cookies: &[CdpCookie]) -> Option<String> {
 }
 
 pub(crate) fn verify_cookie_live(cookie_header: &str) -> bool {
-    verify_cookie_live_with(crate::api::network::shared_agent(), cookie_header)
+    verify_cookie_live_with(crate::api::network::shared_agent(), cookie_header, &|| {
+        false
+    })
 }
 
 /// Verifies a candidate Cookie header against Brightspace's authenticated LP API.
 /// Caches tenant API versions across checks and uses a 5s per-request timeout so
 /// verification completes in 1 RTT and never stalls the auth polling loop.
-fn verify_cookie_live_with(agent: &ureq::Agent, cookie_header: &str) -> bool {
+fn verify_cookie_live_with(
+    agent: &ureq::Agent,
+    cookie_header: &str,
+    cancelled: &dyn Fn() -> bool,
+) -> bool {
     #[derive(Deserialize)]
     #[serde(rename_all = "PascalCase")]
     struct Version {
@@ -2159,6 +2169,9 @@ fn verify_cookie_live_with(agent: &ureq::Agent, cookie_header: &str) -> bool {
     .into_iter()
     .enumerate()
     {
+        if cancelled() {
+            return false;
+        }
         if let Ok(mut resp) = agent
             .get(&path)
             .header("Cookie", cookie_header)

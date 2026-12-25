@@ -1,6 +1,5 @@
 use anyhow::Result;
 use serde_json::Value;
-use std::io::Write;
 
 pub fn cells(row: &Value) -> [String; 3] {
     let u = &row["User"];
@@ -42,19 +41,12 @@ pub fn export(course: u64, item: u64, rows: &[Value]) -> Result<String> {
         "grades-{course}-{item}-{}.csv",
         crate::api::now_unix_secs()
     ));
-    let mut options = std::fs::OpenOptions::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options.create_new(true).write(true).open(&path)?;
-    file.write_all(b"User ID,Name,Grade\r\n")?;
+    let mut csv = String::from("User ID,Name,Grade\r\n");
     for row in rows {
-        let line = cells(row).map(|s| csv_cell(&s)).join(",");
-        write!(file, "{line}\r\n")?;
+        csv.push_str(&cells(row).map(|s| csv_cell(&s)).join(","));
+        csv.push_str("\r\n");
     }
-    file.flush()?;
+    let path = crate::cache::export_file(&path, csv.as_bytes())?;
     Ok(format!("Saved {}", path.display()))
 }
 #[test]

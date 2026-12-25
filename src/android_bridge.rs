@@ -4,10 +4,11 @@ use anyhow::{Context, Result, anyhow, bail};
 use jni::{
     JNIEnv, JavaVM,
     objects::{GlobalRef, JByteBuffer, JClass, JFloatArray, JObject, JString, JValue},
+    sys::jint,
 };
 use std::{
     path::{Path, PathBuf},
-    sync::{Mutex, OnceLock, mpsc},
+    sync::{Arc, Mutex, OnceLock, atomic::AtomicBool, mpsc},
     time::Duration,
 };
 
@@ -401,19 +402,39 @@ pub fn update_widget(payload: &str) {
     });
 }
 
+/// The checks that are running, by job. Setting a flag stops that one.
+static SYNCS: Mutex<Vec<(jint, Arc<AtomicBool>)>> = Mutex::new(Vec::new());
+
 /// Called from `SyncJobService` on its own thread, usually without an activity.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_io_github_qwlp_rustzone_RustZoneBridge_nativeSync(
     _: JNIEnv<'_>,
     _: JClass<'_>,
+    job: jint,
 ) {
-    let _ =
-        std::panic::catch_unwind(
-            || match crate::sync::run(&crate::cache::default_cookie_path()) {
-                Ok(summary) => println!("Background check: {summary}"),
-                Err(e) => eprintln!("Background check: {e:#}"),
-            },
-        );
+    let cancel = Arc::new(AtomicBool::new(false));
+    let syncs = || SYNCS.lock().unwrap_or_else(|e| e.into_inner());
+    syncs().push((job, cancel.clone()));
+    let _ = std::panic::catch_unwind(|| {
+        match crate::sync::run(&crate::cache::default_cookie_path(), &cancel) {
+            Ok(summary) => println!("Background check: {summary}"),
+            Err(e) => eprintln!("Background check: {e:#}"),
+        }
+    });
+    syncs().retain(|(_, running)| !Arc::ptr_eq(running, &cancel));
+}
+
+/// Called when Android takes a job's time away.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_qwlp_rustzone_RustZoneBridge_nativeStopSync(
+    _: JNIEnv<'_>,
+    _: JClass<'_>,
+    job: jint,
+) {
+    let syncs = SYNCS.lock().unwrap_or_else(|e| e.into_inner());
+    for (_, cancel) in syncs.iter().filter(|(id, _)| *id == job) {
+        cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 /// Launches `WebLoginActivity` for DMU LearningZone SSO + MFA and waits for the captured cookies.

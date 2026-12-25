@@ -4,10 +4,7 @@ use crate::{
     AppMsg, AssignmentView, RustZone, api, cache, motion,
     motion::MotionExt as _,
     theme::palette,
-    ui::{
-        self, button_icon, caption, divider_subtle, font_ui, icon, icon_button, r_lg, r_md, rgb,
-        tint,
-    },
+    ui::{self, button_icon, divider_subtle, font_ui, icon, icon_button, r_lg, r_md, rgb, tint},
 };
 use rune::{Beat, Cursor, Curve, Easing, El, Sequence, Spring, Transition, Tx, col, el, row, text};
 use std::{
@@ -116,30 +113,6 @@ impl AssignmentView {
     }
 }
 
-const POP_IN: &[Beat] = &[
-    Beat::new(0.0).opacity(0.0).scale(0.4),
-    Beat::new(0.26)
-        .opacity(1.0)
-        .scale(1.08)
-        .easing(Easing::EASE_OUT),
-    Beat::new(0.42).scale(1.0),
-];
-const CHECK_IN: &[Beat] = &[
-    Beat::new(0.0).opacity(0.0).scale(0.3).rotate(-0.35),
-    Beat::new(0.24)
-        .opacity(1.0)
-        .scale(1.14)
-        .easing(Easing::EASE_OUT),
-    Beat::new(0.38).scale(1.0),
-];
-const RIPPLE: &[Beat] = &[
-    Beat::new(0.0).opacity(0.0).scale(0.7),
-    Beat::new(0.08).opacity(0.7).scale(0.8),
-    Beat::new(0.85)
-        .opacity(0.0)
-        .scale(1.7)
-        .easing(Easing::EASE_OUT),
-];
 const HIGHLIGHT: &[Beat] = &[
     Beat::new(0.0).opacity(0.0),
     Beat::new(0.3).opacity(1.0),
@@ -148,7 +121,7 @@ const HIGHLIGHT: &[Beat] = &[
 ];
 
 /// Fades and rises into place, for parts of the panel that arrive.
-fn arriving(node: El, delay: f32) -> El {
+pub(super) fn arriving(node: El, delay: f32) -> El {
     if motion::reduced_motion() {
         return node.transition(Transition::identity());
     }
@@ -161,7 +134,7 @@ fn arriving(node: El, delay: f32) -> El {
 }
 
 /// Leaves almost at once, so parts being swapped out never ghost over what replaces them.
-fn swapped(node: El) -> El {
+pub(super) fn swapped(node: El) -> El {
     node.transition(if motion::reduced_motion() {
         Transition::identity()
     } else {
@@ -185,7 +158,120 @@ pub(super) fn panel(padding: f32) -> El {
         .border(1.0, divider_subtle())
 }
 
-pub(super) fn section_title(label: &str) -> El {
+/// A [`panel`] whose heading sits on a faint band over `body`.
+pub(super) fn titled_panel(padding: f32, heading: El, body: El) -> El {
+    banded_panel(padding, heading, body.w_full().min_w(0.0).padding(padding))
+}
+
+/// [`titled_panel`] for a body that runs to the card's edges.
+pub(crate) fn banded_panel(padding: f32, heading: El, body: El) -> El {
+    let band = super::courses::card_band(
+        col()
+            .w_full()
+            .min_h(46.0)
+            .px(padding)
+            .py(8.0)
+            .justify_center()
+            .child(heading),
+    )
+    .corners([r_lg(), r_lg(), 0.0, 0.0])
+    .continuous_corners();
+    panel(0.0).gap(0.0).child(band).child(body)
+}
+
+/// A fact's name, its value and anything quieter to say beside it.
+pub(super) type Fact = (&'static str, El, Option<El>);
+
+pub(super) fn fact_value(label: impl Into<String>, color: rune::Color) -> El {
+    text(label.into())
+        .font(font_ui(14.0, 650.0))
+        .color(color)
+        .min_w(0.0)
+        .wrap()
+}
+
+/// The facts about an assignment or quiz in one strip under its title. Narrow pages list
+/// the same facts down instead of across.
+pub(super) fn fact_strip(facts: Vec<Fact>, padding: f32, width: f32) -> El {
+    let stacked = width < (facts.len() as f32 * 190.0).max(640.0);
+    let strip = panel(0.0).gap(0.0);
+    let label = |label: &str| {
+        text(label)
+            .font(font_ui(11.5, 500.0))
+            .color(tint(palette().foreground, 0x90))
+            .shrink_by(0.0)
+    };
+    let line_at = |ix: usize| if ix > 0 { 1.0 } else { 0.0 };
+    let facts = facts.into_iter().enumerate();
+    if stacked {
+        return strip.children(facts.map(|(ix, (name, value, note))| {
+            row()
+                .w_full()
+                .min_h(42.0)
+                .px(padding)
+                .py(8.0)
+                .items_center()
+                .justify_between()
+                .gap(16.0)
+                .border_sides([line_at(ix), 0.0, 0.0, 0.0], divider_subtle())
+                .child(label(name))
+                .child(
+                    col()
+                        .min_w(0.0)
+                        .shrink()
+                        .items_end()
+                        .gap(2.0)
+                        .child(value)
+                        .children(note),
+                )
+        }));
+    }
+    strip.child(
+        row()
+            .w_full()
+            .items_stretch()
+            .children(facts.map(|(ix, (name, value, note))| {
+                // Dates are the longest, so they get more of the width.
+                let share = match name {
+                    "Due" | "Feedback" => 1.9,
+                    "Status" => 1.3,
+                    _ => 1.0,
+                };
+                let mut line = row()
+                    .key(format!("fact/{name}"))
+                    .w_full()
+                    .min_h(22.0)
+                    .items_center()
+                    .gap(10.0);
+                // A note goes under a value it has no room beside.
+                if note.is_some() {
+                    line = line.flex_wrap();
+                }
+                col()
+                    .key(format!("fact/{name}/cell"))
+                    .w(0.0)
+                    .min_w(0.0)
+                    .grow(share)
+                    .px(padding)
+                    .py(12.0)
+                    .gap(4.0)
+                    .border_sides([0.0, 0.0, 0.0, line_at(ix)], divider_subtle())
+                    .child(label(name))
+                    .child(
+                        line.child(
+                            row()
+                                .key(format!("fact/{name}/value"))
+                                .min_w(0.0)
+                                .shrink()
+                                .child(value),
+                        )
+                        .children(note),
+                    )
+            })),
+    )
+}
+
+pub(crate) fn section_title(label: &str) -> El {
     text(label)
         .font(font_ui(15.0, 650.0))
         .color(rgb(palette().foreground))
@@ -265,9 +351,8 @@ impl RustZone {
     }
 
     /// Looks up the default app's icon for every file type this page lists.
-    pub(super) fn request_file_icons(&self, a: &AssignmentView, detail: &api::AssignmentDetail) {
-        let mut kinds: Vec<String> = a
-            .selected_files
+    pub(super) fn request_file_icons(&self, selected: &[PathBuf], detail: &api::AssignmentDetail) {
+        let mut kinds: Vec<String> = selected
             .iter()
             .filter_map(|path| path.file_name()?.to_str())
             .chain(detail.feedback_attachments.iter().map(|f| f.name.as_str()))
@@ -431,12 +516,7 @@ impl RustZone {
             let done = sent[ix] >= 1.0;
             let trailing = if a.submitting {
                 let state = if done {
-                    let check = icon("check", 15.0, rgb(p.green)).key(format!("assign/sent/{id}"));
-                    if motion::reduced_motion() {
-                        check
-                    } else {
-                        check.sequence(Sequence::new(CHECK_IN))
-                    }
+                    text("Sent").font(font_ui(11.5, 600.0)).color(rgb(p.green))
                 } else if sent[ix] > 0.0 {
                     text(format!("{:.0}%", (sent[ix] * 100.0).floor()))
                         .font(font_ui(11.5, 600.0))
@@ -629,7 +709,7 @@ impl RustZone {
                         .color(tint(p.foreground, 0x70)),
                 )
         } else {
-            ui::button_icon_accent("assign/submit", "upload", label)
+            ui::button_icon_accent("assign/submit", "send", label)
                 .on_press(|s: &mut RustZone| s.submit_assignment_work())
         };
         let mut actions = swapped(row().key("assign/actions").w_full().gap(8.0));
@@ -664,42 +744,7 @@ impl RustZone {
 
     fn confirmation(&self, a: &AssignmentView, message: &str) -> El {
         let p = palette();
-        let id = a.flow.transfer.unwrap_or(0);
-        let still = motion::reduced_motion();
-        let play = |node: El, frames: &'static [Beat], delay: f64| {
-            if still {
-                node
-            } else {
-                node.sequence(Sequence::new(frames).delay(delay))
-            }
-        };
-        let disc = |key: &str| {
-            el().key(format!("assign/{key}/{id}"))
-                .absolute(0.0, 0.0)
-                .size(64.0, 64.0)
-                .radius(32.0)
-                .a11y_hidden()
-        };
-        let mut badge = el().size(64.0, 64.0).shrink_by(0.0);
-        if !still {
-            for (key, delay) in [("ripple-a", 0.12), ("ripple-b", 0.3)] {
-                badge = badge.child(play(
-                    disc(key).border(2.0, tint(p.green, 0x90)),
-                    RIPPLE,
-                    delay,
-                ));
-            }
-        }
-        badge = badge
-            .child(play(disc("disc").fill(rgb(p.green)), POP_IN, 0.0))
-            .child(play(
-                disc("check")
-                    .center()
-                    .child(icon("check", 32.0, ui::contrast_text(p.green))),
-                CHECK_IN,
-                0.16,
-            ));
-        let mut status = row().items_center().justify_center().gap(8.0).max_w(300.0);
+        let mut status = row().w_full().items_center().gap(8.0);
         if a.flow.refreshing {
             status = status.child(swapped(
                 icon("loader", 13.0, rgb(p.accent))
@@ -710,26 +755,27 @@ impl RustZone {
         status = status.child(
             quiet(message)
                 .key("assign/success-status")
-                .align(rune::Align::Center)
                 .min_w(0.0)
                 .wrap(),
         );
+        // Laid out like the upload it follows, so its bar simply finishes.
         let mut body = col()
             .key("assign/success")
             .role("status")
             .label(format!("Submitted. {message}"))
             .w_full()
-            .items_center()
-            .pt(20.0)
-            .pb(14.0)
-            .gap(8.0)
-            .child(badge)
+            .gap(10.0)
             .child(
                 text("Submitted")
-                    .font(font_ui(18.0, 700.0))
-                    .color(rgb(p.foreground))
-                    .pt(10.0),
+                    .font(font_ui(20.0, 700.0))
+                    .color(rgb(p.green)),
             )
+            .child(ui::progress_bar_colored(
+                "assign/progress",
+                Some(1.0),
+                6.0,
+                p.green,
+            ))
             .child(status);
         if !a.flow.refreshing && a.flow.landed.is_none() {
             body = body.child(ui::button("assign/success-done", "Done").on_press(
@@ -749,6 +795,7 @@ impl RustZone {
         detail: &api::AssignmentDetail,
         touch: bool,
         padding: f32,
+        across: bool,
     ) -> El {
         let has_history = detail.submitted || !detail.submissions.is_empty();
         let idle = detail.submitted
@@ -758,10 +805,10 @@ impl RustZone {
             && a.success.is_none()
             && a.error.is_none()
             && self.assignment_comment_edit.text.is_empty();
-        let mut body = panel(padding).child(section_title("Your work"));
+        let mut body = col().gap(14.0);
         if idle && !a.drop_hover {
             body = body.child(arriving(
-                ui::button_icon_accent("assign/show-form", "upload", "New submission")
+                ui::button_icon_accent("assign/show-form", "send", "New submission")
                     .w_full()
                     .h(if touch { 46.0 } else { 40.0 })
                     .justify_center()
@@ -785,32 +832,43 @@ impl RustZone {
                 0.0,
             ));
         }
-        if has_history {
-            body = body.child(self.submission_history(a, detail, touch));
+        let work = titled_panel(padding, section_title("Your work"), body);
+        if !has_history {
+            return work;
         }
-        body
+        let history = banded_panel(
+            padding,
+            section_title("History"),
+            self.submission_history(a.flow.fresh, detail, touch, padding),
+        );
+        if across {
+            return row()
+                .w_full()
+                .items_start()
+                .gap(20.0)
+                .child(work.w(390.0).shrink_by(0.0))
+                .child(history.w(0.0).grow(1.0));
+        }
+        col().w_full().gap(16.0).child(work).child(history)
     }
 
-    fn submission_history(
+    /// `fresh` is the submission that was just sent, if any.
+    pub(super) fn submission_history(
         &self,
-        a: &AssignmentView,
+        fresh: Option<u64>,
         detail: &api::AssignmentDetail,
         touch: bool,
+        padding: f32,
     ) -> El {
         let (course_id, folder_id) = (detail.course_id, detail.id);
-        let mut list = col()
-            .key("assign/history")
-            .w_full()
-            .pt(12.0)
-            .gap(12.0)
-            .child(
-                text("History")
-                    .font(font_ui(12.5, 600.0))
-                    .color(tint(palette().foreground, 0xb0)),
-            );
+        // Rows of the one card, split by lines and alternating fills like the rubric's.
+        let mut list = col().key("assign/history").w_full();
+        let line = |ix: usize| [if ix > 0 { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0];
         if detail.submissions.is_empty() {
             list = list.child(
                 quiet("RustZone couldn’t load the submission details. Check Brightspace for your files and any Turnitin reports.")
+                    .px(padding)
+                    .py(14.0)
                     .wrap(),
             );
         }
@@ -824,8 +882,22 @@ impl RustZone {
         history.sort_by_cached_key(|(_, sub)| {
             std::cmp::Reverse((if dated { stamp(sub) } else { None }, sub.id))
         });
+        // One on its own is plainly the latest.
+        let several = history.len() > 1;
         for (position, (s_ix, sub)) in history.into_iter().enumerate() {
-            list = list.child(self.submission_record(a, detail, s_ix, sub, position == 0));
+            let mut record = self
+                .submission_record(fresh, detail, s_ix, sub, several && position == 0)
+                .px(padding)
+                .border_sides(line(position), divider_subtle());
+            if ui::striped(position) {
+                record = record.fill(tint(palette().foreground, 0x07));
+            }
+            if !detail.submitted && position + 1 == detail.submissions.len() {
+                record = record
+                    .corners([0.0, 0.0, r_lg(), r_lg()])
+                    .continuous_corners();
+            }
+            list = list.child(record);
         }
         if detail.submitted {
             let (hint, url) = match &detail.feedback_page {
@@ -837,16 +909,22 @@ impl RustZone {
                     ),
                 ),
             };
+            let link = button_icon("assign/history-web", "external", "Open in Brightspace")
+                .label(hint)
+                .help(hint)
+                .w_full()
+                .h(if touch { 44.0 } else { 38.0 })
+                .justify_center()
+                .fill(rune::Color::TRANSPARENT)
+                .border(0.0, rune::Color::TRANSPARENT)
+                .on_press(move |s: &mut RustZone| s.open_url(&url));
             list = list.child(
-                button_icon("assign/history-web", "external", "Open in Brightspace")
-                    .label(hint)
-                    .help(hint)
+                row()
                     .w_full()
-                    .h(if touch { 44.0 } else { 38.0 })
-                    .justify_center()
-                    .fill(rune::Color::TRANSPARENT)
-                    .border(0.0, rune::Color::TRANSPARENT)
-                    .on_press(move |s: &mut RustZone| s.open_url(&url)),
+                    .px(padding)
+                    .py(6.0)
+                    .border_sides(line(1), divider_subtle())
+                    .child(link),
             );
         }
         list
@@ -854,7 +932,7 @@ impl RustZone {
 
     fn submission_record(
         &self,
-        a: &AssignmentView,
+        fresh: Option<u64>,
         detail: &api::AssignmentDetail,
         s_ix: usize,
         sub: &api::SubmissionRecord,
@@ -868,7 +946,6 @@ impl RustZone {
             .map(assignment_date)
             .unwrap_or_default();
         let (day, time) = submission_timestamp(&date);
-        let color = if latest { p.accent } else { p.foreground };
         let mut parts = day.split(' ');
         let calendar = match (parts.next(), parts.next(), parts.next(), parts.next()) {
             (Some(number), Some(month), Some(year), None) if number.parse::<u8>().is_ok() => {
@@ -888,14 +965,18 @@ impl RustZone {
                     .gap(1.0)
                     .radius(r_md())
                     .continuous_corners()
-                    .fill(tint(color, if latest { 0x2c } else { 0x14 }))
+                    .fill(tint(p.foreground, 0x14))
                     .label(day)
                     .help(day)
-                    .child(text(number).font(font_ui(17.0, 700.0)).color(rgb(color)))
+                    .child(
+                        text(number)
+                            .font(font_ui(17.0, 700.0))
+                            .color(rgb(p.foreground)),
+                    )
                     .child(
                         text(month)
                             .font(font_ui(10.5, 600.0))
-                            .color(tint(color, 0xb0)),
+                            .color(tint(p.foreground, 0xb0)),
                     ),
             );
             // The tile leaves the year out, so say it when it isn't this one.
@@ -909,11 +990,18 @@ impl RustZone {
             date.clone()
         };
         heading = heading.child(
-            text(title)
-                .font(font_ui(13.0, 600.0))
-                .color(rgb(p.foreground))
+            row()
                 .grow(1.0)
-                .min_w(0.0),
+                .min_w(0.0)
+                .items_center()
+                .gap(8.0)
+                .child(
+                    text(title)
+                        .font(font_ui(13.0, 600.0))
+                        .color(rgb(p.foreground))
+                        .min_w(0.0),
+                )
+                .children(latest.then(|| quiet("Latest").shrink_by(0.0))),
         );
         if sub_id != 0 {
             heading = heading.child(
@@ -929,12 +1017,8 @@ impl RustZone {
         let mut record = col()
             .key(format!("assign/record/{sub_id}"))
             .w_full()
-            .padding(12.0)
-            .radius(r_lg())
-            .continuous_corners()
-            .fill(tint(color, if latest { 0x10 } else { 0x0a }))
-            .border(1.0, tint(color, if latest { 0x60 } else { 0x14 }));
-        let fresh = a.flow.fresh == Some(sub_id);
+            .py(14.0);
+        let fresh = fresh == Some(sub_id);
         if fresh && !motion::reduced_motion() {
             record = record
                 .transition(Transition::opacity().combined(Transition::offset(0.0, -18.0)))
@@ -942,10 +1026,7 @@ impl RustZone {
                 .child(
                     el().key(format!("assign/glow/{sub_id}"))
                         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                        .radius(r_lg())
-                        .continuous_corners()
                         .fill(tint(p.green, 0x18))
-                        .border(1.0, tint(p.green, 0x50))
                         .a11y_hidden()
                         .sequence(Sequence::new(HIGHLIGHT)),
                 );
@@ -960,7 +1041,7 @@ impl RustZone {
                     .selectable(true),
             );
         }
-        let mut files = col().w_full().gap(6.0);
+        let mut files = col().w_full().gap(2.0);
         for (fl_ix, file) in sub.files.iter().enumerate() {
             let fid = file.file_id;
             let open = |download: bool| {
@@ -978,7 +1059,7 @@ impl RustZone {
                 }
             };
             let size = cache::format_bytes(file.size);
-            files = files.child(openable(
+            let file_line = openable(
                 self.file_row(
                     format!("assign/prev/{s_ix}/{fl_ix}"),
                     &file.file_name,
@@ -996,39 +1077,12 @@ impl RustZone {
                     file.download_url.clone(),
                     [course_id, folder_id, sub_id, fid],
                 ))
-                .fill(rgb(p.background))
-                .border(1.0, tint(p.foreground, 0x12))
                 .on_press(open(false)),
-            ));
+            );
+            // Puts the file's icon under the middle of the date.
+            files = files.child(file_line.px(4.0));
             if let Some(info) = &file.turnitin {
-                let mut reports = row().w_full().items_center().flex_wrap().gap(8.0).child(
-                    text("Turnitin")
-                        .font(font_ui(12.5, 600.0))
-                        .color(rgb(p.foreground)),
-                );
-                if let Some(score) = info.similarity {
-                    reports = reports.child(quiet(format!("{score}% similarity")));
-                } else if info.pending {
-                    reports = reports.child(caption("Report pending"));
-                } else if info.report_url.is_none() {
-                    reports = reports.child(caption("No similarity report"));
-                }
-                for (action, label, url) in [
-                    ("report", "Similarity report", info.report_url.clone()),
-                    ("grading", "Online grading", info.grading_url.clone()),
-                ] {
-                    if let Some(url) = url {
-                        reports = reports.child(
-                            button_icon(
-                                format!("assign/turnitin/{s_ix}/{fl_ix}/{action}"),
-                                "external",
-                                label,
-                            )
-                            .on_press(move |s: &mut RustZone| s.open_url(&url)),
-                        );
-                    }
-                }
-                files = files.child(reports.px(8.0).pb(6.0));
+                files = files.child(turnitin_report(info, &format!("{s_ix}/{fl_ix}")));
             }
         }
         if !sub.files.is_empty() {
@@ -1103,6 +1157,83 @@ impl RustZone {
             ])
             .collect();
     }
+}
+
+/// How much a similarity score should worry its reader, as Turnitin colours them.
+pub(super) fn similarity_color(score: u8) -> u32 {
+    let p = palette();
+    match score {
+        0..=24 => p.green,
+        25..=49 => p.yellow,
+        _ => p.red,
+    }
+}
+
+/// What Turnitin made of a file, under its name.
+fn turnitin_report(info: &api::Turnitin, key: &str) -> El {
+    let p = palette();
+    let mut result = col().min_w(130.0).grow(1.0).gap(6.0);
+    let mut line = row().w_full().items_center().gap(8.0).child(
+        text("Similarity")
+            .font(font_ui(12.0, 500.0))
+            .color(tint(p.foreground, 0xb0))
+            .grow(1.0),
+    );
+    if let Some(score) = info.similarity {
+        let color = similarity_color(score);
+        line = line.child(
+            text(format!("{score}%"))
+                .font(font_ui(13.0, 700.0))
+                .color(rgb(color)),
+        );
+        result = result
+            .child(line)
+            .child(ui::meter(f32::from(score) / 100.0, color));
+    } else {
+        let state = if info.pending {
+            "Checking…"
+        } else if info.report_url.is_some() {
+            "Report ready"
+        } else {
+            "No report"
+        };
+        result = result.child(line.child(quiet(state)));
+    }
+    let mut buttons = row().items_center().gap(6.0);
+    for (action, label, hint, url) in [
+        (
+            "report",
+            "Report",
+            "Turnitin similarity report",
+            &info.report_url,
+        ),
+        (
+            "grading",
+            "Marking",
+            "Turnitin online grading",
+            &info.grading_url,
+        ),
+    ] {
+        if let Some(url) = url.clone() {
+            buttons = buttons.child(
+                button_icon(format!("assign/turnitin/{key}/{action}"), "external", label)
+                    .label(hint)
+                    .help(hint)
+                    .on_press(move |s: &mut RustZone| s.open_url(&url)),
+            );
+        }
+    }
+    row()
+        .key(format!("assign/turnitin/{key}"))
+        .w_full()
+        .pl(52.0)
+        .pr(4.0)
+        .pb(8.0)
+        .items_center()
+        .flex_wrap()
+        .gap(14.0)
+        .child(result)
+        .child(buttons)
 }
 
 fn demo_name(path: &Path) -> String {

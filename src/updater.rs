@@ -149,15 +149,15 @@ fn select_asset_for_arch<'a>(assets: &'a [GhAsset], os: &str, arch: &str) -> Opt
 fn updater_agent() -> &'static ureq::Agent {
     static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
     AGENT.get_or_init(|| {
-        crate::api::network::agent_config_builder()
+        let config = crate::api::network::agent_config_builder()
             .https_only(true)
             .timeout_resolve(Some(Duration::from_secs(15)))
             .timeout_connect(Some(Duration::from_secs(15)))
             .timeout_recv_response(Some(Duration::from_secs(30)))
             .timeout_per_read(Some(Duration::from_secs(45)))
             .user_agent(format!("rustzone/{CURRENT_VERSION}"))
-            .build()
-            .into()
+            .build();
+        crate::api::network::agent_with(config)
     })
 }
 
@@ -203,18 +203,26 @@ pub fn check_for_update(manual: bool) -> Result<UpdateCheckResult> {
     {
         return select_release(release);
     }
-    let mut req = updater_agent()
-        .get(RELEASES_API_URL)
-        .header("Accept", "application/vnd.github+json");
-    if let Some((_, Some(tag), _)) = &cached {
-        req = req.header("If-None-Match", tag);
+    let ask = || {
+        let mut req = updater_agent()
+            .get(RELEASES_API_URL)
+            .header("Accept", "application/vnd.github+json");
+        if let Some((_, Some(tag), _)) = &cached {
+            req = req.header("If-None-Match", tag);
+        }
+        req.config()
+            .timeout_global(Some(Duration::from_secs(10)))
+            .build()
+            .call()
+    };
+    let mut resp = match ask() {
+        Err(e) if worth_retrying(&e) => {
+            std::thread::sleep(Duration::from_secs(2));
+            ask()
+        }
+        result => result,
     }
-    let mut resp = req
-        .config()
-        .timeout_global(Some(Duration::from_secs(10)))
-        .build()
-        .call()
-        .context("Could not reach GitHub Releases")?;
+    .context("Could not reach GitHub Releases")?;
     let (etag, release) = if resp.status().as_u16() == 304 {
         let (_, etag, release) = cached.context("Missing cached release")?;
         (etag, release)
@@ -234,6 +242,19 @@ pub fn check_for_update(manual: bool) -> Result<UpdateCheckResult> {
     };
     let _ = crate::cache::write_json_atomic(&path, &(now, etag, &release));
     select_release(&release)
+}
+
+/// Asking again at once does not help against a rate limit, which GitHub answers with 403
+/// or 429. The next automatic check comes soon enough.
+fn worth_retrying(error: &ureq::Error) -> bool {
+    match error {
+        ureq::Error::StatusCode(status) => *status >= 500,
+        ureq::Error::Io(_)
+        | ureq::Error::Timeout(_)
+        | ureq::Error::HostNotFound
+        | ureq::Error::ConnectionFailed => true,
+        _ => false,
+    }
 }
 
 fn select_release(release: &GhRelease) -> Result<UpdateCheckResult> {
@@ -583,6 +604,7 @@ fn install_macos(
                         let _ = Command::new("open")
                             .args(["-n"])
                             .arg(&bundle_path)
+                            .args(["--args", crate::cli::AFTER_UPDATE])
                             .stdin(Stdio::null())
                             .stdout(Stdio::null())
                             .stderr(Stdio::null())
@@ -702,6 +724,7 @@ fn install_linux(
     let _ = fs::remove_file(&tarball);
 
     Command::new(&exe)
+        .arg(crate::cli::AFTER_UPDATE)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

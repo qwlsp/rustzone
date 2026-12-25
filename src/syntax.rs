@@ -89,16 +89,16 @@ pub fn lang_for_path(path: &str) -> Option<&'static str> {
     })
 }
 
-pub fn highlight(lang: Option<&str>, code: &str) -> Vec<Span> {
+/// The colours are for comments, strings, numbers, keywords and types.
+pub fn highlight(lang: Option<&str>, code: &str, colors: (u32, u32, u32, u32, u32)) -> Vec<Span> {
     let Some(lang) = lang else {
         return Vec::new();
     };
-    let p = palette();
-    let c_comment = rgb(p.muted);
-    let c_string = rgb(p.green);
-    let c_number = rgb(p.yellow);
-    let c_keyword = rgb(p.accent);
-    let c_type = rgb(p.blue);
+    let c_comment = rgb(colors.0);
+    let c_string = rgb(colors.1);
+    let c_number = rgb(colors.2);
+    let c_keyword = rgb(colors.3);
+    let c_type = rgb(colors.4);
 
     let hash_comments = matches!(lang, "python" | "ruby" | "shell" | "yaml" | "toml");
     let dash_comments = lang == "sql";
@@ -159,7 +159,8 @@ pub fn highlight(lang: Option<&str>, code: &str) -> Vec<Span> {
             i += 1;
             while i < len {
                 if bytes[i] == b'\\' && i + 1 < len {
-                    i += 2;
+                    // The escaped character may take several bytes.
+                    i += 1 + code[i + 1..].chars().next().map_or(1, char::len_utf8);
                     continue;
                 }
                 if bytes[i] == quote {
@@ -347,5 +348,15 @@ fn is_keyword(lang: &str, word: &str) -> bool {
                 | "done"
                 | "esac"
         ),
+    }
+}
+
+#[test]
+fn an_escaped_accented_letter_does_not_split_it() {
+    let colors = (1, 2, 3, 4, 5);
+    for code in ["let a = \"\\é\";", "\"\\λ", "\"\\", "'\\日'"] {
+        for span in highlight(Some("rust"), code, colors) {
+            assert!(code.get(span.start as usize..span.end as usize).is_some());
+        }
     }
 }

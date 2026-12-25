@@ -65,7 +65,7 @@ wordcraft-render = { git = "https://github.com/storytold/wordcraft", rev = "5d50
 mupdf = { git = "https://github.com/messense/mupdf-rs", rev = "8827c940e321b42a489313f974938bc74394b7dd", default-features = false, features = ["base14-fonts"] }
 rune = { git = "https://github.com/anomalyco/rune", rev = "29ae84f4eb1dff7ffb27ec4bc4f7e371614b82d2", features = ["native-file-dialog"], default-features = false }
 ureq = { version = "3", default-features = false, features = ["native-tls"] }
-reqwest = { version = "0.12", default-features = false, features = ["native-tls-alpn"] }
+reqwest = { version = "0.12", default-features = false, features = ["native-tls-alpn", "macos-system-configuration"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "0.21"
@@ -73,6 +73,7 @@ ureq = { version = "3", default-features = false, features = ["rustls"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
+ureq = { version = "3", default-features = false, features = ["win-system-proxy"] }
 rune = { git = "https://github.com/anomalyco/rune", rev = "29ae84f4eb1dff7ffb27ec4bc4f7e371614b82d2", default-features = false, features = ["ogg-audio"] }
 windows = { version = "0.62", features = ["Data_Xml_Dom", "UI_Notifications", "Win32_System_WinRT"] }
 windows-sys = { version = "0.61", features = [

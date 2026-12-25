@@ -262,6 +262,14 @@ pub fn icon_button(key: impl Into<String>, name: &str, hint: &str) -> El {
     icon_control(key, hint, icon_fg(name))
 }
 
+/// Back button of the desktop bars, the same size on every page so the arrow stays put.
+pub fn bar_back_button(key: impl Into<String>) -> El {
+    icon_button(key, "back", "Back (Esc)")
+        .size(30.0, 30.0)
+        .radius(r_sm())
+        .shrink_by(0.0)
+}
+
 /// Calm-at-rest secondary icon button for dense list rows (muted until hovered).
 pub fn quiet_icon_button(key: impl Into<String>, name: &str, hint: &str) -> El {
     let p = palette();
@@ -275,6 +283,31 @@ pub fn mono_caption(label: impl Into<String>) -> El {
     text(label.into())
         .font(font_mono(11.5, 500.0))
         .color(rgb(palette().muted))
+}
+
+static ALTERNATING_ROWS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+pub fn set_alternating_rows(enabled: bool) {
+    ALTERNATING_ROWS.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether a list's row at `ix` is one of the shaded ones. None are with the setting off.
+pub fn striped(ix: usize) -> bool {
+    ix % 2 == 1 && ALTERNATING_ROWS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// A thin bar filled as far as `ratio`, from 0 to 1.
+pub fn meter(ratio: f32, color: u32) -> El {
+    el().w_full()
+        .h(4.0)
+        .radius(2.0)
+        .fill(tint(palette().foreground, 0x18))
+        .child(
+            el().w_frac(ratio.clamp(0.0, 1.0))
+                .h(4.0)
+                .radius(2.0)
+                .fill(rgb(color)),
+        )
 }
 
 /// Compact pill badge for item counts in sidebars, headers, and module rows.
@@ -493,36 +526,6 @@ pub fn glass_circle_button(key: impl Into<String>, icon_name: &str, hint: &str) 
     )
 }
 
-pub fn glass_pill_button(key: impl Into<String>, icon_name: &str, label: impl Into<String>) -> El {
-    let p = palette();
-    let (fill, rim, shadow) = glass_tokens();
-    motion::interactive(
-        row()
-            .key(key.into())
-            .role("button")
-            .h(36.0)
-            .px(12.0)
-            .items_center()
-            .gap(6.0)
-            .radius(18.0)
-            .continuous_corners()
-            .fill(fill)
-            .border(1.0, rim)
-            .shadow(4.0, 14.0, shadow)
-            .cursor(Cursor::Pointer)
-            .min_w(0.0)
-            .shrink()
-            .child(icon(icon_name, 14.0, rgb(p.foreground)))
-            .child(
-                text(label.into())
-                    .min_w(0.0)
-                    .truncate()
-                    .font(font_ui(12.0, 600.0))
-                    .color(rgb(p.foreground)),
-            ),
-    )
-}
-
 pub fn glass_capsule(inner: El) -> El {
     let (fill, rim, shadow) = glass_tokens();
     inner
@@ -538,7 +541,7 @@ pub fn glass_capsule(inner: El) -> El {
         .shrink_by(0.0)
 }
 
-fn progress_arc(start: f32, fraction: f32) -> rune::Path {
+pub(crate) fn progress_arc(start: f32, fraction: f32) -> rune::Path {
     let start_angle = start * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2;
     let mut path = rune::Path::new().move_to([
         48.0 + 42.0 * start_angle.cos(),
@@ -863,7 +866,7 @@ fn brighten_color(hex: u32, amount: f32) -> Color {
     rgb((mix(r) << 16) | (mix(g) << 8) | mix(b))
 }
 
-fn progress_bar_colored(
+pub fn progress_bar_colored(
     key: impl Into<String>,
     fraction: Option<f32>,
     height: f32,

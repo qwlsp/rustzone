@@ -5,7 +5,7 @@ use crate::{
     ui::{
         button, button_icon, caption, contrast_text, divider_color, divider_subtle, font_mono,
         font_ui, glass_capsule, glass_circle_button, glass_tokens, icon, icon_button, icon_control,
-        r_md, r_pill, r_sm, rgb, scroll_spec, tint,
+        r_lg, r_md, r_pill, r_sm, rgb, scroll_spec, tint,
     },
 };
 use rune::{
@@ -422,8 +422,7 @@ impl RustZone {
                         .grow(1.0)
                         .min_w(0.0)
                         .child(
-                            icon_button("preview/back", "back", "Back (Esc)")
-                                .shrink_by(0.0)
+                            crate::ui::bar_back_button("preview/back")
                                 .on_press(|s: &mut RustZone| s.navigate_back()),
                         )
                         .child(title_block),
@@ -1184,137 +1183,115 @@ impl RustZone {
     }
 
     fn archive_view(&self, listing: &crate::preview::archive::Listing, mobile: bool) -> El {
-        use crate::cache::format_bytes;
-        use crate::preview::archive::Entry;
+        use crate::preview::archive::{Branch, Entry};
         let p = palette();
-        let summary = format!(
-            "{} {} ({} uncompressed)",
-            listing.files,
-            if listing.files == 1 { "file" } else { "files" },
-            format_bytes(listing.bytes)
-        );
-        let header = row()
+        let pad = if mobile { 14.0 } else { 20.0 };
+        let heading = row()
             .w_full()
             .items_center()
-            .gap(10.0)
-            .child(icon("archive", 18.0, rgb(p.accent)))
-            .child(
-                col()
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .gap(3.0)
-                    .child(
-                        text("Archive contents")
-                            .font(font_ui(15.0, 600.0))
-                            .color(rgb(p.foreground)),
-                    )
-                    .child(caption(summary)),
-            )
+            .gap(12.0)
+            .child(archive_summary(listing).grow(1.0).min_w(0.0))
             .child(
                 button_icon("zip/all", "download", "Extract all")
                     .help("Extract into Downloads")
+                    .h(30.0)
+                    .px(10.0)
+                    .justify_center()
+                    .shrink_by(0.0)
                     .on_press(|s: &mut RustZone| s.extract_preview()),
             );
+        let nothing = Default::default();
+        let closed = self
+            .doc_preview
+            .as_ref()
+            .map_or(&nothing, |doc| &doc.closed_folders);
+        let lines = listing.tree(closed);
+        let last = lines.len().saturating_sub(1);
+        let key = |line: &Branch| match line {
+            Branch::Folder { path, .. } => format!("zip/folder/{path}"),
+            Branch::File { row, .. } => format!("zip/row/{row}"),
+        };
         let list = self.windowed_rows(
-            col().w_full().gap(4.0),
+            col().w_full(),
             "zip/list".into(),
-            (0..listing.rows.len()).collect(),
-            52.0,
-            |_, ix, _| format!("zip/row/{ix}"),
-            move |s, ix, _| {
-                let Some(entry) = s
-                    .doc_preview
-                    .as_ref()
-                    .and_then(|pr| pr.zip.as_ref())
-                    .and_then(|z| z.rows.get(ix))
-                else {
+            lines,
+            ARCHIVE_ROW,
+            move |_, _, line| key(line),
+            move |s, ix, line| {
+                let Some(listing) = s.doc_preview.as_ref().and_then(|doc| doc.zip.as_ref()) else {
                     return el();
                 };
                 let p = palette();
-                let line = row()
-                    .key(format!("zip/row/{ix}"))
-                    .w_full()
-                    .items_center()
-                    .gap(12.0)
-                    .px(12.0);
-                match entry {
-                    Entry::Folder(path) => line
-                        .h(42.0)
-                        .help(path.clone())
-                        .child(icon("folder", 16.0, rgb(p.accent)))
-                        .child(
-                            text(path.as_str())
-                                .font(font_ui(13.0, 600.0))
-                                .color(rgb(p.foreground))
-                                .grow(1.0)
-                                .min_w(0.0)
-                                .truncate(),
-                        ),
-                    Entry::File {
-                        index,
-                        name,
-                        size,
-                        crc,
-                    } => {
-                        let index = *index;
-                        let kind = std::path::Path::new(name)
-                            .extension()
-                            .and_then(|e| e.to_str())
-                            .unwrap_or("")
-                            .to_ascii_uppercase();
-                        let (glyph, color) = super::kind_icon_and_color(&kind);
+                let bottom = if ix == last { r_lg() } else { 0.0 };
+                let save = match line {
+                    Branch::File { row, .. } => match listing.rows.get(*row) {
+                        Some(Entry::File { index, .. }) => {
+                            let index = *index;
+                            icon_button(
+                                format!("zip/save/{index}"),
+                                "download",
+                                "Extract into Downloads",
+                            )
+                            .on_press(move |s: &mut RustZone| s.extract_entries(Some(index)))
+                        }
+                        _ => return el(),
+                    },
+                    Branch::Folder { .. } => el(),
+                };
+                let mut item = archive_line(listing, line, pad, !mobile, Some(save))
+                    .key(key(line))
+                    .role("button")
+                    .focusable(true)
+                    .h(ARCHIVE_ROW)
+                    .corners([0.0, 0.0, bottom, bottom])
+                    .continuous_corners()
+                    .border_sides(
+                        [if ix > 0 { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0],
+                        divider_subtle(),
+                    )
+                    .hover_group()
+                    .hover_fill(tint(p.foreground, 0x12))
+                    .cursor(Cursor::Pointer);
+                if crate::ui::striped(ix) {
+                    item = item.fill(tint(p.foreground, 0x09));
+                }
+                let item = match line {
+                    Branch::Folder { path, open, .. } => {
+                        let (path, open) = (path.clone(), *open);
+                        item.help(path.clone()).on_press(move |s: &mut RustZone| {
+                            if let Some(doc) = &mut s.doc_preview {
+                                if open {
+                                    doc.closed_folders.insert(path.clone());
+                                } else {
+                                    doc.closed_folders.remove(&path);
+                                }
+                            }
+                        })
+                    }
+                    Branch::File { row, .. } => {
+                        let Some(Entry::File {
+                            index, crc, name, ..
+                        }) = listing.rows.get(*row)
+                        else {
+                            return el();
+                        };
+                        let (index, crc) = (*index, *crc);
+                        let kind = member_kind(name);
                         let supported = crate::preview::is_previewable(&kind)
                             || crate::preview::archive::image_kind(&kind)
                             || office::is_native_office(&kind);
-                        let crc = *crc;
-                        let title = name.clone();
-                        let line = if supported {
-                            line.help(format!("Preview {name}")).on_press(
+                        if supported {
+                            let title = name.clone();
+                            item.help(format!("Preview {name}")).on_press(
                                 move |s: &mut RustZone| s.preview_member(index, crc, title.clone()),
                             )
                         } else {
-                            line.help(format!("Extract {name} into Downloads"))
+                            item.help(format!("Extract {name} into Downloads"))
                                 .on_press(move |s: &mut RustZone| s.extract_entries(Some(index)))
-                        };
-                        motion::interactive(
-                            line.h(48.0)
-                                .radius(r_md())
-                                .continuous_corners()
-                                .fill(rgb(p.panel))
-                                .border(1.0, divider_subtle())
-                                .hover_fill(rgb(p.raised))
-                                .hover_border(tint(p.accent, 0x55))
-                                .cursor(Cursor::Pointer)
-                                .child(
-                                    el().w(28.0)
-                                        .h(28.0)
-                                        .center()
-                                        .radius(r_sm())
-                                        .fill(tint(color, 0x18))
-                                        .child(icon(glyph, 16.0, rgb(color))),
-                                )
-                                .child(
-                                    text(name.as_str())
-                                        .font(font_ui(13.0, 500.0))
-                                        .color(rgb(p.foreground))
-                                        .grow(1.0)
-                                        .min_w(0.0)
-                                        .truncate(),
-                                )
-                                .child(caption(format_bytes(*size)))
-                                .child(
-                                    icon_button(
-                                        format!("zip/save/{index}"),
-                                        "download",
-                                        "Extract into Downloads",
-                                    )
-                                    .on_press(
-                                        move |s: &mut RustZone| s.extract_entries(Some(index)),
-                                    ),
-                                ),
-                        )
+                        }
                     }
-                }
+                };
+                motion::interactive_row(item)
             },
         );
         col()
@@ -1327,17 +1304,9 @@ impl RustZone {
             .child(
                 col()
                     .w_full()
-                    .items_center()
-                    .px(if mobile { 12.0 } else { 24.0 })
-                    .py(24.0)
-                    .child(
-                        col()
-                            .w_full()
-                            .max_w(920.0)
-                            .gap(16.0)
-                            .child(header)
-                            .child(list),
-                    ),
+                    .px(if mobile { 12.0 } else { 32.0 })
+                    .py(if mobile { 12.0 } else { 20.0 })
+                    .child(super::submission::banded_panel(pad, heading, list)),
             )
     }
 
@@ -1381,7 +1350,7 @@ impl RustZone {
         let dims_label = sheets
             .get(active_sheet)
             .filter(|s| s.loaded)
-            .map(|s| format!("{} rows · {} cols", s.rows.len(), s.col_count))
+            .map(|s| format!("{} rows, {} columns", s.rows.len(), s.col_count))
             .unwrap_or_default();
 
         let tabs = row()
@@ -1575,6 +1544,123 @@ impl RustZone {
     }
 }
 
+const ARCHIVE_ROW: f32 = 44.0;
+
+fn member_kind(name: &str) -> String {
+    name.rsplit_once('.')
+        .map_or(String::new(), |(_, kind)| kind.to_ascii_uppercase())
+}
+
+/// How many files an archive has, and their size once extracted.
+pub(super) fn archive_summary(listing: &crate::preview::archive::Listing) -> El {
+    let files = if listing.files == 1 { "file" } else { "files" };
+    row()
+        .items_center()
+        .gap(10.0)
+        .child(super::submission::section_title(&format!(
+            "{} {files}",
+            listing.files
+        )))
+        .child(
+            text(crate::cache::format_bytes(listing.bytes))
+                .font(font_ui(12.5, 400.0))
+                .color(tint(palette().foreground, 0x98))
+                .help("Size once extracted"),
+        )
+}
+
+/// A folder or file in an archive's tree, set in as deep as it is. `wide` sets deeper ones
+/// further in. A file's `save` button takes the place of its size while it's pointed at, or
+/// sits beside it on phones, so sizes and counts all end at the same edge.
+pub(super) fn archive_line(
+    listing: &crate::preview::archive::Listing,
+    line: &crate::preview::archive::Branch,
+    pad: f32,
+    wide: bool,
+    save: Option<El>,
+) -> El {
+    use crate::preview::archive::{Branch, Entry};
+    const SAVE: f32 = 34.0;
+    let p = palette();
+    let quiet = tint(p.foreground, 0x98);
+    let step = if wide { 26.0 } else { 18.0 };
+    let base = |depth: usize| {
+        row()
+            .w_full()
+            .pl(pad + step * depth.min(8) as f32)
+            .pr(pad)
+            .items_center()
+            .gap(12.0)
+    };
+    let label = |name: &str, weight: f32| {
+        text(name)
+            .font(font_ui(13.0, weight))
+            .color(rgb(p.foreground))
+            .grow(1.0)
+            .min_w(0.0)
+            .truncate()
+            .help_when_truncated(name.to_owned())
+    };
+    let note = |note: String| {
+        text(note)
+            .font(font_ui(12.0, 400.0))
+            .color(quiet)
+            .shrink_by(0.0)
+    };
+    let slot = |glyph: El| el().size(20.0, 20.0).shrink_by(0.0).center().child(glyph);
+    match line {
+        Branch::Folder {
+            name,
+            files,
+            depth,
+            open,
+            ..
+        } => base(*depth)
+            .child(slot(icon(
+                if *open { "folder_open" } else { "folder" },
+                18.0,
+                tint(p.foreground, 0xb0),
+            )))
+            .child(label(name, 600.0))
+            .child(note(format!(
+                "{files} {}",
+                if *files == 1 { "file" } else { "files" }
+            )))
+            .children((!wide && save.is_some()).then(|| el().w(SAVE).shrink_by(0.0))),
+        Branch::File { row: at, depth } => {
+            let Some(Entry::File { name, size, .. }) = listing.rows.get(*at) else {
+                return el();
+            };
+            let (glyph, color) = super::kind_icon_and_color(&member_kind(name));
+            // Only types with an icon of their own get a colour.
+            let color = if glyph == "file" { quiet } else { rgb(color) };
+            let size = note(crate::cache::format_bytes(*size));
+            let item = base(*depth)
+                .child(slot(icon(glyph, 17.0, color)))
+                .child(label(name, 450.0));
+            match save {
+                None => item.child(size),
+                Some(save) if wide => item.child(
+                    row()
+                        .min_w(SAVE)
+                        .h(SAVE)
+                        .shrink_by(0.0)
+                        .items_center()
+                        .justify_end()
+                        .child(size.group_opacity(1.0, 0.0))
+                        .child(
+                            // Past the edge by its own padding, so the arrow lines up.
+                            save.size(SAVE, SAVE)
+                                .pin(None, Some(0.0), Some(-9.0), None)
+                                .group_opacity(0.0, 1.0),
+                        ),
+                ),
+                Some(save) => item.child(size).child(save.size(SAVE, SAVE)),
+            }
+        }
+    }
+}
+
 pub(super) fn source_view(
     source: &crate::preview::listing::Source,
     title: &str,
@@ -1583,9 +1669,8 @@ pub(super) fn source_view(
 ) -> El {
     let p = palette();
     let size = if is_mobile { 12.5 } else { 14.0 };
-    let lang = crate::syntax::lang_for_path(title)
-        .or_else(|| crate::syntax::lang_for_path(&format!("file.{}", kind.to_ascii_lowercase())));
-    let chunks = source.highlighted_chunks(lang, (p.muted, p.green, p.yellow, p.accent, p.blue));
+    let lang = crate::preview::listing::source_lang(title, kind);
+    let chunks = source.highlighted_chunks(lang, crate::preview::listing::source_colors());
     let wrap = source.wrap.unwrap_or(is_mobile);
     let count = chunks.len();
     let render = move |ix: usize| {

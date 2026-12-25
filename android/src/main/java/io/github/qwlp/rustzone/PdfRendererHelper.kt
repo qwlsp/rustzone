@@ -80,7 +80,18 @@ object PdfRendererHelper {
     @Synchronized
     fun pageLayout(path: String, index: Int): String? {
         if (android.os.Build.VERSION.SDK_INT < 35) return null
+        return try {
+            readLayoutLocked(path, index)
+        } catch (t: Throwable) {
+            Log.e("RustZonePdf", "pageLayout($index) failed for $path", t)
+            closeCachedLocked()
+            null
+        }
+    }
+
+    private fun readLayoutLocked(path: String, index: Int): String? {
         val renderer = openOrReuseRendererLocked(path) ?: return null
+        if (index < 0 || index >= renderer.pageCount) return null
         return renderer.openPage(index).use { page ->
             val w = page.width.coerceAtLeast(1).toDouble()
             val h = page.height.coerceAtLeast(1).toDouble()

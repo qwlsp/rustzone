@@ -150,13 +150,6 @@ pub enum DeadlineFilter {
     Quizzes,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum DeadlineTab {
-    Todo,
-    Overdue,
-    Done,
-}
-
 /// Which page a month calendar belongs to; each keeps its own month and day.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CalendarFor {
@@ -511,12 +504,26 @@ impl PageRenderWorker {
                     w();
                 }
             };
+            let mut idle: Option<preview::PageDocument> = None;
             loop {
                 let job = {
                     let (lock, cvar) = &*worker_slot;
                     let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
                     while guard.job.is_none() && !guard.closed {
-                        guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+                        let Some(document) = &idle else {
+                            guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+                            continue;
+                        };
+                        let (next, waited) = cvar
+                            .wait_timeout(guard, Duration::from_secs(30))
+                            .unwrap_or_else(|e| e.into_inner());
+                        guard = next;
+                        // Someone reading one page doesn't need the parsed file and its
+                        // cached fonts and images. Opening it again is quick.
+                        if waited.timed_out() && guard.job.is_none() {
+                            preview::release_thread_pdf(document);
+                            idle = None;
+                        }
                     }
                     if guard.closed {
                         return;
@@ -548,6 +555,7 @@ impl PageRenderWorker {
                         true
                     },
                 );
+                idle = Some(job.document);
                 if active_gen.load(Ordering::Relaxed) == render_gen {
                     send(AppMsg::DocPreviewBatchDone {
                         nav,
@@ -582,6 +590,8 @@ pub struct DocPreview {
     image: Option<Image>,
     archive_parent: Option<(Box<DocPreview>, usize, u32)>,
     pub zip: Option<preview::archive::Listing>,
+    /// Paths of the archive's folded folders.
+    pub closed_folders: HashSet<String>,
     pub player: Option<preview::media::Player>,
     pub scrub: Option<f32>,
     pub topic: Arc<Topic>,
@@ -622,6 +632,8 @@ pub struct DocPreview {
     pub zoom_gen: u64,
     pub render_gen: u64,
     pub active_render_gen: Arc<AtomicU64>,
+    /// Stops this preview's download. What arrived is kept, and continued next time.
+    download_cancel: Arc<std::sync::atomic::AtomicBool>,
     pub match_index: usize,
     pub pending_page_jump: Option<usize>,
     pub pending_media_seek: Option<f64>,
@@ -890,6 +902,10 @@ pub enum AppMsg {
         revision: u64,
         result: Result<(), String>,
     },
+    /// The answers are saved and the attempt is now being submitted.
+    QuizSubmitSending {
+        nav: u64,
+    },
     QuizSubmitted {
         nav: u64,
         result: Result<u64, String>,
@@ -1145,10 +1161,12 @@ pub struct RustZone {
     dashboard_filter_open: bool,
     /// How many times "Show more" was pressed.
     dashboard_page: usize,
-    pub deadline_tab: DeadlineTab,
     deadline_filter_open: bool,
     deadline_month_offset: i32,
     deadline_day: Option<(i32, u32, u32)>,
+    /// The deadlines page's sections that start folded, once opened.
+    pub show_overdue_deadlines: bool,
+    pub show_done_deadlines: bool,
     pub show_other_deadlines: bool,
     /// Course work tab beside the activity feed: 0 open, 1 done, 2 past.
     pub course_work_tab: usize,
@@ -1212,6 +1230,10 @@ pub struct RustZone {
     content_index: std::cell::RefCell<Option<views::content::ContentIndex>>,
     pub data_rev: u64,
     feed_rev: u64,
+    /// The `feed_rev` when something last changed that any course may show, and since then
+    /// when each course's own data did.
+    feed_base_rev: u64,
+    feed_course_revs: HashMap<u64, u64>,
     content_rev: u64,
     palette_rev: u64,
     feed_index: std::cell::RefCell<Option<Arc<views::feeds::FeedIndex>>>,
@@ -1434,10 +1456,11 @@ impl RustZone {
             dashboard_filter: None,
             dashboard_filter_open: false,
             dashboard_page: 0,
-            deadline_tab: DeadlineTab::Todo,
             deadline_filter_open: false,
             deadline_month_offset: 0,
             deadline_day: None,
+            show_overdue_deadlines: false,
+            show_done_deadlines: false,
             show_other_deadlines: false,
             course_grade_sort: Default::default(),
             expanded_grade: None,
@@ -1499,6 +1522,8 @@ impl RustZone {
             content_index: Default::default(),
             data_rev: 1,
             feed_rev: 1,
+            feed_base_rev: 1,
+            feed_course_revs: Default::default(),
             content_rev: 1,
             palette_rev: 1,
             feed_index: Default::default(),
@@ -1550,9 +1575,31 @@ impl RustZone {
         self.bump_resource_rev(None);
     }
     fn bump_resource_rev(&mut self, resource: Option<fetch::Resource>) {
+        if self.bump_revs(resource) {
+            self.feed_base_rev = self.feed_rev;
+            self.feed_course_revs.clear();
+        }
+    }
+
+    /// For a change to one course's data and nothing else. `None` is for what has no
+    /// `Resource`, such as the quiz list.
+    fn bump_course_rev(&mut self, resource: impl Into<Option<fetch::Resource>>, course: u64) {
+        if self.bump_revs(resource.into()) {
+            self.feed_course_revs.insert(course, self.feed_rev);
+        }
+    }
+
+    fn course_feed_rev(&self, course: u64) -> u64 {
+        let own = self.feed_course_revs.get(&course).copied().unwrap_or(0);
+        own.max(self.feed_base_rev)
+    }
+
+    /// Returns whether the feeds show this kind of data.
+    fn bump_revs(&mut self, resource: Option<fetch::Resource>) -> bool {
         use fetch::Resource::*;
         self.data_rev = self.data_rev.wrapping_add(1);
-        if !matches!(resource, Some(Activity | Image)) {
+        let in_feeds = !matches!(resource, Some(Activity | Image));
+        if in_feeds {
             self.feed_rev = self.feed_rev.wrapping_add(1);
         }
         if matches!(resource, None | Some(Content | Deadlines | Grades)) {
@@ -1561,6 +1608,7 @@ impl RustZone {
         if matches!(resource, None | Some(Content | Deadlines)) {
             self.palette_rev = self.palette_rev.wrapping_add(1);
         }
+        in_feeds
     }
 
     pub fn query(&self) -> &str {
@@ -2386,6 +2434,7 @@ impl RustZone {
         self.cancel_batch_download();
         if let Some(p) = &self.doc_preview {
             p.active_render_gen.store(0, Ordering::Relaxed);
+            p.download_cancel.store(true, Ordering::Release);
         }
         // Each session owns a fresh channel. Dropping the receiver rejects all late results.
         let cookie = self.cookie_file.clone();
@@ -2685,8 +2734,8 @@ impl RustZone {
             if self.view == View::Course {
                 self.ensure_content_preview_for_selected();
             }
-        } else if let Some(quiz) = self.quiz.as_mut().filter(|q| q.confirm_submit) {
-            quiz.confirm_submit = false;
+        } else if let Some(quiz) = self.quiz.as_mut().filter(|q| q.submit_card_open()) {
+            quiz.dismiss_submit_card();
         } else if self
             .quiz
             .as_ref()
@@ -3214,8 +3263,8 @@ impl RustZone {
             .map(Arc::new)
             .or_else(|| {
                 self.feed_index()
+                    .course(cid)?
                     .standalone
-                    .get(&cid)?
                     .iter()
                     .find(|t| t.topic_id == tid)
                     .cloned()
@@ -3238,7 +3287,11 @@ impl RustZone {
     }
 
     fn remember_assessment(&mut self, cid: u64, kind: api::DeadlineKind, id: u64) {
-        if let Some(&tid) = self.feed_index().assessment_ids.get(&(cid, kind, id)) {
+        let index = self.feed_index();
+        let topic = index
+            .course(cid)
+            .and_then(|c| c.assessment_ids.get(&(kind, id)));
+        if let Some(&tid) = topic {
             self.remember_course_item(cid, tid);
         }
     }
@@ -3478,10 +3531,10 @@ impl RustZone {
             walk(&toc.modules, "", &mut collected);
         }
         if let Some(course) = &self.course
-            && let Some(extra) = self.feed_index().standalone.get(&course.id)
+            && let Some(extra) = self.feed_index().course(course.id)
         {
             let folder: Arc<str> = "Assessments".into();
-            collected.extend(extra.iter().map(|t| (t.clone(), folder.clone())));
+            collected.extend(extra.standalone.iter().map(|t| (t.clone(), folder.clone())));
         }
 
         for (topic, folder) in collected {
@@ -4154,8 +4207,10 @@ impl RustZone {
             submitting: false,
             submitted: false,
             confirm_submit: false,
+            submit_step: None,
             order_target: None,
             export_open: false,
+            all_attempts: false,
             focused_question: 0,
             started_at: None,
             timer: None,
@@ -4254,6 +4309,9 @@ impl RustZone {
         let quiz_id = qs.quiz_id;
         qs.loading = true;
         qs.error = None;
+        // A fast answer would cut the "Submitted" tick off before it has played.
+        let hold = (qs.submit_card_open() && !motion::reduced_motion())
+            .then(|| Instant::now() + Duration::from_millis(1100));
         self.navigation += 1;
         let nav = self.navigation;
         self.assessment_load_progress = None;
@@ -4266,6 +4324,9 @@ impl RustZone {
                     assessment_progress_reporter(nav, tx.clone(), waker.clone()),
                 )
                 .map_err(|e| e.to_string());
+            if let Some(until) = hold {
+                std::thread::sleep(until.saturating_duration_since(Instant::now()));
+            }
             let _ = tx.send_blocking(AppMsg::QuizAttemptResultLoaded { nav, result: res });
             if let Some(w) = &waker {
                 w();
@@ -4537,13 +4598,22 @@ impl RustZone {
             return;
         };
         qs.submitting = true;
+        qs.submit_step = Some(views::quiz::SubmitStep::Saving);
         qs.error = None;
         let nav = self.navigation;
         self.queue_quiz_write(None, move |tx, waker| {
-            let res = client
-                .quiz_submit(&data)
-                .map(|()| data.attempt_id)
-                .map_err(|e| e.to_string());
+            // The card can't be closed while this runs, so it must always answer.
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                client.quiz_submit(&data, || {
+                    let _ = tx.send_blocking(AppMsg::QuizSubmitSending { nav });
+                    if let Some(w) = &waker {
+                        w();
+                    }
+                })
+            }))
+            .map_err(|_| "Quiz writer failed".to_owned())
+            .and_then(|result| result.map_err(|e| e.to_string()))
+            .map(|()| data.attempt_id);
             let _ = tx.send_blocking(AppMsg::QuizSubmitted { nav, result: res });
             if let Some(w) = &waker {
                 w();
@@ -4960,8 +5030,15 @@ impl RustZone {
         let p = palette();
         // Below this the search field and sign-in collapse to icons so the tabs keep their labels.
         let show_signin = self.offline && !self.session_pending();
-        // Tab widths are set here so one thumb can glide between them.
-        let tab_w = |label: &str| (44.0 + label.len() as f32 * ui::fs(12.5) * 0.62).round();
+        // Tab widths are set here so one thumb can glide between them. They come from the
+        // measured label, at the active weight, so every tab has the same side padding.
+        const TAB_ICON: f32 = 14.0;
+        const TAB_GAP: f32 = 7.0;
+        const TAB_PAD_X: f32 = 14.0;
+        let tab_w = |label: &str| {
+            let (label_w, _) = rune::text::measure(label, &[], font_ui(12.5, 600.0), None);
+            (TAB_PAD_X * 2.0 + TAB_ICON + TAB_GAP + label_w).ceil()
+        };
         let tabs_w: f32 = ["Courses", "Deadlines", "News", "Grades"]
             .map(tab_w)
             .iter()
@@ -5004,7 +5081,7 @@ impl RustZone {
                     .size(w, TAB_H)
                     .shrink_by(0.0)
                     .center()
-                    .gap(7.0)
+                    .gap(TAB_GAP)
                     .radius(r_sm())
                     .continuous_corners()
                     .cursor(Cursor::Pointer)
@@ -5014,7 +5091,7 @@ impl RustZone {
                             tx.scroll_to(sk, 0.0, 0.0);
                         }
                     })
-                    .child(icon(icon_name, 14.0, fg))
+                    .child(icon(icon_name, TAB_ICON, fg))
                     .child(
                         text(label)
                             .font(font_ui(12.5, if active { 600.0 } else { 500.0 }))
@@ -5125,8 +5202,7 @@ impl RustZone {
             && (self.view == View::Course || has_subview)
         {
             let controls = if has_subview {
-                icon_button("header/back", "back", "Back (Esc)")
-                    .on_press(|s: &mut RustZone| s.navigate_back())
+                ui::bar_back_button("header/back").on_press(|s: &mut RustZone| s.navigate_back())
             } else {
                 navigation_controls(true)
             };
@@ -5146,7 +5222,7 @@ impl RustZone {
                 );
             row()
                 .items_center()
-                .gap(8.0)
+                .gap(10.0)
                 .grow(1.0)
                 .min_w(0.0)
                 .child(controls)
@@ -5184,7 +5260,7 @@ impl RustZone {
                     ui::glass_circle_button("header/back", "back", "Back (Esc)")
                         .on_press(|s: &mut RustZone| s.navigate_back())
                 } else {
-                    icon_button("header/back", "back", "Back (Esc)")
+                    ui::bar_back_button("header/back")
                         .on_press(|s: &mut RustZone| s.navigate_back())
                 });
             if let Some((title, subtitle)) = subview_title {
@@ -5406,15 +5482,42 @@ impl RustZone {
         let refresh = icon_control("header/refresh", &refresh_hint, refresh_icon)
             .on_press(|s: &mut RustZone| s.refresh());
         let (right, mobile_search_row) = if let Some(course) = mobile_course {
-            let title = text(course.title())
-                .key("header/course-title")
-                .help(course.title())
-                .font(font_ui(13.5, 600.0).lh(17.0))
-                .color(rgb(p.foreground))
-                .wrap()
-                .max_lines(2)
-                .grow(1.0)
-                .min_w(0.0);
+            let folder = (self.course_tab == CourseTab::Content
+                && self.lecturer.content_mode == lecturer::ContentMode::Browse)
+                .then(|| self.open_folder_names())
+                .flatten();
+            let title = if let Some((name, parent)) = folder {
+                // The back button beside it goes up to the folder this one is in.
+                let place = parent.unwrap_or_else(|| course.title().to_owned());
+                col()
+                    .key("header/folder")
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(1.0)
+                    .child(
+                        text(name.as_str())
+                            .help(name.as_str())
+                            .font(font_ui(14.5, 650.0))
+                            .color(rgb(p.foreground))
+                            .truncate(),
+                    )
+                    .child(
+                        text(place)
+                            .font(font_ui(11.5, 400.0))
+                            .color(tint(p.foreground, 0x90))
+                            .truncate(),
+                    )
+            } else {
+                text(course.title())
+                    .key("header/course-title")
+                    .help(course.title())
+                    .font(font_ui(13.5, 600.0).lh(17.0))
+                    .color(rgb(p.foreground))
+                    .wrap()
+                    .max_lines(2)
+                    .grow(1.0)
+                    .min_w(0.0)
+            };
             let controls = row()
                 .grow(1.0)
                 .min_w(0.0)
@@ -5482,9 +5585,12 @@ impl RustZone {
                         ),
                 ));
             }
+            // An empty slot here would still take a gap and push the icons apart.
+            if !has_subview {
+                r = r.child(notifications);
+            }
             (
-                r.child(notifications)
-                    .child(refresh.help_keys([ui::cmd_key(), "R"]))
+                r.child(refresh.help_keys([ui::cmd_key(), "R"]))
                     .child(
                         icon_control(
                             "header/settings",
@@ -5880,7 +5986,17 @@ impl RustZone {
                 })
                 .motion(motion::snappy())
                 .cursor(Cursor::Pointer)
-                .on_press(move |s: &mut RustZone| s.set_course_tab(target))
+                .on_press_tx(move |s: &mut RustZone, tx: &mut Tx| {
+                    // Pressing Content while in one of its folders goes back to the modules.
+                    if target == CourseTab::Content
+                        && s.course_tab == target
+                        && s.lecturer.content_mode == lecturer::ContentMode::Browse
+                    {
+                        s.open_folder(None, tx);
+                    } else {
+                        s.set_course_tab(target);
+                    }
+                })
                 .child(icon(icon_name, 16.5, fg))
                 .child(
                     text(label)
@@ -6075,7 +6191,7 @@ impl RustZone {
             .and_then(|hp| hp.visible.clone())?;
         let p = palette();
         let (rim_top, rim_bot) = ui::rim_colors();
-        let (badge, title, subtitle, meta_line) = match target {
+        let (badge, title, subtitle, meta) = match target {
             HoverPeekTarget::Topic {
                 title,
                 subtitle,
@@ -6096,7 +6212,7 @@ impl RustZone {
                 if has_note {
                     meta.push("Has note".into());
                 }
-                ("PEEK", title, subtitle, meta.join(" · "))
+                ("PEEK", title, subtitle, meta)
             }
             HoverPeekTarget::Deadline {
                 title,
@@ -6112,48 +6228,52 @@ impl RustZone {
                 if submitted {
                     meta.push("Submitted".into());
                 }
-                ("DEADLINE", title, course, meta.join(" · "))
+                ("DEADLINE", title, course, meta)
             }
         };
-        let card = col()
-            .key("app/hover-peek-card")
-            .w(310.0)
-            .px(12.0)
-            .py(10.0)
-            .gap(4.0)
-            .radius(ui::r_md())
-            .continuous_corners()
-            .fill(rgb(p.panel))
-            .border_gradient(1.0, rim_top, rim_bot)
-            .box_shadow(ui::card_shadow())
-            .transition(motion::modal_transition())
-            .transition_motion(motion::snappy(), motion::snappy())
-            .child(
-                row()
-                    .w_full()
-                    .items_center()
-                    .justify_between()
-                    .gap(8.0)
-                    .child(text(badge).font(font_mono(9.5, 700.0)).color(rgb(p.accent)))
-                    .child(
-                        text(meta_line)
-                            .font(font_mono(10.0, 500.0))
-                            .color(rgb(p.muted))
-                            .truncate(),
-                    ),
-            )
-            .child(
-                text(title)
-                    .font(font_ui(12.5, 600.0))
-                    .color(rgb(p.foreground))
-                    .truncate(),
-            )
-            .child(
-                text(subtitle)
-                    .font(font_ui(11.0, 400.0))
-                    .color(rgb(p.muted))
-                    .truncate(),
-            );
+        let card =
+            col()
+                .key("app/hover-peek-card")
+                .w(310.0)
+                .px(12.0)
+                .py(10.0)
+                .gap(4.0)
+                .radius(ui::r_md())
+                .continuous_corners()
+                .fill(rgb(p.panel))
+                .border_gradient(1.0, rim_top, rim_bot)
+                .box_shadow(ui::card_shadow())
+                .transition(motion::modal_transition())
+                .transition_motion(motion::snappy(), motion::snappy())
+                .child(
+                    row()
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .gap(8.0)
+                        .child(text(badge).font(font_mono(9.5, 700.0)).color(rgb(p.accent)))
+                        .child(row().min_w(0.0).gap(12.0).children(meta.into_iter().map(
+                            |detail| {
+                                text(detail)
+                                    .font(font_mono(10.0, 500.0))
+                                    .color(rgb(p.muted))
+                                    .min_w(0.0)
+                                    .truncate()
+                            },
+                        ))),
+                )
+                .child(
+                    text(title)
+                        .font(font_ui(12.5, 600.0))
+                        .color(rgb(p.foreground))
+                        .truncate(),
+                )
+                .child(
+                    text(subtitle)
+                        .font(font_ui(11.0, 400.0))
+                        .color(rgb(p.muted))
+                        .truncate(),
+                );
         Some(
             el().key("app/hover-peek-wrap")
                 .pin(
@@ -6253,7 +6373,7 @@ impl RustZone {
                             .font(font_ui(12.0, 600.0))
                             .color(rgb(p.foreground)),
                     )
-                    .child(ui::mono_caption("Release Ctrl to open · Esc cancel")),
+                    .child(ui::mono_caption("Release Ctrl to open, Esc to cancel")),
             )
             .child(ui::h_divider())
             .child(list);
@@ -6763,7 +6883,7 @@ impl RustZone {
             && self.view == View::Course
             && self.course_tab == CourseTab::Files
         {
-            shell = shell.child(self.file_type_menu());
+            shell = shell.child(self.file_options_menu());
         }
         if let Some(popover) = self.lecturer_popover_layer() {
             shell = shell.child(popover);
@@ -7178,6 +7298,17 @@ pub(crate) fn demo_scene_quiz_result(s: &mut RustZone) {
 }
 
 /// A practice test taken many times.
+pub(crate) fn demo_scene_quiz_submit(s: &mut RustZone, step: views::quiz::SubmitStep) {
+    demo_scene_quiz_attempts(s);
+    let quiz = s.quiz.as_mut().unwrap();
+    let done = step == views::quiz::SubmitStep::Results;
+    quiz.confirm_submit = true;
+    quiz.submit_step = Some(step);
+    quiz.submitting = !done;
+    quiz.submitted = done;
+    quiz.loading = done;
+}
+
 fn demo_scene_quiz_attempts(s: &mut RustZone) {
     demo_scene_populate(s);
     let scores = [55, 76, 79, 87, 100, 0, 0, 0, 0, 96, 100, 92, 100, 84];
@@ -7221,12 +7352,14 @@ fn demo_scene_quiz_attempts(s: &mut RustZone) {
         page_data: None,
         attempt_result: None,
         export_open: false,
+        all_attempts: false,
         order_target: None,
         loading: false,
         saving: false,
         submitting: false,
         submitted: false,
         confirm_submit: false,
+        submit_step: None,
         focused_question: 0,
         started_at: None,
         timer: None,
@@ -7387,6 +7520,152 @@ fn demo_scene_grades(s: &mut RustZone) {
 }
 
 /// The dashboard's content list with a bit of everything in it.
+/// The Content tab with an assignment, a quiz or a folder picked.
+fn demo_scene_course_content(s: &mut RustZone, picked: &str) {
+    views::submission::demo_scene(s, "sent");
+    let detail = s.assignment.take().and_then(|a| a.detail);
+    let topic = |id: u64, title: &str, kind: &str, url: &str, done: bool| {
+        serde_json::json!({
+            "TopicId": id, "Title": title, "TypeIdentifier": kind, "Url": url, "Unread": !done,
+            "ToolItemId": id % 100,
+            "ActivityType": if kind == "Dropbox" { 3 } else { 1 }
+        })
+    };
+    let toc = serde_json::json!({ "Modules": [
+        {"ModuleId": 9390, "Title": "Welcome", "Topics": [topic(9391, "Module Handbook", "File", "/content/a.pdf", true)]},
+        {"ModuleId": 9392, "Title": "Assessment Information", "Modules": [
+            {"ModuleId": 9393, "Title": "Mock Test Uploads", "Topics": [
+                topic(9442, "Mock Test Phase 1", "Dropbox", "/d2l/lms/dropbox/user/folder_submit_files.d2l?ou=101&db=42", true),
+                topic(9477, "Mock Phase Test 2", "Quiz", "/d2l/lms/quizzing/user/quiz_summary.d2l?ou=101&qi=77", true),
+                topic(9394, "Mock Test Coursework Brief", "File", "/content/brief.docx", false),
+                topic(9395, "Marking Guide", "File", "/content/guide.pdf", false)
+            ]}
+        ]}
+    ]});
+    let course = s.courses[0].clone();
+    let toc = Arc::new(serde_json::from_value(toc).expect("demo content"));
+    s.content_cache.insert(course.id, toc);
+    // Stands in for the module pictures.
+    let picture = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/docs/screenshots/dashboard.png"
+    );
+    s.images.insert(course.id, picture.into());
+    s.open_course_at(course, CourseTab::Content);
+    s.state.sidebar_open = true;
+    s.rebuild_rows();
+    s.select_module(Some(if picked == "folder" { 9392 } else { 9393 }));
+    s.content_selected = usize::from(picked == "quiz");
+    s.load_module_banners();
+    if let Some(mut detail) = detail {
+        detail.submission_type = "File submission".into();
+        detail.allowed_files = "No restrictions".into();
+        detail.submissions_rule = "All submissions are kept".into();
+        s.content_previews.insert(
+            9442,
+            ContentPreview::Assignment {
+                detail: Box::new(detail),
+                instructions: None,
+                submit: AssignmentSubmitState::default(),
+            },
+        );
+    }
+    let attempt = |id, score: &str| quiz::QuizAttemptRecord {
+        attempt_id: id,
+        label: format!("Attempt {id}"),
+        score: score.into(),
+        in_progress: false,
+    };
+    s.content_previews.insert(
+        9477,
+        ContentPreview::Quiz(Box::new(quiz::QuizSummary {
+            start_form: None,
+            course_id: 101,
+            quiz_id: 77,
+            name: "Mock Phase Test 2".into(),
+            description: String::new(),
+            instructions: "Answer all questions within the time limit.".into(),
+            start_date: None,
+            end_date: None,
+            due_date: Some("2027-01-10T12:00:00Z".into()),
+            time_limit_minutes: Some(45),
+            attempts_allowed: None,
+            unlimited_attempts: true,
+            in_progress_attempt_id: None,
+            completed_attempts: 2,
+            attempts: vec![attempt(1, "7 / 10 (70%)"), attempt(2, "9 / 10 (90%)")],
+            overall_grade: Some("9 / 10".into()),
+            requires_password: false,
+            availability: quiz::QuizAvailability::Open,
+            can_take: true,
+            retake_incorrect_only: false,
+            retake_questions_count: None,
+        })),
+    );
+}
+
+fn demo_scene_files(s: &mut RustZone) {
+    demo_scene_content(s);
+    // Not whichever view was last used in the real app.
+    s.state.resource_view_mode = cache::ResourceViewMode::List;
+    let now = api::now_unix_secs();
+    let mut id = 9300;
+    let mut folder = |title: &str, items: &[(&str, &str, i64)]| {
+        id += 1;
+        let module = id;
+        let topics: Vec<_> = items
+            .iter()
+            .map(|&(title, file, days)| {
+                id += 1;
+                let link = file.is_empty();
+                serde_json::json!({
+                    "TopicId": id,
+                    "Title": title,
+                    "TypeIdentifier": if link { "Link" } else { "File" },
+                    "Url": if link { "https://example.com/page".into() } else { format!("/content/{file}") },
+                    "LastModifiedDate": api::utc_iso(now - days * 86_400)
+                })
+            })
+            .collect();
+        serde_json::json!({"ModuleId": module, "Title": title, "Topics": topics})
+    };
+    let mut week = folder("Week 4", &[]);
+    week["Modules"] = serde_json::json!([folder(
+        "Lecture Materials",
+        &[
+            (
+                "The Bridge Problem: General Semaphores Workshop",
+                "a.pptx",
+                1
+            ),
+            ("Concurrent Programs and Race Conditions", "b.pptx", 9),
+        ],
+    )]);
+    let modules = [
+        folder("Week 5 Pre-Read", &[("Week 5 Pre Reading", "c.docx", 0)]),
+        week,
+        folder(
+            "Week 3 Labs",
+            &[
+                ("Sorting Workbench", "d.html", 10),
+                (
+                    "CTEC2711_Lab8_Practical8_Part1_Selection_and_Insertion_Sort (1)",
+                    "f.docx",
+                    10,
+                ),
+                ("How this course helped a student get an internship", "", 10),
+                ("Phase Test 2 Mock Test", "e.xlsx", 40),
+            ],
+        ),
+    ];
+    let course = s.courses[0].clone();
+    let toc = serde_json::from_value(serde_json::json!({ "Modules": modules }));
+    s.content_cache
+        .insert(course.id, Arc::new(toc.expect("demo files")));
+    s.open_course_at(course, CourseTab::Files);
+    s.rebuild_rows();
+}
+
 fn demo_scene_content(s: &mut RustZone) {
     demo_scene_populate(s);
     let now = api::now_unix_secs();
@@ -7492,14 +7771,20 @@ fn demo_scene_content(s: &mut RustZone) {
             score: score.map(str::to_owned),
         });
     }
-    for (id, course, title, days) in [
-        (9301, 101, "Lab moved to room 2.14", 1),
-        (9302, 104, "Welcome", 330),
+    for (id, course, title, body, days) in [
+        (
+            9301,
+            101,
+            "Lab moved to room 2.14",
+            "Thursday’s lab is in Gateway House 2.14 this week. Bring your laptop and last week’s notes.",
+            1,
+        ),
+        (9302, 104, "Welcome", "Welcome", 330),
     ] {
         let item = serde_json::from_value(serde_json::json!({
             "Id": id,
             "Title": title,
-            "Body": { "Text": title, "Html": format!("<p>{title}</p>") },
+            "Body": { "Text": body, "Html": format!("<p>{body}</p>") },
             "StartDate": api::utc_iso(now - days * 86_400),
             "IsPublished": true
         }))
@@ -7721,18 +8006,63 @@ impl Allocator {
                     bytes: 48_620,
                     rows: vec![
                         Entry::Folder("coursework1-starter/".into()),
-                        Entry::File { index: 0, crc: 1, name: "README.md".into(), size: 3_840 },
-                        Entry::File { index: 1, crc: 2, name: "Makefile".into(), size: 1_120 },
+                        Entry::File {
+                            index: 0,
+                            crc: 1,
+                            name: "README.md".into(),
+                            size: 3_840,
+                        },
+                        Entry::File {
+                            index: 1,
+                            crc: 2,
+                            name: "Makefile".into(),
+                            size: 1_120,
+                        },
                         Entry::Folder("coursework1-starter/src/".into()),
-                        Entry::File { index: 2, crc: 3, name: "allocator.c".into(), size: 9_450 },
-                        Entry::File { index: 3, crc: 4, name: "allocator.h".into(), size: 2_180 },
-                        Entry::File { index: 4, crc: 5, name: "free_list.c".into(), size: 6_320 },
+                        Entry::File {
+                            index: 2,
+                            crc: 3,
+                            name: "allocator.c".into(),
+                            size: 9_450,
+                        },
+                        Entry::File {
+                            index: 3,
+                            crc: 4,
+                            name: "allocator.h".into(),
+                            size: 2_180,
+                        },
+                        Entry::File {
+                            index: 4,
+                            crc: 5,
+                            name: "free_list.c".into(),
+                            size: 6_320,
+                        },
                         Entry::Folder("coursework1-starter/tests/".into()),
-                        Entry::File { index: 5, crc: 6, name: "coalesce_test.c".into(), size: 4_890 },
-                        Entry::File { index: 6, crc: 7, name: "stress_bench.c".into(), size: 7_210 },
+                        Entry::File {
+                            index: 5,
+                            crc: 6,
+                            name: "coalesce_test.c".into(),
+                            size: 4_890,
+                        },
+                        Entry::File {
+                            index: 6,
+                            crc: 7,
+                            name: "stress_bench.c".into(),
+                            size: 7_210,
+                        },
                         Entry::Folder("coursework1-starter/docs/".into()),
-                        Entry::File { index: 7, crc: 8, name: "specification.pdf".into(), size: 11_420 },
-                        Entry::File { index: 8, crc: 9, name: "rubric.xlsx".into(), size: 2_190 },
+                        Entry::File {
+                            index: 7,
+                            crc: 8,
+                            name: "specification.pdf".into(),
+                            size: 11_420,
+                        },
+                        Entry::File {
+                            index: 8,
+                            crc: 9,
+                            name: "rubric.xlsx".into(),
+                            size: 2_190,
+                        },
                     ],
                 });
             }
@@ -7772,6 +8102,7 @@ fn init_state() -> RustZone {
 fn view(s: &RustZone, cx: &mut Cx<RustZone>) -> El {
     let _span = crate::prof_span!("view");
     motion::set_reduced_motion(s.state.reduced_motion);
+    ui::set_alternating_rows(s.state.alternating_rows);
     #[cfg(not(target_os = "android"))]
     cx.help_look(ui::tooltip_look());
     let view = s.render_view(cx);
@@ -7802,7 +8133,90 @@ fn build_app_spec() -> AppSpec<RustZone> {
                 s.transfers.update(id, 851_968, Some(2_302_616));
             }),
             ("content", demo_scene_content),
+            ("content-assignment", |s| {
+                demo_scene_course_content(s, "assignment")
+            }),
+            ("content-form", |s| {
+                demo_scene_course_content(s, "assignment");
+                if let Some(ContentPreview::Assignment { submit, .. }) =
+                    s.content_previews.get_mut(&9442)
+                {
+                    submit.show_submission_form = true;
+                    submit.selected_files = vec!["growth-charts.xlsx".into()];
+                }
+            }),
+            #[cfg(debug_assertions)]
+            ("content-zip", |s| {
+                demo_scene_viewer(s, "zip");
+                let zip = s.doc_preview.take().and_then(|doc| doc.zip);
+                demo_scene_course_content(s, "assignment");
+                s.content_selected = 2;
+                s.content_previews
+                    .extend(zip.map(|zip| (9394, ContentPreview::Archive(zip))));
+            }),
+            ("content-quiz", |s| demo_scene_course_content(s, "quiz")),
+            ("content-folder", |s| demo_scene_course_content(s, "folder")),
+            ("content-plain", |s| {
+                demo_scene_course_content(s, "assignment");
+                s.state.alternating_rows = false;
+            }),
             ("grades", demo_scene_grades),
+            ("files", demo_scene_files),
+            ("files-picked", |s| {
+                demo_scene_files(s);
+                let files = s.rows.iter().filter(|r| r.topic.file()).take(2);
+                s.selected_downloads = files.map(|r| r.topic.topic_id).collect();
+            }),
+            ("files-grid", |s| {
+                demo_scene_files(s);
+                s.state.resource_view_mode = cache::ResourceViewMode::Grid;
+            }),
+            ("files-condensed", |s| {
+                demo_scene_files(s);
+                s.state.resource_view_mode = cache::ResourceViewMode::Compact;
+            }),
+            ("files-options", |s| {
+                demo_scene_files(s);
+                s.resource_filters_open = true;
+            }),
+            ("files-folders", |s| {
+                s.state.resource_sort = cache::ResourceSort::CourseOrder;
+                demo_scene_files(s);
+                for row in s.rows.iter_mut().step_by(3) {
+                    row.is_cached = true;
+                }
+            }),
+            ("content-folder", |s| {
+                demo_scene_content(s);
+                if let Some(c) = s.courses.first().cloned() {
+                    s.open_course(c);
+                }
+                s.set_course_tab(CourseTab::Content);
+                s.toc = serde_json::from_value(serde_json::json!({"Modules": [
+                    {"ModuleId": 11, "Title": "Module Information", "Modules": [
+                        {"ModuleId": 12, "Title": "Learning Materials", "Modules": [
+                            {"ModuleId": 13, "Title": "Week 3", "Modules": [
+                                {"ModuleId": 14, "Title": "Lecture Materials", "Topics": [
+                                    {"TopicId": 9201, "Title": "Linked Lists.pptx", "TypeIdentifier": "File", "Url": "/content/lists.pptx"},
+                                    {"TopicId": 9202, "Title": "Worked Examples.pdf", "TypeIdentifier": "File", "Url": "/content/examples.pdf"}
+                                ]}]}]}]}]}))
+                .ok()
+                .map(Arc::new);
+                s.select_module(Some(14));
+            }),
+            ("deadlines-overdue", |s| {
+                demo_scene_deadlines(s);
+                s.show_overdue_deadlines = true;
+                s.show_done_deadlines = true;
+            }),
+            ("dashboard-news", |s| {
+                demo_scene_content(s);
+                s.set_view(View::Courses);
+            }),
+            ("news", |s| {
+                demo_scene_content(s);
+                s.set_view(View::Announcements);
+            }),
             ("deadlines", demo_scene_deadlines),
             ("dashboard-quizzes", |s| {
                 demo_scene_deadlines(s);
@@ -7892,6 +8306,23 @@ fn build_app_spec() -> AppSpec<RustZone> {
                     flow: Default::default(),
                 });
             }),
+            // A marked rubric beside work that Turnitin has checked.
+            ("rubric-work", |s| {
+                views::submission::demo_scene(s, "history");
+                if let Some(d) = s.assignment.as_mut().and_then(|a| a.detail.as_mut()) {
+                    d.rubrics = vec![rubric::demo_report()];
+                    d.submissions[0].files[0].turnitin = Some(api::Turnitin {
+                        similarity: Some(21),
+                        report_url: Some("/d2l/demo".into()),
+                        grading_url: Some("/d2l/demo".into()),
+                        ..Default::default()
+                    });
+                    d.submissions[1].files[0].turnitin = Some(api::Turnitin {
+                        pending: true,
+                        ..Default::default()
+                    });
+                }
+            }),
             ("activity", demo_scene_activity),
             ("course-quizzes", demo_scene_course_quizzes),
             ("palette", demo_scene_palette),
@@ -7958,7 +8389,38 @@ fn build_app_spec() -> AppSpec<RustZone> {
                 s.open_settings();
             }),
             ("quiz-attempts", demo_scene_quiz_attempts),
+            // More attempts than a phone's chart has room for.
+            ("quiz-attempts-many", |s| {
+                demo_scene_quiz_attempts(s);
+                let summary = s.quiz.as_mut().and_then(|q| q.summary.as_mut());
+                if let Some(summary) = summary {
+                    for id in 15..=30 {
+                        let mut attempt = summary.attempts[id % 14].clone();
+                        attempt.attempt_id = id as u64;
+                        attempt.label = format!("Attempt {id}");
+                        summary.attempts.push(attempt);
+                    }
+                    summary.completed_attempts = summary.attempts.len();
+                }
+            }),
+            ("quiz-first-attempt", |s| {
+                demo_scene_quiz_attempts(s);
+                let summary = s.quiz.as_mut().and_then(|q| q.summary.as_mut());
+                if let Some(summary) = summary {
+                    summary.attempts.clear();
+                    summary.completed_attempts = 0;
+                    summary.overall_grade = None;
+                    summary.unlimited_attempts = false;
+                    summary.due_date = Some(api::utc_iso(api::now_unix_secs() + 5 * 86_400));
+                }
+            }),
             ("quiz-result", demo_scene_quiz_result),
+            ("quiz-submitting", |s| {
+                demo_scene_quiz_submit(s, views::quiz::SubmitStep::Sending)
+            }),
+            ("quiz-submitted", |s| {
+                demo_scene_quiz_submit(s, views::quiz::SubmitStep::Results)
+            }),
             ("quiz", |s| {
                 demo_scene_populate(s);
                 s.quiz = Some(views::quiz::QuizSession {
@@ -8058,8 +8520,10 @@ fn build_app_spec() -> AppSpec<RustZone> {
                     submitting: false,
                     submitted: false,
                     confirm_submit: false,
+                    submit_step: None,
             order_target: None,
             export_open: false,
+            all_attempts: false,
                     focused_question: 1,
                     started_at: Some(Instant::now()),
                     timer: Some(views::quiz::QuizTimer {
@@ -8236,6 +8700,17 @@ pub fn main_desktop() -> anyhow::Result<()> {
                         .create(true)
                         .truncate(false)
                         .open(dir.join("gui.lock"))?;
+                    // The version that installed this one may still be closing.
+                    let deadline = Instant::now() + Duration::from_secs(10);
+                    while args.iter().any(|a| a == cli::AFTER_UPDATE)
+                        && Instant::now() < deadline
+                        && matches!(
+                            _instance_lock.try_lock(),
+                            Err(std::fs::TryLockError::WouldBlock)
+                        )
+                    {
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
                     _instance_lock.try_lock().map_err(|e| {
                         anyhow::anyhow!(
                             "Cannot lock RustZone state (another window may be running): {e}"
@@ -8555,7 +9030,6 @@ mod assignment_submission_tests {
         let mut rt = runtime();
         rt.set_viewport((1280., 740.), 1.);
         rt.update(|s, _| {
-            s.state.resource_view_mode = cache::ResourceViewMode::Compact;
             s.open_course_at(s.courses[0].clone(), CourseTab::Files);
         });
         rt.frame(0.);
@@ -8591,12 +9065,22 @@ mod assignment_submission_tests {
 
     #[test]
     fn files_folder_opens_content_at_the_selected_topic() {
-        let mut rt = runtime();
-        rt.set_viewport((1280., 740.), 1.);
-        rt.update(|s, _| {
-            s.state.resource_view_mode = cache::ResourceViewMode::Compact;
-            let course = s.courses[0].clone();
-            let toc = serde_json::from_str(r#"{"Modules":[
+        use cache::{ResourceSort::*, ResourceViewMode::*};
+        // The folder is a column, a line under the name or a card's heading.
+        for (width, mode, sort) in [
+            (1280., Compact, DateNewest),
+            (1280., List, DateNewest),
+            (1280., List, CourseOrder),
+            (390., List, DateNewest),
+            (390., List, CourseOrder),
+        ] {
+            let mut rt = runtime();
+            rt.set_viewport((width, 740.), 1.);
+            rt.update(|s, _| {
+                s.state.resource_view_mode = mode;
+                s.state.resource_sort = sort;
+                let course = s.courses[0].clone();
+                let toc = serde_json::from_str(r#"{"Modules":[
                 {"ModuleId":1,"Title":"Week","Modules":[
                     {"ModuleId":2,"Title":"Part 2","Topics":[
                         {"TopicId":21,"Title":"A.pdf","TypeIdentifier":"File","Url":"/content/a.pdf"},
@@ -8604,23 +9088,24 @@ mod assignment_submission_tests {
                     ]}
                 ]}
             ]}"#).unwrap();
-            s.content_cache.insert(course.id, Arc::new(toc));
-            s.open_course_at(course, CourseTab::Files);
-            s.course_search.edit.text = "B.pdf".into();
-        });
-        rt.frame(0.);
-        rt.frame(0.8);
-        rt.click("files/folder/22");
-        rt.frame(1.);
-        assert_eq!(rt.state.course_tab, CourseTab::Content);
-        assert_eq!(rt.state.module, Some(2));
-        assert_eq!(rt.state.selected_content_topic().unwrap().topic_id, 22);
-        assert!(rt.state.doc_preview.is_none());
-        rt.frame(1.5);
-        rt.click("header/back");
-        rt.frame(1.6);
-        assert_eq!(rt.state.course_tab, CourseTab::Files);
-        assert_eq!(rt.state.course_search.query(), "B.pdf");
+                s.content_cache.insert(course.id, Arc::new(toc));
+                s.open_course_at(course, CourseTab::Files);
+                s.course_search.edit.text = "B.pdf".into();
+            });
+            rt.frame(0.);
+            rt.frame(0.8);
+            rt.click("files/folder/22");
+            rt.frame(1.);
+            assert_eq!(rt.state.course_tab, CourseTab::Content);
+            assert_eq!(rt.state.module, Some(2));
+            assert_eq!(rt.state.selected_content_topic().unwrap().topic_id, 22);
+            assert!(rt.state.doc_preview.is_none());
+            rt.frame(1.5);
+            rt.click("header/back");
+            rt.frame(1.6);
+            assert_eq!(rt.state.course_tab, CourseTab::Files);
+            assert_eq!(rt.state.course_search.query(), "B.pdf");
+        }
     }
 
     #[test]
@@ -8640,7 +9125,8 @@ mod assignment_submission_tests {
             rt.update(|s, _| {
                 let id = s.course.as_ref().unwrap().id;
                 for &kind in fetch::resources_for_tab(CourseTab::Files) {
-                    s.fetches.fail_for_test((id, kind), "The server did not answer.");
+                    s.fetches
+                        .fail_for_test((id, kind), "The server did not answer.");
                 }
                 s.batch_cancel = Some(Arc::clone(&cancel));
             });
@@ -8657,7 +9143,7 @@ mod assignment_submission_tests {
     }
 
     #[test]
-    fn files_header_sorts_and_keeps_download_selection_by_topic() {
+    fn files_menu_sorts_and_keeps_download_selection_by_topic() {
         let mut rt = runtime();
         rt.set_viewport((1280., 740.), 1.);
         rt.update(|s, _| {
@@ -8679,34 +9165,49 @@ mod assignment_submission_tests {
         rt.click("files/select/21");
         rt.frame(1.);
         assert!(rt.state.selected_downloads.contains(&21));
-        rt.click("files/sort/Name");
-        rt.frame(1.2);
+        let sort = |rt: &mut rune::Runtime<RustZone>, by: &str| {
+            rt.click("files/filter");
+            rt.frame(0.5);
+            rt.click(&format!("files/sort-{by}"));
+            rt.frame(0.5);
+            assert!(!rt.state.resource_filters_open);
+        };
+        sort(&mut rt, "Name");
         assert_eq!(first_file(&rt.state.rows), 22);
-        rt.click("files/sort/Name");
-        rt.frame(1.4);
-        assert_eq!(first_file(&rt.state.rows), 21);
         assert!(rt.state.selected_downloads.contains(&21));
         rt.click("files/select-all");
-        rt.frame(1.6);
+        rt.frame(0.5);
         assert_eq!(rt.state.selected_downloads.len(), 2);
-        rt.click("files/select-all");
-        rt.frame(1.8);
+        rt.click("files/select-none");
+        rt.frame(0.5);
         assert!(rt.state.selected_downloads.is_empty());
-        for (i, key) in ["files/sort/Folder", "files/sort/Type"].iter().enumerate() {
-            let time = 2. + i as f64;
-            rt.click(key);
-            rt.frame(time);
-            assert_eq!(first_file(&rt.state.rows), 21);
-            rt.click(key);
-            rt.frame(time + 0.2);
-            assert_eq!(first_file(&rt.state.rows), 22);
+        assert!(rt.find("files/selection").is_none());
+        // The column headings sort too, the other way when pressed again.
+        for (column, first, second) in [
+            ("Name", 22, 21),
+            ("Type", 21, 22),
+            ("Date created", 21, 22),
+            ("Folder", 21, 22),
+        ] {
+            for expected in [first, second] {
+                // The menu left the list sorted by name already.
+                if column == "Name" && expected == first {
+                    continue;
+                }
+                rt.click(&format!("files/sort/{column}"));
+                rt.frame(0.5);
+                assert_eq!(first_file(&rt.state.rows), expected, "{column}");
+            }
         }
-        rt.click("files/sort/Date created");
-        rt.frame(4.);
-        assert_eq!(rt.state.rows[0].topic.topic_id, 21);
-        rt.click("files/sort/Date created");
-        rt.frame(4.2);
-        assert_eq!(rt.state.rows[0].topic.topic_id, 22);
+        for (by, first) in [
+            ("Type", 21),
+            ("DateOldest", 22),
+            ("DateNewest", 21),
+            ("CourseOrder", 21),
+        ] {
+            sort(&mut rt, by);
+            assert_eq!(first_file(&rt.state.rows), first, "{by}");
+        }
     }
 
     #[test]
@@ -8732,7 +9233,6 @@ mod assignment_submission_tests {
             })
             .collect();
         rt.update(|s, _| {
-            s.state.resource_view_mode = cache::ResourceViewMode::Compact;
             s.content_cache.insert(
                 course_id,
                 Arc::new(Toc {
@@ -8909,6 +9409,27 @@ mod assignment_submission_tests {
         }
         assert_eq!(rt.state.view, View::Courses);
         assert!(rt.state.forward_history.is_empty());
+    }
+
+    #[test]
+    fn desktop_bars_share_one_back_button_position() {
+        let mut rt = runtime();
+        rt.set_viewport((1280., 740.), 1.);
+        rt.update(|s, tx| {
+            s.home();
+            tx.instant();
+        });
+        rt.frame(0.1);
+        let (home, _) = rt.presented("header/back").unwrap();
+        rt.update(|s, tx| {
+            s.open_quiz(101, 22);
+            tx.instant();
+        });
+        rt.frame(0.2);
+        let (quiz, _) = rt.presented("quiz/back").unwrap();
+        for i in 0..4 {
+            assert!((home[i] - quiz[i]).abs() < 0.6, "{home:?} {quiz:?}");
+        }
     }
 
     #[test]
@@ -9117,6 +9638,195 @@ mod assignment_submission_tests {
                 assert_eq!(rt.state.cal_selected_day, None);
                 assert_eq!(rt.presented("course-dl/day/0").is_some(), day == 15);
             }
+        }
+    }
+
+    /// Courses 1 to `count`, each with a realistic amount of everything the feeds show.
+    fn busy_courses(s: &mut RustZone, count: u64) {
+        let day = |n: u64| api::utc_iso(1_790_000_000 + n as i64 * 86_400);
+        s.courses = (1..=count)
+            .map(|id| {
+                serde_json::from_value(serde_json::json!({
+                    "Id": id, "Name": format!("Module {id} - CTEC_2026"), "Code": "", "ImageUrl": ""
+                }))
+                .unwrap()
+            })
+            .collect();
+        s.content_cache.clear();
+        s.news_cache.clear();
+        s.grades_cache.clear();
+        s.deadlines_cache.clear();
+        for id in 1..=count {
+            let topics: Vec<_> = (0..60)
+                .map(|n| {
+                    serde_json::json!({
+                        "TopicId": id * 1000 + n, "Title": format!("Lecture {n} slides.pdf"),
+                        "TypeIdentifier": "File", "Url": format!("/content/{id}/{n}.pdf"),
+                    })
+                })
+                .collect();
+            let toc: api::Toc = serde_json::from_value(serde_json::json!({
+                "Modules": [{"ModuleId": id, "Title": "Week", "Modules": [], "Topics": topics}]
+            }))
+            .unwrap();
+            s.content_cache.insert(id, Arc::new(toc));
+            s.deadlines_cache.insert(
+                id,
+                (0..16)
+                    .map(|n| api::Deadline {
+                        id: id * 1000 + n,
+                        course_id: id,
+                        kind: if n % 2 == 0 {
+                            api::DeadlineKind::Assignment
+                        } else {
+                            api::DeadlineKind::Quiz
+                        },
+                        title: format!("Coursework {n} for module {id}"),
+                        url: String::new(),
+                        start_date: None,
+                        due_date: Some(day(id + n * 7)),
+                        end_date: None,
+                        submitted: None,
+                        score: None,
+                    })
+                    .collect(),
+            );
+            s.news_cache.insert(
+                id,
+                (0..20)
+                    .map(|n| {
+                        serde_json::from_value(serde_json::json!({
+                            "Id": id * 1000 + n, "Title": format!("News {n}"), "StartDate": day(n)
+                        }))
+                        .unwrap()
+                    })
+                    .collect(),
+            );
+            s.grades_cache.insert(
+                id,
+                (0..16)
+                    .map(|n| {
+                        serde_json::from_value(serde_json::json!({
+                            "GradeObjectName": format!("Coursework {n} for module {id}"),
+                            "GradeObjectIdentifier": format!("{}", id * 5000 + n),
+                            "DisplayedGrade": "60 %", "LastModified": day(n * 7),
+                        }))
+                        .unwrap()
+                    })
+                    .collect(),
+            );
+        }
+        s.bump_data_rev();
+    }
+
+    #[test]
+    fn one_course_arriving_rebuilds_only_its_part_of_the_feed() {
+        let mut rt = runtime();
+        let s = &mut rt.state;
+        for count in [20, 40] {
+            busy_courses(s, count);
+            s.feed_index();
+            let began = Instant::now();
+            for id in 1..=count {
+                s.bump_course_rev(fetch::Resource::Deadlines, id);
+                s.feed_index();
+            }
+            let each = began.elapsed() / count as u32;
+            eprintln!("{count} courses: {each:?} a rebuild");
+        }
+
+        let before = s.feed_index();
+        let moved = &mut s.deadlines_cache.get_mut(&7).unwrap()[3];
+        moved.title = "Moved".into();
+        moved.due_date = Some("2020-01-02T10:00:00Z".into());
+        s.bump_course_rev(fetch::Resource::Deadlines, 7);
+        let after = s.feed_index();
+        let same = |id| std::ptr::eq(before.course(id).unwrap(), after.course(id).unwrap());
+        assert!(!same(7));
+        assert!((1..=40).filter(|id| *id != 7).all(same));
+
+        // The feeds don't show activity posts, so those leave even an older part alone.
+        s.bump_course_rev(fetch::Resource::Activity, 9);
+        s.bump_course_rev(fetch::Resource::Deadlines, 7);
+        let later = s.feed_index();
+        assert!(std::ptr::eq(
+            after.course(9).unwrap(),
+            later.course(9).unwrap()
+        ));
+
+        // The joined lists are what starting over would give.
+        *s.feed_index.borrow_mut() = None;
+        let fresh = s.feed_index();
+        assert!(after.same_order(&fresh));
+        assert!(!after.same_order(&before));
+        assert!(after.calendar.contains_key("2020-01-"));
+
+        // Anything not known to belong to one course still rebuilds them all.
+        s.bump_data_rev();
+        let all = s.feed_index();
+        assert!(
+            (1..=40).all(|id| !std::ptr::eq(all.course(id).unwrap(), fresh.course(id).unwrap()))
+        );
+    }
+
+    #[test]
+    fn many_small_folders_mount_only_the_rows_near_the_viewport() {
+        for width in [412.0, 1280.0] {
+            let mut rt = runtime();
+            rt.set_viewport((width, 740.), 1.);
+            rt.update(|s, tx| {
+                s.assignment = None;
+                s.course = Some(s.courses[0].clone());
+                s.course_tab = CourseTab::Files;
+                s.view = View::Course;
+                s.state.resource_view_mode = cache::ResourceViewMode::List;
+                let template = &s.content_cache[&101].modules[0].topics[0];
+                s.rows = (0..400)
+                    .map(|i| {
+                        let mut topic = template.clone();
+                        topic.topic_id = 10000 + i;
+                        ResourceRow {
+                            topic: Arc::new(topic),
+                            title: format!("Example {i}"),
+                            folder: format!("Week {}", i / 8),
+                            kind: "PDF".into(),
+                            is_cached: false,
+                        }
+                    })
+                    .collect();
+                tx.instant();
+            });
+            rt.frame(0.1);
+            rt.frame(0.8);
+            let began = Instant::now();
+            for i in 0..20 {
+                rt.update(|_, _| {});
+                rt.frame(1.0 + f64::from(i) * 0.02);
+            }
+            let each = began.elapsed() / 20;
+            let mounted = rt
+                .elements()
+                .into_iter()
+                .filter(|el| {
+                    el.key
+                        .as_deref()
+                        .and_then(|k| k.strip_prefix("file-row/"))
+                        .is_some_and(|id| !id.contains('/'))
+                })
+                .count();
+            eprintln!("{width}: {mounted} mounted, {each:?} a frame");
+            assert!((4..100).contains(&mounted), "{width}: {mounted} of 400");
+            assert!(rt.presented("file-row/10000").is_some());
+            assert!(rt.presented("file-row/10399").is_none());
+
+            // Folders past the first screen are built on the way down.
+            for i in 0..80 {
+                rt.wheel(width / 2., 600., if i % 2 == 0 { -900. } else { -300. });
+                rt.frame(2.0 + f64::from(i) * 0.1);
+            }
+            rt.frame(11.0);
+            assert!(rt.presented("file-row/10399").is_some());
+            assert!(rt.presented("file-row/10000").is_none());
         }
     }
 
@@ -9408,7 +10118,7 @@ mod assignment_submission_tests {
     fn java_preview_is_selectable_code_with_a_wrap_toggle() {
         let mut rt = runtime();
         let code = "public class Demo {\n    int value = 1;\n}\n";
-        assert!(!crate::syntax::highlight(Some("java"), code).is_empty());
+        assert!(!crate::syntax::highlight(Some("java"), code, (1, 2, 3, 4, 5)).is_empty());
         let s = &mut rt.state;
         s.client = None;
         s.fetches.listing = true;
@@ -9439,6 +10149,28 @@ mod assignment_submission_tests {
                 .wrap
                 .is_some()
         );
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn archive_folders_fold_and_open_again() {
+        let mut rt = runtime();
+        rt.set_viewport((1280., 800.), 1.);
+        rt.update(|s, tx| {
+            demo_scene_viewer(s, "zip");
+            tx.instant();
+        });
+        rt.frame(0.1);
+        let shown = |rt: &rune::Runtime<RustZone>, row: usize| {
+            rt.presented(&format!("zip/row/{row}")).is_some()
+        };
+        assert!(shown(&rt, 1) && shown(&rt, 4) && shown(&rt, 9));
+        rt.click("zip/folder/coursework1-starter/src");
+        rt.frame(0.5);
+        assert!(shown(&rt, 1) && !shown(&rt, 4) && shown(&rt, 9));
+        rt.click("zip/folder/coursework1-starter/src");
+        rt.frame(1.0);
+        assert!(shown(&rt, 4));
     }
 
     #[test]

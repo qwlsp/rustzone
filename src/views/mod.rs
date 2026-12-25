@@ -6,7 +6,7 @@ mod content_author;
 mod course;
 pub(crate) use course::GradeSort;
 pub(crate) use modals::PALETTE_PAGE;
-mod courses;
+pub(crate) mod courses;
 pub(crate) mod feeds;
 mod lecturer;
 mod lecturer_manage;
@@ -138,5 +138,39 @@ impl crate::RustZone {
                 move |s, ix| row_key(s, ix, &keys[ix]).into(),
                 move |s, ix| build(s, ix, &rows[ix]),
             )
+    }
+
+    /// Groups of rows under their labels. On a long page only the groups near the viewport are
+    /// built: most hold a few rows, and Rune always mounts all of a list that short.
+    /// `height` is one row's, and `heading` what a group adds to that.
+    fn windowed_groups<T: 'static>(
+        &self,
+        list: rune::El,
+        key: String,
+        groups: Vec<(String, Vec<T>)>,
+        (heading, height): (f32, f32),
+        build: impl Fn(&Self, usize, &str, &[T]) -> rune::El + 'static,
+    ) -> rune::El {
+        let total: usize = groups.iter().map(|(_, rows)| rows.len()).sum();
+        if total <= 48 {
+            return list.children(
+                groups
+                    .iter()
+                    .enumerate()
+                    .map(|(ix, (label, rows))| build(self, ix, label, rows)),
+            );
+        }
+        let groups = std::rc::Rc::new(groups);
+        let (keys, sizes) = (groups.clone(), groups.clone());
+        let row_key = key.clone();
+        list.key(key)
+            .growth(rune::GrowthSpec::default())
+            .virtual_rows::<Self>(
+                groups.len(),
+                heading + height * (total as f32 / groups.len() as f32),
+                move |_, ix| format!("{row_key}/{ix}/{}", keys[ix].0).into(),
+                move |s, ix| build(s, ix, &groups[ix].0, &groups[ix].1),
+            )
+            .virtual_row_heights(move |_: &Self, ix| heading + height * sizes[ix].1.len() as f32)
     }
 }

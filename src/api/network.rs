@@ -1,6 +1,6 @@
 use super::*;
 use std::collections::HashSet;
-use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Condvar;
 use std::task::{Context as TaskContext, Poll, Waker};
@@ -11,13 +11,20 @@ use ureq::unversioned::{
 };
 
 const DNS_TTL: Duration = Duration::from_secs(120);
+/// Covers the name lookup too.
+const H2_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const IP_PENALTY_TTL: Duration = Duration::from_secs(60);
+/// AWS load balancers close connections that were idle for 60 s, whatever TCP keep-alive or
+/// HTTP/2 pings say. Dropping them first avoids sending a request into a closed socket.
+const POOL_IDLE: Duration = Duration::from_secs(55);
 
 #[derive(Debug, Default)]
 struct DnsState {
     entries: HashMap<String, (Instant, Vec<SocketAddr>)>,
     in_flight: HashSet<String>,
     penalized: HashMap<IpAddr, Instant>,
+    /// When each host last had an address demoted.
+    demoted: HashMap<String, Instant>,
 }
 
 impl DnsState {
@@ -25,8 +32,9 @@ impl DnsState {
         let now = Instant::now();
         self.penalized.retain(|_, until| *until > now);
         let mut out = addrs.to_vec();
-        // Keep healthy IPs first; within the same health bucket prefer IPv4 over IPv6
-        // when IPv6 is unroutable, while preserving DNS order otherwise.
+        // Healthy IPs first, then IPv4, then DNS order. ureq tries them one by one, and would
+        // wait on every connection if IPv6 is configured but broken. Without an IPv4 route
+        // those fail at once and IPv6 is next. reqwest races both families by itself.
         out.sort_by_key(|addr| {
             let penalized = self.penalized.contains_key(&addr.ip());
             (penalized, addr.is_ipv6())
@@ -34,13 +42,19 @@ impl DnsState {
         out
     }
 
-    fn record_failure(&mut self, key: &str) {
+    fn record_failure(&mut self, key: &str, started: Instant) {
+        // Requests that fail together all used the same address. Demoting one for each of
+        // them would use up the healthy ones.
+        if self.demoted.get(key).is_some_and(|at| *at >= started) {
+            return;
+        }
         let now = Instant::now();
         self.penalized.retain(|_, until| *until > now);
         let Some((_, addrs)) = self.entries.get(key).cloned() else {
             return;
         };
         let ordered = self.sorted_addrs(&addrs);
+        self.demoted.insert(key.to_owned(), now);
         // Demote the primary IP we just failed on so the immediate retry tries the next IP.
         if let Some(first) = ordered.first() {
             self.penalized
@@ -63,93 +77,31 @@ fn host_dns_key(host: &str) -> String {
 }
 
 /// Demotes the primary IP for `url` for 60 s so the next retry immediately fails over
-/// to a healthy peer IP (e.g., when one AWS ELB node drops SYNs).
-pub(super) fn record_host_failure(url: &url::Url) {
+/// to a healthy peer IP (e.g., when one AWS ELB node drops SYNs). `started` is when the
+/// failed request was sent.
+pub(super) fn record_host_failure(url: &url::Url, started: Instant) {
     let Some(host) = url.host_str() else {
         return;
     };
     let mut st = RESOLVER.0.lock().unwrap_or_else(|e| e.into_inner());
-    st.record_failure(&host_dns_key(host));
+    st.record_failure(&host_dns_key(host), started);
 }
 
 impl Dns {
-    fn resolve_host(&self, host: &str) -> std::io::Result<Vec<SocketAddr>> {
-        let key = host_dns_key(host);
-        let started = Instant::now();
-        let mut waited = false;
-        {
-            let mut st = self.0.lock().unwrap_or_else(|e| e.into_inner());
-            loop {
-                if let Some((t, addrs)) = st.entries.get(&key).cloned()
-                    && t.elapsed() < DNS_TTL
-                {
-                    if waited {
-                        bench::record_dns_coalesced(started.elapsed());
-                    } else {
-                        bench::record_dns_hit();
-                    }
-                    return Ok(st.sorted_addrs(&addrs));
-                }
-                if !st.in_flight.contains(&key) {
-                    st.in_flight.insert(key.clone());
-                    break;
-                }
-                waited = true;
-                st = self.1.wait(st).unwrap_or_else(|e| e.into_inner());
-            }
-        }
-        struct InFlightGuard<'a> {
-            dns: &'a Dns,
-            key: String,
-            armed: bool,
-        }
-        impl Drop for InFlightGuard<'_> {
-            fn drop(&mut self) {
-                if self.armed {
-                    let mut st = self.dns.0.lock().unwrap_or_else(|e| e.into_inner());
-                    st.in_flight.remove(&self.key);
-                    self.dns.1.notify_all();
-                }
-            }
-        }
-        let mut guard = InFlightGuard {
-            dns: self,
-            key: key.clone(),
-            armed: true,
+    /// Resolves for reqwest, which stops waiting for a connection at `deadline`. The lookup
+    /// has to end then as well: others for the same host wait for it, and it holds a worker.
+    fn resolve_host(&self, host: &str, deadline: Instant) -> std::io::Result<Vec<SocketAddr>> {
+        let uri = format!("https://{host}/")
+            .parse::<ureq::http::Uri>()
+            .map_err(std::io::Error::other)?;
+        let timeout = NextTimeout {
+            after: deadline.saturating_duration_since(Instant::now()).into(),
+            reason: ureq::Timeout::Resolve,
+            ..NextTimeout::default()
         };
-        let cold_start = Instant::now();
-        let result = (host, 0u16)
-            .to_socket_addrs()
-            .map(|iter| iter.collect::<Vec<_>>());
-        bench::record_dns_cold(cold_start.elapsed());
-        let mut st = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        st.in_flight.remove(&key);
-        guard.armed = false;
-        let out = match result {
-            Ok(addrs) if !addrs.is_empty() => {
-                if st.entries.len() >= 32 {
-                    st.entries.retain(|_, (t, _)| t.elapsed() < DNS_TTL);
-                    if st.entries.len() >= 32
-                        && let Some(oldest) = st
-                            .entries
-                            .iter()
-                            .min_by_key(|(_, (t, _))| *t)
-                            .map(|(k, _)| k.clone())
-                    {
-                        st.entries.remove(&oldest);
-                    }
-                }
-                st.entries.insert(key, (Instant::now(), addrs.clone()));
-                Ok(st.sorted_addrs(&addrs))
-            }
-            Ok(_) => Err(std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                "DNS returned no addresses",
-            )),
-            Err(e) => Err(e),
-        };
-        self.1.notify_all();
-        out
+        self.resolve(&uri, &ureq::config::Config::default(), timeout)
+            .map(|addrs| addrs.iter().copied().collect())
+            .map_err(ureq::Error::into_io)
     }
 }
 
@@ -206,9 +158,14 @@ impl Resolver for Dns {
                 waited = true;
                 st = match timeout.after {
                     TimeoutDuration::Exact(remaining) => {
-                        self.1.wait_timeout(st, remaining).unwrap().0
+                        self.1
+                            .wait_timeout(st, remaining)
+                            .unwrap_or_else(|e| e.into_inner())
+                            .0
                     }
-                    TimeoutDuration::NotHappening => self.1.wait(st).unwrap(),
+                    TimeoutDuration::NotHappening => {
+                        self.1.wait(st).unwrap_or_else(|e| e.into_inner())
+                    }
                 };
             }
         }
@@ -279,6 +236,10 @@ impl Resolver for Dns {
 
 struct ReqwestDns;
 
+/// Requests waiting for the same host. Only the first one takes a lookup worker, so a few of
+/// them for one slow host cannot hold up the others.
+static LOOKUPS: Mutex<Option<HashMap<String, Vec<DnsFutureState>>>> = Mutex::new(None);
+
 type DnsFutureState = Arc<Mutex<(Option<std::io::Result<Vec<SocketAddr>>>, Option<Waker>)>>;
 
 struct DnsResolveFuture {
@@ -303,6 +264,28 @@ impl std::future::Future for DnsResolveFuture {
     }
 }
 
+fn answer_lookups(host: &str, res: &std::io::Result<Vec<SocketAddr>>) {
+    let waiting = LOOKUPS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_mut()
+        .and_then(|lookups| lookups.remove(host))
+        .unwrap_or_default();
+    for state in waiting {
+        let waker = {
+            let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
+            g.0 = Some(match res {
+                Ok(addrs) => Ok(addrs.clone()),
+                Err(e) => Err(std::io::Error::new(e.kind(), e.to_string())),
+            });
+            g.1.take()
+        };
+        if let Some(w) = waker {
+            w.wake();
+        }
+    }
+}
+
 impl reqwest::dns::Resolve for ReqwestDns {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
         let host = name.as_str().to_owned();
@@ -322,19 +305,24 @@ impl reqwest::dns::Resolve for ReqwestDns {
         }
         static DNS_POOL: OnceLock<crate::fetch::Pool> = OnceLock::new();
         let state: DnsFutureState = Arc::new(Mutex::new((None, None)));
-        let state_bg = state.clone();
+        {
+            let mut lookups = LOOKUPS.lock().unwrap_or_else(|e| e.into_inner());
+            let waiting = lookups.get_or_insert_default();
+            if let Some(waiting) = waiting.get_mut(&host) {
+                waiting.push(state.clone());
+                return Box::pin(DnsResolveFuture { state });
+            }
+            waiting.insert(host.clone(), vec![state.clone()]);
+        }
+        let deadline = Instant::now() + H2_CONNECT_TIMEOUT;
         DNS_POOL
             .get_or_init(|| crate::fetch::Pool::io(4))
             .submit(move || {
-                let res = RESOLVER.resolve_host(&host);
-                let waker = {
-                    let mut g = state_bg.lock().unwrap_or_else(|e| e.into_inner());
-                    g.0 = Some(res);
-                    g.1.take()
-                };
-                if let Some(w) = waker {
-                    w.wake();
-                }
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    RESOLVER.resolve_host(&host, deadline)
+                }))
+                .unwrap_or_else(|_| Err(std::io::Error::other("DNS lookup failed")));
+                answer_lookups(&host, &res);
             });
         Box::pin(DnsResolveFuture { state })
     }
@@ -346,9 +334,9 @@ pub(crate) fn shared_h2_client() -> &'static reqwest::blocking::Client {
     static CLIENT: OnceLock<reqwest::blocking::Client> = OnceLock::new();
     CLIENT.get_or_init(|| {
         reqwest::blocking::Client::builder()
-            .connect_timeout(Duration::from_secs(3))
+            .connect_timeout(H2_CONNECT_TIMEOUT)
             .timeout(Duration::from_secs(45))
-            .pool_idle_timeout(Duration::from_secs(180))
+            .pool_idle_timeout(POOL_IDLE)
             .tcp_keepalive(Duration::from_secs(30))
             .tcp_keepalive_interval(Duration::from_secs(15))
             .http2_adaptive_window(true)
@@ -430,10 +418,8 @@ pub(super) fn h2_send(
         .version(response.version());
     if let Some(headers) = builder.headers_mut() {
         headers.clone_from(response.headers());
-        // reqwest has already decompressed the body.
-        for name in ["content-encoding", "content-length", "transfer-encoding"] {
-            headers.remove(name);
-        }
+        // reqwest removes the length and encoding itself when it decompresses the body.
+        headers.remove("transfer-encoding");
     }
     let failed = |message: String, transient| SendError {
         message,
@@ -443,7 +429,8 @@ pub(super) fn h2_send(
     let body = match limit {
         None => ureq::Body::builder().reader(response),
         Some(limit) => {
-            let mut data = Vec::new();
+            let expected = response.content_length().unwrap_or_default().min(limit);
+            let mut data = Vec::with_capacity(expected as usize);
             response
                 .take(limit + 1)
                 .read_to_end(&mut data)
@@ -474,6 +461,11 @@ pub(crate) fn agent_config_builder() -> ureq::config::ConfigBuilder<ureq::typest
     builder
 }
 
+/// An agent that shares the DNS cache, including which addresses failed recently.
+pub(crate) fn agent_with(config: ureq::config::Config) -> ureq::Agent {
+    ureq::Agent::with_parts(config, DefaultConnector::default(), RESOLVER.clone())
+}
+
 pub(super) fn agent() -> ureq::Agent {
     let (max_idle, max_idle_per_host) = if cfg!(target_os = "android") {
         (16, 8)
@@ -486,13 +478,11 @@ pub(super) fn agent() -> ureq::Agent {
         .timeout_connect(Some(Duration::from_secs(4)))
         .max_idle_connections(max_idle)
         .max_idle_connections_per_host(max_idle_per_host)
-        // Stay below AWS ELB/ALB's 60 s HTTP/1.1 idle keep-alive timeout so we never
-        // pull half-closed sockets from the pool.
-        .max_idle_age(Duration::from_secs(55))
+        .max_idle_age(POOL_IDLE)
         .max_redirects(0)
         .http_status_as_error(false)
         .build();
-    ureq::Agent::with_parts(config, DefaultConnector::default(), RESOLVER.clone())
+    agent_with(config)
 }
 
 static LAST_DOWNLOAD_POOL_ACTIVITY: Mutex<Option<Instant>> = Mutex::new(None);
@@ -517,7 +507,8 @@ impl Client {
             }
             *last = Some(Instant::now());
         }
-        const COUNT: usize = if cfg!(target_os = "android") { 2 } else { 4 };
+        // One is enough on a phone, where most visits to a course open no file.
+        const COUNT: usize = if cfg!(target_os = "android") { 1 } else { 4 };
         static POOL: OnceLock<crate::fetch::Pool> = OnceLock::new();
         let pool = POOL.get_or_init(|| crate::fetch::Pool::io(COUNT));
         let url = format!("{BASE}/d2l/api/versions/");
@@ -612,6 +603,57 @@ fn quiz_dns_wait_respects_request_timeout() {
         timeout,
     );
     assert!(matches!(result, Err(ureq::Error::Timeout(_))));
+}
+
+#[test]
+fn a_stuck_lookup_does_not_hold_reqwest_past_its_deadline() {
+    let dns = Dns::default();
+    dns.0
+        .lock()
+        .unwrap()
+        .in_flight
+        .insert(host_dns_key("example.org"));
+    let began = Instant::now();
+    let result = dns.resolve_host("example.org", began + Duration::from_millis(50));
+    assert!(result.unwrap_err().to_string().contains("timeout"));
+    assert!(began.elapsed() < Duration::from_secs(1));
+}
+
+#[test]
+fn everyone_waiting_for_a_host_gets_the_answer() {
+    let states: Vec<DnsFutureState> = (0..6).map(|_| Default::default()).collect();
+    LOOKUPS
+        .lock()
+        .unwrap()
+        .get_or_insert_default()
+        .insert("waiting.example".into(), states.clone());
+    let addr = SocketAddr::from(([203, 0, 113, 9], 0));
+    answer_lookups("waiting.example", &Ok(vec![addr]));
+    for state in &states {
+        assert_eq!(state.lock().unwrap().0.take().unwrap().unwrap(), [addr]);
+    }
+    // The next request starts a new lookup.
+    let lookups = LOOKUPS.lock().unwrap();
+    assert!(!lookups.as_ref().unwrap().contains_key("waiting.example"));
+}
+
+#[test]
+fn requests_failing_together_demote_one_address() {
+    let key = host_dns_key("shared.example");
+    let ips: Vec<IpAddr> = (1..=3).map(|i| IpAddr::from([203, 0, 113, i])).collect();
+    let addrs: Vec<_> = ips.iter().map(|ip| SocketAddr::new(*ip, 0)).collect();
+    let mut st = DnsState::default();
+    st.entries
+        .insert(key.clone(), (Instant::now(), addrs.clone()));
+    let started = Instant::now();
+    for _ in 0..6 {
+        st.record_failure(&key, started);
+    }
+    assert_eq!(st.sorted_addrs(&addrs)[0].ip(), ips[1]);
+    // A request sent after that did use the next address.
+    std::thread::sleep(Duration::from_millis(2));
+    st.record_failure(&key, Instant::now());
+    assert_eq!(st.sorted_addrs(&addrs)[0].ip(), ips[2]);
 }
 
 #[test]

@@ -487,6 +487,16 @@ impl RustZone {
             },
         );
 
+        let stripes = switch(
+            "settings/alternating-rows",
+            "Alternating row colors",
+            self.state.alternating_rows,
+            |s| {
+                s.state.alternating_rows = !s.state.alternating_rows;
+                s.state.save();
+            },
+        );
+
         let chosen = self.state.theme_override.as_deref();
         let fallback;
         let themes: &[theme::ThemeEntry] = if self.available_themes.is_empty() {
@@ -528,6 +538,7 @@ impl RustZone {
                 setting("type", "Text size", size),
                 self.zoom_setting(is_mobile),
                 setting("play", "Animations", animations),
+                setting("list", "Alternating row colors", stripes),
             ]))
             .child(
                 col()
@@ -996,6 +1007,16 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn alternating_rows_switch_turns_off_and_on() {
+        let mut rt = open(1280.0, 900.0, 0);
+        assert!(rt.state.state.alternating_rows);
+        rt.click("settings/alternating-rows");
+        assert!(!rt.state.state.alternating_rows);
+        rt.click("settings/alternating-rows");
+        assert!(rt.state.state.alternating_rows);
     }
 
     #[test]

@@ -345,7 +345,8 @@ class RustZoneBridge private constructor(private val appContext: Context) {
         }
 
         @JvmStatic external fun nativeFlushWrites()
-        @JvmStatic external fun nativeSync()
+        @JvmStatic external fun nativeSync(job: Int)
+        @JvmStatic external fun nativeStopSync(job: Int)
         @JvmStatic external fun nativeTrimMemory(level: Int)
         @JvmStatic external fun nativeSystemThemeChanged()
         private const val NOTIFICATION_CHANNEL_ID = "rustzone_updates"
@@ -375,11 +376,34 @@ class RustZoneBridge private constructor(private val appContext: Context) {
             attach(activity.applicationContext).updateActivity(activity)
         }
 
+        /**
+         * Android describes the network's proxy in Java properties. The native HTTP clients read
+         * environment variables, once, when the first request is made.
+         */
+        private fun useSystemProxy() {
+            try {
+                val host = System.getProperty("https.proxyHost")
+                if (host.isNullOrBlank()) return
+                val port = System.getProperty("https.proxyPort")?.toIntOrNull() ?: 443
+                android.system.Os.setenv("HTTPS_PROXY", "http://$host:$port", false)
+                val direct = System.getProperty("http.nonProxyHosts").orEmpty()
+                    .split('|').map { it.trim().removePrefix("*") }.filter { it.isNotEmpty() }
+                if (direct.isNotEmpty()) {
+                    android.system.Os.setenv("NO_PROXY", direct.joinToString(","), false)
+                }
+            } catch (_: Throwable) {
+                // Connect directly.
+            }
+        }
+
         /** Connects the native library without a window, for background checks. */
         fun attach(context: Context): RustZoneBridge {
             val appCtx = context.applicationContext
             val bridge = instance ?: synchronized(this) {
-                instance ?: RustZoneBridge(appCtx).also { instance = it }
+                instance ?: RustZoneBridge(appCtx).also {
+                    useSystemProxy()
+                    instance = it
+                }
             }
             val downloadsDir = appCtx.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
                 ?: File(appCtx.filesDir, "downloads")

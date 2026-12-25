@@ -404,7 +404,7 @@ fn embed_title(node: &Handle, url: &str) -> String {
     } else if let Ok(parsed) = Url::parse(url)
         && let Some(host) = parsed.host_str()
     {
-        format!("Embedded · {host}")
+        format!("Embedded from {host}")
     } else {
         "Embedded resource".into()
     }

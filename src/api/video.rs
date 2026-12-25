@@ -179,6 +179,22 @@ const VIDEO_CHUNK: u64 = 1024 * 1024;
 #[cfg(target_os = "linux")]
 const VIDEO_CACHE_CHUNKS: usize = 12;
 
+/// The part after the one being played. Dropping it stops the request.
+#[cfg(target_os = "linux")]
+struct Prefetch {
+    start: u64,
+    data: std::sync::mpsc::Receiver<Result<Vec<u8>>>,
+    unwanted: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for Prefetch {
+    fn drop(&mut self) {
+        self.unwanted
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
 #[cfg(target_os = "linux")]
 pub struct Stream {
     client: Client,
@@ -187,13 +203,29 @@ pub struct Stream {
     topic: Option<Topic>,
     cache: Vec<(u64, Vec<u8>)>,
     cancelled: Arc<std::sync::atomic::AtomicBool>,
-    prefetch: Option<(u64, std::sync::mpsc::Receiver<Result<Vec<u8>>>)>,
+    prefetch: Option<Prefetch>,
 }
 
 #[cfg(target_os = "linux")]
 impl Stream {
     pub(crate) fn set_cancel(&mut self, token: Arc<std::sync::atomic::AtomicBool>) {
         self.cancelled = token;
+    }
+    /// `topic` is needed to sign the URL again when it expires.
+    pub(super) fn open(client: &Client, url: String, topic: Option<Topic>) -> Result<Self> {
+        let (length, first_chunk) =
+            Self::fetch_chunk_raw(client, &url, 0, VIDEO_CHUNK - 1, &|| false)?;
+        let mut stream = Self {
+            client: client.clone(),
+            url,
+            length,
+            topic,
+            cache: Vec::with_capacity(VIDEO_CACHE_CHUNKS),
+            prefetch: None,
+            cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        };
+        stream.insert_cache(0, first_chunk);
+        Ok(stream)
     }
     /// Fetches a bounded `[start, end_inclusive]` byte range so the HTTP/1.1
     /// connection always completes cleanly and returns to the keep-alive pool
@@ -203,11 +235,10 @@ impl Stream {
         url: &str,
         start: u64,
         end_inclusive: u64,
-        cancel: &std::sync::atomic::AtomicBool,
+        stopped: &dyn Fn() -> bool,
     ) -> Result<(u64, Vec<u8>)> {
         let range_hdr = format!("bytes={start}-{end_inclusive}");
-        let stopped = || cancel.load(std::sync::atomic::Ordering::Acquire);
-        let (response, _) = client.file_request(url, Some((&range_hdr, "")), None, &stopped)?;
+        let (response, _) = client.file_request(url, Some((&range_hdr, "")), None, stopped)?;
         ensure!(
             response.status() == 206,
             "Video server does not support seeking"
@@ -247,21 +278,12 @@ impl Stream {
 
     fn fetch_chunk(&mut self, chunk_start: u64) -> Result<Vec<u8>> {
         let end = (chunk_start + VIDEO_CHUNK - 1).min(self.length - 1);
+        let stopped = || self.cancelled.load(std::sync::atomic::Ordering::Acquire);
         let (len, data) =
-            match Self::fetch_chunk_raw(&self.client, &self.url, chunk_start, end, &self.cancelled)
-            {
-                Err(_)
-                    if self.topic.is_some()
-                        && !self.cancelled.load(std::sync::atomic::Ordering::Acquire) =>
-                {
+            match Self::fetch_chunk_raw(&self.client, &self.url, chunk_start, end, &stopped) {
+                Err(_) if self.topic.is_some() && !stopped() => {
                     self.url = self.client.video_url(self.topic.as_ref().unwrap())?;
-                    Self::fetch_chunk_raw(
-                        &self.client,
-                        &self.url,
-                        chunk_start,
-                        end,
-                        &self.cancelled,
-                    )?
+                    Self::fetch_chunk_raw(&self.client, &self.url, chunk_start, end, &stopped)?
                 }
                 result => result?,
             };
@@ -285,15 +307,19 @@ impl Stream {
             || self
                 .prefetch
                 .as_ref()
-                .is_some_and(|(s, _)| *s == next_start)
+                .is_some_and(|p| p.start == next_start)
         {
             return;
         }
+        // Playback went elsewhere. Free the worker for the part that is needed now.
+        self.prefetch = None;
         let client = self.client.clone();
         let url = self.url.clone();
         let cancel = self.cancelled.clone();
         let end = (next_start + VIDEO_CHUNK - 1).min(self.length - 1);
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let unwanted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let dropped = unwanted.clone();
         type Task = Box<dyn FnOnce() + Send>;
         static WORKER: std::sync::LazyLock<std::sync::mpsc::SyncSender<Task>> =
             std::sync::LazyLock::new(|| {
@@ -307,7 +333,11 @@ impl Stream {
             });
         if WORKER
             .try_send(Box::new(move || {
-                let res = Self::fetch_chunk_raw(&client, &url, next_start, end, &cancel)
+                let stopped = || {
+                    cancel.load(std::sync::atomic::Ordering::Acquire)
+                        || dropped.load(std::sync::atomic::Ordering::Acquire)
+                };
+                let res = Self::fetch_chunk_raw(&client, &url, next_start, end, &stopped)
                     .map(|(_, data)| data);
                 let _ = tx.send(res);
             }))
@@ -315,7 +345,11 @@ impl Stream {
         {
             return;
         }
-        self.prefetch = Some((next_start, rx));
+        self.prefetch = Some(Prefetch {
+            start: next_start,
+            data: rx,
+            unwanted,
+        });
     }
 
     pub fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<usize> {
@@ -334,18 +368,15 @@ impl Stream {
             return Ok(n);
         }
 
-        let data = if let Some((pref_start, rx)) = self.prefetch.take() {
-            if pref_start == chunk_start {
-                match rx.recv() {
-                    Ok(Ok(data)) => data,
-                    _ => self.fetch_chunk(chunk_start)?,
-                }
-            } else {
-                // Seek jumped past the prefetched chunk; fetch directly.
-                self.fetch_chunk(chunk_start)?
-            }
-        } else {
-            self.fetch_chunk(chunk_start)?
+        // After a seek the prefetched chunk is a different one, and dropped here.
+        let prefetched = self
+            .prefetch
+            .take()
+            .filter(|p| p.start == chunk_start)
+            .and_then(|p| p.data.recv().ok()?.ok());
+        let data = match prefetched {
+            Some(data) => data,
+            None => self.fetch_chunk(chunk_start)?,
         };
 
         let n = (data.len().saturating_sub(in_chunk)).min(buf.len());
@@ -374,21 +405,7 @@ impl Client {
         };
         #[cfg(target_os = "linux")]
         {
-            let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let (length, first_chunk) =
-                Stream::fetch_chunk_raw(self, &url, 0, VIDEO_CHUNK - 1, &cancelled)?;
-            let mut stream = Stream {
-                client: self.clone(),
-                url,
-                length,
-                topic: topic.hosted_video().then(|| topic.clone()),
-                cache: Vec::with_capacity(VIDEO_CACHE_CHUNKS),
-                prefetch: None,
-                cancelled,
-            };
-            stream.insert_cache(0, first_chunk);
-
-            Ok(stream)
+            Stream::open(self, url, topic.hosted_video().then(|| topic.clone()))
         }
         #[cfg(not(target_os = "linux"))]
         Ok(url)

@@ -765,7 +765,7 @@ impl RustZone {
                         .grow(1.0)
                         .min_w(0.0)
                         .child(
-                            icon_button("reader/back", "back", "Back (Esc)")
+                            crate::ui::bar_back_button("reader/back")
                                 .on_press(|s: &mut RustZone| s.navigate_back()),
                         )
                         .child(title_block),
@@ -1133,7 +1133,7 @@ pub(crate) fn reader_embed_card(key: String, url: &str, title: &str) -> El {
     let subtitle = if host.is_empty() {
         provider.to_owned()
     } else {
-        format!("{provider} · {host}")
+        format!("{provider} from {host}")
     };
 
     let open_url = url.to_owned();

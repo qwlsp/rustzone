@@ -42,7 +42,7 @@ impl Client {
         path: &Path,
     ) -> Result<()> {
         ensure!(self.is_lecturer(course), "A teaching role is required.");
-        let mut file = std::fs::File::open(path).context("Cannot open feedback attachment")?;
+        let file = std::fs::File::open(path).context("Cannot open feedback attachment")?;
         let length = file.metadata()?.len();
         let name = path
             .file_name()
@@ -52,8 +52,12 @@ impl Client {
             !name.chars().any(char::is_control),
             "Invalid attachment filename"
         );
+        // Headers only carry ASCII. The attach request below sends the real name.
+        let header_name = name.replace(|c: char| !c.is_ascii(), "_");
+        let mut body = crate::api::ExactReader::new(file, length);
         let token = self.oauth_token()?;
         let csrf = self.csrf_token()?;
+        self.wait_for_rate_limit()?;
         let request = |url: &str| {
             self.agent
                 .post(url)
@@ -66,7 +70,7 @@ impl Client {
         let start = request(&format!("{BASE}{feedback_path}/upload"))
             .header("X-Upload-Content-Type", "application/octet-stream")
             .header("X-Upload-Content-Length", &length.to_string())
-            .header("X-Upload-File-Name", name)
+            .header("X-Upload-File-Name", &header_name)
             .header("Content-Length", "0")
             .send(&[] as &[u8])?;
         if matches!(start.status().as_u16(), 401 | 403) {
@@ -96,7 +100,7 @@ impl Client {
             .timeout_recv_response(Some(std::time::Duration::from_secs(90)))
             .timeout_per_read(Some(std::time::Duration::from_secs(45)))
             .build()
-            .send(ureq::SendBody::from_reader(&mut file))?;
+            .send(ureq::SendBody::from_reader(&mut body))?;
         if matches!(response.status().as_u16(), 401 | 403) {
             self.invalidate_oauth_token(&token);
         }

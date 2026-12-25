@@ -1,6 +1,7 @@
 //! Global feeds: Deadlines, Announcements, and All Grades views.
+use super::courses::{CARD_GAP, PAGE_TOP, page_title, panel_title, section_card};
 use crate::{
-    CalendarFor, DeadlineFilter, DeadlineTab, RustZone,
+    CalendarFor, DeadlineFilter, RustZone,
     api::{
         Deadline, DeadlineKind, Module, Topic, format_iso_short, now_unix_secs, parse_iso_unix,
         strip_html_plain, today_local_ymd,
@@ -8,11 +9,11 @@ use crate::{
     motion,
     theme::palette,
     ui::{
-        caption, contrast_text, divider_subtle, font_ui, icon, icon_button, r_lg, r_md, r_pill,
-        r_sm, rgb, scroll_spec, tint,
+        button, caption, divider_subtle, font_ui, icon, icon_button, r_lg, r_md, r_pill, r_sm, rgb,
+        scroll_spec, tint,
     },
 };
-use rune::{Color, Cursor, El, col, el, row, text};
+use rune::{Cursor, El, col, el, row, text};
 use std::{collections::HashMap, sync::Arc};
 
 pub(crate) fn format_compact_due(iso: &str) -> String {
@@ -93,58 +94,113 @@ fn format_month_group_header(iso: &str) -> String {
     let b = short.as_bytes();
     if short.is_ascii() && b.len() >= 7 && b[4] == b'-' {
         let month = match &short[5..7] {
-            "01" => "JANUARY",
-            "02" => "FEBRUARY",
-            "03" => "MARCH",
-            "04" => "APRIL",
-            "05" => "MAY",
-            "06" => "JUNE",
-            "07" => "JULY",
-            "08" => "AUGUST",
-            "09" => "SEPTEMBER",
-            "10" => "OCTOBER",
-            "11" => "NOVEMBER",
-            "12" => "DECEMBER",
-            _ => "RECENT",
+            "01" => "January",
+            "02" => "February",
+            "03" => "March",
+            "04" => "April",
+            "05" => "May",
+            "06" => "June",
+            "07" => "July",
+            "08" => "August",
+            "09" => "September",
+            "10" => "October",
+            "11" => "November",
+            "12" => "December",
+            _ => "Recent",
         };
         return month.to_owned();
     }
-    "RECENT".to_owned()
+    "Recent".to_owned()
 }
 
 type DeadlineDayGroup = (String, bool, Vec<(u64, Arc<str>, usize)>);
-type NewsMonthGroup = (String, Vec<(u64, Arc<str>, usize)>);
+/// The first words of an announcement, unless they only repeat its title.
+fn news_excerpt(item: &crate::api::NewsItem) -> Option<String> {
+    let body = if item.body.text.trim().is_empty() {
+        crate::api::strip_html_plain(&item.body.html)
+    } else {
+        item.body.text.clone()
+    };
+    let mut start = String::new();
+    for word in body.split_whitespace() {
+        if start.len() > 200 {
+            break;
+        }
+        if !start.is_empty() {
+            start.push(' ');
+        }
+        start.push_str(word);
+    }
+    (!start.is_empty() && start != item.title.trim()).then_some(start)
+}
+
+/// An announcement's course, that course's title, and its place in the course's news.
+type NewsRef = (u64, Arc<str>, usize);
+type NewsMonthGroup = (String, Vec<NewsRef>);
 
 /// A deadline's course, that course's title, and its place in the course's records.
 type DeadlineRef = (u64, Arc<str>, usize);
 
-fn deadline_panel() -> El {
-    col()
-        .padding(16.0)
-        .gap(16.0)
-        .radius(r_lg())
-        .continuous_corners()
-        .fill(rgb(palette().panel))
-        .border(1.0, divider_subtle())
-}
-
+/// Everything the feeds show, joined across courses.
 #[derive(Default)]
 pub(crate) struct FeedIndex {
     revision: u64,
-    courses: HashMap<u64, CourseLabel>,
-    news_titles: HashMap<u64, Vec<String>>,
-    deadline_info: HashMap<u64, Vec<DeadlineInfo>>,
-    scores: HashMap<u64, HashMap<String, String>>,
+    labels: HashMap<u64, CourseLabel>,
+    courses: HashMap<u64, Arc<CourseFeed>>,
     news: Vec<(u64, usize)>,
     pub(super) deadlines: Vec<(u64, usize)>,
-    pub(super) records: HashMap<u64, Vec<Deadline>>,
-    pub(crate) assessment_ids: HashMap<(u64, DeadlineKind, u64), u64>,
-    pub(crate) assessment_dates: HashMap<(u64, DeadlineKind, u64), i64>,
-    pub(crate) standalone: HashMap<u64, Vec<Arc<Topic>>>,
     pub calendar: HashMap<String, CalendarMonth>,
     pub course_stats: HashMap<u64, ((usize, usize), Option<f64>)>,
-    pub grades: std::collections::HashMap<u64, Vec<GradeInfo>>,
 }
+
+/// One course's part of the index. Matching deadlines, links and grades by name is most of
+/// the work, so a course that has not changed keeps its part.
+#[derive(Default)]
+pub(crate) struct CourseFeed {
+    revision: u64,
+    news_titles: Vec<String>,
+    /// Filled in as announcements come into view.
+    news_excerpts: std::sync::Mutex<HashMap<u64, Option<Arc<str>>>>,
+    pub(super) records: Vec<Deadline>,
+    /// In the same order as `records`.
+    deadline_info: Vec<DeadlineInfo>,
+    /// Marks by the title of the work, for deadlines that carry none themselves.
+    scores: HashMap<String, String>,
+    pub(crate) assessment_ids: HashMap<(DeadlineKind, u64), u64>,
+    assessment_dates: HashMap<(DeadlineKind, u64), i64>,
+    pub(crate) standalone: Vec<Arc<Topic>>,
+    /// In the same order as the course's grades.
+    pub grades: Vec<GradeInfo>,
+}
+
+impl FeedIndex {
+    pub(crate) fn course(&self, id: u64) -> Option<&CourseFeed> {
+        self.courses.get(&id).map(AsRef::as_ref)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn same_order(&self, other: &Self) -> bool {
+        self.news == other.news && self.deadlines == other.deadlines
+    }
+
+    pub(super) fn records(&self, course: u64) -> &[Deadline] {
+        self.course(course).map_or(&[], |c| &c.records)
+    }
+
+    pub(super) fn course_records(&self) -> impl Iterator<Item = (&u64, &Vec<Deadline>)> {
+        self.courses.iter().map(|(id, feed)| (id, &feed.records))
+    }
+
+    pub(super) fn grades(&self, course: u64) -> &[GradeInfo] {
+        self.course(course).map_or(&[], |c| &c.grades)
+    }
+
+    pub(super) fn assessment_date(&self, course: u64, d: &Deadline) -> Option<i64> {
+        let dates = &self.course(course)?.assessment_dates;
+        dates.get(&(d.kind, d.id)).copied()
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct CalendarMonth {
     pub days: HashMap<u32, Vec<(u64, usize, usize)>>,
@@ -188,6 +244,8 @@ struct DeadlineInfo {
     title: String,
     norm: String,
     due: Option<i64>,
+    /// The month as `YYYY-MM-`, and the day in it.
+    calendar: Option<(String, u32)>,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum GradeTarget {
@@ -551,7 +609,7 @@ impl RustZone {
             index
                 .course_stats
                 .insert(course.id, (completed, self.course_avg_grade(course.id)));
-            index.courses.insert(
+            index.labels.insert(
                 course.id,
                 CourseLabel {
                     title: course.title().into(),
@@ -560,27 +618,81 @@ impl RustZone {
                 },
             );
         }
-        for (&cid, news) in &self.news_cache {
-            index
-                .news_titles
-                .insert(cid, news.iter().map(|n| n.title.to_lowercase()).collect());
-            index.news.extend(
-                news.iter()
-                    .enumerate()
-                    .filter(|(_, n)| !n.is_hidden)
-                    .map(|(ix, _)| (cid, ix)),
-            );
+
+        let ids: std::collections::BTreeSet<u64> = (self.news_cache.keys())
+            .chain(self.deadlines_cache.keys())
+            .chain(self.content_cache.keys())
+            .chain(self.grades_cache.keys())
+            .copied()
+            .collect();
+        let previous = self.feed_index.borrow_mut().take();
+        for id in ids {
+            let part = previous
+                .as_ref()
+                .and_then(|old| old.courses.get(&id))
+                .filter(|part| part.revision >= self.course_feed_rev(id))
+                .cloned()
+                .unwrap_or_else(|| Arc::new(self.course_feed(id)));
+            index.courses.insert(id, part);
         }
-        index.news.sort_by(|&(a, i), &(b, j)| {
-            self.news_cache[&b][j]
-                .start_date
-                .cmp(&self.news_cache[&a][i].start_date)
+
+        let mut news: Vec<_> = self
+            .news_cache
+            .iter()
+            .flat_map(|(&cid, news)| news.iter().enumerate().map(move |(ix, n)| (cid, ix, n)))
+            .filter(|(_, _, n)| !n.is_hidden)
+            .collect();
+        news.sort_by(|(a, i, x), (b, j, y)| {
+            (y.start_date.cmp(&x.start_date)).then_with(|| (a, i).cmp(&(b, j)))
         });
-        index.records = self.deadlines_cache.clone();
-        for (&cid, toc) in &self.content_cache {
+        index.news = news.into_iter().map(|(cid, ix, _)| (cid, ix)).collect();
+
+        let mut deadlines: Vec<_> = index
+            .courses
+            .iter()
+            .flat_map(|(&cid, part)| {
+                let records = part.records.iter().zip(&part.deadline_info).enumerate();
+                records.map(move |(ix, (d, info))| (cid, ix, d, info))
+            })
+            .collect();
+        deadlines.sort_by(|(a, i, x, _), (b, j, y, _)| {
+            (x.due_date.cmp(&y.due_date)).then_with(|| (a, i).cmp(&(b, j)))
+        });
+        for &(cid, ix, _, info) in &deadlines {
+            if let Some((month, day)) = &info.calendar
+                && let Some(&pos) = positions.get(&cid)
+            {
+                if !index.calendar.contains_key(month) {
+                    index.calendar.insert(month.clone(), Default::default());
+                }
+                let grouped = index.calendar.get_mut(month).unwrap();
+                grouped.days.entry(*day).or_default().push((cid, pos, ix));
+                grouped.all.push((cid, pos, ix));
+            }
+        }
+        index.deadlines = deadlines
+            .into_iter()
+            .map(|(cid, ix, _, _)| (cid, ix))
+            .collect();
+
+        let index = std::sync::Arc::new(index);
+        *self.feed_index.borrow_mut() = Some(index.clone());
+        index
+    }
+
+    fn course_feed(&self, cid: u64) -> CourseFeed {
+        let mut feed = CourseFeed {
+            revision: self.feed_rev,
+            records: self.deadlines_cache.get(&cid).cloned().unwrap_or_default(),
+            ..Default::default()
+        };
+        if let Some(news) = self.news_cache.get(&cid) {
+            feed.news_titles = news.iter().map(|n| n.title.to_lowercase()).collect();
+        }
+        let records = &mut feed.records;
+        if let Some(toc) = self.content_cache.get(&cid) {
             let mut links = Vec::new();
             collect_links(&toc.modules, &mut links);
-            let records = index.records.entry(cid).or_default();
             let mut known: HashMap<_, usize> = records
                 .iter()
                 .enumerate()
@@ -590,7 +702,7 @@ impl RustZone {
                 let Some((kind, id)) = t.assessment_key() else {
                     continue;
                 };
-                index.assessment_ids.insert((cid, kind, id), t.topic_id);
+                feed.assessment_ids.insert((kind, id), t.topic_id);
                 if let Some(&ix) = known.get(&(kind, id)) {
                     if records[ix].start_date.is_none() {
                         records[ix].start_date = t.last_modified_date.clone();
@@ -612,152 +724,116 @@ impl RustZone {
                 }
             }
         }
-        let now = now_unix_secs();
-        for (&cid, deadlines) in &index.records {
-            let grades = self
-                .grades_cache
-                .get(&cid)
-                .map(Vec::as_slice)
-                .unwrap_or_default();
-            let effective = compute_effective_dates(deadlines, grades, now);
-            for (d, &ts) in deadlines
-                .iter()
-                .zip(&effective)
-                .filter(|(d, _)| d.kind != DeadlineKind::Event)
+
+        let grades = self
+            .grades_cache
+            .get(&cid)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let effective = compute_effective_dates(records, grades, now_unix_secs());
+        for (d, &ts) in records
+            .iter()
+            .zip(&effective)
+            .filter(|(d, _)| d.kind != DeadlineKind::Event)
+        {
+            if let Some(ts) = ts {
+                feed.assessment_dates.insert((d.kind, d.id), ts);
+            }
+            if let std::collections::hash_map::Entry::Vacant(entry) =
+                feed.assessment_ids.entry((d.kind, d.id))
             {
-                if let Some(ts) = ts {
-                    index.assessment_dates.insert((cid, d.kind, d.id), ts);
-                }
-                if let std::collections::hash_map::Entry::Vacant(entry) =
-                    index.assessment_ids.entry((cid, d.kind, d.id))
-                {
-                    let t = standalone_topic(d, ts);
-                    entry.insert(t.topic_id);
-                    index.standalone.entry(cid).or_default().push(t);
-                }
+                let t = standalone_topic(d, ts);
+                entry.insert(t.topic_id);
+                feed.standalone.push(t);
             }
-            index.deadline_info.insert(
-                cid,
-                deadlines
-                    .iter()
-                    .map(|d| {
-                        let title = d.title.trim().to_lowercase();
-                        let norm = normalize_assessment_key(&title);
-                        DeadlineInfo {
-                            title,
-                            norm,
-                            due: d.due_date.as_deref().and_then(crate::api::parse_iso_unix),
+        }
+        feed.deadline_info = records
+            .iter()
+            .map(|d| {
+                let title = d.title.trim().to_lowercase();
+                let norm = normalize_assessment_key(&title);
+                let calendar = d.calendar_date().and_then(|iso| {
+                    let date = format_iso_short(iso);
+                    let day = date.get(8..10)?.parse().ok()?;
+                    Some((date.get(..8)?.to_owned(), day))
+                });
+                DeadlineInfo {
+                    title,
+                    norm,
+                    due: d.due_date.as_deref().and_then(crate::api::parse_iso_unix),
+                    calendar,
+                }
+            })
+            .collect();
+        if grades.is_empty() {
+            return feed;
+        }
+
+        let mut assessments: Vec<_> = records
+            .iter()
+            .zip(&feed.deadline_info)
+            .filter_map(|(d, info)| {
+                let target = match d.kind {
+                    DeadlineKind::Assignment => GradeTarget::Assignment(d.id),
+                    DeadlineKind::Quiz => GradeTarget::Quiz(d.id),
+                    DeadlineKind::Event => return None,
+                };
+                Some((target, info.norm.clone(), d.score.is_some()))
+            })
+            .collect();
+        let quizzes = self
+            .course_quizzes
+            .get(&cid)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        assessments.extend(quizzes.iter().map(|q| {
+            (
+                GradeTarget::Quiz(q.quiz_id),
+                normalize_assessment_key(&q.name),
+                false,
+            )
+        }));
+        feed.grades = grades
+            .iter()
+            .map(|g| {
+                let comment = g
+                    .comments
+                    .as_ref()
+                    .map(|c| {
+                        if c.text.trim().is_empty() {
+                            strip_html_plain(&c.html)
+                        } else {
+                            c.text.trim().to_owned()
                         }
                     })
-                    .collect(),
-            );
-            index
-                .deadlines
-                .extend((0..deadlines.len()).map(|ix| (cid, ix)));
-        }
-        index.deadlines.sort_by(|&(a, i), &(b, j)| {
-            index.records[&a][i]
-                .due_date
-                .cmp(&index.records[&b][j].due_date)
-        });
-        for &(cid, ix) in &index.deadlines {
-            if let Some(iso) = index.records[&cid][ix].calendar_date() {
-                let date = format_iso_short(iso);
-                if let (Some(month), Some(day)) =
-                    (date.get(..8), date.get(8..10).and_then(|d| d.parse().ok()))
-                    && let Some(&pos) = positions.get(&cid)
-                {
-                    let grouped = index.calendar.entry(month.to_owned()).or_default();
-                    grouped.days.entry(day).or_default().push((cid, pos, ix));
-                    grouped.all.push((cid, pos, ix));
+                    .filter(|s| !s.is_empty());
+                let name = g.grade_object_name.trim().to_lowercase();
+                let norm = normalize_assessment_key(&name);
+                let target = grade_target(&g.grade_object_identifier, &norm, quizzes, &assessments);
+                GradeInfo {
+                    name,
+                    norm,
+                    comment,
+                    target,
                 }
+            })
+            .collect();
+        for (d, info) in records.iter().zip(&feed.deadline_info) {
+            if d.score.is_some() || d.kind == DeadlineKind::Event || info.title.is_empty() {
+                continue;
+            }
+            let marked = grades.iter().zip(&feed.grades).find(|(g, grade)| {
+                titles_match_pre(&grade.name, &grade.norm, &info.title, &info.norm)
+                    && (g.points_numerator.is_some()
+                        || g.displayed_grade
+                            .as_deref()
+                            .is_some_and(|s| !s.trim().is_empty() && s.trim() != "-"))
+            });
+            if let Some((g, _)) = marked {
+                feed.scores.insert(d.title.clone(), g.display_score());
             }
         }
-        for (&cid, grades) in &self.grades_cache {
-            let mut assessments: Vec<_> = index
-                .records
-                .get(&cid)
-                .into_iter()
-                .flatten()
-                .enumerate()
-                .filter_map(|(pos, d)| {
-                    let target = match d.kind {
-                        DeadlineKind::Assignment => GradeTarget::Assignment(d.id),
-                        DeadlineKind::Quiz => GradeTarget::Quiz(d.id),
-                        DeadlineKind::Event => return None,
-                    };
-                    Some((
-                        target,
-                        index.deadline_info[&cid][pos].norm.clone(),
-                        d.score.is_some(),
-                    ))
-                })
-                .collect();
-            let quizzes = self
-                .course_quizzes
-                .get(&cid)
-                .map(Vec::as_slice)
-                .unwrap_or_default();
-            assessments.extend(quizzes.iter().map(|q| {
-                (
-                    GradeTarget::Quiz(q.quiz_id),
-                    normalize_assessment_key(&q.name),
-                    false,
-                )
-            }));
-            index.grades.insert(
-                cid,
-                grades
-                    .iter()
-                    .map(|g| {
-                        let comment = g
-                            .comments
-                            .as_ref()
-                            .map(|c| {
-                                if c.text.trim().is_empty() {
-                                    strip_html_plain(&c.html)
-                                } else {
-                                    c.text.trim().to_owned()
-                                }
-                            })
-                            .filter(|s| !s.is_empty());
-                        let name = g.grade_object_name.trim().to_lowercase();
-                        let norm = normalize_assessment_key(&name);
-                        let target =
-                            grade_target(&g.grade_object_identifier, &norm, quizzes, &assessments);
-                        GradeInfo {
-                            name,
-                            norm,
-                            comment,
-                            target,
-                        }
-                    })
-                    .collect(),
-            );
-            if let Some(deadlines) = index.records.get(&cid) {
-                let mut scores = HashMap::new();
-                for (d, info) in deadlines.iter().zip(&index.deadline_info[&cid]) {
-                    if d.score.is_some() || d.kind == DeadlineKind::Event || info.title.is_empty() {
-                        continue;
-                    }
-                    if let Some((g, _)) =
-                        grades.iter().zip(&index.grades[&cid]).find(|(g, grade)| {
-                            titles_match_pre(&grade.name, &grade.norm, &info.title, &info.norm)
-                                && (g.points_numerator.is_some()
-                                    || g.displayed_grade
-                                        .as_deref()
-                                        .is_some_and(|s| !s.trim().is_empty() && s.trim() != "-"))
-                        })
-                    {
-                        scores.insert(d.title.clone(), g.display_score());
-                    }
-                }
-                index.scores.insert(cid, scores);
-            }
-        }
-        let index = std::sync::Arc::new(index);
-        *self.feed_index.borrow_mut() = Some(index.clone());
-        index
+        feed
     }
 
     /// Returns `(submitted, score_label)` using real Brightspace submission status and grades.
@@ -772,17 +848,15 @@ impl RustZone {
         if d.score.is_none()
             && let Some(score) = self
                 .feed_index()
-                .scores
-                .get(&course_id)
-                .and_then(|scores| scores.get(&d.title))
+                .course(course_id)
+                .and_then(|feed| feed.scores.get(&d.title))
         {
             return (d.submitted.or(Some(true)), Some(score.clone()));
         }
         (d.submitted, d.score.clone())
     }
 
-    /// One deadline. `grouped` rows sit under a heading that already gives the
-    /// course and date.
+    /// One deadline. In the `overdue` list the status goes without saying.
     #[allow(clippy::too_many_arguments)]
     fn deadline_row(
         &self,
@@ -793,7 +867,7 @@ impl RustZone {
         d: &Deadline,
         now: i64,
         is_mobile: bool,
-        grouped: bool,
+        overdue: bool,
     ) -> El {
         let p = palette();
         let key = format!("deadline/{key_prefix}/{cid}/{ix}");
@@ -811,7 +885,7 @@ impl RustZone {
         } else if is_done {
             el().label("Submitted")
                 .help("Submitted")
-                .child(icon("grade", 17.0, rgb(p.green)))
+                .child(icon("send", 17.0, rgb(p.green)))
         } else {
             match left {
                 Some(left) if left > 0 => words(
@@ -824,7 +898,7 @@ impl RustZone {
                         p.foreground
                     },
                 ),
-                Some(_) if grouped => el(),
+                Some(_) if overdue => el(),
                 Some(_) if submitted == Some(false) => {
                     words("Overdue".into(), p.foreground).opacity(0.6)
                 }
@@ -837,21 +911,24 @@ impl RustZone {
             DeadlineKind::Quiz => ("clipboard-check", "Quiz"),
             DeadlineKind::Event => ("calendar", "Event"),
         };
-        let mut title = text(d.title.as_str())
-            .font(font_ui(13.0, 550.0))
-            .color(rgb(p.foreground))
-            .w_full();
+        let mut title = text(if is_mobile {
+            crate::ui::breakable_name(&d.title)
+        } else {
+            d.title.clone()
+        })
+        .font(font_ui(13.0, 550.0))
+        .color(rgb(p.foreground))
+        .w_full();
         title = if is_mobile {
-            title.wrap().max_lines(2)
+            title.wrap_anywhere().max_lines(2)
         } else {
             title.truncate()
         };
         let mut lines = col().grow(1.0).min_w(0.0).gap(4.0).child(title);
-        if !grouped {
-            lines = lines.child(super::courses::course_line(cname));
-        }
+        lines = lines.child(super::courses::work_line(kind_icon, kind_hint, cname));
+        let lead = self.course_thumb(cid, if is_mobile { 44.0 } else { 68.0 }, 44.0);
         let mut date = row().key(format!("{key}/due")).shrink_by(0.0).justify_end();
-        if !grouped && let Some(due) = d.due_date.as_deref() {
+        if let Some(due) = d.due_date.as_deref() {
             date = date.child(
                 text(format_compact_due(due))
                     .font(font_ui(11.5, 400.0))
@@ -869,16 +946,16 @@ impl RustZone {
         } else {
             row()
                 .items_center()
-                .gap(20.0)
+                .gap(if overdue { 0.0 } else { 20.0 })
                 .child(date)
-                .child(status.min_w(92.0))
+                .child(if overdue { status } else { status.min_w(92.0) })
         };
         motion::interactive(
             row()
                 .key(key)
                 .w_full()
-                .px(14.0)
-                .py(if grouped { 9.0 } else { 10.0 })
+                .px(8.0)
+                .py(9.0)
                 .items_center()
                 .gap(12.0)
                 .radius(r_sm())
@@ -886,11 +963,7 @@ impl RustZone {
                 .hover_fill(rgb(p.raised))
                 .cursor(Cursor::Pointer)
                 .on_press(Self::deadline_action(cid, d))
-                .child(el().shrink_by(0.0).help(kind_hint).child(icon(
-                    kind_icon,
-                    15.0,
-                    tint(p.foreground, 0x80),
-                )))
+                .child(lead)
                 .child(lines)
                 .child(trailing.shrink_by(0.0)),
         )
@@ -902,27 +975,27 @@ impl RustZone {
         items: Vec<DeadlineRef>,
         now: i64,
         mobile: bool,
-        grouped: bool,
+        overdue: bool,
     ) -> El {
         let key_prefix = prefix.clone();
         self.windowed_rows(
             col().w_full().gap(2.0),
             format!("deadlines/{prefix}"),
             items,
-            if grouped { 40.0 } else { 58.0 },
+            62.0,
             move |_, ix, (cid, _, _)| format!("deadline/{key_prefix}/{cid}/{ix}"),
             move |s, ix, (cid, cname, pos)| {
                 let index = s.feed_index();
-                let Some(d) = index.records.get(cid).and_then(|v| v.get(*pos)) else {
+                let Some(d) = index.records(*cid).get(*pos) else {
                     return el();
                 };
-                s.deadline_row(&prefix, ix, *cid, cname, d, now, mobile, grouped)
+                s.deadline_row(&prefix, ix, *cid, cname, d, now, mobile, overdue)
+                    .fill(super::course::file_stripe(ix))
             },
         )
     }
 
-    pub(super) fn show_deadlines(&mut self, tab: DeadlineTab) {
-        self.deadline_tab = tab;
+    pub(crate) fn show_deadlines(&mut self) {
         self.deadline_day = None;
         self.set_view(crate::View::Deadlines);
     }
@@ -974,23 +1047,17 @@ impl RustZone {
                 icon_button("dl/cal-next", "chevron", "Next month")
                     .on_press(|s: &mut RustZone| s.deadline_month_offset += 1),
             );
-        deadline_panel()
-            .w(340.0)
-            .shrink_by(0.0)
-            .child(
-                row()
-                    .w_full()
-                    .pl(6.0)
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        text(format!("{} {year}", super::courses::month_name(month)))
-                            .font(font_ui(13.5, 700.0))
-                            .color(rgb(p.foreground)),
-                    )
-                    .child(controls),
-            )
-            .child(self.calendar_grid(now, year, month, CalendarFor::Deadlines))
+        let title = if self.deadline_month_offset == 0 {
+            super::courses::month_name(month).to_owned()
+        } else {
+            format!("{} {year}", &super::courses::month_name(month)[..3])
+        };
+        section_card(
+            panel_title("calendar", p.accent, &title).child(controls.shrink_by(0.0).mr(-3.0)),
+            vec![self.calendar_grid(now, year, month, CalendarFor::Deadlines)],
+        )
+        .w(340.0)
+        .shrink_by(0.0)
     }
 
     /// Opens an announcement to read and marks it read.
@@ -1034,9 +1101,9 @@ impl RustZone {
             .collect();
         let newest = years.values().max();
         for (cid, ix) in &index.deadlines {
-            let d = &index.records[cid][*ix];
-            let course = index.courses.get(cid);
-            let info = &index.deadline_info[cid][*ix];
+            let feed = &index.courses[cid];
+            let (d, info) = (&feed.records[*ix], &feed.deadline_info[*ix]);
+            let course = index.labels.get(cid);
             let kind_ok = match self.deadline_filter {
                 DeadlineFilter::Events => d.kind == DeadlineKind::Event,
                 DeadlineFilter::All => true,
@@ -1079,7 +1146,7 @@ impl RustZone {
                 done.push(item);
             }
         }
-        let due = |item: &DeadlineRef| index.deadline_info[&item.0][item.2].due;
+        let due = |item: &DeadlineRef| index.courses[&item.0].deadline_info[item.2].due;
         let day = |item: &DeadlineRef| due(item).and_then(super::courses::local_day);
         // Soonest first for what's ahead, latest first for what's behind.
         todo.sort_by_key(&due);
@@ -1087,90 +1154,12 @@ impl RustZone {
         done.sort_by_key(|item| std::cmp::Reverse(due(item)));
         for list in [&mut quizzes, &mut undated, &mut other] {
             list.sort_by(|a, b| {
-                let title = |item: &DeadlineRef| &index.records[&item.0][item.2].title;
+                let title = |item: &DeadlineRef| &index.records(item.0)[item.2].title;
                 a.1.cmp(&b.1).then_with(|| title(a).cmp(title(b)))
             });
         }
 
-        // A search or a picked day looks everywhere, whichever tab is open.
-        let everywhere = !q.is_empty() || self.deadline_day.is_some();
-        let tab = self.deadline_tab;
-        let mut tabs = row().items_center().gap(4.0);
-        for (target, key, label, count) in [
-            (DeadlineTab::Todo, "dl/todo", "To do", todo.len()),
-            (DeadlineTab::Overdue, "dl/overdue", "Overdue", overdue.len()),
-            (DeadlineTab::Done, "dl/done", "Done", 0),
-        ] {
-            let active = !everywhere && tab == target;
-            let color = if active {
-                contrast_text(p.accent)
-            } else {
-                tint(p.foreground, 0xa0)
-            };
-            let mut button = row()
-                .key(key)
-                .role("button")
-                .focusable(true)
-                .px(12.0)
-                .py(7.0)
-                .items_center()
-                .gap(6.0)
-                .radius(r_pill())
-                .continuous_corners()
-                .fill(if active {
-                    rgb(p.accent)
-                } else {
-                    Color::TRANSPARENT
-                })
-                .hover_fill(if active {
-                    rgb(p.accent)
-                } else {
-                    tint(p.foreground, 0x12)
-                })
-                .motion(motion::snappy())
-                .cursor(Cursor::Pointer)
-                .on_press(move |s: &mut RustZone| {
-                    s.deadline_tab = target;
-                    s.deadline_day = None;
-                })
-                .child(
-                    text(label)
-                        .font(font_ui(12.5, if active { 650.0 } else { 500.0 }))
-                        .color(color),
-                );
-            if count > 0 {
-                let late = target == DeadlineTab::Overdue && !active;
-                button = button.child(
-                    row()
-                        .h(20.0)
-                        .min_w(20.0)
-                        .px(5.0)
-                        .center()
-                        .radius(10.0)
-                        .fill(if late {
-                            tint(p.red, 0x2c)
-                        } else {
-                            color.alpha(0.16)
-                        })
-                        .child(
-                            text(count.to_string())
-                                .font(font_ui(11.0, 700.0))
-                                .color(if late { rgb(p.red) } else { color }),
-                        ),
-                );
-            }
-            tabs = tabs.child(motion::interactive(button));
-        }
-
-        let mut panel = deadline_panel().w_full();
-        // Work without a day to do it by gets a card of its own below the dated work.
         let mut cards: Vec<El> = Vec::new();
-        let card_title = |label: &str| {
-            text(label)
-                .font(font_ui(13.5, 700.0))
-                .color(rgb(p.foreground))
-        };
-        let heading = |label: &str| super::courses::group_heading(label).px(14.0).pb(4.0);
         // Consecutive items with the same label share a heading.
         let grouped = |items: Vec<DeadlineRef>, label: &dyn Fn(&DeadlineRef) -> String| {
             let mut groups: Vec<(String, Vec<DeadlineRef>)> = Vec::new();
@@ -1183,214 +1172,185 @@ impl RustZone {
             }
             groups
         };
-        let message = |glyph: &str, color: u32, title: &str, note: Option<String>| {
-            let mut message = col()
-                .w_full()
-                .py(44.0)
-                .items_center()
-                .gap(8.0)
-                .child(icon(glyph, 26.0, rgb(color)))
-                .child(
-                    text(title)
-                        .font(font_ui(14.0, 650.0))
-                        .color(rgb(p.foreground)),
-                );
-            if let Some(note) = note {
-                message = message.child(
-                    text(note)
-                        .font(font_ui(12.0, 400.0))
-                        .color(tint(p.foreground, 0x98)),
-                );
-            }
-            message
+        let note = |note: String| {
+            text(note)
+                .font(font_ui(12.5, 400.0))
+                .color(tint(p.foreground, 0x98))
+                .px(8.0)
+                .pb(6.0)
         };
-        if everywhere {
+        let dated = |prefix: &'static str,
+                     items: Vec<_>,
+                     label: &dyn Fn(&DeadlineRef) -> String,
+                     late: bool| {
+            self.windowed_groups(
+                col().w_full().gap(14.0),
+                format!("deadline-groups/{prefix}"),
+                grouped(items, label),
+                (26.0, 64.0),
+                move |s, n, label, items| {
+                    let key = format!("{prefix}-{n}");
+                    col()
+                        .w_full()
+                        .child(super::courses::group_heading(label).px(8.0).pb(4.0))
+                        .child(s.deadline_rows(key, items.to_vec(), now, is_mobile, late))
+                },
+            )
+        };
+        let count = |n: usize, color| {
+            text(n.to_string())
+                .font(font_ui(13.5, 600.0))
+                .color(color)
+                .shrink_by(0.0)
+        };
+        // A heading that opens and closes its section.
+        let folding = |key: &str, title: El, open: bool, toggle: fn(&mut RustZone)| {
+            motion::interactive(
+                title
+                    .key(key)
+                    .role("button")
+                    .focusable(true)
+                    .pr(8.0)
+                    .radius(r_sm())
+                    .hover_fill(rgb(p.raised))
+                    .cursor(Cursor::Pointer)
+                    .on_press(toggle)
+                    .child(
+                        icon("chevron", 16.0, rgb(p.foreground))
+                            .icon_rotation(if open {
+                                std::f32::consts::FRAC_PI_2
+                            } else {
+                                0.0
+                            })
+                            .motion(motion::snappy()),
+                    ),
+            )
+        };
+        // A search or a picked day looks through every section at once.
+        if !q.is_empty() || self.deadline_day.is_some() {
             quizzes.retain(|quiz| !done.contains(quiz));
             let mut found = [todo, overdue, done, quizzes, undated, other].concat();
-            let mut label = "Results".to_owned();
+            let mut title = panel_title("search", p.accent, "Results");
+            let mut none = "No matching deadlines";
             if let Some((year, month, date)) = self.deadline_day {
                 let month_name = super::courses::month_name(month);
-                label = format!("{date} {month_name}");
+                title = panel_title("calendar", p.accent, &format!("{date} {month_name}")).child(
+                    icon_button("dl/clear-day", "close", "Show all days")
+                        .on_press(|s: &mut RustZone| s.deadline_day = None),
+                );
+                none = "Nothing due";
                 let picked = parse_iso_unix(&format!("{year:04}-{month:02}-{date:02}T00:00:00Z"))
                     .map(|t| t.div_euclid(86_400));
                 found.retain(|item| {
-                    let date = index.records[&item.0][item.2].calendar_date();
+                    let date = index.records(item.0)[item.2].calendar_date();
                     let date = date.and_then(parse_iso_unix);
                     date.and_then(super::courses::local_day) == picked
                 });
             }
-            let mut top = row()
-                .w_full()
-                .min_h(30.0)
-                .items_center()
-                .justify_between()
-                .child(heading(&label).pb(0.0));
-            if self.deadline_day.is_some() {
-                top = top.child(
-                    icon_button("dl/clear-day", "close", "Show all days")
-                        .on_press(|s: &mut RustZone| s.deadline_day = None),
-                );
-            }
-            panel = panel.child(tabs).child(top).child(if found.is_empty() {
-                let title = if self.deadline_day.is_some() {
-                    "Nothing due"
-                } else {
-                    "No matching deadlines"
-                };
-                message("calendar", p.muted, title, None)
+            let rows = if found.is_empty() {
+                note(none.into())
             } else {
                 self.deadline_rows("found".into(), found, now, is_mobile, false)
-            });
+            };
+            cards.push(section_card(title, vec![rows]));
         } else {
-            panel = panel.child(tabs);
-            let mut list = col().w_full().gap(18.0);
-            match tab {
-                DeadlineTab::Todo => {
-                    if todo.is_empty() {
-                        let note = match ahead {
-                            0 => None,
-                            1 => Some("1 upcoming deadline is already submitted".into()),
-                            n => Some(format!("{n} upcoming deadlines are already submitted")),
-                        };
-                        list = list.child(message("check", p.green, "You’re all caught up", note));
+            // A quiz that can be retaken stays with the open ones.
+            done.retain(|item| !quizzes.contains(item));
+            if todo.is_empty() {
+                let submitted = match ahead {
+                    0 => None,
+                    1 => Some("1 upcoming deadline is already submitted".to_owned()),
+                    n => Some(format!("{n} upcoming deadlines are already submitted")),
+                };
+                let title = if overdue.is_empty() {
+                    "All caught up"
+                } else {
+                    "Nothing coming up"
+                };
+                cards.push(section_card(
+                    panel_title("cap", p.green, title),
+                    submitted.map(note).into_iter().collect(),
+                ));
+            } else {
+                let label = |item: &DeadlineRef| {
+                    let day = day(item).unwrap_or(today);
+                    // Weeks start on Monday; day 0 was a Thursday.
+                    let week = |d: i64| (d + 3).div_euclid(7);
+                    match (day - today, week(day) - week(today)) {
+                        (..=0, _) => "Today",
+                        (1, _) => "Tomorrow",
+                        (_, 0) => "This week",
+                        (_, 1) => "Next week",
+                        _ => "Later",
                     }
-                    let label = |item: &DeadlineRef| {
-                        let day = day(item).unwrap_or(today);
-                        // Weeks start on Monday; day 0 was a Thursday.
-                        let week = |d: i64| (d + 3).div_euclid(7);
-                        match (day - today, week(day) - week(today)) {
-                            (..=0, _) => "Today",
-                            (1, _) => "Tomorrow",
-                            (_, 0) => "This week",
-                            (_, 1) => "Next week",
-                            _ => "Later",
-                        }
-                        .to_owned()
+                    .to_owned()
+                };
+                cards.push(section_card(
+                    panel_title("clock", p.accent, "To do"),
+                    vec![dated("todo", todo, &label, false)],
+                ));
+            }
+            let past = |item: &DeadlineRef| super::courses::day_group(day(item), today);
+            if !overdue.is_empty() {
+                // The latest few always show, so late work isn't missed.
+                const LATEST: usize = 3;
+                let total = overdue.len();
+                let open = self.show_overdue_deadlines;
+                if !open {
+                    overdue.truncate(LATEST);
+                }
+                let mut rows = vec![dated("overdue", overdue, &past, true)];
+                if total > LATEST {
+                    let label = if open {
+                        "Show less".to_owned()
+                    } else {
+                        format!("Show all {total}")
                     };
-                    for (n, (label, items)) in grouped(todo, &label).into_iter().enumerate() {
-                        list = list.child(col().w_full().child(heading(&label)).child(
-                            self.deadline_rows(format!("todo-{n}"), items, now, is_mobile, false),
-                        ));
-                    }
-                    for (label, prefix, items) in [
-                        ("Quizzes", "quizzes", quizzes),
-                        ("No due date", "undated", undated),
-                    ] {
-                        if !items.is_empty() {
-                            cards.push(
-                                deadline_panel()
-                                    .w_full()
-                                    .gap(8.0)
-                                    .child(card_title(label).px(14.0).py(4.0))
-                                    .child(self.deadline_rows(
-                                        prefix.into(),
-                                        items,
-                                        now,
-                                        is_mobile,
-                                        false,
-                                    )),
-                            );
-                        }
-                    }
-                    if !other.is_empty() {
-                        let open = self.show_other_deadlines;
-                        let mut card =
-                            deadline_panel()
-                                .w_full()
-                                .gap(8.0)
-                                .child(motion::interactive(
-                                    row()
-                                        .key("dl/toggle-other")
-                                        .role("button")
-                                        .focusable(true)
-                                        .w_full()
-                                        .px(14.0)
-                                        .py(8.0)
-                                        .items_center()
-                                        .justify_between()
-                                        .radius(r_sm())
-                                        .hover_fill(rgb(p.raised))
-                                        .cursor(Cursor::Pointer)
-                                        .help("Work from earlier years or outside your modules")
-                                        .on_press(|s: &mut RustZone| {
-                                            s.show_other_deadlines = !s.show_other_deadlines
-                                        })
-                                        .child(card_title("Other courses"))
-                                        .child(
-                                            icon("chevron", 13.0, tint(p.foreground, 0x90))
-                                                .icon_rotation(if open {
-                                                    std::f32::consts::FRAC_PI_2
-                                                } else {
-                                                    0.0
-                                                })
-                                                .motion(motion::snappy()),
-                                        ),
-                                ));
-                        if open {
-                            card = card.child(self.deadline_rows(
-                                "other".into(),
-                                other,
-                                now,
-                                is_mobile,
-                                false,
-                            ));
-                        }
-                        cards.push(card);
-                    }
+                    rows.push(row().w_full().pt(6.0).justify_center().child(
+                        button("dl/overdue", &label).on_press(|s: &mut RustZone| {
+                            s.show_overdue_deadlines = !s.show_overdue_deadlines
+                        }),
+                    ));
                 }
-                DeadlineTab::Overdue => {
-                    if overdue.is_empty() {
-                        list = list.child(message("check", p.green, "Nothing overdue", None));
-                    }
-                    let label =
-                        |item: &DeadlineRef| format!("{}/{}", item.0, day(item).unwrap_or(0));
-                    for (n, (_, items)) in grouped(overdue, &label).into_iter().enumerate() {
-                        let (cid, cname, pos) = &items[0];
-                        let date = index.records[cid][*pos]
-                            .due_date
-                            .as_deref()
-                            .map(format_compact_due)
-                            .unwrap_or_default();
-                        let top = row()
-                            .w_full()
-                            .px(14.0)
-                            .pb(4.0)
-                            .items_center()
-                            .gap(14.0)
-                            .child(
-                                text(date.split(',').next().unwrap_or_default())
-                                    .font(font_ui(12.5, 650.0))
-                                    .color(rgb(p.foreground))
-                                    .shrink_by(0.0),
-                            )
-                            .child(super::courses::course_line(cname));
-                        list = list.child(col().w_full().child(top).child(self.deadline_rows(
-                            format!("overdue-{n}"),
-                            items,
-                            now,
-                            is_mobile,
-                            true,
-                        )));
-                    }
-                }
-                DeadlineTab::Done => {
-                    if done.is_empty() {
-                        list = list.child(message(
-                            "calendar",
-                            p.muted,
-                            "Work you submit will appear here",
-                            None,
-                        ));
-                    }
-                    let label = |item: &DeadlineRef| super::courses::day_group(day(item), today);
-                    for (n, (label, items)) in grouped(done, &label).into_iter().enumerate() {
-                        list = list.child(col().w_full().child(heading(&label)).child(
-                            self.deadline_rows(format!("done-{n}"), items, now, is_mobile, false),
-                        ));
-                    }
+                let title = panel_title("clock", p.red, "Overdue")
+                    .pr(8.0)
+                    .child(count(total, rgb(p.red)));
+                cards.push(section_card(title, rows));
+            }
+            for (label, glyph, prefix, items) in [
+                ("Quizzes", "clipboard-check", "quizzes", quizzes),
+                ("No due date", "calendar", "undated", undated),
+            ] {
+                if !items.is_empty() {
+                    let rows = self.deadline_rows(prefix.into(), items, now, is_mobile, false);
+                    cards.push(section_card(
+                        panel_title(glyph, p.accent, label),
+                        vec![rows],
+                    ));
                 }
             }
-            panel = panel.child(list);
+            let muted = tint(p.foreground, 0x90);
+            if !other.is_empty() {
+                let open = self.show_other_deadlines;
+                let title = panel_title("layers", p.accent, "Other courses")
+                    .help("Work from earlier years or outside your modules")
+                    .child(count(other.len(), muted));
+                let title = folding("dl/toggle-other", title, open, |s| {
+                    s.show_other_deadlines = !s.show_other_deadlines
+                });
+                let rows =
+                    open.then(|| self.deadline_rows("other".into(), other, now, is_mobile, false));
+                cards.push(section_card(title, rows.into_iter().collect()));
+            }
+            if !done.is_empty() {
+                let open = self.show_done_deadlines;
+                let title = panel_title("archive", p.green, "Done").child(count(done.len(), muted));
+                let title = folding("dl/toggle-done", title, open, |s| {
+                    s.show_done_deadlines = !s.show_done_deadlines
+                });
+                let rows = open.then(|| dated("done", done, &past, false));
+                cards.push(section_card(title, rows.into_iter().collect()));
+            }
         }
 
         let filter = super::lecturer::compact_dropdown_trigger(
@@ -1413,20 +1373,16 @@ impl RustZone {
             header.child(filter).child(export)
         } else {
             header
-                .child(
-                    text("Deadlines")
-                        .font(font_ui(22.0, 700.0))
-                        .color(rgb(p.foreground)),
-                )
+                .child(page_title("Deadlines"))
                 .child(row().items_center().gap(8.0).child(filter).child(export))
         };
 
-        let lists = col().gap(16.0).child(panel).children(cards);
+        let lists = col().gap(CARD_GAP).children(cards);
         let body = if !is_mobile && viewport_w >= 960.0 {
             row()
                 .w_full()
                 .items_start()
-                .gap(20.0)
+                .gap(CARD_GAP)
                 .child(lists.grow(1.0).min_w(0.0))
                 .child(self.deadline_calendar(now))
         } else {
@@ -1446,12 +1402,90 @@ impl RustZone {
                     col()
                         .w_full()
                         .px(if is_mobile { 14.0 } else { 32.0 })
-                        .pt(if is_mobile { 14.0 } else { 24.0 })
+                        .pt(PAGE_TOP)
                         .pb(if is_mobile { 104.0 } else { 24.0 })
                         .gap(if is_mobile { 12.0 } else { 18.0 })
                         .child(header)
                         .child(body),
                 ),
+        )
+    }
+
+    /// An announcement beside its module's picture, with the start of what it says.
+    fn news_row(&self, cid: u64, cname: &str, item: &crate::api::NewsItem, is_mobile: bool) -> El {
+        let p = palette();
+        let id = item.id;
+        let unread = self.new_announcements.contains(&id);
+        let mut title = text(if is_mobile {
+            crate::ui::breakable_name(&item.title)
+        } else {
+            item.title.clone()
+        })
+        .font(font_ui(13.5, if unread { 650.0 } else { 500.0 }))
+        .color(rgb(p.foreground))
+        .w_full();
+        title = if is_mobile {
+            title.wrap_anywhere().max_lines(2)
+        } else {
+            title.truncate()
+        };
+        let mut lines = col().grow(1.0).min_w(0.0).gap(3.0).child(title);
+        let excerpt = self.feed_index().course(cid).and_then(|feed| {
+            feed.news_excerpts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .entry(id)
+                .or_insert_with(|| news_excerpt(item).map(Arc::from))
+                .clone()
+        });
+        if let Some(start) = excerpt {
+            lines = lines.child(
+                text(start.as_ref())
+                    .w_full()
+                    .font(font_ui(12.0, 400.0))
+                    .color(tint(p.foreground, 0xa8))
+                    .truncate(),
+            );
+        }
+        let date = item
+            .start_date
+            .as_deref()
+            .map(format_compact_due)
+            .unwrap_or_default();
+        let (thumb_w, thumb_h) = if is_mobile {
+            (56.0, 56.0)
+        } else {
+            (88.0, 56.0)
+        };
+        let mut side = col().shrink_by(0.0).items_end().gap(8.0).child(
+            text(date.split(',').next().unwrap_or_default())
+                .font(font_ui(11.5, 400.0))
+                .color(tint(p.foreground, 0x88)),
+        );
+        if unread {
+            side = side.child(
+                el().size(8.0, 8.0)
+                    .radius(4.0)
+                    .fill(rgb(p.accent))
+                    .label("Unread"),
+            );
+        }
+        motion::interactive(
+            row()
+                .key(format!("news/{cid}/{id}"))
+                .w_full()
+                .px(8.0)
+                .py(8.0)
+                .items_center()
+                .gap(14.0)
+                .radius(r_sm())
+                .continuous_corners()
+                .hover_fill(rgb(p.raised))
+                .cursor(Cursor::Pointer)
+                .on_press(move |s: &mut RustZone| s.open_announcement(cid, id))
+                .child(self.course_thumb(cid, thumb_w, thumb_h))
+                .child(lines.child(super::courses::course_line(cname)))
+                .child(side),
         )
     }
 
@@ -1464,7 +1498,7 @@ impl RustZone {
         let index = self.feed_index();
         for (cid, ix) in &index.news {
             let n = &self.news_cache[cid][*ix];
-            let course = index.courses.get(cid);
+            let course = index.labels.get(cid);
             {
                 if self.new_announcements.contains(&n.id) {
                     unread_ids.push(n.id);
@@ -1473,7 +1507,7 @@ impl RustZone {
                     continue;
                 }
                 if !q.is_empty()
-                    && !index.news_titles[cid][*ix].contains(&q)
+                    && !index.courses[cid].news_titles[*ix].contains(&q)
                     && !course.is_some_and(|c| c.search.contains(&q))
                 {
                     continue;
@@ -1751,16 +1785,7 @@ impl RustZone {
                 .items_center()
                 .justify_between()
                 .gap(12.0)
-                .child(
-                    col()
-                        .gap(4.0)
-                        .child(
-                            text("News")
-                                .font(font_ui(22.0, 700.0))
-                                .color(rgb(p.foreground)),
-                        )
-                        .child(news_stats),
-                )
+                .child(col().child(page_title("News")).child(news_stats))
                 .child(right_actions)
         };
 
@@ -1775,123 +1800,6 @@ impl RustZone {
                     .child(icon("bell", 28.0, rgb(p.muted)))
                     .child(caption("No announcements yet.")),
             );
-        } else if is_mobile {
-            let mut month_groups: Vec<NewsMonthGroup> = Vec::new();
-            for entry in items {
-                let label = self.news_cache[&entry.0][entry.2]
-                    .start_date
-                    .as_deref()
-                    .map(format_month_group_header)
-                    .unwrap_or_else(|| "RECENT".to_owned());
-                if let Some(last) = month_groups.last_mut()
-                    && last.0 == label
-                {
-                    last.1.push(entry);
-                } else {
-                    month_groups.push((label, vec![entry]));
-                }
-            }
-            for (group, (month_label, group_items)) in month_groups.into_iter().enumerate() {
-                let hdr = el().pl(4.0).child(
-                    text(month_label)
-                        .font(font_ui(11.0, 700.0))
-                        .color(rgb(p.muted)),
-                );
-                let mut card = col()
-                    .w_full()
-                    .radius(r_lg())
-                    .continuous_corners()
-                    .fill(rgb(p.panel))
-                    .border(1.0, divider_subtle())
-                    .clip_rounded(r_lg());
-                card = self.windowed_rows(
-                    card,
-                    format!("news-group/{group}"),
-                    group_items,
-                    76.0,
-                    |s, ix, (cid, _, pos)| {
-                        s.news_cache
-                            .get(cid)
-                            .and_then(|v| v.get(*pos))
-                            .map(|item| format!("news/{cid}/{}", item.id))
-                            .unwrap_or_else(|| format!("missing/{ix}"))
-                    },
-                    |state, ix, (cid, cname, pos)| {
-                        let p = palette();
-                        let cid = *cid;
-                        let Some(item) = state.news_cache.get(&cid).and_then(|v| v.get(*pos))
-                        else {
-                            return el();
-                        };
-                        let cname = cname.as_ref();
-                        let unread = state.new_announcements.contains(&item.id);
-                        let date = item
-                            .start_date
-                            .as_deref()
-                            .map(format_compact_due)
-                            .unwrap_or_default();
-                        let short_date = date.split(',').next().unwrap_or(&date).trim().to_owned();
-
-                        let id = item.id;
-                        let mut item_col = col()
-                            .key(format!("news/{cid}/{id}"))
-                            .w_full()
-                            .px(14.0)
-                            .py(12.0)
-                            .gap(4.0)
-                            .hover_fill(rgb(p.raised))
-                            .cursor(Cursor::Pointer)
-                            .on_press(move |s: &mut RustZone| s.open_announcement(cid, id));
-                        if ix > 0 {
-                            item_col =
-                                item_col.border_sides([1.0, 0.0, 0.0, 0.0], divider_subtle());
-                        }
-                        let mut title_left = row().items_start().gap(7.0).grow(1.0).min_w(0.0);
-                        if unread {
-                            title_left = title_left.child(
-                                el().pt(5.5)
-                                    .shrink_by(0.0)
-                                    .child(el().size(6.0, 6.0).radius(3.0).fill(rgb(p.accent))),
-                            );
-                        }
-                        title_left = title_left.child(
-                            text(item.title.as_str())
-                                .font(font_ui(13.5, if unread { 600.0 } else { 500.0 }))
-                                .color(rgb(p.foreground))
-                                .w_full()
-                                .grow(1.0)
-                                .min_w(0.0)
-                                .wrap()
-                                .max_lines(2),
-                        );
-                        let title_row = row()
-                            .w_full()
-                            .items_start()
-                            .justify_between()
-                            .gap(10.0)
-                            .child(title_left)
-                            .child(if !short_date.is_empty() {
-                                el().pt(1.5).shrink_by(0.0).child(
-                                    text(short_date)
-                                        .font(font_ui(11.0, 500.0))
-                                        .color(rgb(p.muted)),
-                                )
-                            } else {
-                                el()
-                            });
-                        item_col = item_col.child(title_row).child(
-                            el().pl(if unread { 13.0 } else { 0.0 }).child(
-                                text(cname)
-                                    .font(font_ui(11.5, 400.0))
-                                    .color(rgb(p.muted))
-                                    .truncate(),
-                            ),
-                        );
-                        motion::interactive(item_col)
-                    },
-                );
-                list = list.child(col().w_full().gap(6.0).child(hdr).child(card));
-            }
         } else {
             let mut month_groups: Vec<NewsMonthGroup> = Vec::new();
             for entry in items {
@@ -1899,7 +1807,7 @@ impl RustZone {
                     .start_date
                     .as_deref()
                     .map(format_month_group_header)
-                    .unwrap_or_else(|| "RECENT".to_owned());
+                    .unwrap_or_else(|| "Recent".to_owned());
                 if let Some(last) = month_groups.last_mut()
                     && last.0 == label
                 {
@@ -1908,24 +1816,12 @@ impl RustZone {
                     month_groups.push((label, vec![entry]));
                 }
             }
-            for (group, (month_label, group_items)) in month_groups.into_iter().enumerate() {
-                let hdr = el().pl(4.0).child(
-                    text(month_label)
-                        .font(font_ui(11.0, 700.0))
-                        .color(rgb(p.muted)),
-                );
-                let mut card = col()
-                    .w_full()
-                    .radius(r_lg())
-                    .continuous_corners()
-                    .fill(rgb(p.panel))
-                    .border(1.0, divider_subtle())
-                    .clip_rounded(r_lg());
-                card = self.windowed_rows(
-                    card,
+            let build = move |s: &RustZone, group: usize, month: &str, entries: &[NewsRef]| {
+                let rows = s.windowed_rows(
+                    col().w_full().gap(4.0),
                     format!("news-group/{group}"),
-                    group_items,
-                    76.0,
+                    entries.to_vec(),
+                    if is_mobile { 88.0 } else { 76.0 },
                     |s, ix, (cid, _, pos)| {
                         s.news_cache
                             .get(cid)
@@ -1933,108 +1829,26 @@ impl RustZone {
                             .map(|item| format!("news/{cid}/{}", item.id))
                             .unwrap_or_else(|| format!("missing/{ix}"))
                     },
-                    |state, ix, (cid, cname, pos)| {
-                        let p = palette();
-                        let cid = *cid;
-                        let Some(item) = state.news_cache.get(&cid).and_then(|v| v.get(*pos))
-                        else {
-                            return el();
-                        };
-                        let cname = cname.as_ref();
-                        let unread = state.new_announcements.contains(&item.id);
-                        let date = item
-                            .start_date
-                            .as_deref()
-                            .map(format_compact_due)
-                            .unwrap_or_default();
-                        let short_date = date.split(',').next().unwrap_or(&date).trim().to_owned();
-
-                        let id = item.id;
-
-                        let mut item_row = row()
-                            .key(format!("news/{cid}/{id}"))
-                            .w_full()
-                            .px(16.0)
-                            .py(12.0)
-                            .items_center()
-                            .justify_between()
-                            .gap(16.0)
-                            .hover_fill(rgb(p.raised))
-                            .cursor(Cursor::Pointer)
-                            .on_press(move |s: &mut RustZone| {
-                                s.state.seen_announcements.insert(id);
-                                s.state.save();
-                                s.new_announcements.remove(&id);
-                                let Some(item) = s
-                                    .news_cache
-                                    .get(&cid)
-                                    .and_then(|items| items.iter().find(|n| n.id == id))
-                                else {
-                                    return;
-                                };
-                                s.read_announcement(
-                                    item.title.clone(),
-                                    item.body.html.clone(),
-                                    format!("/d2l/home/{cid}"),
-                                );
+                    move |s, ix, (cid, cname, pos)| {
+                        s.news_cache
+                            .get(cid)
+                            .and_then(|v| v.get(*pos))
+                            .map_or_else(el, |item| {
+                                s.news_row(*cid, cname, item, is_mobile)
+                                    .fill(super::course::file_stripe(ix))
                             })
-                            .child(
-                                row()
-                                    .items_center()
-                                    .gap(10.0)
-                                    .grow(1.0)
-                                    .min_w(0.0)
-                                    .child(el().size(6.0, 6.0).shrink_by(0.0).radius(3.0).fill(
-                                        if unread {
-                                            rgb(p.accent)
-                                        } else {
-                                            rune::Color::TRANSPARENT
-                                        },
-                                    ))
-                                    .child(
-                                        text(item.title.as_str())
-                                            .font(font_ui(13.5, if unread { 600.0 } else { 500.0 }))
-                                            .color(if unread {
-                                                rgb(p.foreground)
-                                            } else {
-                                                tint(p.foreground, 0xd8)
-                                            })
-                                            .grow(1.0)
-                                            .min_w(0.0)
-                                            .truncate(),
-                                    ),
-                            )
-                            .child(
-                                row()
-                                    .items_center()
-                                    .gap(14.0)
-                                    .shrink_by(0.0)
-                                    .child(
-                                        el().max_w(260.0).child(
-                                            text(cname)
-                                                .font(font_ui(12.0, 400.0))
-                                                .color(rgb(p.muted))
-                                                .truncate(),
-                                        ),
-                                    )
-                                    .child(
-                                        el().w(54.0).items_end().child(
-                                            text(short_date)
-                                                .font(font_ui(12.0, 500.0))
-                                                .color(tint(p.muted, 0xcc)),
-                                        ),
-                                    )
-                                    .child(icon("chevron", 13.0, tint(p.muted, 0x99))),
-                            );
-                        if ix > 0 {
-                            item_row =
-                                item_row.border_sides([1.0, 0.0, 0.0, 0.0], divider_subtle());
-                        }
-                        motion::interactive(item_row)
                     },
                 );
-                list = list.child(col().w_full().gap(6.0).child(hdr).child(card));
-            }
+                let heading = super::courses::group_heading(month).px(8.0);
+                section_card(heading, vec![rows])
+            };
+            list = self.windowed_groups(
+                list,
+                "news-groups".into(),
+                month_groups,
+                (68.0, if is_mobile { 92.0 } else { 80.0 }),
+                build,
+            );
         }
 
         self.attach_pull_to_refresh(
@@ -2050,7 +1864,7 @@ impl RustZone {
                     col()
                         .w_full()
                         .px(if is_mobile { 14.0 } else { 32.0 })
-                        .pt(if is_mobile { 14.0 } else { 24.0 })
+                        .pt(PAGE_TOP)
                         .pb(if is_mobile { 104.0 } else { 28.0 })
                         .gap(if is_mobile { 12.0 } else { 20.0 })
                         .child(header)
@@ -2072,9 +1886,9 @@ impl RustZone {
             let Some(grades) = self.grades_cache.get(&course.id) else {
                 continue;
             };
-            let course_found = q.is_empty() || index.courses[&course.id].search.contains(&q);
+            let course_found = q.is_empty() || index.labels[&course.id].search.contains(&q);
             let shown: Vec<usize> = (0..grades.len())
-                .filter(|pos| course_found || index.grades[&course.id][*pos].name.contains(&q))
+                .filter(|pos| course_found || index.grades(course.id)[*pos].name.contains(&q))
                 .collect();
             if !shown.is_empty() {
                 years
@@ -2187,15 +2001,11 @@ impl RustZone {
         let mut page = col()
             .w_full()
             .px(if is_mobile { 14.0 } else { 32.0 })
-            .pt(if is_mobile { 14.0 } else { 24.0 })
+            .pt(PAGE_TOP)
             .pb(if is_mobile { 104.0 } else { 24.0 })
             .gap(16.0);
         if !is_mobile {
-            page = page.child(
-                text("Grades")
-                    .font(font_ui(22.0, 700.0))
-                    .color(rgb(p.foreground)),
-            );
+            page = page.child(page_title("Grades"));
         }
         self.attach_pull_to_refresh(
             col()
@@ -2316,7 +2126,7 @@ impl RustZone {
                         let mut cell = el().w(0.0).min_w(0.0).grow(1.0);
                         if let Some(&pos) = cells.get(column)
                             && let Some(g) = s.grades_cache.get(&cid).and_then(|v| v.get(pos))
-                            && let Some(info) = index.grades.get(&cid).and_then(|v| v.get(pos))
+                            && let Some(info) = index.grades(cid).get(pos)
                         {
                             let key = format!("grade/{cid}/{}", first + column);
                             cell = cell.child(info.pressable(
@@ -2363,6 +2173,10 @@ impl RustZone {
             .w_full()
             .px(PAD)
             .py(8.0);
+            // Plain rows stay unfilled: a solid fill would cover the card's outline.
+            if crate::ui::striped(n) {
+                module = module.fill(super::course::file_stripe(n));
+            }
             if n > 0 {
                 module = module.border_sides([1.0, 0.0, 0.0, 0.0], divider_subtle());
             }
@@ -2400,7 +2214,7 @@ fn grade_cell(
             .min_h(40.0)
             .items_center()
             .gap(12.0)
-            .child(name.grow(1.0).wrap().max_lines(2))
+            .child(name.grow(1.0).wrap_anywhere().max_lines(2))
             .child(marks.child(mark))
     } else {
         marks = marks.child(mark);
@@ -2619,7 +2433,7 @@ mod deadline_layout_tests {
                         "score overflows badge: {text:?}, {badge:?}"
                     );
                     assert!(
-                        badge[0] + badge[2] <= row[0] + row[2] - 13.9,
+                        badge[0] + badge[2] <= row[0] + row[2] - 7.9,
                         "badge overflows row: {badge:?}, {row:?}"
                     );
                 }
@@ -2709,13 +2523,15 @@ mod deadline_layout_tests {
         // Undated standalone item + module-linked assignment from demo_scene (501).
         assert!(rt.find("deadline/undated/101/0").is_some());
         assert!(rt.find("deadline/undated/101/1").is_some());
-        for (tab, row) in [("overdue", "overdue-0"), ("done", "done-0")] {
-            rt.click(&format!("dl/{tab}"));
-            rt.frame(rt.state.deadline_tab as u8 as f64);
-            assert!(rt.find(&format!("deadline/{row}/101/0")).is_some(), "{tab}");
-            assert!(rt.find(&format!("deadline/{row}/101/1")).is_none(), "{tab}");
-        }
-        // A picked day shows what was due on it, whichever tab is open.
+        // Late work shows straight away; finished work is a press away.
+        assert!(rt.find("deadline/overdue-0/101/0").is_some());
+        assert!(rt.find("deadline/overdue-0/101/1").is_none());
+        assert!(rt.find("deadline/done-0/101/0").is_none());
+        rt.click("dl/toggle-done");
+        rt.frame(1.0);
+        assert!(rt.find("deadline/done-0/101/0").is_some());
+        assert!(rt.find("deadline/done-0/101/1").is_none());
+        // A picked day shows what was due on it.
         rt.update(|s, tx| {
             // The local date: late evening UTC is already the 16th further east.
             let local = format_iso_short("2020-01-15T23:59:00Z");
@@ -2725,6 +2541,51 @@ mod deadline_layout_tests {
         rt.frame(4.0);
         assert!(rt.find("deadline/found/101/0").is_some());
         assert!(rt.find("deadline/found/101/1").is_none());
+    }
+
+    #[test]
+    fn late_work_unfolds_and_the_dashboard_opens_finished_work() {
+        let mut rt = crate::assignment_submission_tests::runtime();
+        rt.update(|s, _| {
+            let work = |id: u64, submitted| {
+                let mut d = s.deadlines_cache[&101][0].clone();
+                d.id = id;
+                d.kind = DeadlineKind::Assignment;
+                d.title = format!("Work {id}");
+                d.due_date = Some("2020-01-15T12:00:00Z".into());
+                d.submitted = Some(submitted);
+                d.score = None;
+                d
+            };
+            let items = (1..=9).map(|id| work(id, id > 5)).collect();
+            s.content_cache.clear();
+            s.grades_cache.clear();
+            s.deadlines_cache.clear();
+            s.deadlines_cache.insert(101, items);
+            s.assignment = None;
+            s.view = crate::View::Deadlines;
+            s.bump_data_rev();
+        });
+        rt.set_viewport((1240.0, 500.0), 1.0);
+        rt.frame(0.5);
+        assert!(rt.find("deadline/overdue-0/101/2").is_some());
+        assert!(rt.find("deadline/overdue-0/101/3").is_none());
+        rt.click("dl/overdue");
+        rt.frame(0.5);
+        assert!(rt.state.show_overdue_deadlines);
+        rt.update(|s, _| s.set_view(crate::View::Courses));
+        rt.frame(0.5);
+        rt.update(|_, tx| tx.scroll_center("dash/cal-done"));
+        for _ in 0..60 {
+            rt.frame(0.05);
+        }
+        rt.click("dash/cal-done");
+        for _ in 0..60 {
+            rt.frame(0.05);
+        }
+        assert!(rt.state.show_done_deadlines);
+        let done = rt.find("dl/toggle-done").expect("done section");
+        assert!(done.1 > 60.0 && done.1 < 460.0, "{done:?}");
     }
 
     #[test]

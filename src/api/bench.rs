@@ -704,7 +704,9 @@ mod suite {
         let client = bench_client(&server.origin, tmp.clone());
         let target = tmp.join("resources/preview.html");
         let gate = crate::api::lock_download_target(&target);
-        let _permit = gate.acquire_with_progress(&mut |_, _| {});
+        let _permit = gate
+            .acquire_with_progress(&|| false, &mut |_, _| {})
+            .unwrap();
         let cancel = std::sync::atomic::AtomicBool::new(false);
         for refresh in [false, true] {
             if refresh {
@@ -894,6 +896,290 @@ mod suite {
         );
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// A poor connection between the client and one file.
+    #[derive(Clone, Copy, Default)]
+    struct Link {
+        rtt_ms: u64,
+        /// What opening a connection costs, and how many are open already.
+        handshake_ms: u64,
+        open: usize,
+        /// Size of the file.
+        mib: usize,
+        seed: u64,
+        /// Added to each answer, up to this much.
+        jitter_ms: u64,
+        /// Bytes per second for all connections together, and for each one.
+        shared: Option<f64>,
+        each: Option<f64>,
+        /// Every nth range request says nothing for `stall_ms`.
+        stall_every: usize,
+        stall_ms: u64,
+        /// Out of a hundred requests, how many break off halfway or answer 503.
+        drops: u64,
+        busy: u64,
+    }
+
+    /// Sends at a fixed rate. Connections that share it wait for each other.
+    struct Pace(Mutex<Instant>);
+    impl Pace {
+        fn wait(&self, bytes: usize, rate: f64) {
+            let until = {
+                let mut free = self.0.lock().unwrap();
+                *free = (*free).max(Instant::now()) + Duration::from_secs_f64(bytes as f64 / rate);
+                *free
+            };
+            std::thread::sleep(until.saturating_duration_since(Instant::now()));
+        }
+    }
+
+    #[derive(Default)]
+    struct Traffic {
+        requests: AtomicUsize,
+        connections: AtomicUsize,
+        body: AtomicUsize,
+        stop: AtomicBool,
+    }
+
+    fn poor_server(link: Link, file: Arc<Vec<u8>>) -> (String, Arc<Traffic>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/file", listener.local_addr().unwrap());
+        let traffic = Arc::new(Traffic::default());
+        let seen = traffic.clone();
+        std::thread::spawn(move || {
+            let shared = Arc::new(Pace(Mutex::new(Instant::now())));
+            for stream in listener.incoming() {
+                if seen.stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                let (seen, file, shared) = (seen.clone(), file.clone(), shared.clone());
+                let number = seen.connections.fetch_add(1, Ordering::Relaxed);
+                std::thread::spawn(move || {
+                    let _ = poor_connection(stream.unwrap(), link, number, &file, &seen, &shared);
+                });
+            }
+        });
+        (url, traffic)
+    }
+
+    fn poor_connection(
+        mut stream: std::net::TcpStream,
+        link: Link,
+        number: usize,
+        file: &[u8],
+        seen: &Traffic,
+        shared: &Pace,
+    ) -> std::io::Result<()> {
+        let _ = stream.set_nodelay(true);
+        let own = Pace(Mutex::new(Instant::now()));
+        let mut reader = BufReader::new(stream.try_clone()?);
+        if number >= link.open {
+            std::thread::sleep(Duration::from_millis(link.handshake_ms));
+        }
+        loop {
+            let mut range = None;
+            let mut line = String::new();
+            loop {
+                line.clear();
+                if reader.read_line(&mut line)? == 0 {
+                    return Ok(());
+                }
+                let line = line.trim().to_ascii_lowercase();
+                if line.is_empty() {
+                    break;
+                }
+                if let Some((a, b)) = line
+                    .strip_prefix("range: bytes=")
+                    .and_then(|r| r.split_once('-'))
+                {
+                    range = Some((a.parse().unwrap(), b.parse().unwrap()));
+                }
+            }
+            let hit = seen.requests.fetch_add(1, Ordering::Relaxed) + 1;
+            // The same dice every run.
+            let dice = (hit as u64 + link.seed * 1000).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 33;
+            std::thread::sleep(Duration::from_millis(
+                link.rtt_ms + dice % (link.jitter_ms + 1),
+            ));
+            if link.stall_every > 0 && (hit + link.seed as usize).is_multiple_of(link.stall_every) {
+                std::thread::sleep(Duration::from_millis(link.stall_ms));
+            }
+            let roll = dice / 1000 % 100;
+            if roll < link.busy {
+                stream.write_all(
+                    b"HTTP/1.1 503 Busy\r\nRetry-After: 0\r\nContent-Length: 0\r\n\r\n",
+                )?;
+                continue;
+            }
+            let (start, last): (usize, usize) = range.unwrap_or((0, file.len() - 1));
+            let last = last.min(file.len() - 1);
+            let mut data = &file[start..=last];
+            write!(
+                stream,
+                "HTTP/1.1 206 Partial Content\r\nETag: \"v1\"\r\nContent-Range: bytes {start}-{last}/{}\r\nContent-Length: {}\r\n\r\n",
+                file.len(),
+                data.len()
+            )?;
+            let broken = roll < link.busy + link.drops;
+            if broken {
+                data = &data[..data.len() / 2];
+            }
+            for chunk in data.chunks(4096) {
+                if let Some(rate) = link.each {
+                    own.wait(chunk.len(), rate);
+                }
+                if let Some(rate) = link.shared {
+                    shared.wait(chunk.len(), rate);
+                }
+                stream.write_all(chunk)?;
+                seen.body.fetch_add(chunk.len(), Ordering::Relaxed);
+            }
+            if broken {
+                return stream.shutdown(std::net::Shutdown::Both);
+            }
+        }
+    }
+
+    /// Set RUSTZONE_DOWNLOAD_DEBUG to see the number of hedges as well. RUSTZONE_LINK picks
+    /// scenarios by name, and RUSTZONE_LINK_SEED other dice. Downloads share worker pools, so
+    /// run several at once as separate processes only.
+    #[test]
+    #[ignore]
+    fn bad_internet_bench() {
+        const KIB: f64 = 1024.0;
+        let only = std::env::var("RUSTZONE_LINK").unwrap_or_default();
+        let seed = std::env::var("RUSTZONE_LINK_SEED").map_or(0, |s| s.parse().unwrap());
+        let slow = Link {
+            rtt_ms: 300,
+            handshake_ms: 300,
+            jitter_ms: 150,
+            seed,
+            shared: Some(512.0 * KIB),
+            ..Link::default()
+        };
+        let stalls = Link {
+            rtt_ms: 100,
+            handshake_ms: 100,
+            seed,
+            stall_every: 3,
+            stall_ms: 3000,
+            ..Link::default()
+        };
+        for (name, link) in [
+            ("jitter, 512 KiB/s shared", slow),
+            (
+                "jitter, 512 KiB/s, warm",
+                Link {
+                    handshake_ms: 0,
+                    ..slow
+                },
+            ),
+            // What LearningZone looks like after warm_download_pool.
+            (
+                "4 of 10 connections open",
+                Link {
+                    rtt_ms: 300,
+                    handshake_ms: 600,
+                    open: 4,
+                    mib: 4,
+                    jitter_ms: 60,
+                    seed,
+                    shared: Some(2560.0 * KIB),
+                    ..Link::default()
+                },
+            ),
+            (
+                "jitter, 128 KiB/s shared",
+                Link {
+                    shared: Some(128.0 * KIB),
+                    ..slow
+                },
+            ),
+            (
+                "150 KiB/s per connection",
+                Link {
+                    rtt_ms: 250,
+                    handshake_ms: 250,
+                    seed,
+                    each: Some(150.0 * KIB),
+                    ..Link::default()
+                },
+            ),
+            (
+                "20% drops, 15% busy",
+                Link {
+                    rtt_ms: 150,
+                    handshake_ms: 150,
+                    seed,
+                    drops: 20,
+                    busy: 15,
+                    ..Link::default()
+                },
+            ),
+            ("every 3rd stalls 3 s", stalls),
+            (
+                "every 5th stalls 3 s",
+                Link {
+                    stall_every: 5,
+                    ..stalls
+                },
+            ),
+        ] {
+            if name.contains(&only) {
+                let size = link.mib.max(2) * 1024 * 1024;
+                let file: Arc<Vec<u8>> = Arc::new((0..size).map(|i| (i % 251) as u8).collect());
+                let (url, traffic) = poor_server(link, file.clone());
+                let tmp =
+                    crate::cache::unique_temp_path(&std::env::temp_dir().join("rustzone-poor"));
+                let client = bench_client(&url, tmp.clone());
+                let target = tmp.join("resources/file");
+                let began = Instant::now();
+                client
+                    .download_url_to_with_progress(&url, &target, 0o600, false, |_, _| {})
+                    .unwrap();
+                let took = began.elapsed().as_secs_f64();
+                assert!(std::fs::read(&target).unwrap() == *file);
+                // Duplicates still on their way count too.
+                std::thread::sleep(Duration::from_millis(500));
+                traffic.stop.store(true, Ordering::Relaxed);
+                let _ = std::net::TcpStream::connect(&url[7..url.len() - 5]);
+                eprintln!(
+                    "{name:<25} {took:>6.2} s | {:>3} requests, {:>2} connections | {:>+6.1}% sent",
+                    traffic.requests.load(Ordering::Relaxed),
+                    traffic.connections.load(Ordering::Relaxed) - 1,
+                    (traffic.body.load(Ordering::Relaxed) as f64 / file.len() as f64 - 1.0) * 100.0
+                );
+                std::fs::remove_dir_all(tmp).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn seeking_in_a_video_drops_what_was_being_prefetched() {
+        const MIB: usize = 1024 * 1024;
+        let file: Arc<Vec<u8>> = Arc::new((0..4 * MIB).map(|i| (i % 251) as u8).collect());
+        let link = Link {
+            each: Some(2.0 * MIB as f64),
+            ..Link::default()
+        };
+        let (url, traffic) = poor_server(link, file.clone());
+        let tmp = crate::cache::unique_temp_path(&std::env::temp_dir().join("rustzone-video"));
+        let client = bench_client(&url, tmp.clone());
+        let mut video = crate::api::video::Stream::open(&client, url, None).unwrap();
+        let mut buf = [0; 100];
+        // Playing from the start fetches the second part ahead of time.
+        assert_eq!(video.read_at(0, &mut buf).unwrap(), 100);
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(video.read_at(3 * MIB as u64, &mut buf).unwrap(), 100);
+        assert_eq!(buf, file[3 * MIB..3 * MIB + 100]);
+        std::thread::sleep(Duration::from_millis(200));
+        // The first and last parts, and only the beginning of the second one.
+        let sent = traffic.body.load(Ordering::Relaxed);
+        assert!(sent < 5 * MIB / 2, "{sent}");
+        assert_eq!(traffic.requests.load(Ordering::Relaxed), 3);
+        std::fs::remove_dir_all(tmp).unwrap();
     }
 
     #[test]

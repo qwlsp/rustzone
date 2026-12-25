@@ -153,7 +153,10 @@ fn archive_names_stay_inside_destination() {
         "trailing.",
         "trailing ",
     ] {
-        assert!(checked_path(Path::new(name)).is_err(), "should reject {name}");
+        assert!(
+            checked_path(Path::new(name)).is_err(),
+            "should reject {name}"
+        );
     }
     assert!(checked_path(&Path::new("lab").join("src").join("main.c")).is_ok());
     assert!(checked_path(&Path::new("lab").join("..").join("main.c")).is_err());
@@ -172,6 +175,172 @@ pub enum Entry {
         name: String,
         size: u64,
     },
+}
+
+/// A line of an archive drawn as a tree.
+#[derive(Debug, PartialEq)]
+pub enum Branch {
+    Folder {
+        path: String,
+        /// Several names when each folder only holds the next.
+        name: String,
+        /// How many files are anywhere inside.
+        files: usize,
+        depth: usize,
+        open: bool,
+    },
+    /// The file at `row` in [`Listing::rows`].
+    File { row: usize, depth: usize },
+}
+
+#[derive(Default)]
+struct Node<'a> {
+    path: String,
+    name: &'a str,
+    files: Vec<usize>,
+    folders: Vec<usize>,
+    total: usize,
+}
+
+impl Listing {
+    /// The archive's folders and files in order, leaving out what's inside `closed` folders.
+    pub fn tree(&self, closed: &std::collections::HashSet<String>) -> Vec<Branch> {
+        let mut nodes = vec![Node::default()];
+        let mut at = 0;
+        for (row, entry) in self.rows.iter().enumerate() {
+            match entry {
+                // Not every archive lists the folders above the ones with files.
+                Entry::Folder(path) => {
+                    at = 0;
+                    for name in path.split(['/', '\\']).filter(|name| !name.is_empty()) {
+                        let known = nodes[at].folders.iter().find(|&&n| nodes[n].name == name);
+                        at = if let Some(&known) = known {
+                            known
+                        } else {
+                            let path = match nodes[at].path.as_str() {
+                                "" => name.to_owned(),
+                                above => format!("{above}/{name}"),
+                            };
+                            let new = nodes.len();
+                            nodes.push(Node {
+                                path,
+                                name,
+                                ..Node::default()
+                            });
+                            nodes[at].folders.push(new);
+                            new
+                        };
+                    }
+                }
+                Entry::File { .. } => nodes[at].files.push(row),
+            }
+        }
+        let name = |row: &usize| match &self.rows[*row] {
+            Entry::File { name, .. } => name.to_lowercase(),
+            Entry::Folder(_) => String::new(),
+        };
+        // Folders come after the one they're in, so going backwards totals them in one pass.
+        for ix in (0..nodes.len()).rev() {
+            let inside: usize = nodes[ix].folders.iter().map(|&n| nodes[n].total).sum();
+            nodes[ix].total = nodes[ix].files.len() + inside;
+            nodes[ix].files.sort_by_cached_key(name);
+        }
+
+        let mut lines = Vec::new();
+        let mut waiting = vec![(0, 0)];
+        while let Some((mut ix, depth)) = waiting.pop() {
+            let mut inner = depth;
+            if ix != 0 {
+                let mut name = nodes[ix].name.to_owned();
+                while let ([], &[only]) = (&nodes[ix].files[..], &nodes[ix].folders[..]) {
+                    ix = only;
+                    name = format!("{name}/{}", nodes[ix].name);
+                }
+                let open = !closed.contains(&nodes[ix].path);
+                lines.push(Branch::Folder {
+                    path: nodes[ix].path.clone(),
+                    name,
+                    files: nodes[ix].total,
+                    depth,
+                    open,
+                });
+                if !open {
+                    continue;
+                }
+                inner += 1;
+            }
+            // Files first, so they're next to the folder they belong to.
+            let files = nodes[ix].files.iter();
+            lines.extend(files.map(|&row| Branch::File { row, depth: inner }));
+            waiting.extend(nodes[ix].folders.iter().rev().map(|&n| (n, inner)));
+        }
+        lines
+    }
+}
+
+#[test]
+fn tree_nests_folders_joins_lone_ones_and_hides_closed() {
+    let file = |name: &str| Entry::File {
+        index: 0,
+        crc: 0,
+        name: name.into(),
+        size: 1,
+    };
+    let folder = |path: &str| Entry::Folder(path.into());
+    let listing = Listing {
+        rows: vec![
+            file("readme.md"),
+            folder("Lab"),
+            file("b.txt"),
+            file("A.txt"),
+            folder("Lab/bin"),
+            folder("Lab/bin/lib"),
+            file("Node.class"),
+            // Its parent is never listed.
+            folder("Lab/src/lib"),
+            file("Node.java"),
+            folder("Lab/src/main"),
+            file("App.java"),
+        ],
+        files: 6,
+        bytes: 6,
+    };
+    let show = |closed: &[&str]| -> Vec<String> {
+        let closed = closed.iter().map(|path| (*path).to_owned()).collect();
+        let lines = listing.tree(&closed).into_iter();
+        lines
+            .map(|line| match line {
+                Branch::Folder {
+                    name, files, depth, ..
+                } => format!("{depth} {name} {files}"),
+                Branch::File { row, depth } => match &listing.rows[row] {
+                    Entry::File { name, .. } => format!("{depth} {name}"),
+                    Entry::Folder(_) => panic!("a folder drawn as a file"),
+                },
+            })
+            .collect()
+    };
+    let all = [
+        "0 readme.md",
+        "0 Lab 5",
+        "1 A.txt",
+        "1 b.txt",
+        "1 bin/lib 1",
+        "2 Node.class",
+        "1 src 2",
+        "2 lib 1",
+        "3 Node.java",
+        "2 main 1",
+        "3 App.java",
+    ];
+    assert_eq!(show(&[]), all);
+    assert_eq!(show(&["Lab/bin/lib", "Lab/src"]), {
+        let mut left = all.to_vec();
+        left.truncate(7);
+        left.remove(5);
+        left
+    });
+    assert_eq!(show(&["Lab"]), all[..2]);
 }
 
 pub fn list(path: &Path) -> Result<Listing> {

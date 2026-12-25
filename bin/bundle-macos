@@ -124,7 +124,8 @@ if [[ -z "$SIGN_ID" ]]; then
   SIGN_ID="$(security find-identity -v -p codesigning | awk -F'"' '/Developer ID Application:/ && !found {print $2; found=1}')"
   SIGN_ID="${SIGN_ID:--}"
 fi
-SIGN_OPTIONS=(--force --deep)
+# The bundle holds one executable, so nothing nested needs signing first.
+SIGN_OPTIONS=(--force)
 if [[ "$SIGN_ID" != "-" ]]; then
   SIGN_OPTIONS+=(--options runtime --timestamp)
 fi

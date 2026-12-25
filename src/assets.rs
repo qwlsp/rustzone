@@ -2,7 +2,7 @@
 //!
 //! Icons are Microsoft Fluent System Icons, 20px regular (MIT, see `THIRD_PARTY_NOTICES.md`).
 //! The thin outline stroke keeps their 1px lines visible at the 11-16px sizes used here.
-//! The brand mark and loading animations are RustZone's own.
+//! The brand mark, loading animations, and grade, send and upload icons are RustZone's own.
 use rune::Icon;
 
 pub static ICON_ARCHIVE: Icon = Icon::svg(
@@ -23,7 +23,7 @@ pub static ICON_ARROW: Icon = Icon::svg(
 );
 pub static ICON_GRADE: Icon = Icon::svg(
     "grade",
-    r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width=".25" stroke-linejoin="round"><path fill="currentColor" d="M6 2a2 2 0 0 0-2 2v5.207a5.5 5.5 0 0 1 1-.185V4a1 1 0 0 1 1-1h4v3.5A1.5 1.5 0 0 0 11.5 8H15v8a1 1 0 0 1-1 1h-3.6a5.5 5.5 0 0 1-.657 1H14a2 2 0 0 0 2-2V7.414a1.5 1.5 0 0 0-.44-1.06l-3.914-3.915A1.5 1.5 0 0 0 10.586 2zm8.793 5H11.5a.5.5 0 0 1-.5-.5V3.207zM10 14.5a4.5 4.5 0 1 1-9 0a4.5 4.5 0 0 1 9 0m-2.146-1.854a.5.5 0 0 0-.708 0L4.5 15.293l-.646-.647a.5.5 0 0 0-.708.708l1 1a.5.5 0 0 0 .708 0l3-3a.5.5 0 0 0 0-.708"/></svg>"#,
+    r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"><circle cx="10" cy="7.6" r="4.9"/><circle cx="10" cy="7.6" r="1.7"/><path d="M7 11.7V17.4L10 15.6L13 17.4V11.7"/></svg>"#,
 );
 pub static ICON_MISSED: Icon = Icon::svg(
     "missed",
@@ -123,7 +123,7 @@ pub static ICON_CHEVRON_LEFT: Icon = Icon::svg(
 );
 pub static ICON_CLIPBOARD_CHECK: Icon = Icon::svg(
     "clipboard-check",
-    r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width=".25" stroke-linejoin="round"><path fill="currentColor" d="M12.854 9.854a.5.5 0 0 0-.708-.708L9 12.293l-1.146-1.147a.5.5 0 0 0-.708.708l1.5 1.5a.5.5 0 0 0 .708 0zM8.5 2a1.5 1.5 0 0 0-1.415 1H5.5A1.5 1.5 0 0 0 4 4.5v12A1.5 1.5 0 0 0 5.5 18h9a1.5 1.5 0 0 0 1.5-1.5v-12A1.5 1.5 0 0 0 14.5 3h-1.585A1.5 1.5 0 0 0 11.5 2zM8 3.5a.5.5 0 0 1 .5-.5h3a.5.5 0 0 1 0 1h-3a.5.5 0 0 1-.5-.5M5.5 4h1.585A1.5 1.5 0 0 0 8.5 5h3a1.5 1.5 0 0 0 1.415-1H14.5a.5.5 0 0 1 .5.5v12a.5.5 0 0 1-.5.5h-9a.5.5 0 0 1-.5-.5v-12a.5.5 0 0 1 .5-.5"/></svg>"#,
+    r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width=".25" stroke-linejoin="round"><path fill="currentColor" d="M8.5 2a1.5 1.5 0 0 0-1.415 1H5.5A1.5 1.5 0 0 0 4 4.5v12A1.5 1.5 0 0 0 5.5 18h9a1.5 1.5 0 0 0 1.5-1.5v-12A1.5 1.5 0 0 0 14.5 3h-1.585A1.5 1.5 0 0 0 11.5 2zM8 3.5a.5.5 0 0 1 .5-.5h3a.5.5 0 0 1 0 1h-3a.5.5 0 0 1-.5-.5M5.5 4h1.585A1.5 1.5 0 0 0 8.5 5h3a1.5 1.5 0 0 0 1.415-1H14.5a.5.5 0 0 1 .5.5v12a.5.5 0 0 1-.5.5h-9a.5.5 0 0 1-.5-.5v-12a.5.5 0 0 1 .5-.5"/><path stroke-width="1.1" stroke-linecap="round" d="M7.5 9H12.5M7.5 12.5H12.5"/></svg>"#,
 );
 pub static ICON_CLIPBOARD: Icon = Icon::svg(
     "clipboard",
@@ -281,9 +281,15 @@ pub static ICON_TYPE: Icon = Icon::svg(
     "type",
     r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width=".25" stroke-linejoin="round"><path fill="currentColor" d="M6 2a.5.5 0 0 1 .467.319l2.43 6.25l.009.022l.17.437l-.527 1.404l-.456-1.17H3.907l-.94 2.42a.5.5 0 1 1-.933-.363L3.095 8.59l.008-.021l2.432-6.251A.5.5 0 0 1 6 2M4.297 8.262h3.408L6.001 3.88zm8.171-2.94a.5.5 0 0 0-.935.002L7.154 17H6.5a.5.5 0 0 0 0 1h2a.5.5 0 0 0 0-1h-.278l1.125-3h5.373l1.149 3H15.5a.5.5 0 1 0 0 1h2a.5.5 0 1 0 0-1h-.56zM14.337 13H9.722l2.283-6.09z"/></svg>"#,
 );
+/// Handing work in. Drawn here, as is `ICON_UPLOAD`.
+pub static ICON_SEND: Icon = Icon::svg(
+    "send",
+    r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"><path d="M17.2 2.8L2.8 7.9L8.9 11.1L12.1 17.2Z"/><path d="M17.2 2.8L8.9 11.1"/></svg>"#,
+);
+/// Choosing or uploading files.
 pub static ICON_UPLOAD: Icon = Icon::svg(
     "upload",
-    r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width=".25" stroke-linejoin="round"><path fill="currentColor" d="M15 3.002a.5.5 0 0 0 .09-.992L15 2.002H4a.5.5 0 0 0-.09.992l.09.008zM9.5 18a.5.5 0 0 0 .492-.41L10 17.5L9.996 5.706l3.645 3.648a.5.5 0 0 0 .638.059l.07-.058a.5.5 0 0 0 .058-.638l-.058-.07l-4.492-4.5a.5.5 0 0 0-.255-.136L9.496 4a.5.5 0 0 0-.395.194L4.644 8.647a.5.5 0 0 0 .637.765l.07-.057l3.645-3.641L9 17.5a.5.5 0 0 0 .5.5"/></svg>"#,
+    r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"><path d="M6.5 14.5H5.6A3.3 3.3 0 0 1 5.3 7.9A4.9 4.9 0 0 1 14.7 7.9A3.3 3.3 0 0 1 14.4 14.5H13.5"/><path d="M10 17.2V10.2"/><path d="M7.5 12.5L10 10L12.5 12.5"/></svg>"#,
 );
 pub static ICON_VIDEO: Icon = Icon::svg(
     "video",
@@ -417,6 +423,7 @@ pub fn icon_by_name(name: &str) -> &'static Icon {
         "star_filled" => &ICON_STAR_FILLED,
         "trash" => &ICON_TRASH,
         "type" => &ICON_TYPE,
+        "send" => &ICON_SEND,
         "upload" => &ICON_UPLOAD,
         "video" => &ICON_VIDEO,
         _ => &ICON_FILE,

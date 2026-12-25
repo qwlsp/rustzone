@@ -5,10 +5,19 @@ use windows_sys::Win32::{
 };
 
 pub(super) fn resolve(batch: Vec<String>) -> Vec<(String, Vec<u8>)> {
-    batch
+    use windows_sys::Win32::System::Com::{
+        COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize,
+    };
+    // SHGetFileInfoW loads shell extensions, which need COM on this thread.
+    let com = unsafe { CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32) } >= 0;
+    let icons = batch
         .into_iter()
         .filter_map(|ext| Some((ext.clone(), icon(&ext)?)))
-        .collect()
+        .collect();
+    if com {
+        unsafe { CoUninitialize() };
+    }
+    icons
 }
 
 fn icon(ext: &str) -> Option<Vec<u8>> {

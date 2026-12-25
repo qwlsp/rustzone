@@ -1,6 +1,6 @@
 [Desktop Entry]
 Type=Application
-Name=LearningZone
+Name=RustZone
 Comment=Browse DMU courses and learning resources
 Exec=rustzone
 Icon=rustzone

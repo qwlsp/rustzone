@@ -362,11 +362,15 @@ pub fn resolve_system_fonts() {
     SYSTEM_FONTS.get_or_init(|| {
         let radius = (|| {
             std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE")?;
-            let output = std::process::Command::new("hyprctl")
-                .args(["getoption", "decoration:rounding", "-j"])
-                .output()
-                .ok()?;
-            serde_json::from_slice::<serde_json::Value>(&output.stdout).ok()?["int"]
+            let output = crate::platform::output_within(
+                std::process::Command::new("hyprctl").args([
+                    "getoption",
+                    "decoration:rounding",
+                    "-j",
+                ]),
+                HELPER_LIMIT,
+            )?;
+            serde_json::from_slice::<serde_json::Value>(&output).ok()?["int"]
                 .as_f64()
                 .map(|n| n as f32)
         })();
@@ -379,13 +383,15 @@ pub fn resolve_system_fonts() {
 }
 
 #[cfg(target_os = "linux")]
+const HELPER_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+#[cfg(target_os = "linux")]
 fn query_font(generic: &str, fallback: &str) -> String {
-    if let Ok(output) = std::process::Command::new("fc-match")
-        .args([generic, "-f", "%{family}"])
-        .output()
-        && output.status.success()
-    {
-        let font = String::from_utf8_lossy(&output.stdout)
+    if let Some(output) = crate::platform::output_within(
+        std::process::Command::new("fc-match").args([generic, "-f", "%{family}"]),
+        HELPER_LIMIT,
+    ) {
+        let font = String::from_utf8_lossy(&output)
             .split(',')
             .next()
             .unwrap_or(fallback)

@@ -40,6 +40,44 @@ pub const MOD_PREFIX: &str = "⌘";
 #[cfg(not(target_os = "macos"))]
 pub const MOD_PREFIX: &str = "Ctrl+";
 
+/// Runs a helper and returns what it printed, or nothing if it failed or was still running
+/// after `limit`.
+#[cfg(target_os = "linux")]
+pub(crate) fn output_within(command: &mut Command, limit: std::time::Duration) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdout = child.stdout.take()?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut out = Vec::new();
+        let read = stdout.read_to_end(&mut out);
+        let _ = tx.send(read.map(|_| out));
+    });
+    let out = rx.recv_timeout(limit);
+    if out.is_err() {
+        let _ = child.kill();
+    }
+    let status = child.wait().ok()?;
+    out.ok()?.ok().filter(|_| status.success())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn helpers_that_hang_are_stopped() {
+    use std::time::{Duration, Instant};
+    let run = |script: &str, limit| output_within(Command::new("sh").args(["-c", script]), limit);
+    assert_eq!(run("echo hi", Duration::from_secs(10)).unwrap(), b"hi\n");
+    assert!(run("echo hi; exit 1", Duration::from_secs(10)).is_none());
+    let start = Instant::now();
+    assert!(run("exec sleep 20", Duration::from_millis(100)).is_none());
+    assert!(start.elapsed() < Duration::from_secs(10));
+}
+
 pub fn open_command_name() -> &'static str {
     #[cfg(target_os = "macos")]
     {

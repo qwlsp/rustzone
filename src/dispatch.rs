@@ -591,7 +591,7 @@ impl RustZone {
                 }
                 AppMsg::ContentLoaded(id, toc) => {
                     self.content_cache.insert(id, Arc::clone(&toc));
-                    self.bump_resource_rev(Some(fetch::Resource::Content));
+                    self.bump_course_rev(fetch::Resource::Content, id);
                     if self.course.as_ref().map(|c| c.id) == Some(id) {
                         self.toc = Some(Arc::clone(&toc));
                         self.load_module_banners();
@@ -613,7 +613,7 @@ impl RustZone {
                         }
                     }
                     self.news_cache.insert(id, news);
-                    self.bump_resource_rev(Some(fetch::Resource::News));
+                    self.bump_course_rev(fetch::Resource::News, id);
                 }
                 AppMsg::ActivityLoaded(id, items) => {
                     if self.course.as_ref().map(|c| c.id) == Some(id) {
@@ -624,13 +624,13 @@ impl RustZone {
                         }
                     }
                     self.activity_cache.insert(id, items);
-                    self.bump_resource_rev(Some(fetch::Resource::Activity));
+                    self.bump_course_rev(fetch::Resource::Activity, id);
                 }
                 AppMsg::GradesLoaded(id, grades) => {
                     self.observe_grades(id, &grades);
                     self.grades_cache.insert(id, grades);
                     self.load_grade_picture(id);
-                    self.bump_resource_rev(Some(fetch::Resource::Grades));
+                    self.bump_course_rev(fetch::Resource::Grades, id);
                     if self.course.as_ref().is_some_and(|c| c.id == id) {
                         rows_dirty = true;
                     }
@@ -643,7 +643,7 @@ impl RustZone {
                         cache::save_deadlines(id, &deadlines);
                     }
                     self.deadlines_cache.insert(id, deadlines);
-                    self.bump_resource_rev(Some(fetch::Resource::Deadlines));
+                    self.bump_course_rev(fetch::Resource::Deadlines, id);
                     if self.course.as_ref().is_some_and(|c| c.id == id) {
                         rows_dirty = true;
                     }
@@ -914,11 +914,16 @@ impl RustZone {
                         prev.progress = None;
                         prev.loading_more = false;
                         match preview::media::start_stream(*stream, self.waker.clone()) {
-                            Ok(player) => {
+                            #[allow(unused_mut)]
+                            Ok(mut player) => {
+                                let resumed = restore_playback(&mut player, prev, &self.state);
                                 prev.player = Some(player);
                                 tx.wake_after(Duration::from_millis(100));
                                 let tid = prev.topic.topic_id;
                                 self.record_file_read(tid);
+                                if let Some(msg) = resumed {
+                                    self.push_toast(msg);
+                                }
                             }
                             Err(e) => prev.error = Some(e.to_string()),
                         }
@@ -979,27 +984,8 @@ impl RustZone {
                                 match result {
                                     #[allow(unused_mut)]
                                     Ok(mut player) => {
-                                        let saved_rate = self.state.media_playback_rate;
-                                        if (saved_rate - 1.0).abs() > 0.01 {
-                                            player.set_rate(saved_rate);
-                                        }
-                                        let resume_pos =
-                                            prev.pending_media_seek.take().or_else(|| {
-                                                self.state
-                                                    .media_positions
-                                                    .get(&prev.topic.topic_id)
-                                                    .copied()
-                                            });
-                                        if let Some(pos) = resume_pos
-                                            && pos >= 5.0
-                                        {
-                                            player.seek(pos);
-                                            let mins = (pos as u64) / 60;
-                                            let secs = (pos as u64) % 60;
-                                            pending_toast = Some(format!(
-                                                "Resumed playback at {mins}:{secs:02}"
-                                            ));
-                                        }
+                                        pending_toast =
+                                            restore_playback(&mut player, prev, &self.state);
                                         prev.player = Some(player);
                                     }
                                     Err(e) => error = Some(e.to_string()),
@@ -1655,15 +1641,25 @@ impl RustZone {
                         }
                     }
                 }
+                AppMsg::QuizSubmitSending { nav } => {
+                    if nav == self.navigation
+                        && let Some(qs) = self.quiz.as_mut().filter(|q| q.submitting)
+                    {
+                        qs.submit_step = Some(views::quiz::SubmitStep::Sending);
+                        tx.animated();
+                    }
+                }
                 AppMsg::QuizSubmitted { nav, result } => {
                     if nav == self.navigation
                         && let Some(qs) = &mut self.quiz
                     {
+                        // Nothing the server sends animates unless asked to.
+                        tx.animated();
                         qs.submitting = false;
-                        qs.confirm_submit = false;
                         match result {
                             Ok(attempt_id) => {
                                 qs.submitted = true;
+                                qs.submit_step = Some(views::quiz::SubmitStep::Results);
                                 qs.page_data = None;
                                 qs.timer = None;
                                 let (course, quiz) = (qs.course_id, qs.quiz_id);
@@ -1696,11 +1692,11 @@ impl RustZone {
                                     None,
                                 );
                                 self.open_quiz_attempt_result(attempt_id);
-                                self.push_toast("Quiz submitted!");
                             }
                             Err(e) => {
-                                qs.error = Some(e.clone());
-                                self.push_toast(format!("Submit failed: {e}"));
+                                // The card stays open to say so and offer another go.
+                                qs.submit_step = None;
+                                qs.error = Some(e);
                             }
                         }
                     }
@@ -1785,13 +1781,18 @@ impl RustZone {
                         }
                     }
                     self.course_quizzes.insert(course_id, items);
-                    self.bump_data_rev();
+                    self.bump_course_rev(None, course_id);
                 }
                 AppMsg::QuizAttemptResultLoaded { nav, result } => {
                     if nav == self.navigation
                         && let Some(qs) = &mut self.quiz
                     {
+                        if qs.submit_card_open() {
+                            tx.animated();
+                        }
                         qs.loading = false;
+                        qs.confirm_submit = false;
+                        qs.submit_step = None;
                         match result {
                             Ok(res) => {
                                 let imgs: Vec<String> = res
@@ -2139,7 +2140,8 @@ impl RustZone {
                             self.checking_reauth = true;
                             let orig = e;
                             let cookie = self.cookie_file.clone();
-                            self.spawn_bg(move |tx, waker| {
+                            // The keyring can take many seconds, so not in the shared pool.
+                            self.spawn_dedicated(move |tx, waker| {
                                 let saved_credentials = auth::probe_saved_credentials(
                                     cfg!(target_os = "linux")
                                         && instance::dmu()
@@ -2239,4 +2241,31 @@ impl RustZone {
         }
         changed
     }
+}
+
+/// Applies the saved speed and goes back to where the topic was left. Returns what to tell
+/// the user when it did.
+#[allow(clippy::unnecessary_mut_passed)]
+fn restore_playback(
+    player: &mut preview::media::Player,
+    prev: &mut DocPreview,
+    state: &cache::AppState,
+) -> Option<String> {
+    let rate = state.media_playback_rate;
+    if (rate - 1.0).abs() > 0.01 {
+        player.set_rate(rate);
+    }
+    let saved = || state.media_positions.get(&prev.topic.topic_id).copied();
+    let pos = prev
+        .pending_media_seek
+        .take()
+        .or_else(saved)
+        .filter(|pos| *pos >= 5.0)?;
+    player.seek(pos);
+    let secs = pos as u64;
+    Some(format!(
+        "Resumed playback at {}:{:02}",
+        secs / 60,
+        secs % 60
+    ))
 }

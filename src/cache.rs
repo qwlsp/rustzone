@@ -33,6 +33,14 @@ pub fn unique_temp_path(target: &Path) -> PathBuf {
     target.with_file_name(name)
 }
 
+fn is_temp_name(name: &str) -> bool {
+    name.rsplit_once(".part-").is_some_and(|(_, suffix)| {
+        suffix
+            .split_once('-')
+            .is_some_and(|(pid, seq)| pid.parse::<u32>().is_ok() && seq.parse::<u64>().is_ok())
+    })
+}
+
 /// Removes orphaned `*.part-*` temporary files older than one hour from cache
 /// directories (e.g. left behind after a crash or Android OOM kill).
 pub fn sweep_stale_temp_files() {
@@ -60,27 +68,42 @@ pub fn sweep_stale_temp_files() {
     let expired = SystemTime::now()
         .checked_sub(std::time::Duration::from_secs(7 * 86400))
         .unwrap_or(SystemTime::UNIX_EPOCH);
+    let yesterday = SystemTime::now()
+        .checked_sub(std::time::Duration::from_secs(86400))
+        .unwrap_or(SystemTime::UNIX_EPOCH);
     let partial = root.join("partial");
+    let updates = root.join("updates");
+    let state = state_dir();
     while let Some(dir) = dirs.pop() {
         for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
-            let Ok(meta) = entry.metadata() else { continue };
-            let old = meta.modified().is_ok_and(|m| m < cutoff);
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
             let name = entry.file_name();
             let name = name.to_string_lossy();
-            if meta.is_dir() {
-                if old && dir == root.join("updates") && name.starts_with("extract-") {
-                    let _ = fs::remove_dir_all(entry.path());
+            // The type comes with the listing. Asking for the time needs a call per file.
+            let before = |limit: SystemTime| {
+                entry
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .is_ok_and(|m| m < limit)
+            };
+            if kind.is_dir() {
+                if dir == updates && name.starts_with("extract-") {
+                    if before(cutoff) {
+                        let _ = fs::remove_dir_all(entry.path());
+                    }
+                } else if dir == state && name.starts_with("auth-profile-tmp-") {
+                    // Left behind when the app was killed during a sign-in.
+                    if before(yesterday) {
+                        let _ = fs::remove_dir_all(entry.path());
+                    }
                 } else if dir != root && dir.starts_with(&root) {
                     dirs.push(entry.path());
                 }
-            } else if (dir == partial && meta.modified().is_ok_and(|m| m < expired))
-                || old
-                && meta.is_file()
-                && name.rsplit_once(".part-").is_some_and(|(_, suffix)| {
-                    suffix.split_once('-').is_some_and(|(pid, seq)| {
-                        pid.parse::<u32>().is_ok() && seq.parse::<u64>().is_ok()
-                    })
-                })
+            } else if kind.is_file()
+                && ((dir == partial || dir == updates) && before(expired)
+                    || is_temp_name(&name) && before(cutoff))
             {
                 let _ = fs::remove_file(entry.path());
             }
@@ -247,11 +270,16 @@ pub(crate) fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<
 }
 
 fn durable(path: &Path) -> bool {
-    path.parent()
-        .is_some_and(|p| p == state_dir() || p == study_dir())
+    path.starts_with(state_dir()) || path.starts_with(study_dir())
 }
 #[cfg(test)]
 thread_local! { static TEST_NOTICE: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) }; }
+#[test]
+fn drafts_in_subfolders_are_saved_durably() {
+    assert!(durable(&state_dir().join("state.json")));
+    assert!(durable(&state_dir().join("drafts").join("7.json")));
+    assert!(!durable(&cache_dir().join("news").join("7.json")));
+}
 #[cfg(test)]
 pub fn take_storage_notice() -> Option<String> {
     TEST_NOTICE.with(|notice| notice.take())
@@ -328,6 +356,8 @@ pub(crate) fn read_json_with_mtime<T: DeserializeOwned>(
     Some((value, mtime))
 }
 
+pub(crate) const SEARCH_INDEX: &str = "fulltext_index.json";
+
 // One pending snapshot per file. A barrier drains preceding writes on normal exit.
 type WriteTask = Box<dyn FnOnce() + Send>;
 type Pending = std::sync::Arc<std::sync::Mutex<HashMap<PathBuf, WriteTask>>>;
@@ -336,6 +366,8 @@ struct Writer {
     signal: std::sync::mpsc::SyncSender<Option<std::sync::mpsc::Sender<()>>>,
 }
 static WRITER: std::sync::OnceLock<Writer> = std::sync::OnceLock::new();
+/// The search index can take a third of a second to write. Notes and settings don't wait for it.
+static INDEX_WRITER: std::sync::OnceLock<Writer> = std::sync::OnceLock::new();
 
 pub(crate) fn save_snapshot(path: PathBuf, value: impl Serialize + Send + 'static) {
     queue_write(path.clone(), move || {
@@ -345,7 +377,18 @@ pub(crate) fn save_snapshot(path: PathBuf, value: impl Serialize + Send + 'stati
     });
 }
 pub(crate) fn queue_write(path: PathBuf, task: impl FnOnce() + Send + 'static) {
-    let writer = WRITER.get_or_init(|| {
+    let writer = if path.ends_with(SEARCH_INDEX) {
+        &INDEX_WRITER
+    } else {
+        &WRITER
+    };
+    writer
+        .get_or_init(Writer::start)
+        .queue(path, Box::new(task));
+}
+
+impl Writer {
+    fn start() -> Self {
         let pending: Pending = Default::default();
         let tasks = pending.clone();
         let (signal, rx) = std::sync::mpsc::sync_channel::<Option<std::sync::mpsc::Sender<()>>>(4);
@@ -377,23 +420,26 @@ pub(crate) fn queue_write(path: PathBuf, task: impl FnOnce() + Send + 'static) {
                 }
             }
         });
-        Writer { pending, signal }
-    });
-    writer
-        .pending
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(path, Box::new(task));
-    let _ = writer.signal.try_send(None);
+        Self { pending, signal }
+    }
+
+    fn queue(&self, path: PathBuf, task: WriteTask) {
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(path, task);
+        let _ = self.signal.try_send(None);
+    }
 }
 
 pub fn flush_writes() {
-    if let Some(writer) = WRITER.get() {
-        let (tx, rx) = std::sync::mpsc::channel();
-        if writer.signal.send(Some(tx)).is_ok() {
-            let _ = rx.recv();
-        }
+    let (tx, rx) = std::sync::mpsc::channel();
+    for writer in [&WRITER, &INDEX_WRITER].into_iter().filter_map(|w| w.get()) {
+        let _ = writer.signal.send(Some(tx.clone()));
     }
+    // Ends once every writer has answered and dropped its sender.
+    drop(tx);
+    while rx.recv().is_ok() {}
 }
 
 // Keep the existing JSON format. Bind a sidecar validator to the exact local
@@ -1035,7 +1081,7 @@ pub fn clear_file_cache(root: &Path) -> Result<u64> {
             let name = entry.file_name();
             let name = name.to_string_lossy();
             if (name.starts_with("page-image-")
-                || name == "fulltext_index.json"
+                || name == SEARCH_INDEX
                 || name == crate::offline::FILE_NAME
                 || course_media(&name))
                 && let Ok(meta) = entry.metadata()
@@ -1261,13 +1307,6 @@ pub struct RecentTopic {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub enum CourseViewMode {
-    #[default]
-    Grid,
-    List,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CourseSort {
     #[default]
     Year,
@@ -1381,14 +1420,6 @@ fn default_quiz_builder_split() -> f32 {
     0.28
 }
 
-fn default_files_col_type() -> f32 {
-    92.0
-}
-
-fn default_files_col_date() -> f32 {
-    134.0
-}
-
 fn default_media_rate() -> f32 {
     1.0
 }
@@ -1433,7 +1464,6 @@ pub struct AppState {
     #[serde(default)]
     pub scroll_order: Vec<u64>,
     pub page_scroll: Shared<HashMap<u64, usize>>,
-    pub course_view_mode: CourseViewMode,
     pub course_sort: CourseSort,
     pub resource_view_mode: ResourceViewMode,
     pub content_view_mode: ContentViewMode,
@@ -1473,6 +1503,9 @@ pub struct AppState {
     pub auto_update_check: bool,
     #[serde(default)]
     pub reduced_motion: bool,
+    /// Shades every other row of a list.
+    #[serde(default = "default_true")]
+    pub alternating_rows: bool,
     #[serde(default = "default_content_layout")]
     pub content_layout: crate::layout::SplitNode,
     #[serde(default = "default_dashboard_split")]
@@ -1487,12 +1520,6 @@ pub struct AppState {
     pub marking_split: f32,
     #[serde(default = "default_quiz_builder_split")]
     pub quiz_builder_split: f32,
-    #[serde(default)]
-    pub files_col_folder: f32,
-    #[serde(default = "default_files_col_type")]
-    pub files_col_type: f32,
-    #[serde(default = "default_files_col_date")]
-    pub files_col_date: f32,
     #[serde(default)]
     pub media_positions: Shared<HashMap<u64, f64>>,
     #[serde(default = "default_media_rate")]
@@ -1514,7 +1541,6 @@ impl Default for AppState {
             reader_prose_font: true,
             scroll_order: vec![],
             page_scroll: Default::default(),
-            course_view_mode: CourseViewMode::Grid,
             course_sort: CourseSort::Year,
             resource_view_mode: ResourceViewMode::List,
             content_view_mode: ContentViewMode::Tree,
@@ -1545,6 +1571,7 @@ impl Default for AppState {
             onboarded: false,
             auto_update_check: true,
             reduced_motion: false,
+            alternating_rows: true,
             content_layout: default_content_layout(),
             dashboard_split: default_dashboard_split(),
             activity_split: default_activity_split(),
@@ -1552,9 +1579,6 @@ impl Default for AppState {
             lecturer_split: default_lecturer_split(),
             marking_split: default_marking_split(),
             quiz_builder_split: default_quiz_builder_split(),
-            files_col_folder: 0.0,
-            files_col_type: default_files_col_type(),
-            files_col_date: default_files_col_date(),
             media_positions: Default::default(),
             media_playback_rate: default_media_rate(),
             file_fingerprints: Default::default(),
@@ -1578,9 +1602,6 @@ impl AppState {
         self.lecturer_split = default_lecturer_split();
         self.marking_split = default_marking_split();
         self.quiz_builder_split = default_quiz_builder_split();
-        self.files_col_folder = 0.0;
-        self.files_col_type = default_files_col_type();
-        self.files_col_date = default_files_col_date();
         self.sidebar_width = 272.0;
         self.inspector_width = 0.0;
     }
@@ -1857,6 +1878,33 @@ mod tests {
     }
 
     #[test]
+    fn a_slow_search_index_does_not_hold_up_other_files() {
+        let dir = unique_temp_path(&std::env::temp_dir().join("rustzone-slow-index"));
+        let (index, note) = (dir.join(SEARCH_INDEX), dir.join("note.json"));
+        let (started_tx, started) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let path = index.clone();
+        queue_write(index.clone(), move || {
+            let _ = started_tx.send(());
+            let _ = released.recv();
+            write_json_atomic(&path, &1).unwrap();
+        });
+        let limit = std::time::Duration::from_secs(20);
+        started.recv_timeout(limit).unwrap();
+        save_snapshot(note.clone(), 2);
+        let began = std::time::Instant::now();
+        while read_json::<i32>(&note).is_none() {
+            assert!(began.elapsed() < limit, "the note waited for the index");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(!index.exists());
+        release.send(()).unwrap();
+        flush_writes();
+        assert_eq!(read_json::<i32>(&index), Some(1));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn eviction_spares_files_saved_for_offline_use() {
         let root = unique_temp_path(&std::env::temp_dir().join("rustzone-evict-test"));
         let dir = root.join("resources");
@@ -1976,6 +2024,10 @@ mod tests {
             serde_json::from_str(r#"{"content_view_mode":"Cards"}"#).unwrap();
         custom.upgrade_content_layout();
         assert_eq!(custom.content_view_mode, ContentViewMode::Cards);
+        let table: AppState =
+            serde_json::from_str(r#"{"resource_view_mode":"Compact","files_col_type":92.0}"#)
+                .unwrap();
+        assert_eq!(table.resource_view_mode, ResourceViewMode::Compact);
     }
 
     #[test]

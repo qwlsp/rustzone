@@ -87,63 +87,48 @@ impl DownloadGate {
         self.lock.try_lock()
     }
 
+    /// Waits for the target, passing on the progress of whoever holds it.
     fn acquire_with_progress(
         &self,
+        cancelled: &dyn Fn() -> bool,
         on_progress: &mut impl FnMut(u64, Option<u64>),
-    ) -> DownloadPermit<'_> {
+    ) -> Result<DownloadPermit<'_>> {
         let mut last_seq = 0u64;
         loop {
-            match self.lock.try_lock() {
-                Ok(guard) => {
-                    let mut st = self.progress.lock().unwrap_or_else(|e| e.into_inner());
-                    st.active = true;
-                    st.downloaded = 0;
-                    st.total = None;
-                    st.seq = st.seq.wrapping_add(1);
-                    self.cv.notify_all();
-                    drop(st);
-                    return DownloadPermit {
-                        gate: self,
-                        _guard: guard,
-                    };
-                }
-                Err(std::sync::TryLockError::Poisoned(e)) => {
-                    let guard = e.into_inner();
-                    let mut st = self.progress.lock().unwrap_or_else(|e| e.into_inner());
-                    st.active = true;
-                    st.downloaded = 0;
-                    st.total = None;
-                    st.seq = st.seq.wrapping_add(1);
-                    self.cv.notify_all();
-                    drop(st);
-                    return DownloadPermit {
-                        gate: self,
-                        _guard: guard,
-                    };
-                }
-                Err(std::sync::TryLockError::WouldBlock) => {
-                    let mut st = self.progress.lock().unwrap_or_else(|e| e.into_inner());
-                    while st.active {
-                        if st.seq != last_seq {
-                            let (dl, total) = (st.downloaded, st.total);
-                            last_seq = st.seq;
-                            drop(st);
-                            on_progress(dl, total);
-                            st = self.progress.lock().unwrap_or_else(|e| e.into_inner());
-                            continue;
-                        }
-                        let (next, _) = self
-                            .cv
-                            .wait_timeout(st, Duration::from_millis(100))
-                            .unwrap_or_else(|e| e.into_inner());
-                        st = next;
-                    }
-                    if !st.active {
-                        // Brief wait if the holder used `.lock()` without `acquire_with_progress`.
-                        drop(st);
-                        std::thread::sleep(Duration::from_millis(5));
-                    }
-                }
+            ensure!(!cancelled(), "Download cancelled");
+            let guard = match self.lock.try_lock() {
+                Ok(guard) => Some(guard),
+                Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+                Err(std::sync::TryLockError::WouldBlock) => None,
+            };
+            let mut st = self.progress.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(guard) = guard {
+                st.active = true;
+                st.downloaded = 0;
+                st.total = None;
+                st.seq = st.seq.wrapping_add(1);
+                self.cv.notify_all();
+                drop(st);
+                return Ok(DownloadPermit {
+                    gate: self,
+                    _guard: guard,
+                });
+            }
+            if !st.active {
+                // Brief wait if the holder used `.lock()` without `acquire_with_progress`.
+                drop(st);
+                std::thread::sleep(Duration::from_millis(5));
+            } else if st.seq != last_seq {
+                let (dl, total) = (st.downloaded, st.total);
+                last_seq = st.seq;
+                drop(st);
+                on_progress(dl, total);
+            } else {
+                drop(
+                    self.cv
+                        .wait_timeout(st, Duration::from_millis(30))
+                        .unwrap_or_else(|e| e.into_inner()),
+                );
             }
         }
     }
@@ -184,6 +169,37 @@ fn lock_download_target(target: &Path) -> Arc<DownloadGate> {
             .entry(target.to_path_buf())
             .or_insert_with(|| Arc::new(DownloadGate::new())),
     )
+}
+
+/// Reads exactly as many bytes as the request announced. A file can change while it is being
+/// uploaded: ureq fails on extra bytes, and never returns if some are missing.
+pub(crate) struct ExactReader<R> {
+    inner: R,
+    left: u64,
+}
+
+impl<R: Read> ExactReader<R> {
+    pub(crate) fn new(inner: R, length: u64) -> Self {
+        Self {
+            inner,
+            left: length,
+        }
+    }
+}
+
+impl<R: Read> Read for ExactReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let want = self.left.min(buf.len() as u64) as usize;
+        let n = self.inner.read(&mut buf[..want])?;
+        if n == 0 && want > 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "The file became shorter while it was being uploaded",
+            ));
+        }
+        self.left -= n as u64;
+        Ok(n)
+    }
 }
 
 /// Measures the multipart request as the HTTP client consumes it, without buffering files.
@@ -936,7 +952,7 @@ impl DeadlineUpdate {
                 for _ in 0..count.min(STATUS_LOOKUPS) {
                     let tx = tx.clone();
                     let queue = &queue;
-                    scope.spawn(move || {
+                    spawn_io(scope, move || {
                         loop {
                             let next = queue.lock().unwrap_or_else(|e| e.into_inner()).next();
                             let Some((i, id)) = next else { break };
@@ -947,7 +963,9 @@ impl DeadlineUpdate {
                     });
                 }
                 drop(tx);
+                let mut answers = 0;
                 for (received, (i, status)) in rx.into_iter().enumerate() {
+                    answers += 1;
                     let Ok(status) = status else {
                         all_answered = false;
                         continue;
@@ -957,6 +975,7 @@ impl DeadlineUpdate {
                         early(self.clone());
                     }
                 }
+                all_answered &= answers == count;
             });
         }
         self.statuses_ok = all_answered;
@@ -1316,10 +1335,32 @@ pub fn today_local_ymd() -> (i32, u32, u32) {
 
 fn format_unix_with_offset(unix_secs: i64, offset_secs: i64) -> String {
     let shifted = unix_secs + offset_secs;
-    let days = shifted.div_euclid(86_400);
     let rem = shifted.rem_euclid(86_400);
     let hour = rem / 3_600;
     let min = (rem % 3_600) / 60;
+    let (year, m, d) = civil_from_days(shifted.div_euclid(86_400));
+    format!("{year:04}-{m:02}-{d:02} {hour:02}:{min:02}")
+}
+
+/// Days since 1970 of the local date `ts` falls on.
+pub(crate) fn local_day(ts: i64) -> i64 {
+    let Some((y, m, d, _, _)) = local_ymd_hm(ts) else {
+        return ts.div_euclid(86_400);
+    };
+    days_from_civil(i64::from(y), i64::from(m), i64::from(d))
+}
+
+/// The inverse of `civil_from_days`, also by Howard Hinnant.
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468
+}
+
+/// Year, month and day of a number of days since 1970.
+pub(crate) fn civil_from_days(days: i64) -> (i64, u64, u64) {
     // Howard Hinnant's civil_from_days algorithm.
     let z = days + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
@@ -1330,8 +1371,18 @@ fn format_unix_with_offset(unix_secs: i64, offset_secs: i64) -> String {
     let mp = (5 * doy + 2) / 153;
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = y + if m <= 2 { 1 } else { 0 };
-    format!("{year:04}-{m:02}-{d:02} {hour:02}:{min:02}")
+    (y + i64::from(m <= 2), m, d)
+}
+
+#[test]
+fn local_days_match_the_shown_dates() {
+    for ts in (-86_400 * 800..86_400 * 30_000).step_by(86_400 * 13 + 3607) {
+        let shown = format_iso_short(&utc_iso(ts));
+        let expected = parse_iso_unix(&shown[..10]).unwrap().div_euclid(86_400);
+        assert_eq!(local_day(ts), expected, "{shown}");
+        let (y, m, d) = civil_from_days(expected);
+        assert_eq!(format!("{y:04}-{m:02}-{d:02}"), shown[..10]);
+    }
 }
 
 pub(crate) fn utc_iso(unix_secs: i64) -> String {
@@ -1557,12 +1608,54 @@ fn wait_for_origin(url: &Url, cancelled: &dyn Fn() -> bool) -> Result<()> {
     }
     Ok(())
 }
+/// Whether a URL may receive the bearer token. Feeds and profiles contain links of their own.
+fn takes_bearer_token(url: &Url) -> bool {
+    url.scheme() == "https"
+        && url
+            .host_str()
+            .is_some_and(|host| host.ends_with(".brightspace.com"))
+        && url.port().is_none()
+        && url.username().is_empty()
+        && url.password().is_none()
+}
 fn backoff(attempt: u32) -> Duration {
     use std::hash::BuildHasher;
     let base = 250u64 << attempt.min(6);
     let jitter = std::collections::hash_map::RandomState::new().hash_one(attempt) % (base / 2);
     Duration::from_millis(base + jitter)
 }
+/// Starts a short request on a thread as small as those of `Pool::io`.
+fn spawn_io<'scope, 'env>(
+    scope: &'scope std::thread::Scope<'scope, 'env>,
+    work: impl FnOnce() + Send + 'scope,
+) {
+    // Without a thread the work stays in its queue, for the threads that did start.
+    let _ = std::thread::Builder::new()
+        .stack_size(512 * 1024)
+        .spawn_scoped(scope, work);
+}
+
+/// Decodes a picture from the web. A small file can unpack to far more than fits in memory.
+pub(crate) fn decode_image(
+    mut reader: image::ImageReader<impl std::io::BufRead + std::io::Seek>,
+) -> Option<image::DynamicImage> {
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(16_384);
+    limits.max_image_height = Some(16_384);
+    limits.max_alloc = Some(192 * 1024 * 1024);
+    reader.limits(limits);
+    reader.decode().ok()
+}
+
+/// Assignments known to be handed in, which need no lookup of their own.
+pub(crate) fn confirmed_submissions(known: &[Deadline]) -> HashSet<u64> {
+    known
+        .iter()
+        .filter(|d| d.kind == DeadlineKind::Assignment && d.submitted == Some(true))
+        .map(|d| d.id)
+        .collect()
+}
+
 pub(crate) fn drain(mut response: ureq::http::Response<ureq::Body>) {
     use std::io::Read;
     let _ = std::io::copy(
@@ -1605,25 +1698,27 @@ fn send_retrying(
         if retries > 0 {
             wait_for_origin(url, cancelled)?;
         }
+        let started = std::time::Instant::now();
         match send()? {
             Ok(response) => {
                 let status = response.status().as_u16();
+                let delay = retry_delay(response.headers(), attempt);
+                // Also when this request gives up, or the others would run into the limit too.
+                if status == 429 {
+                    cool_down(url, delay);
+                }
                 if attempt == retries || !matches!(status, 429 | 502 | 503 | 504) {
                     return Ok((Ok(response), attempt));
                 }
-                let delay = retry_delay(response.headers(), attempt);
                 if delay > Duration::from_secs(30) {
                     return Ok((Ok(response), attempt));
                 }
                 drain(response);
-                if status == 429 {
-                    cool_down(url, delay);
-                }
                 wait_retry(delay, cancelled)?;
             }
             Err(error) => {
                 if error.host_failed {
-                    network::record_host_failure(url);
+                    network::record_host_failure(url, started);
                 }
                 if attempt == retries || !error.transient {
                     return Ok((Err(error.message), attempt));
@@ -2199,8 +2294,18 @@ impl Client {
     ) -> Result<T> {
         let file = self.cache.join("meta").join(format!("{name}-{id}.json"));
         let path = format!("/d2l/api/le/{}/{id}/{route}", self.le);
+        let asked = std::time::SystemTime::now();
         let lock = lock_download_target(&file);
         let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        // Another request for the same list finished while this one waited for it.
+        if file
+            .metadata()
+            .and_then(|m| m.modified())
+            .is_ok_and(|at| at > asked)
+            && let Some(value) = crate::cache::read_json(&file)
+        {
+            return Ok(value);
+        }
         crate::cache::revalidate(&file, &path, |tag| {
             let response = self.request(&path, tag)?;
             if response.status().as_u16() == 304 {
@@ -2254,6 +2359,12 @@ impl Client {
     }
 
     // Do not replay submissions or other mutations after rejection.
+    /// Waits until LearningZone accepts requests again after a rate limit. For changes, which
+    /// are sent once and would only be refused. Quizzes do not wait, their time is running.
+    pub(crate) fn wait_for_rate_limit(&self) -> Result<()> {
+        wait_for_origin(&Url::parse(crate::instance::origin())?, &|| false)
+    }
+
     pub(crate) fn check_session_status(&self, status: u16, token: &str) {
         if matches!(status, 401 | 403 | 302 | 303) {
             let slot = self
@@ -2457,6 +2568,7 @@ impl Client {
         let started = std::time::Instant::now();
         let endpoint = bench::classify_path(url, false, false);
         let origin = Url::parse(url)?;
+        ensure!(takes_bearer_token(&origin), "Unsupported Brightspace host");
         let mut auth = auth.to_owned();
         for second_try in [false, true] {
             let (result, retries) = send_retrying(&origin, RETRIES, &|| false, || {
@@ -2546,7 +2658,7 @@ impl Client {
             let work = Mutex::new(unknown.iter().copied());
             std::thread::scope(|scope| {
                 for _ in 0..unknown.len().min(6) {
-                    scope.spawn(|| {
+                    spawn_io(scope, || {
                         loop {
                             let Some(url) = work.lock().unwrap_or_else(|e| e.into_inner()).next()
                             else {
@@ -2664,14 +2776,7 @@ impl Client {
         actor_url: &str,
         auth: &str,
     ) -> Option<((String, Option<PathBuf>), bool)> {
-        let parsed = Url::parse(actor_url).ok()?;
-        let host = parsed.host_str()?;
-        if parsed.scheme() != "https"
-            || !host.ends_with(".brightspace.com")
-            || parsed.port().is_some()
-            || !parsed.username().is_empty()
-            || parsed.password().is_some()
-        {
+        if !takes_bearer_token(&Url::parse(actor_url).ok()?) {
             return None;
         }
         let hash = crate::cache::assignment_file_id(actor_url);
@@ -2713,15 +2818,8 @@ impl Client {
     }
 
     fn actor_image(&self, source: &str, auth: &str) -> Result<PathBuf> {
-        let url = Url::parse(source)?;
         ensure!(
-            url.scheme() == "https"
-                && url
-                    .host_str()
-                    .is_some_and(|host| host.ends_with(".brightspace.com"))
-                && url.port().is_none()
-                && url.username().is_empty()
-                && url.password().is_none(),
+            takes_bearer_token(&Url::parse(source)?),
             "Unsupported profile image host"
         );
         let hash = crate::cache::assignment_file_id(source);
@@ -2759,7 +2857,7 @@ impl Client {
             drop(writer);
             if let Some(trimmed) = image::ImageReader::open(&temporary)
                 .ok()
-                .and_then(|reader| reader.with_guessed_format().ok()?.decode().ok())
+                .and_then(|reader| decode_image(reader.with_guessed_format().ok()?))
                 .and_then(|photo| trim_photo_bars(&photo))
             {
                 trimmed.save_with_format(&temporary, image::ImageFormat::Png)?;
@@ -3074,7 +3172,7 @@ impl Client {
         );
         enum MultipartPart {
             Bytes(std::io::Cursor<Vec<u8>>),
-            File(std::io::Take<fs::File>),
+            File(ExactReader<fs::File>),
         }
         struct MultipartReader {
             parts: std::collections::VecDeque<MultipartPart>,
@@ -3132,13 +3230,14 @@ impl Client {
             .into_bytes();
             total_len += header.len() as u64 + file_len + 2;
             parts.push_back(MultipartPart::Bytes(std::io::Cursor::new(header)));
-            parts.push_back(MultipartPart::File(std::io::Read::take(file, file_len)));
+            parts.push_back(MultipartPart::File(ExactReader::new(file, file_len)));
             parts.push_back(MultipartPart::Bytes(std::io::Cursor::new(b"\r\n".to_vec())));
         }
         let tail = format!("--{boundary}--\r\n").into_bytes();
         total_len += tail.len() as u64;
         parts.push_back(MultipartPart::Bytes(std::io::Cursor::new(tail)));
 
+        self.wait_for_rate_limit()?;
         let mut reader = UploadReader::new(MultipartReader { parts }, total_len, on_progress);
         let url = format!(
             "{BASE}/d2l/api/le/{}/{course_id}/dropbox/folders/{folder_id}/submissions/mysubmissions/",
@@ -3484,7 +3583,8 @@ impl Client {
             };
         }
         let path_lock = lock_download_target(&target);
-        let permit = path_lock.acquire_with_progress(&mut on_progress);
+        let cancelled = || cancel.is_some_and(|t| t.load(std::sync::atomic::Ordering::Acquire));
+        let permit = path_lock.acquire_with_progress(&cancelled, &mut on_progress)?;
         let mut report = |dl: u64, total: Option<u64>| {
             permit.report(dl, total);
             on_progress(dl, total);
@@ -3669,7 +3769,7 @@ impl Client {
                 }
             } else {
                 let path_lock = lock_download_target(&target);
-                let permit = path_lock.acquire_with_progress(&mut on_progress);
+                let permit = path_lock.acquire_with_progress(&|| false, &mut on_progress)?;
                 let mut report = |dl: u64, total: Option<u64>| {
                     permit.report(dl, total);
                     on_progress(dl, total);
@@ -3873,8 +3973,8 @@ impl Client {
             let resuming = range.as_ref().is_some_and(|(_, tag)| !tag.is_empty());
             let (client, source) = (self.clone(), url.clone());
             let tag = validator.map(str::to_owned);
-            // A slow first answer is asked for twice. Normal ones arrive well within this.
-            let hedge = (!is_prefetch).then_some(Duration::from_millis(1000));
+            // A slow first answer is asked for twice. A new connection needs up to 1.3 s.
+            let hedge = (!is_prefetch).then_some(ranges::COLD_ANSWER);
             let (mut response, resolved) = ranges::detached(cancelled, hedge, move |stopped| {
                 let conditions = Conditions {
                     validator: tag.as_deref().filter(|_| !resuming),
@@ -3997,11 +4097,7 @@ impl Client {
                 Err(e) => {
                     let split = e.is::<ranges::Unsplittable>();
                     let lost = e.is::<std::io::Error>();
-                    if cancelled()
-                        || is_prefetch
-                        || attempt > 0
-                        || !(split || lost)
-                    {
+                    if cancelled() || is_prefetch || attempt > 0 || !(split || lost) {
                         return Err(e);
                     }
                     if transfer::diagnostics() {
@@ -5359,6 +5455,77 @@ mod retry_tests {
     }
 
     #[test]
+    fn a_long_or_final_rate_limit_still_holds_back_the_others() {
+        for (host, wait, retries) in [("long", "45", RETRIES), ("final", "20", 0)] {
+            let url = Url::parse(&format!("https://{host}-limit.invalid/a")).unwrap();
+            let (result, _) =
+                send_retrying(&url, retries, &|| false, || Ok(Ok(reply(429, wait)))).unwrap();
+            assert_eq!(result.unwrap().status().as_u16(), 429);
+            let began = std::time::Instant::now();
+            let stop = || began.elapsed() > Duration::from_millis(100);
+            assert!(
+                send_retrying(&url, RETRIES, &stop, || panic!("sent during the cooldown")).is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn changes_wait_for_a_rate_limit_to_end() {
+        let client = Client::test_with_teaching_courses(&[]);
+        let began = std::time::Instant::now();
+        cool_down(
+            &Url::parse(crate::instance::origin()).unwrap(),
+            Duration::from_millis(200),
+        );
+        client.wait_for_rate_limit().unwrap();
+        assert!(began.elapsed() >= Duration::from_millis(200));
+    }
+
+    #[test]
+    fn the_bearer_token_stays_with_brightspace() {
+        let allowed = |url: &str| takes_bearer_token(&Url::parse(url).unwrap());
+        assert!(allowed(
+            "https://prd.activityfeed.eu-west-1.brightspace.com/a"
+        ));
+        for url in [
+            "http://prd.activityfeed.eu-west-1.brightspace.com/a",
+            "https://brightspace.com.example.org/a",
+            "https://notbrightspace.com/a",
+            "https://a.brightspace.com:8443/a",
+            "https://user@a.brightspace.com/a",
+        ] {
+            assert!(!allowed(url), "{url}");
+        }
+    }
+
+    #[test]
+    fn waiting_for_another_download_can_be_cancelled() {
+        let gate = DownloadGate::new();
+        let permit = gate
+            .acquire_with_progress(&|| false, &mut |_, _| {})
+            .unwrap();
+        permit.report(5, Some(9));
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let began = std::time::Instant::now();
+                let stop = || began.elapsed() > Duration::from_millis(100);
+                let mut seen = None;
+                assert!(
+                    gate.acquire_with_progress(&stop, &mut |n, total| seen = Some((n, total)))
+                        .is_err()
+                );
+                assert!(began.elapsed() < Duration::from_secs(1));
+                assert_eq!(seen, Some((5, Some(9))));
+            });
+        });
+        drop(permit);
+        assert!(
+            gate.acquire_with_progress(&|| false, &mut |_, _| {})
+                .is_ok()
+        );
+    }
+
+    #[test]
     fn retry_after_accepts_seconds_and_dates() {
         assert_eq!(retry_delay(reply(429, "7").headers(), 0).as_secs(), 7);
         let date = chrono::DateTime::from_timestamp(now_unix_secs() + 20, 0)
@@ -5393,6 +5560,20 @@ mod upload_progress_tests {
             updates.last(),
             Some(&(body.len() as u64, Some(body.len() as u64)))
         );
+    }
+
+    #[test]
+    fn a_file_that_changes_during_an_upload_never_sends_a_wrong_length() {
+        let mut sent = Vec::new();
+        ExactReader::new(&b"1234567"[..], 5)
+            .read_to_end(&mut sent)
+            .unwrap();
+        assert_eq!(sent, b"12345");
+        let error = ExactReader::new(&b"123"[..], 5)
+            .read_to_end(&mut Vec::new())
+            .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
+        assert_eq!(ExactReader::new(&b""[..], 0).read(&mut [0; 4]).unwrap(), 0);
     }
 
     #[test]

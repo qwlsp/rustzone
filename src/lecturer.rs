@@ -362,6 +362,7 @@ impl RustZone {
 
     pub fn refresh_lecturer_course(&mut self, course_id: u64) {
         self.course_quizzes.remove(&course_id);
+        self.bump_course_rev(None, course_id);
         self.fetch_course_quizzes(course_id);
         if let Some(client) = self.client.clone() {
             self.spawn_bg(move |tx, waker| {
