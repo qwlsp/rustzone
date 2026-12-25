@@ -170,6 +170,87 @@ impl RustZone {
         self.lecturer.error = None;
         self.push_toast("Preview draft saved in memory: discarded when this debug session ends");
     }
+    pub fn populate_lecturer_scene(&mut self, scene: &str) {
+        self.populate_lecturer_debug_ui();
+        match scene {
+            "create" => {
+                if !self.lecturer.drafts.is_empty() {
+                    self.lecturer.edit(0);
+                }
+            }
+            "quiz" => {
+                use crate::author_quiz::{QuestionEditor, QuestionType, QuizPane};
+                self.lecturer.kind = Kind::Quiz;
+                self.lecturer.title = rune::TextEdit::new("Week 3: Concurrency & Locks");
+                self.lecturer.body = rune::TextEdit::new(
+                    "Answer all questions. Focus on mutual exclusion, deadlocks, and semaphore semantics.",
+                );
+                let mut q1 = QuestionEditor::new(QuestionType::MultipleChoice);
+                q1.set(
+                    "text",
+                    "Which condition is NOT one of Coffman's four necessary conditions for deadlock?",
+                );
+                q1.set("points", "4");
+                q1.add_row("answers");
+                q1.add_row("answers");
+                let ids: Vec<u64> = q1.ids("answers").to_vec();
+                for (i, (id, label)) in ids
+                    .into_iter()
+                    .zip([
+                        "Preemption of held resources",
+                        "Mutual exclusion",
+                        "Hold and wait",
+                        "Circular wait",
+                    ])
+                    .enumerate()
+                {
+                    q1.set(format!("row/{id}/text"), label);
+                    if i == 0 {
+                        q1.checked.insert(format!("correct/{id}"));
+                    }
+                }
+                let mut q2 = QuestionEditor::new(QuestionType::TrueFalse);
+                q2.set(
+                    "text",
+                    "A binary semaphore initialised to 1 can be used to enforce mutual exclusion on a critical section.",
+                );
+                q2.set("points", "2");
+                q2.checked.insert("true".into());
+                let mut q3 = QuestionEditor::new(QuestionType::WrittenResponse);
+                q3.set(
+                    "text",
+                    "Explain priority inversion and describe how priority inheritance mitigates it.",
+                );
+                q3.set("points", "6");
+                self.lecturer.questions = [q1, q2, q3]
+                    .into_iter()
+                    .filter_map(|e| e.build().ok())
+                    .collect();
+                self.lecturer.quiz.pane = QuizPane::Questions;
+                self.edit_quiz_question(0);
+            }
+            "manage" => {
+                self.course_tab = crate::CourseTab::Teaching(ManageTab::Items);
+                self.lecturer_manage_tab(ManageTab::Items);
+                self.load_lecturer_detail(Kind::Lesson, 1002);
+            }
+            "marking" => {
+                self.course_tab = crate::CourseTab::Teaching(ManageTab::Marking);
+                self.lecturer_manage_tab(ManageTab::Marking);
+                self.load_marking_submissions(501);
+                self.lecturer.manage.select_entry(0);
+            }
+            "classlist" => {
+                self.course_tab = crate::CourseTab::Teaching(ManageTab::Classlist);
+                self.lecturer_manage_tab(ManageTab::Classlist);
+            }
+            "at-risk" => {
+                self.course_tab = crate::CourseTab::Teaching(ManageTab::AtRisk);
+                self.lecturer_manage_tab(ManageTab::AtRisk);
+            }
+            _ => {}
+        }
+    }
 }
 
 #[cfg(test)]

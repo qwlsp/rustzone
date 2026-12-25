@@ -7533,6 +7533,214 @@ fn demo_scene_loading(s: &mut RustZone, label: &str, downloading: bool) {
     }
 }
 
+#[cfg(debug_assertions)]
+fn demo_scene_viewer(s: &mut RustZone, kind: &str) {
+    demo_scene_populate(s);
+    s.fetches.listing = true;
+    if let Some(c) = s.courses.first().cloned() {
+        s.course = Some(c);
+    }
+    let make_topic = |id: u64, title: &str, url: &str| -> Arc<Topic> {
+        Arc::new(
+            serde_json::from_value(serde_json::json!({
+                "TopicId": id,
+                "Title": title,
+                "Url": url,
+                "TypeIdentifier": "File"
+            }))
+            .expect("demo viewer topic"),
+        )
+    };
+    match kind {
+        "pdf" | "slides" => {
+            let is_slides = kind == "slides";
+            let topic = if is_slides {
+                make_topic(
+                    2001,
+                    "Lecture 5 — Threads, Locks & Deadlocks.pptx",
+                    "/d2l/file/lecture5.pptx",
+                )
+            } else {
+                make_topic(
+                    2002,
+                    "Week 4 — Virtual Memory & Page Tables.pdf",
+                    "/d2l/file/week4-vm.pdf",
+                )
+            };
+            s.open_doc_preview(topic);
+            if let Some(prev) = &mut s.doc_preview {
+                prev.pending_nav = None;
+                prev.loading = false;
+                prev.progress = None;
+                prev.error = None;
+                prev.total_pages = if is_slides { 18 } else { 14 };
+                prev.loaded_pages = 1;
+                prev.page_label.set(format!("1 / {}", prev.total_pages));
+                if let Ok(path) = std::env::var("RUSTZONE_DEMO_PAGE_PNG")
+                    && let Ok(img) = image::open(&path)
+                {
+                    let rgba = img.to_rgba8();
+                    let (w, h) = rgba.dimensions();
+                    let aspect = (h as f32) / (w.max(1) as f32);
+                    let pixels = Pixels::from_shared(w, h, Arc::<[u8]>::from(rgba.into_raw()));
+                    prev.page_images.insert(0, pixels);
+                    prev.page_layouts = (0..prev.total_pages)
+                        .map(|_| preview::PdfPageLayout {
+                            aspect,
+                            words: Vec::new(),
+                            links: Vec::new(),
+                        })
+                        .collect();
+                }
+            }
+        }
+        "sheet" => {
+            let topic = make_topic(
+                2003,
+                "Lab 3 — Scheduler Benchmarks.xlsx",
+                "/d2l/file/lab3-benchmarks.xlsx",
+            );
+            s.open_doc_preview(topic);
+            if let Some(prev) = &mut s.doc_preview {
+                prev.pending_nav = None;
+                prev.loading = false;
+                prev.progress = None;
+                prev.error = None;
+                prev.office = Some(office::demo_workbook());
+            }
+        }
+        "html" => {
+            let topic = make_topic(
+                2004,
+                "Week 4 — Virtual Memory & Page Tables",
+                "/d2l/file/week4-notes.html",
+            );
+            let html = r#"
+                <h1>Virtual Memory &amp; Page Tables</h1>
+                <p>Virtual memory separates the addresses a process uses from physical RAM frames, giving every process an isolated linear address space.</p>
+                <h2>Address Translation</h2>
+                <p>On each memory access, the MMU splits a virtual address into a <strong>virtual page number (VPN)</strong> and an offset within the page. Multi-level page tables avoid allocating entries for unused regions of the address space.</p>
+                <blockquote><strong>Key takeaway:</strong> Keep frequently used translations hot in the TLB — a TLB miss costs an extra memory walk per page-table level.</blockquote>
+                <h2>Page Replacement</h2>
+                <ul>
+                  <li><strong>Clock (Second-Chance):</strong> Approximates LRU with a single hardware reference bit.</li>
+                  <li><strong>Working Set:</strong> Tracks pages referenced within the last Δ instructions to avoid thrashing.</li>
+                  <li><strong>Copy-on-Write:</strong> Shares read-only pages across <code>fork()</code> until either process writes.</li>
+                </ul>
+                <h2>Lab Exercise</h2>
+                <pre><code>fn translate(vpn: usize, pt: &amp;[PageTableEntry]) -&gt; Option&lt;usize&gt; {
+    pt.get(vpn).filter(|e| e.present).map(|e| e.frame)
+}</code></pre>
+            "#;
+            let doc = Arc::new(reader::Document::parse(
+                html,
+                url::Url::parse(crate::instance::origin()).unwrap(),
+            ));
+            s.reader = Some(reader_ui::Reader {
+                course_id: Some(101),
+                topic,
+                document: Some(doc),
+                loading: false,
+                outline: true,
+                error: None,
+                is_announcement: false,
+                copied_block: None,
+            });
+        }
+        "code" => {
+            let topic = make_topic(2005, "allocator.rs", "/d2l/file/allocator.rs");
+            s.open_doc_preview(topic);
+            if let Some(prev) = &mut s.doc_preview {
+                prev.pending_nav = None;
+                prev.loading = false;
+                prev.progress = None;
+                prev.error = None;
+                let code = r#"//! Free-list block allocator for Coursework 1 (COMP3401).
+
+use std::ptr::NonNull;
+
+#[repr(C)]
+struct BlockHeader {
+    size: usize,
+    free: bool,
+    next: Option<NonNull<BlockHeader>>,
+}
+
+pub struct Allocator {
+    head: Option<NonNull<BlockHeader>>,
+    allocated_bytes: usize,
+}
+
+impl Allocator {
+    /// Find the first free block that fits `requested` bytes and split if needed.
+    pub unsafe fn alloc(&mut self, requested: usize) -> Option<NonNull<u8>> {
+        let aligned = (requested + 15) & !15;
+        let mut cursor = self.head;
+
+        while let Some(mut node) = cursor {
+            let block = unsafe { node.as_mut() };
+            if block.free && block.size >= aligned {
+                block.free = false;
+                self.allocated_bytes += block.size;
+                let payload = unsafe { (node.as_ptr() as *mut u8).add(size_of::<BlockHeader>()) };
+                return NonNull::new(payload);
+            }
+            cursor = block.next;
+        }
+        None
+    }
+
+    /// Return a block to the free list and coalesce adjacent free neighbours.
+    pub unsafe fn dealloc(&mut self, ptr: NonNull<u8>) {
+        let header_ptr = unsafe { ptr.as_ptr().sub(size_of::<BlockHeader>()) as *mut BlockHeader };
+        let block = unsafe { &mut *header_ptr };
+        block.free = true;
+        self.allocated_bytes = self.allocated_bytes.saturating_sub(block.size);
+        self.coalesce();
+    }
+}
+"#;
+                prev.source = preview::listing::read_source(std::io::Cursor::new(code)).ok();
+            }
+        }
+        "zip" => {
+            let topic = make_topic(
+                2006,
+                "coursework1-starter.zip",
+                "/d2l/file/coursework1-starter.zip",
+            );
+            s.open_doc_preview(topic);
+            if let Some(prev) = &mut s.doc_preview {
+                prev.pending_nav = None;
+                prev.loading = false;
+                prev.progress = None;
+                prev.error = None;
+                use preview::archive::{Entry, Listing};
+                prev.zip = Some(Listing {
+                    files: 9,
+                    bytes: 48_620,
+                    rows: vec![
+                        Entry::Folder("coursework1-starter/".into()),
+                        Entry::File { index: 0, crc: 1, name: "README.md".into(), size: 3_840 },
+                        Entry::File { index: 1, crc: 2, name: "Makefile".into(), size: 1_120 },
+                        Entry::Folder("coursework1-starter/src/".into()),
+                        Entry::File { index: 2, crc: 3, name: "allocator.c".into(), size: 9_450 },
+                        Entry::File { index: 3, crc: 4, name: "allocator.h".into(), size: 2_180 },
+                        Entry::File { index: 4, crc: 5, name: "free_list.c".into(), size: 6_320 },
+                        Entry::Folder("coursework1-starter/tests/".into()),
+                        Entry::File { index: 5, crc: 6, name: "coalesce_test.c".into(), size: 4_890 },
+                        Entry::File { index: 6, crc: 7, name: "stress_bench.c".into(), size: 7_210 },
+                        Entry::Folder("coursework1-starter/docs/".into()),
+                        Entry::File { index: 7, crc: 8, name: "specification.pdf".into(), size: 11_420 },
+                        Entry::File { index: 8, crc: 9, name: "rubric.xlsx".into(), size: 2_190 },
+                    ],
+                });
+            }
+        }
+        _ => {}
+    }
+}
+
 fn init_state() -> RustZone {
     let options = CLI_OPTIONS
         .get()
@@ -7904,6 +8112,32 @@ fn build_app_spec() -> AppSpec<RustZone> {
                     });
                 }
             }),
+            #[cfg(debug_assertions)]
+            ("lecturer-create", |s| s.populate_lecturer_scene("create")),
+            #[cfg(debug_assertions)]
+            ("lecturer-quiz", |s| s.populate_lecturer_scene("quiz")),
+            #[cfg(debug_assertions)]
+            ("lecturer-manage", |s| s.populate_lecturer_scene("manage")),
+            #[cfg(debug_assertions)]
+            ("lecturer-marking", |s| s.populate_lecturer_scene("marking")),
+            #[cfg(debug_assertions)]
+            ("lecturer-classlist", |s| {
+                s.populate_lecturer_scene("classlist")
+            }),
+            #[cfg(debug_assertions)]
+            ("lecturer-at-risk", |s| s.populate_lecturer_scene("at-risk")),
+            #[cfg(debug_assertions)]
+            ("viewer-pdf", |s| demo_scene_viewer(s, "pdf")),
+            #[cfg(debug_assertions)]
+            ("viewer-slides", |s| demo_scene_viewer(s, "slides")),
+            #[cfg(debug_assertions)]
+            ("viewer-sheet", |s| demo_scene_viewer(s, "sheet")),
+            #[cfg(debug_assertions)]
+            ("viewer-html", |s| demo_scene_viewer(s, "html")),
+            #[cfg(debug_assertions)]
+            ("viewer-code", |s| demo_scene_viewer(s, "code")),
+            #[cfg(debug_assertions)]
+            ("viewer-zip", |s| demo_scene_viewer(s, "zip")),
         ],
         ..AppSpec::new("RustZone", (1240.0, 820.0), init_state, view)
     }

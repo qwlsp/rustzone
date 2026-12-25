@@ -1107,6 +1107,158 @@ fn parse_ods_tables(xml: &str) -> Vec<(String, Vec<SheetRow>)> {
     tables
 }
 
+#[cfg(debug_assertions)]
+pub(crate) fn demo_workbook() -> NativeOfficeDoc {
+    let header = |text: &str| Cell {
+        text: text.into(),
+        numeric: false,
+        bold: true,
+        italic: false,
+        header_fill: true,
+        col_span: 1,
+    };
+    let text_cell = |text: &str| Cell {
+        text: text.into(),
+        numeric: false,
+        bold: false,
+        italic: false,
+        header_fill: false,
+        col_span: 1,
+    };
+    let num_cell = |text: &str| Cell {
+        text: text.into(),
+        numeric: true,
+        bold: false,
+        italic: false,
+        header_fill: false,
+        col_span: 1,
+    };
+    let rows = vec![
+        SheetRow {
+            row_num: 1,
+            cells: vec![
+                header("Scheduler"),
+                header("Workload"),
+                header("Avg Wait (ms)"),
+                header("Turnaround (ms)"),
+                header("Throughput (jobs/s)"),
+                header("Context Switches"),
+            ],
+        },
+        SheetRow {
+            row_num: 2,
+            cells: vec![
+                text_cell("FIFO"),
+                text_cell("CPU-bound"),
+                num_cell("14.2"),
+                num_cell("28.6"),
+                num_cell("412"),
+                num_cell("18"),
+            ],
+        },
+        SheetRow {
+            row_num: 3,
+            cells: vec![
+                text_cell("Round Robin (4ms)"),
+                text_cell("CPU-bound"),
+                num_cell("6.8"),
+                num_cell("21.4"),
+                num_cell("468"),
+                num_cell("142"),
+            ],
+        },
+        SheetRow {
+            row_num: 4,
+            cells: vec![
+                text_cell("Round Robin (8ms)"),
+                text_cell("Mixed I/O"),
+                num_cell("5.1"),
+                num_cell("18.9"),
+                num_cell("519"),
+                num_cell("84"),
+            ],
+        },
+        SheetRow {
+            row_num: 5,
+            cells: vec![
+                text_cell("SJF (Preemptive)"),
+                text_cell("Mixed I/O"),
+                num_cell("3.4"),
+                num_cell("14.7"),
+                num_cell("584"),
+                num_cell("63"),
+            ],
+        },
+        SheetRow {
+            row_num: 6,
+            cells: vec![
+                text_cell("MLFQ (3 queues)"),
+                text_cell("Interactive"),
+                num_cell("2.1"),
+                num_cell("12.3"),
+                num_cell("631"),
+                num_cell("97"),
+            ],
+        },
+        SheetRow {
+            row_num: 7,
+            cells: vec![
+                text_cell("CFS (vruntime)"),
+                text_cell("Interactive"),
+                num_cell("2.4"),
+                num_cell("12.8"),
+                num_cell("618"),
+                num_cell("105"),
+            ],
+        },
+        SheetRow {
+            row_num: 8,
+            cells: vec![
+                text_cell("Lottery (fair)"),
+                text_cell("Mixed I/O"),
+                num_cell("4.9"),
+                num_cell("17.6"),
+                num_cell("534"),
+                num_cell("112"),
+            ],
+        },
+        SheetRow {
+            row_num: 9,
+            cells: vec![
+                text_cell("Stride"),
+                text_cell("CPU-bound"),
+                num_cell("4.3"),
+                num_cell("16.5"),
+                num_cell("556"),
+                num_cell("91"),
+            ],
+        },
+    ];
+    let (col_count, col_widths) = compute_column_layout(&rows, &HashMap::new());
+    let empty_sheet = |name: &str| Sheet {
+        name: name.into(),
+        rows: Arc::new(Vec::new()),
+        col_widths: Arc::new(Vec::new()),
+        col_count: 0,
+        loaded: true,
+        loading: false,
+        xlsx: None,
+    };
+    NativeOfficeDoc::Workbook(vec![
+        Sheet {
+            name: "Benchmarks".into(),
+            rows: Arc::new(rows),
+            col_widths: Arc::new(col_widths),
+            col_count,
+            loaded: true,
+            loading: false,
+            xlsx: None,
+        },
+        empty_sheet("Summary"),
+        empty_sheet("Raw Trace"),
+    ])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

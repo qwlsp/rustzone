@@ -40,18 +40,20 @@
     <!-- HERO -->
     <section class="hero">
       <div class="hero-copy">
-        <h1 data-rise><span>LearningZone,</span> <span>finally</span> <span>fast.</span></h1>
-        <p data-rise style="--d:90ms">A native Brightspace client for students and lecturers, written in Rust. Courses, deadlines, grades and every file type, <strong>without a browser tab in sight</strong>.</p>
-        <div class="dl" data-rise style="--d:180ms">
+        <h1 data-rise><span>LearningZone,</span> <span class="hero-sub">finally</span> <span class="hero-sub">fast.</span></h1>
+        <p data-rise style="--d:90ms">A native Brightspace client written in Rust. Courses, deadlines, grades and every file type, <strong>without a browser tab in sight.</strong></p>
+        <div class="dl" data-rise style="--d:170ms">
           <a class="btn btn-main" href="https://github.com/qwlsp/rustzone/releases/latest" data-download>
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 15V3"/><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m7 10 5 5 5-5"/></svg>
             <span data-download-label>Download RustZone</span>
           </a>
-          <a class="btn" href="https://aur.archlinux.org/packages/rustzone-bin" target="_blank" rel="noopener">
+          <button class="btn btn-cmd" type="button" data-copy="yay -S rustzone-bin" aria-label="Copy AUR install command">
             <span class="mono">yay -S rustzone-bin</span>
-          </a>
+            <svg class="cmd-icon cmd-copy" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+            <svg class="cmd-icon cmd-check" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>
+          </button>
         </div>
-        <p class="platforms" data-rise style="--d:260ms">Free and open source. Linux, macOS, Windows and Android.</p>
+        <p class="platforms" data-rise style="--d:240ms">Free and open source for Linux, macOS, Windows and Android.</p>
       </div>
 
       <div class="hero-stage">
@@ -101,10 +103,55 @@
     </section>
 
     <!-- FILE TYPES -->
-    <section class="section formats">
+    <section class="section formats" id="viewers">
       <p class="eyebrow">Built-in viewers</p>
       <h2>Open course files in RustZone.</h2>
       <p class="lead">Read PDFs, Word documents and slides. View spreadsheets, HTML and code, browse ZIP archives or watch videos.</p>
+
+      <div class="bento viewers-bento">
+        <article class="card card-third" data-solid>
+          <div class="card-text">
+            <h3>PDFs &amp; Word docs</h3>
+            <p>Crisp vector text, page navigation, zoom and search without leaving the app.</p>
+          </div>
+          <div class="card-shot"><img src="assets/viewers/pdf.webp" alt="Built-in PDF and Word document viewer" width="1280" height="800" loading="lazy"></div>
+        </article>
+        <article class="card card-third" data-solid>
+          <div class="card-text">
+            <h3>Lecture slides</h3>
+            <p>Flip through PowerPoint decks natively with instant slide rendering.</p>
+          </div>
+          <div class="card-shot"><img src="assets/viewers/slides.webp" alt="Built-in PowerPoint slide deck viewer" width="1280" height="800" loading="lazy"></div>
+        </article>
+        <article class="card card-third" data-solid>
+          <div class="card-text">
+            <h3>Spreadsheets</h3>
+            <p>Inspect multi-sheet workbooks and lab data in a fast tabbed grid.</p>
+          </div>
+          <div class="card-shot"><img src="assets/viewers/sheet.webp" alt="Built-in tabbed spreadsheet viewer" width="1280" height="800" loading="lazy"></div>
+        </article>
+        <article class="card card-third" data-solid>
+          <div class="card-text">
+            <h3>HTML lecture pages</h3>
+            <p>Clean reader view with a live outline sidebar, callouts and copyable code.</p>
+          </div>
+          <div class="card-shot"><img src="assets/viewers/html.webp" alt="Built-in HTML page reader with outline sidebar" width="1280" height="800" loading="lazy"></div>
+        </article>
+        <article class="card card-third" data-solid>
+          <div class="card-text">
+            <h3>Source code</h3>
+            <p>Syntax-highlighted code viewer with line wrap and one-click copy.</p>
+          </div>
+          <div class="card-shot"><img src="assets/viewers/code.webp" alt="Built-in syntax-highlighted code viewer" width="1280" height="800" loading="lazy"></div>
+        </article>
+        <article class="card card-third" data-solid>
+          <div class="card-text">
+            <h3>ZIP archives</h3>
+            <p>Browse folders, preview files inside archives or extract everything at once.</p>
+          </div>
+          <div class="card-shot"><img src="assets/viewers/zip.webp" alt="Built-in ZIP archive browser" width="1280" height="800" loading="lazy"></div>
+        </article>
+      </div>
     </section>
 
     <!-- FEATURES -->
@@ -173,21 +220,54 @@
     </section>
 
     <!-- LECTURERS -->
-    <section class="section split" id="lecturers">
-      <div class="split-copy">
-        <p class="eyebrow">For lecturers</p>
-        <h2>Teach from the same app.</h2>
-        <p class="lead">Lecturer tools switch on automatically on courses where you teach.</p>
-        <ul class="ticks">
-          <li>Write lessons, announcements, assignments and quizzes</li>
-          <li>Upload resources, set visibility and release conditions</li>
-          <li>Grade with scores, feedback, rubrics and attachments</li>
-          <li>Search the classlist and export the gradebook to CSV</li>
-        </ul>
+    <section class="section" id="lecturers">
+      <div class="split">
+        <div class="split-copy">
+          <p class="eyebrow">For lecturers</p>
+          <h2>Teach from the same app.</h2>
+          <p class="lead">Lecturer tools switch on automatically on courses where you teach.</p>
+          <ul class="ticks">
+            <li>Write lessons, announcements, assignments and quizzes</li>
+            <li>Upload resources, set visibility and release conditions</li>
+            <li>Grade with scores, feedback, rubrics and attachments</li>
+            <li>Track at-risk students, search the classlist and export CSVs</li>
+          </ul>
+        </div>
+        <figure class="shot shot-lecturer" data-solid>
+          <img src="assets/lecturer.webp" alt="RustZone lecturer lesson authoring workspace" width="1280" height="800" loading="lazy">
+        </figure>
       </div>
-      <figure class="shot shot-lecturer" data-solid>
-        <img src="assets/lecturer.webp" alt="RustZone lecturer workspace" width="1273" height="680" loading="lazy">
-      </figure>
+
+      <div class="bento lecturer-bento">
+        <article class="card card-half" data-solid>
+          <div class="card-text">
+            <h3>Build quizzes natively</h3>
+            <p>Author multiple-choice, true/false, ordering and written questions with Markdown and instant preview.</p>
+          </div>
+          <div class="card-shot"><img src="assets/lecturer/quiz.webp" alt="Lecturer quiz builder with Markdown question editor" width="1280" height="800" loading="lazy"></div>
+        </article>
+        <article class="card card-half" data-solid>
+          <div class="card-text">
+            <h3>Grade without the click maze</h3>
+            <p>Step through submissions with scores, reusable comment snippets, rubrics and feedback attachments.</p>
+          </div>
+          <div class="card-shot"><img src="assets/lecturer/marking.webp" alt="Lecturer marking workspace with saved feedback snippets" width="1280" height="800" loading="lazy"></div>
+        </article>
+        <article class="card card-half" data-solid>
+          <div class="card-text">
+            <h3>Control visibility &amp; release conditions</h3>
+            <p>Edit modules, replace lesson files, schedule availability windows and manage release conditions.</p>
+          </div>
+          <div class="card-shot"><img src="assets/lecturer/manage.webp" alt="Lecturer item management with availability and release conditions" width="1280" height="800" loading="lazy"></div>
+        </article>
+        <article class="card card-half" data-solid>
+          <div class="card-text">
+            <h3>Spot at-risk students early</h3>
+            <p>Surface missing submissions and low marks across the class at configurable thresholds.</p>
+          </div>
+          <div class="card-shot"><img src="assets/lecturer/at-risk.webp" alt="Lecturer at-risk student overview" width="1280" height="800" loading="lazy"></div>
+        </article>
+      </div>
     </section>
 
     <!-- CTA -->

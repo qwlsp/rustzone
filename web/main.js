@@ -43,6 +43,17 @@
       .catch(() => {});
   }
 
+  for (const btn of document.querySelectorAll("[data-copy]")) {
+    let resetTimer = 0;
+    btn.addEventListener("click", () => {
+      const cmd = btn.dataset.copy;
+      navigator.clipboard?.writeText(cmd).catch(() => {});
+      btn.dataset.copied = "true";
+      clearTimeout(resetTimer);
+      resetTimer = setTimeout(() => delete btn.dataset.copied, 1600);
+    });
+  }
+
   async function latestRelease() {
     const KEY = "rz-latest-release";
     try {
@@ -102,6 +113,7 @@
       w: 0,
       h: 0,
       home: { x: 0, y: 0, angle: 0 },
+      prev: { x: 0, y: 0, angle: 0 },
     }));
 
     let solids = [];
@@ -194,6 +206,7 @@
         t.body = t.shape === "circle"
           ? Bodies.circle(x, y, Math.min(t.w, t.h) / 2, opts)
           : Bodies.rectangle(x, y, t.w, t.h, { ...opts, chamfer: { radius: Math.min(t.w, t.h) * 0.28 } });
+        t.prev = { x, y, angle: t.body.angle };
         Composite.add(world, t.body);
 
         t.card.style.width = `${t.w}px`;
@@ -259,6 +272,9 @@
       Body.setPosition(floor, { x: floor.position.x, y: floorTop + 500 });
 
       for (const t of tiles) {
+        t.prev.x = t.body.position.x;
+        t.prev.y = t.body.position.y;
+        t.prev.angle = t.body.angle;
         if (grab?.tile === t) continue;
         if (home) hover(t, now);
         else fall(t);
@@ -266,10 +282,13 @@
       Engine.update(engine, STEP);
     }
 
-    function render() {
+    function render(alpha = 1) {
       for (const t of tiles) {
         const { position: p, angle } = t.body;
-        t.card.style.transform = `translate3d(${p.x - t.w / 2}px, ${p.y - t.h / 2}px, 0) rotate(${angle}rad)`;
+        const x = t.prev.x + (p.x - t.prev.x) * alpha;
+        const y = t.prev.y + (p.y - t.prev.y) * alpha;
+        const a = t.prev.angle + wrap(angle - t.prev.angle) * alpha;
+        t.card.style.transform = `translate3d(${x - t.w / 2}px, ${y - t.h / 2}px, 0) rotate(${a}rad)`;
       }
     }
 
@@ -282,7 +301,7 @@
         step(now);
         acc -= STEP;
       }
-      render();
+      render(acc / STEP);
       requestAnimationFrame(frame);
     }
 
