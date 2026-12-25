@@ -3544,6 +3544,7 @@ fn quiz_typing_drag_rank_picker_and_submit_dialog() {
                 .unwrap()
                 .0
         };
+        let list = |rt: &rune::Runtime<RustZone>| rt.presented("quiz/order-list/1").unwrap().0;
         rt.frame(1.);
         let first = rt.presented("quiz/drag/1/0").unwrap().0;
         let (home, end) = (row(&rt, 0), row(&rt, 2));
@@ -3558,12 +3559,16 @@ fn quiz_typing_drag_rank_picker_and_submit_dialog() {
             (x, -500., 0),
             (width - 1., 900., 2),
         ] {
-            rt.pointer_move(x, y + dy);
+            let y_now = list(&rt)[1] + (y - home[1]);
+            rt.pointer_move(x, y_now + dy);
             rt.frame(0.016);
             assert_eq!(held(&rt), Some((0, to)), "{x} {dy}");
-            let at = row(&rt, 0);
-            assert_eq!(at[0], home[0]);
-            assert!(at[1] >= home[1] - 0.6 && at[1] <= end[1] + 0.6, "{at:?}");
+            let (at, bounds) = (row(&rt, 0), list(&rt));
+            assert_eq!(at[0], bounds[0]);
+            assert!(
+                at[1] >= bounds[1] - 0.6 && at[1] + at[3] <= bounds[1] + bounds[3] + 0.6,
+                "{at:?} in {bounds:?}"
+            );
         }
         rt.key(rune::KeyEvent {
             key: rune::Key::Escape,
@@ -3578,8 +3583,12 @@ fn quiz_typing_drag_rank_picker_and_submit_dialog() {
             page.unwrap().questions[1].display_order()
         };
         assert_eq!(shown(&rt), [0, 1, 2]);
-        assert_eq!(row(&rt, 0), home);
+        let (at, bounds) = (row(&rt, 0), list(&rt));
+        assert_eq!(at[0], bounds[0]);
+        assert!((at[1] - bounds[1]).abs() < 0.6, "{at:?} in {bounds:?}");
         // Let go well outside the list, it still lands where the list showed it.
+        let first = rt.presented("quiz/drag/1/0").unwrap().0;
+        let (x, y) = (first[0] + 5., first[1] + first[3] * 0.5);
         rt.pointer_down(x, y);
         rt.frame(0.02);
         rt.pointer_move(width + 300., y + 900.);
