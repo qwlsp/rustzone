@@ -43,6 +43,17 @@
       .catch(() => {});
   }
 
+  for (const btn of document.querySelectorAll("[data-copy]")) {
+    let resetTimer = 0;
+    btn.addEventListener("click", () => {
+      const cmd = btn.dataset.copy;
+      navigator.clipboard?.writeText(cmd).catch(() => {});
+      btn.dataset.copied = "true";
+      clearTimeout(resetTimer);
+      resetTimer = setTimeout(() => delete btn.dataset.copied, 1600);
+    });
+  }
+
   async function latestRelease() {
     const KEY = "rz-latest-release";
     try {
@@ -102,6 +113,7 @@
       w: 0,
       h: 0,
       home: { x: 0, y: 0, angle: 0 },
+      prev: { x: 0, y: 0, angle: 0 },
     }));
 
     let solids = [];
@@ -194,6 +206,7 @@
         t.body = t.shape === "circle"
           ? Bodies.circle(x, y, Math.min(t.w, t.h) / 2, opts)
           : Bodies.rectangle(x, y, t.w, t.h, { ...opts, chamfer: { radius: Math.min(t.w, t.h) * 0.28 } });
+        t.prev = { x, y, angle: t.body.angle };
         Composite.add(world, t.body);
 
         t.card.style.width = `${t.w}px`;
@@ -259,17 +272,24 @@
       Body.setPosition(floor, { x: floor.position.x, y: floorTop + 500 });
 
       for (const t of tiles) {
+        t.prev.x = t.body.position.x;
+        t.prev.y = t.body.position.y;
+        t.prev.angle = t.body.angle;
         if (grab?.tile === t) continue;
         if (home) hover(t, now);
         else fall(t);
       }
       Engine.update(engine, STEP);
+      settle(home);
     }
 
-    function render() {
+    function render(alpha = 1) {
       for (const t of tiles) {
         const { position: p, angle } = t.body;
-        t.card.style.transform = `translate3d(${p.x - t.w / 2}px, ${p.y - t.h / 2}px, 0) rotate(${angle}rad)`;
+        const x = t.prev.x + (p.x - t.prev.x) * alpha;
+        const y = t.prev.y + (p.y - t.prev.y) * alpha;
+        const a = t.prev.angle + wrap(angle - t.prev.angle) * alpha;
+        t.card.style.transform = `translate3d(${x - t.w / 2}px, ${y - t.h / 2}px, 0) rotate(${a}rad)`;
       }
     }
 
@@ -282,9 +302,33 @@
         step(now);
         acc -= STEP;
       }
-      render();
+      render(acc / STEP);
+      running = calm < 40;
+      if (running) requestAnimationFrame(frame);
+    }
+
+    // Once every tile has come to rest there is nothing to work out, so the
+    // loop stops until something can move them again.
+    let running = true;
+    let calm = 0;
+    function wake() {
+      calm = 0;
+      if (running) return;
+      running = true;
+      last = performance.now();
+      acc = 0;
       requestAnimationFrame(frame);
     }
+    function settle(home) {
+      const moved = home || grab || tiles.some(({ body: b, prev: p }) =>
+        Math.abs(b.position.x - p.x) + Math.abs(b.position.y - p.y) > 0.08 || Math.abs(b.angle - p.angle) > 0.001);
+      calm = moved ? 0 : calm + 1;
+    }
+    addEventListener("scroll", () => {
+      if (running) return;
+      const onFloor = () => tiles.some((t) => t.body.bounds.max.y > floorTop - 6);
+      if (atHome() !== wasHome || (viewportFloor() > floorTop && onFloor())) wake();
+    }, { passive: true });
 
     /* --- dragging --- */
 
@@ -306,6 +350,7 @@
       if (!atHome()) b.collisionFilter.mask = TILE | SOLID;
       Composite.add(world, constraint);
       grab = { constraint, tile: t };
+      wake();
 
       const move = (ev) => {
         if (grab) grab.constraint.pointA = { x: ev.pageX, y: ev.pageY };
@@ -350,6 +395,7 @@
         buildStatics();
         if (W !== lastW) buildTiles();
         lastW = W;
+        wake();
       }, 150);
     }).observe(document.body);
   }
@@ -368,7 +414,7 @@
     expand.setAttribute("aria-label", "Enlarge " + image.alt);
     expand.addEventListener("click", () => {
       viewer.querySelector("#viewer-title").textContent = image.alt;
-      preview.src = image.src;
+      preview.src = matchMedia("(prefers-color-scheme: dark)").matches ? image.dataset.fullDark : image.dataset.full;
       zoom.setAttribute("aria-pressed", "false");
       viewer.showModal();
     });
