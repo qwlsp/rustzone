@@ -221,6 +221,7 @@ impl RustZone {
         }
 
         self.poll_hover_interest(tx);
+        self.poll_lost_loads(tx);
         self.poll_background(tx);
 
         changed |= self.app_icons.poll();
@@ -317,22 +318,25 @@ impl RustZone {
                         && let Some(a) = &mut self.assignment
                         && !a.submitting
                     {
+                        let ids = (a.course_id, a.folder_id);
                         // The new rows are their own confirmation, so only problems get a toast.
                         if a.attach(paths) > 0 {
                             tx.animated();
                         } else if failed == 0 {
                             self.push_toast("Files already attached");
                         }
+                        self.check_uploads(ids.0, ids.1);
                         if failed > 0 {
                             self.push_toast(format!("Could not open {failed} selected file(s)"));
                         }
                     }
                 }
                 AppMsg::InspectorAssignmentFiles(topic_id, paths, failed) => {
-                    if let Some(ContentPreview::Assignment { submit, .. }) =
+                    if let Some(ContentPreview::Assignment { detail, submit, .. }) =
                         self.content_previews.get_mut(&topic_id)
                         && !submit.submitting
                     {
+                        let ids = (detail.course_id, detail.id);
                         let before = submit.selected_files.len();
                         for path in paths {
                             if !submit.selected_files.contains(&path) {
@@ -346,6 +350,7 @@ impl RustZone {
                                 "Attached {added} file{}",
                                 if added == 1 { "" } else { "s" }
                             ));
+                            self.check_uploads(ids.0, ids.1);
                         } else if failed == 0 {
                             self.push_toast("Files already attached");
                         }
@@ -395,13 +400,17 @@ impl RustZone {
                         self.visible_courses_cache.iter().map(|c| c.id).collect();
                     let keep = |cid: &u64| visible_ids.contains(cid) || keep_course == Some(*cid);
                     self.content_cache.retain(|cid, _| keep(cid));
-                    self.news_cache.retain(|cid, _| keep(cid));
+                    let organization = self.account.organization.as_ref().map(|o| o.id);
+                    self.news_cache
+                        .retain(|cid, _| keep(cid) || organization == Some(*cid));
                     self.activity_cache.retain(|cid, _| keep(cid));
                     // Grades stay: they're small, and the Grades page shows every year.
                     self.deadlines_cache.retain(|cid, _| keep(cid));
+                    let upcoming = self.all_upcoming_modules();
                     self.decoded_images.retain(|path, _| {
                         self.visible_courses_cache
                             .iter()
+                            .chain(&upcoming)
                             .any(|c| self.images.get(&c.id) == Some(path))
                             || self.reader.is_some() && self.page_images.values().any(|p| p == path)
                     });
@@ -484,6 +493,9 @@ impl RustZone {
                     for (cid, grades) in h.grades {
                         self.grades_cache.entry(cid).or_insert(grades);
                     }
+                    for (cid, scheme) in h.schemes {
+                        self.grade_schemes.entry(cid).or_insert(scheme);
+                    }
                     for (cid, deadlines) in h.deadlines {
                         self.deadlines_cache.entry(cid).or_insert(deadlines);
                     }
@@ -526,11 +538,9 @@ impl RustZone {
                 }
                 AppMsg::FetchFinished(id, kind, error) => {
                     self.fetches.finish((id, kind), error.is_none());
-                    match error {
-                        Some(error) => self.fetches.failed.insert((id, kind), error),
-                        None => self.fetches.failed.remove(&(id, kind)),
-                    };
+                    self.fetches.note_result((id, kind), error);
                     self.run_fetches();
+                    self.poll_lost_loads(tx);
                     if self.fetches.is_idle() {
                         self.check_alerts();
                     }
@@ -590,6 +600,8 @@ impl RustZone {
                     }
                     self.fetches.startup_client = None;
                     self.fetches.listing = false;
+                    self.sync_pins();
+                    self.fetch_account();
                     if !self.fetches.startup || !self.fetches.awaiting_cache {
                         self.queue_refresh();
                     }
@@ -604,6 +616,7 @@ impl RustZone {
                     self.ensure_course_image_loaded(path);
                 }
                 AppMsg::ContentLoaded(id, toc) => {
+                    self.note_opened_files(&toc);
                     self.content_cache.insert(id, Arc::clone(&toc));
                     self.bump_course_rev(fetch::Resource::Content, id);
                     if self.course.as_ref().map(|c| c.id) == Some(id) {
@@ -1033,7 +1046,6 @@ impl RustZone {
                         let id = prev.topic.topic_id;
                         if prev.error.is_none() {
                             self.record_file_read(id);
-                            self.state.updated_files.remove(&id);
                         }
                         self.place_preview_highlights();
                         if let Some(page_ix) = pending_jump
@@ -1051,7 +1063,6 @@ impl RustZone {
                                             .get(&tid)
                                             .is_some_and(|old| old != &fp);
                                         if changed {
-                                            s.state.updated_files.insert(tid);
                                             s.push_toast(
                                                 "This file was updated since it was last cached",
                                             );
@@ -1210,6 +1221,7 @@ impl RustZone {
                             instructions,
                             ..
                         } => {
+                            self.load_receipts(detail);
                             self.update_assessment_status(
                                 api::DeadlineKind::Assignment,
                                 detail.course_id,
@@ -1317,6 +1329,7 @@ impl RustZone {
                     result,
                 } => {
                     if let Ok(detail) = &result {
+                        self.load_receipts(detail);
                         self.update_assessment_status(
                             api::DeadlineKind::Assignment,
                             detail.course_id,
@@ -1426,6 +1439,18 @@ impl RustZone {
                             }
                         }
                     }
+                }
+                AppMsg::UploadChecked {
+                    folder_id,
+                    path,
+                    facts,
+                } => {
+                    tx.animated();
+                    self.note_upload(folder_id, path, facts);
+                }
+                AppMsg::Receipt { receipt, checking } => {
+                    tx.animated();
+                    self.receive_receipt(*receipt, checking);
                 }
                 AppMsg::AssignmentSubmissionRefreshed {
                     course_id,
@@ -1855,8 +1880,11 @@ impl RustZone {
                 AppMsg::ReadsSynced(done, failed) => {
                     self.read_sending = false;
                     let removed = !done.is_empty();
-                    for item in done {
+                    for (item, accepted) in done {
                         self.state.pending_reads.remove(&item);
+                        if accepted {
+                            self.account.viewed.insert(item.2);
+                        }
                     }
                     if removed {
                         self.state.save();

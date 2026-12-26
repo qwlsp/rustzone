@@ -41,6 +41,8 @@ pub struct Reader {
     pub outline: bool,
     pub error: Option<String>,
     pub is_announcement: bool,
+    /// Files on an announcement.
+    pub attachments: Vec<crate::api::FeedbackAttachment>,
     pub copied_block: Option<usize>,
 }
 
@@ -150,6 +152,7 @@ impl RustZone {
             outline: false,
             error: None,
             is_announcement: true,
+            attachments: Vec::new(),
             copied_block: None,
         });
         self.navigation += 1;
@@ -241,6 +244,7 @@ impl RustZone {
             outline: false,
             error: None,
             is_announcement: false,
+            attachments: Vec::new(),
             copied_block: None,
         });
         if has_doc {
@@ -806,7 +810,16 @@ impl RustZone {
                                     .wrap(),
                             )
                             .child(h_divider())
-                            .child(self.reader_blocks(doc, self.state.reader_font_size)),
+                            .child(self.reader_blocks(doc, self.state.reader_font_size))
+                            .children((!reader.attachments.is_empty()).then(|| {
+                                self.request_attachment_icons(&reader.attachments);
+                                col()
+                                    .key("reader/attachments")
+                                    .w_full()
+                                    .gap(10.0)
+                                    .child(h_divider())
+                                    .child(self.attachment_list("news", &reader.attachments))
+                            })),
                     ),
                 );
 

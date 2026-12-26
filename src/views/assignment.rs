@@ -12,7 +12,7 @@ use crate::{
 };
 use rune::{El, col, el, row, text};
 
-pub(super) fn assignment_date(raw: &str) -> String {
+pub(crate) fn assignment_date(raw: &str) -> String {
     let local = format_iso_short(raw);
     let (date, time) = local.split_once(' ').unwrap_or((&local, ""));
     let mut parts = date.split('-');
@@ -177,6 +177,59 @@ fn deadlines_count_down_then_only_flag_missing_work() {
 }
 
 impl RustZone {
+    /// Files that open in a preview, each with a download button. Links open in the browser.
+    pub(crate) fn attachment_list(
+        &self,
+        scope: &str,
+        attachments: &[crate::api::FeedbackAttachment],
+    ) -> El {
+        let mut files = file_list();
+        for (ix, att) in attachments.iter().enumerate() {
+            let link = !crate::api::is_assignment_file_url(&att.url)
+                && (att.url.starts_with("https://") || att.url.starts_with("http://"));
+            if link {
+                let url = att.url.clone();
+                files = files.child(
+                    self.file_row(
+                        format!("assign/{scope}-att/{ix}"),
+                        &att.name,
+                        None,
+                        icon("external", 14., rgb(palette().muted)),
+                    )
+                    .hover_fill(tint(palette().foreground, 0x0e))
+                    .cursor(rune::Cursor::Pointer)
+                    .on_press(move |s: &mut RustZone| s.open_url(&url)),
+                );
+                continue;
+            }
+            let open = |download: bool| {
+                let (name, url) = (att.name.clone(), att.url.clone());
+                move |s: &mut RustZone| {
+                    s.open_assignment_file(name.clone(), url.clone(), download);
+                }
+            };
+            files = files.child(openable(
+                self.file_row(
+                    format!("assign/{scope}-att/{ix}"),
+                    &att.name,
+                    None,
+                    icon_button(
+                        format!("assign/{scope}-dl/{ix}"),
+                        "download",
+                        "Download to Downloads",
+                    )
+                    .on_press(open(true)),
+                )
+                .on_secondary_press_local(crate::context_menu::attachment_handler(
+                    att.name.clone(),
+                    att.url.clone(),
+                ))
+                .on_press(open(false)),
+            ));
+        }
+        files
+    }
+
     /// What the marker wrote, and any files they sent back.
     pub(super) fn feedback_panel(&self, detail: &crate::api::AssignmentDetail, padding: f32) -> El {
         let p = palette();
@@ -205,34 +258,7 @@ impl RustZone {
             );
         }
         if !detail.feedback_attachments.is_empty() {
-            let mut files = file_list();
-            for (f_ix, att) in detail.feedback_attachments.iter().enumerate() {
-                let open = |download: bool| {
-                    let (name, url) = (att.name.clone(), att.url.clone());
-                    move |s: &mut RustZone| {
-                        s.open_assignment_file(name.clone(), url.clone(), download);
-                    }
-                };
-                files = files.child(openable(
-                    self.file_row(
-                        format!("assign/fb-att/{f_ix}"),
-                        &att.name,
-                        None,
-                        icon_button(
-                            format!("assign/fb-dl/{f_ix}"),
-                            "download",
-                            "Download to Downloads",
-                        )
-                        .on_press(open(true)),
-                    )
-                    .on_secondary_press_local(crate::context_menu::attachment_handler(
-                        att.name.clone(),
-                        att.url.clone(),
-                    ))
-                    .on_press(open(false)),
-                ));
-            }
-            fb = fb.child(files);
+            fb = fb.child(self.attachment_list("fb", &detail.feedback_attachments));
         }
         titled_panel(padding, heading, fb).key("assign/feedback")
     }
@@ -306,8 +332,9 @@ impl RustZone {
                 detail.feedback_text.is_some() || !detail.feedback_attachments.is_empty();
             let has_instructions =
                 a.instructions_doc.is_some() || !detail.instructions_text.trim().is_empty();
+            let has_brief = has_instructions || !detail.brief_attachments.is_empty();
             self.request_file_icons(&a.selected_files, detail);
-            let has_details = has_feedback || has_instructions || !detail.rubrics.is_empty();
+            let has_details = has_feedback || has_brief || !detail.rubrics.is_empty();
             let table = (detail.rubrics.iter().map(crate::rubric::table_width)).fold(0., f32::max);
             // The work panel takes its share of a wide window, so long file names fit, but a
             // rubric's table comes first. Without room for both, the work goes under it.
@@ -369,17 +396,23 @@ impl RustZone {
                 );
             }
 
-            if has_instructions {
-                let body = match &a.instructions_doc {
-                    Some(doc) => self.render_doc_blocks(doc, 13.5),
-                    None => text(detail.instructions_text.as_str())
-                        .font(font_prose(14.0, 400.0))
-                        .color(rgb(p.foreground))
-                        .wrap()
-                        .selectable(true),
-                };
+            if has_brief {
+                let mut brief = col().gap(14.);
+                if has_instructions {
+                    brief = brief.child(match &a.instructions_doc {
+                        Some(doc) => self.render_doc_blocks(doc, 13.5),
+                        None => text(detail.instructions_text.as_str())
+                            .font(font_prose(14.0, 400.0))
+                            .color(rgb(p.foreground))
+                            .wrap()
+                            .selectable(true),
+                    });
+                }
+                if !detail.brief_attachments.is_empty() {
+                    brief = brief.child(self.attachment_list("brief", &detail.brief_attachments));
+                }
                 inner = inner.child(
-                    titled_panel(padding, section_title("Instructions"), col().child(body))
+                    titled_panel(padding, section_title("Instructions"), brief)
                         .key("assign/instructions"),
                 );
             }

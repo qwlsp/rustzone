@@ -354,11 +354,19 @@ impl RustZone {
     }
 
     /// Looks up the default app's icon for every file type this page lists.
+    pub(crate) fn request_attachment_icons(&self, files: &[api::FeedbackAttachment]) {
+        let mut kinds: Vec<String> = files.iter().map(|f| extension(&f.name)).collect();
+        kinds.sort();
+        kinds.dedup();
+        self.request_app_icons(&kinds);
+    }
+
     pub(super) fn request_file_icons(&self, selected: &[PathBuf], detail: &api::AssignmentDetail) {
         let mut kinds: Vec<String> = selected
             .iter()
             .filter_map(|path| path.file_name()?.to_str())
             .chain(detail.feedback_attachments.iter().map(|f| f.name.as_str()))
+            .chain(detail.brief_attachments.iter().map(|f| f.name.as_str()))
             .chain(
                 detail
                     .submissions
@@ -679,8 +687,16 @@ impl RustZone {
             ));
         }
         let count = a.selected_files.len();
+        let warnings = a
+            .detail
+            .as_ref()
+            .map(|detail| self.submission_warnings(detail, &a.selected_files))
+            .unwrap_or_default();
+        let list = crate::submit_check::warning_list("assign/warnings", &warnings);
+        form = form.children(list.map(|list| arriving(list, 0.0)));
         let label = match (count, &a.error) {
             (0, _) => "Submit".into(),
+            _ if !warnings.is_empty() => "Submit anyway".into(),
             (_, Some(_)) => "Try again".into(),
             (1, _) => "Submit file".into(),
             _ => format!("Submit {count} files"),
@@ -866,6 +882,9 @@ impl RustZone {
                     .py(14.0)
                     .wrap(),
             );
+        }
+        if let Some(unlisted) = self.unlisted_receipt(detail) {
+            list = list.child(unlisted.px(padding).py(8.0));
         }
         // API and HTML history can arrive in opposite orders. Keep original
         // indices for the file actions and use IDs for non-ISO dates.
@@ -1083,7 +1102,7 @@ impl RustZone {
         if !sub.files.is_empty() {
             record = record.child(files);
         }
-        record
+        record.children(self.receipt_line(detail, sub_id))
     }
 
     /// Plays a whole submission in demo scenes, where nothing is sent anywhere.
@@ -1330,6 +1349,17 @@ pub(crate) fn demo_scene(s: &mut RustZone, stage: &str) {
         a.success = Some("Added to your submissions".into());
         a.flow.landed = Some(0.0);
         a.flow.fresh = Some(2);
+    }
+    if stage != "new" {
+        s.receipts = vec![crate::receipts::Receipt {
+            course_id: 101,
+            folder_id: 42,
+            submission_id: Some(2),
+            sent: vec![Default::default(); 2],
+            arrivals: vec![crate::receipts::Arrival::Same; 2],
+            checked_at: Some(0),
+            ..Default::default()
+        }];
     }
     s.assignment = Some(a);
 }

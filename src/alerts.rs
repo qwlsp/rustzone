@@ -29,6 +29,9 @@ pub struct CourseData<'a> {
     pub deadlines: Option<&'a [Deadline]>,
     pub news: Option<&'a [NewsItem]>,
     pub grades: Option<&'a [GradeValue]>,
+    pub content: Option<&'a api::Toc>,
+    /// In the course list. The university itself is not.
+    pub enrolled: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -124,6 +127,41 @@ pub fn collect(now: i64, state: &AppState, courses: &[CourseData]) -> Batch {
         let cid = data.course.id;
         batch.courses.insert(cid);
         let course = data.course.title();
+        if data.enrolled {
+            batch.candidates.push(Candidate {
+                key: format!("course/{cid}"),
+                scope: Some("courses".into()),
+                seen: false,
+                covers: Vec::new(),
+                undated_grade: None,
+                alert: Alert {
+                    title: course.to_owned(),
+                    body: "This module is now open".into(),
+                },
+            });
+            if !batch.scopes.iter().any(|s| s == "courses") {
+                batch.scopes.push("courses".into());
+            }
+        }
+        if let Some(content) = data.content {
+            crate::notifications::visit_visible_topics(&content.modules, &mut |t| {
+                if state.file_updated(t) {
+                    batch.candidates.push(Candidate {
+                        key: format!("file/{cid}/{}/{}", t.topic_id, cache::topic_revision(t)),
+                        // Only files that were opened before get this far.
+                        scope: None,
+                        seen: false,
+                        covers: Vec::new(),
+                        undated_grade: None,
+                        alert: Alert {
+                            title: course.to_owned(),
+                            body: format!("File updated: {}", t.title.trim()),
+                        },
+                    });
+                }
+                true
+            });
+        }
         if let Some(news) = data.news {
             let scope = format!("news/{cid}");
             for n in news.iter().filter(|n| !n.is_hidden) {
@@ -205,7 +243,7 @@ pub fn collect(now: i64, state: &AppState, courses: &[CourseData]) -> Batch {
             if ix > 0 {
                 batch.wake_at(due - leads[ix - 1]);
             }
-            let verb = if d.kind == DeadlineKind::Event {
+            let verb = if d.kind == DeadlineKind::Event && !d.is_checklist() {
                 "starts"
             } else {
                 "is due"
@@ -445,6 +483,8 @@ mod tests {
                 deadlines: None,
                 news: None,
                 grades: Some(grades),
+                content: None,
+                enrolled: false,
             }],
         )
     }
@@ -459,6 +499,8 @@ mod tests {
                 deadlines: Some(deadlines),
                 news: None,
                 grades: None,
+                content: None,
+                enrolled: false,
             }],
         )
     }
@@ -559,6 +601,8 @@ mod tests {
                     deadlines: None,
                     news: Some(news),
                     grades: None,
+                    content: None,
+                    enrolled: false,
                 }],
             )
         };
@@ -665,5 +709,74 @@ mod tests {
         let read = with_ledger_at(&path, |l| l.failed_session.clone()).unwrap();
         assert_eq!(read.as_deref(), Some("abc"));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_module_that_opens_is_announced_once_but_not_the_first_list() {
+        let state = AppState::default();
+        let mut ledger = Ledger::default();
+        let other: Course = serde_json::from_value(
+            serde_json::json!({"Id": 8, "Name": "Team Project - CTEC_2026", "Code": "", "ImageUrl": ""}),
+        )
+        .unwrap();
+        let first = course();
+        let mut run = |courses: &[&Course]| {
+            let data: Vec<_> = courses
+                .iter()
+                .map(|course| CourseData {
+                    course,
+                    deadlines: None,
+                    news: None,
+                    grades: None,
+                    content: None,
+                    enrolled: true,
+                })
+                .collect();
+            ledger.settle(collect(NOW, &state, &data), Some(1), NOW, true, true)
+        };
+        assert!(run(&[&first]).is_empty());
+        let alerts = run(&[&first, &other]);
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].title, "Team Project");
+        assert!(run(&[&first, &other]).is_empty());
+    }
+
+    #[test]
+    fn a_replaced_file_is_announced_once_and_only_if_it_was_opened() {
+        let toc = |date: &str| -> api::Toc {
+            let topic = |id: u64| {
+                serde_json::json!({"TopicId": id, "Title": format!("Slides {id}"), "TypeIdentifier": "File",
+                    "Url": "/content/a.pdf", "LastModifiedDate": date})
+            };
+            serde_json::from_value(serde_json::json!({"Modules": [
+                {"ModuleId": 1, "Title": "Week 1", "Topics": [topic(1), topic(2)], "Modules": []}
+            ]}))
+            .unwrap()
+        };
+        let (old, new) = (toc("2026-10-01T09:00:00Z"), toc("2026-10-08T09:00:00Z"));
+        let mut state = AppState::default();
+        assert!(state.record_opened(&old.modules[0].topics[0]));
+        let mut ledger = Ledger::default();
+        let course = course();
+        let mut run = |state: &AppState, toc: &api::Toc| {
+            let data = CourseData {
+                course: &course,
+                deadlines: None,
+                news: None,
+                grades: None,
+                content: Some(toc),
+                enrolled: false,
+            };
+            ledger.settle(collect(NOW, state, &[data]), Some(1), NOW, true, true)
+        };
+        assert!(run(&state, &old).is_empty());
+        let alerts = run(&state, &new);
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].body, "File updated: Slides 1");
+        assert!(run(&state, &new).is_empty());
+        // Opening the new version settles it.
+        assert!(state.file_updated(&new.modules[0].topics[0]));
+        state.record_opened(&new.modules[0].topics[0]);
+        assert!(!state.file_updated(&new.modules[0].topics[0]));
     }
 }

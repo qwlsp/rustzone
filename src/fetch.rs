@@ -29,6 +29,24 @@ const DEADLINE_WORKERS: usize = if cfg!(target_os = "android") { 2 } else { 4 };
 
 type Job = (u64, Resource);
 
+/// Why a load failed.
+#[derive(Debug, Clone)]
+pub struct LoadError {
+    pub why: String,
+    /// The connection failed, so the same request can work a moment later.
+    pub lost: bool,
+}
+
+/// How long to wait before a load that lost its connection is tried again.
+fn lost_load_delay(failures: u32) -> Duration {
+    Duration::from_secs(match failures {
+        0 | 1 => 3,
+        2 => 10,
+        3 => 30,
+        _ => 60,
+    })
+}
+
 // Atomic replacement makes the file modification time the last successful fetch.
 // Only grant freshness to entries which also deserialized successfully.
 impl CachedCourseHydration {
@@ -204,7 +222,15 @@ impl Resource {
             }
             Grades => {
                 let grades = client.grades(id)?;
-                AppMsg::GradesLoaded(id, grades)
+                early(AppMsg::GradesLoaded(id, grades.clone()));
+                // Not every university shows learners the gradebook. The marks still count.
+                let scheme = client.grade_scheme(id, &grades).ok().flatten();
+                AppMsg::Ui(Box::new(move |s| {
+                    if let Some(scheme) = scheme {
+                        s.grade_schemes.insert(id, scheme);
+                        s.bump_course_rev(Grades, id);
+                    }
+                }))
             }
             Content => {
                 let toc = client.toc(id)?;
@@ -230,6 +256,8 @@ pub(super) struct Queue {
     recent: HashMap<Job, Instant>,
     /// Why the latest attempt at a job failed, until one succeeds.
     pub failed: HashMap<Job, String>,
+    /// Jobs that lost their connection: how often in a row, and when to try again.
+    lost: HashMap<Job, (u32, Instant)>,
     done: usize,
 }
 
@@ -317,6 +345,29 @@ impl Queue {
         Some(job)
     }
 
+    pub fn note_result(&mut self, job: Job, error: Option<LoadError>) {
+        let Some(LoadError { why, lost }) = error else {
+            self.failed.remove(&job);
+            self.lost.remove(&job);
+            return;
+        };
+        self.failed.insert(job, why);
+        if lost {
+            let failures = self.lost.get(&job).map_or(0, |l| l.0) + 1;
+            self.lost
+                .insert(job, (failures, Instant::now() + lost_load_delay(failures)));
+        } else {
+            self.lost.remove(&job);
+        }
+    }
+
+    /// Makes a lost job due now, with every worker busy so that no request is really sent.
+    #[cfg(test)]
+    pub(crate) fn lost_job_due_for_test(&mut self, job: Job) {
+        self.active = (0..WORKERS as u64).map(|n| (n, Image)).collect();
+        self.lost.get_mut(&job).unwrap().1 = Instant::now();
+    }
+
     #[cfg(test)]
     pub(crate) fn fail_for_test(&mut self, job: Job, why: &str) {
         self.pending.retain(|j| *j != job);
@@ -341,12 +392,55 @@ impl Queue {
 }
 
 impl RustZone {
-    /// What could not be loaded for the open course tab, and why.
+    /// Loads the open tab again by itself after its connection was lost.
+    pub(super) fn poll_lost_loads(&mut self, tx: &mut Tx) {
+        if self.view != View::Course || self.offline || self.client.is_none() {
+            return;
+        }
+        let Some(id) = self.course.as_ref().map(|c| c.id) else {
+            return;
+        };
+        let now = Instant::now();
+        let mut due = Vec::new();
+        for &kind in resources_for_tab(self.course_tab) {
+            let job = (id, kind);
+            let Some(&(_, at)) = self.fetches.lost.get(&job) else {
+                continue;
+            };
+            if self.fetches.contains(job) {
+                continue;
+            }
+            if at <= now {
+                due.push(kind);
+            } else {
+                tx.wake_after(at - now);
+            }
+        }
+        if !due.is_empty() {
+            self.request_resources(id, &due);
+        }
+    }
+
+    /// Whether the open tab is being loaded again after its connection was lost.
+    pub(crate) fn reconnecting(&self) -> bool {
+        self.course.as_ref().is_some_and(|c| {
+            resources_for_tab(self.course_tab).iter().any(|&kind| {
+                let job = (c.id, kind);
+                self.fetches.lost.contains_key(&job) && self.fetches.contains(job)
+            })
+        })
+    }
+
+    /// What could not be loaded for the open course tab, and why. A lost connection stays
+    /// listed while it is tried again, so the message does not blink.
     pub(crate) fn fetch_failure(&self) -> Option<(&'static str, &str)> {
         let id = self.course.as_ref()?.id;
         resources_for_tab(self.course_tab)
             .iter()
-            .filter(|&&kind| !self.fetches.contains((id, kind)))
+            .filter(|&&kind| {
+                let job = (id, kind);
+                !self.fetches.contains(job) || self.fetches.lost.contains_key(&job)
+            })
             .find_map(|&kind| Some((kind.name(), self.fetches.failed.get(&(id, kind))?.as_str())))
     }
 
@@ -503,11 +597,16 @@ impl RustZone {
         let batch = Arc::new(api::CalendarBatch::new(ids.clone()));
         client.remember_calendar(batch.clone());
         self.fetches.calendar = Some(batch);
-        for kind in [News, Grades, Deadlines] {
+        for kind in [News, Grades, Deadlines, Content] {
             for &id in &ids {
-                self.fetches.enqueue((id, kind), false);
+                // Content is only read here to notice changes to files that were opened.
+                let toc = self.content_cache.get(&id);
+                if kind != Content || toc.is_some_and(|toc| self.state.has_opened_files(toc)) {
+                    self.fetches.enqueue((id, kind), false);
+                }
             }
         }
+        self.fetch_account();
         self.run_fetches();
     }
 
@@ -573,6 +672,9 @@ impl RustZone {
                     && let Some(grades) = cache::load_grades(c.id)
                 {
                     entry.insert(grades);
+                    if let Some(scheme) = crate::account::load_grade_scheme(c.id) {
+                        self.grade_schemes.entry(c.id).or_insert(scheme);
+                    }
                 }
             }
             self.bump_resource_rev(Some(Grades));
@@ -645,9 +747,24 @@ impl RustZone {
                     Ok(msg) => {
                         let partial = matches!(&msg, AppMsg::DeadlinesLoaded(_, update) if !update.complete());
                         let _ = tx.send_blocking(msg);
-                        partial.then(|| "LearningZone did not return everything.".to_owned())
+                        partial.then(|| LoadError {
+                            why: "LearningZone did not return everything.".into(),
+                            lost: false,
+                        })
                     }
-                    Err(e) => Some(e.to_string()),
+                    Err(e) => Some(match e.downcast_ref::<api::network::Unreachable>() {
+                        Some(api::network::Unreachable(cause)) => LoadError {
+                            why: format!(
+                                "LearningZone could not be reached ({cause}). \
+                                 RustZone will keep trying."
+                            ),
+                            lost: true,
+                        },
+                        None => LoadError {
+                            why: e.to_string(),
+                            lost: false,
+                        },
+                    }),
                 };
                 let _ = tx.send_blocking(AppMsg::FetchFinished(id, kind, error));
                 if let Some(w) = waker {
@@ -820,6 +937,32 @@ mod tests {
         assert_eq!(queue.start(), Some((2, News)));
         assert_eq!(queue.start(), Some((1, News)));
         assert!(queue.pending.is_empty());
+    }
+
+    #[test]
+    fn a_lost_connection_is_tried_again_with_longer_waits() {
+        let job = (1, Content);
+        let error = |lost| {
+            Some(LoadError {
+                why: "why".into(),
+                lost,
+            })
+        };
+        let mut queue = Queue::default();
+        for (failures, seconds) in [(1, 3), (2, 10), (3, 30), (4, 60), (5, 60)] {
+            queue.note_result(job, error(true));
+            let (count, at) = queue.lost[&job];
+            let wait = at.saturating_duration_since(Instant::now());
+            assert_eq!(count, failures);
+            assert!(wait <= Duration::from_secs(seconds));
+            assert!(wait > Duration::from_secs(seconds - 1));
+        }
+        // A refusal would only be repeated.
+        queue.note_result(job, error(false));
+        assert!(queue.lost.is_empty() && queue.failed.contains_key(&job));
+        queue.note_result(job, error(true));
+        queue.note_result(job, None);
+        assert!(queue.lost.is_empty() && queue.failed.is_empty());
     }
 
     #[test]

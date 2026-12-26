@@ -202,6 +202,48 @@ impl<R: Read> Read for ExactReader<R> {
     }
 }
 
+enum MultipartPart {
+    Bytes(std::io::Cursor<Vec<u8>>),
+    File(
+        ExactReader<fs::File>,
+        crate::receipts::SentFile,
+        sha2::Sha256,
+    ),
+}
+struct MultipartReader {
+    parts: std::collections::VecDeque<MultipartPart>,
+    /// Hashed on the way out, as a file can change right after it was sent.
+    sent: Arc<Mutex<Vec<crate::receipts::SentFile>>>,
+}
+impl std::io::Read for MultipartReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        while let Some(front) = self.parts.front_mut() {
+            let n = match front {
+                MultipartPart::Bytes(c) => c.read(buf)?,
+                MultipartPart::File(f, _, hasher) => {
+                    let n = f.read(buf)?;
+                    sha2::Digest::update(hasher, &buf[..n]);
+                    n
+                }
+            };
+            if n > 0 {
+                return Ok(n);
+            }
+            if let Some(MultipartPart::File(_, mut file, hasher)) = self.parts.pop_front() {
+                file.sha256 = crate::receipts::hex(&sha2::Digest::finalize(hasher));
+                self.sent
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(file);
+            }
+        }
+        Ok(0)
+    }
+}
+
 /// Measures the multipart request as the HTTP client consumes it, without buffering files.
 struct UploadReader<R, F> {
     inner: R,
@@ -269,6 +311,8 @@ impl Course {
 struct Enrollment {
     org_unit: Course,
     access: Access,
+    #[serde(default)]
+    pin_date: Option<String>,
 }
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "PascalCase")]
@@ -521,6 +565,15 @@ pub struct NewsItem {
     pub is_published: bool,
     #[serde(default)]
     pub is_hidden: bool,
+    #[serde(default)]
+    pub attachments: Vec<NewsAttachment>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct NewsAttachment {
+    pub file_id: u64,
+    pub file_name: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -670,12 +723,18 @@ pub struct FeedbackAttachment {
     pub url: String,
 }
 
+/// The rule of an assignment that can only be handed in once.
+pub(crate) const ONE_SUBMISSION: &str = "Only one submission allowed";
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct AssignmentDetail {
     pub id: u64,
     pub course_id: u64,
     pub name: String,
     pub due_date: Option<String>,
+    /// When it stops taking work.
+    #[serde(default)]
+    pub end_date: Option<String>,
     pub instructions_html: String,
     pub instructions_text: String,
     pub submission_type: String,
@@ -692,6 +751,9 @@ pub struct AssignmentDetail {
     pub rubrics: Vec<crate::rubric::Report>,
     #[serde(default)]
     pub feedback_attachments: Vec<FeedbackAttachment>,
+    /// Files and links the lecturer added to the instructions.
+    #[serde(default)]
+    pub brief_attachments: Vec<FeedbackAttachment>,
     pub submissions: Vec<SubmissionRecord>,
 }
 
@@ -804,9 +866,16 @@ pub struct GradeValue {
     pub weighted_denominator: Option<f64>,
     #[serde(default)]
     pub comments: Option<RichTextField>,
+    #[serde(default)]
+    pub grade_object_type: u32,
 }
 
 impl GradeValue {
+    /// A calculated final grade or a category, which repeats the marks inside it.
+    pub fn is_total(&self) -> bool {
+        matches!(self.grade_object_type, 7..=9)
+    }
+
     pub fn display_score(&self) -> String {
         if let Some(displayed) = &self.displayed_grade
             && !displayed.trim().is_empty()
@@ -877,6 +946,11 @@ pub struct Deadline {
 }
 
 impl Deadline {
+    /// Checklist items are events that are due, not events that start.
+    pub(crate) fn is_checklist(&self) -> bool {
+        self.kind == DeadlineKind::Event && self.url.contains("/checklist/")
+    }
+
     pub(crate) fn needs_submission_status(&self) -> bool {
         self.kind == DeadlineKind::Assignment && self.submitted.is_none() && self.score.is_none()
     }
@@ -1526,6 +1600,8 @@ struct ClientCaches {
     quiz_list_locks: HashMap<u64, Arc<Mutex<()>>>,
     course_paths: HashMap<u64, String>,
     lecturer_courses: std::collections::HashSet<u64>,
+    /// Courses pinned on LearningZone, and when that list was requested.
+    pinned: Option<(std::time::Instant, HashSet<u64>)>,
     actors: std::collections::HashMap<String, (String, Option<PathBuf>)>,
     /// Authors whose photo exists but could not be fetched. The next refresh tries again.
     photo_failed: std::collections::HashSet<String>,
@@ -1681,6 +1757,20 @@ fn retry_delay(headers: &ureq::http::HeaderMap, attempt: u32) -> Duration {
 }
 
 const RETRIES: u32 = 2;
+
+/// The answer to a request for something that is turned off or not for this learner.
+#[derive(Debug)]
+pub(crate) struct Refused(u16);
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0 == 403 {
+            "LearningZone denied access (HTTP 403). Refresh your session cookie and try again."
+        } else {
+            "This course resource is not available (HTTP 404)."
+        })
+    }
+}
+impl std::error::Error for Refused {}
 
 /// Sends a request that is safe to repeat, retrying connection failures and busy
 /// servers. Every caller shares one cooldown per origin, so a rate limit seen by one
@@ -2108,10 +2198,7 @@ impl Client {
                         401 => bail!(
                             "Your LearningZone session expired or requires sign-in. Sign in in your browser, paste your cookie and press Refresh."
                         ),
-                        403 => bail!(
-                            "LearningZone denied access (HTTP 403). Refresh your session cookie and try again."
-                        ),
-                        404 => bail!("This course resource is not available (HTTP 404)."),
+                        403 | 404 => return Err(Refused(status).into()),
                         code => bail!("LearningZone returned HTTP {code}. Try again shortly."),
                     }
                 }
@@ -2221,6 +2308,8 @@ impl Client {
     pub fn courses(&self) -> Result<Vec<Course>> {
         let mut courses = Vec::new();
         let mut lecturer_courses = std::collections::HashSet::new();
+        let mut pinned = HashSet::new();
+        let asked = std::time::Instant::now();
         let mut bookmark: Option<String> = None;
         let mut seen_bookmarks = HashSet::new();
         const MAX_COURSE_PAGES: usize = 100;
@@ -2239,6 +2328,9 @@ impl Client {
                     if enrollment.access.is_lecturer() {
                         lecturer_courses.insert(enrollment.org_unit.id);
                     }
+                    if enrollment.pin_date.is_some() {
+                        pinned.insert(enrollment.org_unit.id);
+                    }
                     courses.push(enrollment.org_unit);
                 }
             }
@@ -2255,12 +2347,21 @@ impl Client {
             );
             bookmark = Some(next);
         }
+        {
+            let mut caches = self.caches.lock().unwrap_or_else(|e| e.into_inner());
+            caches.lecturer_courses = lecturer_courses;
+            caches.pinned = Some((asked, pinned));
+        }
+        courses.sort_by(|a, b| b.year().cmp(&a.year()).then_with(|| a.name.cmp(&b.name)));
+        Ok(courses)
+    }
+
+    pub(crate) fn pinned_courses(&self) -> Option<(std::time::Instant, HashSet<u64>)> {
         self.caches
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .lecturer_courses = lecturer_courses;
-        courses.sort_by(|a, b| b.year().cmp(&a.year()).then_with(|| a.name.cmp(&b.name)));
-        Ok(courses)
+            .pinned
+            .clone()
     }
 
     #[cfg(test)]
@@ -2306,7 +2407,9 @@ impl Client {
         {
             return Ok(value);
         }
-        crate::cache::revalidate(&file, &path, |tag| {
+        // Raise the number when a saved type gains a field. An unchanged reply would otherwise
+        // keep the copy that was saved without it.
+        crate::cache::revalidate(&file, &format!("{path}#2"), |tag| {
             let response = self.request(&path, tag)?;
             if response.status().as_u16() == 304 {
                 return Ok(None);
@@ -2995,7 +3098,6 @@ impl Client {
             _ => "File submission".into(),
         };
         let allowed_files = match folder.get("AllowableFileType").and_then(|v| v.as_u64()) {
-            Some(0) => "No restrictions".into(),
             Some(1) => "PDF only".into(),
             Some(2) => "Annotatable files".into(),
             Some(3) => "Files that can be previewed".into(),
@@ -3011,15 +3113,21 @@ impl Client {
                 })
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "Custom file types".into()),
-            _ => "No restrictions".into(),
+            Some(0) | None => "No restrictions".into(),
+            // Such as only what Turnitin reads. LearningZone does not say which types.
+            Some(_) => "Limited file types".into(),
         };
-        let submissions_rule = match folder.get("SubmissionsRule").and_then(|v| v.as_str()) {
-            Some("keepall") => "All submissions are kept".into(),
-            Some("overwrite") => "Only the most recent submission is kept".into(),
-            Some("onlyone") => "Only one submission allowed".into(),
-            Some(other) => other.to_owned(),
-            None => "All submissions are kept".into(),
-        };
+        // Older versions of the API leave it out, and then it isn't known.
+        let submissions_rule = match folder.get("SubmissionRule").and_then(|v| v.as_u64()) {
+            Some(2) => "All submissions are kept",
+            Some(3) => "Only the most recent submission is kept",
+            Some(4) => ONE_SUBMISSION,
+            _ => "",
+        }
+        .to_owned();
+        let end_date = folder["Availability"]["EndDate"]
+            .as_str()
+            .map(ToOwned::to_owned);
 
         let score_denominator = folder
             .get("Assessment")
@@ -3140,6 +3248,7 @@ impl Client {
             submission_type,
             allowed_files,
             submissions_rule,
+            end_date,
             submitted,
             score: feedback.score,
             feedback_date,
@@ -3147,6 +3256,7 @@ impl Client {
             feedback_text: feedback.feedback_text,
             rubrics: feedback.rubrics,
             feedback_attachments: feedback.feedback_attachments,
+            brief_attachments: brief_attachments(&folder, &root),
             submissions,
         })
     }
@@ -3160,7 +3270,7 @@ impl Client {
         comment: &str,
         files: &[PathBuf],
         on_progress: impl FnMut(u64, Option<u64>),
-    ) -> Result<()> {
+    ) -> Result<Vec<crate::receipts::SentFile>> {
         ensure!(!files.is_empty(), "Select at least one file to submit.");
         let csrf = self.csrf_token()?;
         let boundary = format!(
@@ -3170,32 +3280,6 @@ impl Client {
                 .map(|d| d.as_nanos())
                 .unwrap_or(1)
         );
-        enum MultipartPart {
-            Bytes(std::io::Cursor<Vec<u8>>),
-            File(ExactReader<fs::File>),
-        }
-        struct MultipartReader {
-            parts: std::collections::VecDeque<MultipartPart>,
-        }
-        impl std::io::Read for MultipartReader {
-            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-                if buf.is_empty() {
-                    return Ok(0);
-                }
-                while let Some(front) = self.parts.front_mut() {
-                    let n = match front {
-                        MultipartPart::Bytes(c) => c.read(buf)?,
-                        MultipartPart::File(f) => f.read(buf)?,
-                    };
-                    if n > 0 {
-                        return Ok(n);
-                    }
-                    self.parts.pop_front();
-                }
-                Ok(0)
-            }
-        }
-
         let mut parts = std::collections::VecDeque::new();
         let mut total_len: u64 = 0;
 
@@ -3230,7 +3314,15 @@ impl Client {
             .into_bytes();
             total_len += header.len() as u64 + file_len + 2;
             parts.push_back(MultipartPart::Bytes(std::io::Cursor::new(header)));
-            parts.push_back(MultipartPart::File(ExactReader::new(file, file_len)));
+            parts.push_back(MultipartPart::File(
+                ExactReader::new(file, file_len),
+                crate::receipts::SentFile {
+                    name: file_name,
+                    size: file_len,
+                    sha256: String::new(),
+                },
+                sha2::Digest::new(),
+            ));
             parts.push_back(MultipartPart::Bytes(std::io::Cursor::new(b"\r\n".to_vec())));
         }
         let tail = format!("--{boundary}--\r\n").into_bytes();
@@ -3238,7 +3330,12 @@ impl Client {
         parts.push_back(MultipartPart::Bytes(std::io::Cursor::new(tail)));
 
         self.wait_for_rate_limit()?;
-        let mut reader = UploadReader::new(MultipartReader { parts }, total_len, on_progress);
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let body = MultipartReader {
+            parts,
+            sent: sent.clone(),
+        };
+        let mut reader = UploadReader::new(body, total_len, on_progress);
         let url = format!(
             "{BASE}/d2l/api/le/{}/{course_id}/dropbox/folders/{folder_id}/submissions/mysubmissions/",
             self.le
@@ -3285,7 +3382,8 @@ impl Client {
             .unwrap_or_else(|e| e.into_inner())
             .folders
             .remove(&course_id);
-        Ok(())
+        let sent = std::mem::take(&mut *sent.lock().unwrap_or_else(|e| e.into_inner()));
+        Ok(sent)
     }
 
     fn folder_list(&self, course_id: u64) -> Result<Arc<str>> {
@@ -3381,6 +3479,7 @@ impl Client {
             }));
             let quizzes = scope.spawn(|| self.quiz_list::<QuizPage>(course_id));
             let calendar = scope.spawn(|| self.calendar_events(course_id, batch));
+            let checklists = scope.spawn(|| self.checklist_deadlines(course_id));
             let mut items = Vec::new();
             let folders = self.json::<Vec<DropboxFolder>>(&format!(
                 "/d2l/api/le/{}/{course_id}/dropbox/folders/",
@@ -3451,6 +3550,7 @@ impl Client {
             if let Some(calendar) = calendar {
                 calendar.merge(course_id, &mut items);
             }
+            items.extend(checklists.join().unwrap_or_default());
             let mut update = DeadlineUpdate {
                 items,
                 missing,
@@ -3883,7 +3983,7 @@ impl Client {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn transfer_file(
+    pub(crate) fn transfer_file(
         &self,
         source: &str,
         target: &Path,
@@ -4213,8 +4313,46 @@ fn parse_human_size(text: &str) -> u64 {
 
 pub(crate) fn is_assignment_file_url(url: &str) -> bool {
     (url.starts_with("/d2l/api/le/")
-        && (url.contains("/feedback/") || url.contains("/submissions/")))
+        && ["/feedback/", "/submissions/", "/attachments/"]
+            .iter()
+            .any(|part| url.contains(part)))
         || url.starts_with("/d2l/common/viewFile.d2lfile/")
+}
+
+/// The files and links in an assignment folder. `root` is the folder's API path.
+fn brief_attachments(folder: &serde_json::Value, root: &str) -> Vec<FeedbackAttachment> {
+    let rows = |key: &str| folder[key].as_array().into_iter().flatten();
+    let files = rows("Attachments").filter_map(|file| {
+        Some(FeedbackAttachment {
+            name: file["FileName"].as_str().unwrap_or("Attachment").to_owned(),
+            url: format!("{root}/attachments/{}", file["FileId"].as_u64()?),
+        })
+    });
+    let links = rows("LinkAttachments").filter_map(|link| {
+        let url = link["Href"].as_str().filter(|url| !url.is_empty())?;
+        Some(FeedbackAttachment {
+            name: link["LinkName"].as_str().unwrap_or(url).to_owned(),
+            url: url.to_owned(),
+        })
+    });
+    files.chain(links).collect()
+}
+
+#[test]
+fn brief_attachments_become_downloads_and_links() {
+    let folder = serde_json::json!({
+        "Attachments": [{"FileId": 5, "FileName": "Brief.docx", "Size": 9}],
+        "LinkAttachments": [{"LinkId": 1, "LinkName": "Guide", "Href": "https://example.com/a"}]
+    });
+    let found = brief_attachments(&folder, "/d2l/api/le/1.101/7/dropbox/folders/8");
+    assert_eq!(
+        found[0].url,
+        "/d2l/api/le/1.101/7/dropbox/folders/8/attachments/5"
+    );
+    assert!(is_assignment_file_url(&found[0].url));
+    assert_eq!(found[1].name, "Guide");
+    assert!(!is_assignment_file_url(&found[1].url));
+    assert!(brief_attachments(&serde_json::json!({"Attachments": null}), "").is_empty());
 }
 
 fn merge_submission_reports(submissions: &mut Vec<SubmissionRecord>, history: &[SubmissionRecord]) {
@@ -5260,6 +5398,50 @@ mod tests {
             Some("/d2l/common/viewFile.d2lfile/report.pdf")
         );
         assert!(records[0].files[0].turnitin.as_ref().unwrap().pending);
+    }
+
+    #[test]
+    fn sent_files_are_hashed_without_the_request_around_them() {
+        let dir = std::env::temp_dir().join(format!("rustzone-sent-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let mut parts = std::collections::VecDeque::new();
+        for (name, content) in [("a.txt", "abc"), ("empty.txt", "")] {
+            let path = dir.join(name);
+            fs::write(&path, content).unwrap();
+            parts.push_back(MultipartPart::Bytes(std::io::Cursor::new(b"<".to_vec())));
+            parts.push_back(MultipartPart::File(
+                ExactReader::new(fs::File::open(&path).unwrap(), content.len() as u64),
+                crate::receipts::SentFile {
+                    name: name.into(),
+                    ..Default::default()
+                },
+                sha2::Digest::new(),
+            ));
+            parts.push_back(MultipartPart::Bytes(std::io::Cursor::new(b">".to_vec())));
+        }
+        let mut body = Vec::new();
+        let mut reader = MultipartReader {
+            parts,
+            sent: sent.clone(),
+        };
+        // Small reads, as a file rarely fits in one.
+        let mut buf = [0; 2];
+        while let n @ 1.. = reader.read(&mut buf).unwrap() {
+            body.extend_from_slice(&buf[..n]);
+        }
+        fs::remove_dir_all(dir).unwrap();
+        assert_eq!(body, b"<abc><>");
+        let sent = sent.lock().unwrap();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(
+            sent[0].sha256,
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            sent[1].sha256,
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
     }
 
     #[test]

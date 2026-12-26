@@ -7,10 +7,14 @@ impl RustZone {
             toc.modules
                 .iter()
                 .find_map(|m| m.find_topic(id))
-                .map(|t| (cid, t))
+                .map(|t| (cid, t.clone()))
         }) else {
             return;
         };
+        if self.state.record_opened(&topic) {
+            self.state.save();
+            self.bump_data_rev();
+        }
         if !topic.file() || topic.is_locked || topic.is_hidden || topic.is_completed() {
             return;
         }
@@ -22,6 +26,7 @@ impl RustZone {
         }
         let was_completed = self.state.is_topic_completed(id);
         self.state.mark_topic_completed(id);
+        self.note_completed(course, id, true);
         if pending_added && was_completed {
             self.state.save();
         }
@@ -30,6 +35,58 @@ impl RustZone {
         if self.state.read_user.is_some() {
             self.flush_reads();
         }
+    }
+
+    /// Files opened elsewhere, or before versions were recorded, count as opened in the
+    /// version they have now, so that only later changes are reported.
+    pub(super) fn note_opened_files(&mut self, toc: &Toc) {
+        let mut added = false;
+        crate::notifications::visit_visible_topics(&toc.modules, &mut |t| {
+            if (t.is_completed() || self.state.is_topic_completed(t.topic_id))
+                && !self.state.opened_files.contains_key(&t.topic_id)
+            {
+                added |= self.state.record_opened(t);
+            }
+            true
+        });
+        if added {
+            self.state.save();
+        }
+    }
+
+    /// "Mark as complete" and its opposite. Students may not set completion themselves, but
+    /// LearningZone completes files, links and pages when they are viewed. Assignments and
+    /// quizzes complete when handed in, so for them the mark stays here.
+    pub(super) fn toggle_topic_complete(&mut self, course: u64, topic: &Topic) {
+        let id = topic.topic_id;
+        let by_viewing = topic.dropbox_folder_id().is_none()
+            && topic.quiz_id().is_none()
+            && matches!(topic.activity_type, None | Some(1 | 2));
+        let complete = self.state.toggle_topic_completed(id);
+        self.note_completed(course, id, complete);
+        if let Some(user) = self.state.read_user
+            && course != 0
+        {
+            let item = (user, course, id);
+            let changed = if !complete {
+                self.state.pending_reads.remove(&item)
+            } else {
+                by_viewing
+                    && !topic.is_locked
+                    && !topic.is_hidden
+                    && self.state.pending_reads.insert(item)
+            };
+            if changed {
+                self.state.save();
+            }
+        }
+        self.bump_data_rev();
+        self.push_toast(match (complete, by_viewing) {
+            (true, true) => "Marked as complete",
+            (true, false) => "Marked as complete on this device",
+            (false, _) => "Marked as incomplete",
+        });
+        self.flush_reads();
     }
 
     pub(super) fn flush_reads(&mut self) {
@@ -64,7 +121,8 @@ impl RustZone {
                                 let Some(&(u, c, t)) = work.get(idx) else {
                                     break;
                                 };
-                                if let Err(e) = client.mark_file_read(c, t) {
+                                let sent = client.mark_file_read(c, t);
+                                if let Err(e) = &sent {
                                     let message = format!("{e:#}");
                                     if !["HTTP 400", "HTTP 403", "HTTP 404"]
                                         .iter()
@@ -80,7 +138,7 @@ impl RustZone {
                                 }
                                 done.lock()
                                     .unwrap_or_else(|e| e.into_inner())
-                                    .push((u, c, t));
+                                    .push(((u, c, t), sent.is_ok()));
                             }
                         });
                     }
@@ -92,6 +150,41 @@ impl RustZone {
             if let Some(w) = waker {
                 w()
             }
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn marking_complete_is_sent_only_for_what_viewing_completes() {
+        let mut rt = crate::assignment_submission_tests::runtime();
+        rt.update(|s, _| {
+            s.state.read_user = Some(9);
+            s.state.pending_reads.clear();
+            let mut topic = s.content_cache[&101].modules[0].topics[0].clone();
+            topic.unread = Some(true);
+            topic.is_locked = false;
+            topic.is_hidden = false;
+            topic.tool_item_id = None;
+            let mut waiting = |id: u64, activity: Option<u64>, url: &str| {
+                topic.topic_id = id;
+                topic.activity_type = activity.map(|a| a as _);
+                topic.url = url.into();
+                s.toggle_topic_complete(101, &topic);
+                assert!(s.state.is_topic_completed(id));
+                s.state.pending_reads.contains(&(9, 101, id))
+            };
+            assert!(waiting(7001, Some(1), "/content/a.pdf"));
+            assert!(waiting(7002, Some(2), "https://example.edu"));
+            assert!(!waiting(7003, Some(3), "/x?type=dropbox"));
+            assert!(!waiting(7004, Some(4), "/x?type=quiz"));
+
+            // Taken back before it was sent, so it never is.
+            topic.topic_id = 7001;
+            s.toggle_topic_complete(101, &topic);
+            assert!(!s.state.is_topic_completed(7001));
+            assert!(!s.state.pending_reads.contains(&(9, 101, 7001)));
         });
     }
 }

@@ -18,6 +18,10 @@ const IP_PENALTY_TTL: Duration = Duration::from_secs(60);
 /// HTTP/2 pings say. Dropping them first avoids sending a request into a closed socket.
 const POOL_IDLE: Duration = Duration::from_secs(55);
 
+/// How long sent data may go unconfirmed before the connection counts as lost.
+#[cfg(any(target_os = "android", target_os = "linux"))]
+const UNACKNOWLEDGED: Duration = Duration::from_secs(10);
+
 #[derive(Debug, Default)]
 struct DnsState {
     entries: HashMap<String, (Instant, Vec<SocketAddr>)>,
@@ -333,7 +337,12 @@ impl reqwest::dns::Resolve for ReqwestDns {
 pub(crate) fn shared_h2_client() -> &'static reqwest::blocking::Client {
     static CLIENT: OnceLock<reqwest::blocking::Client> = OnceLock::new();
     CLIENT.get_or_init(|| {
-        reqwest::blocking::Client::builder()
+        let builder = reqwest::blocking::Client::builder();
+        // Every request shares one connection. After sleep or a network change it can be dead
+        // without either side noticing, and each retry would wait on it again.
+        #[cfg(any(target_os = "android", target_os = "linux"))]
+        let builder = builder.tcp_user_timeout(UNACKNOWLEDGED);
+        builder
             .connect_timeout(H2_CONNECT_TIMEOUT)
             .timeout(Duration::from_secs(45))
             .pool_idle_timeout(POOL_IDLE)
@@ -391,8 +400,19 @@ impl From<ureq::Error> for SendError {
 
 impl From<reqwest::Error> for SendError {
     fn from(e: reqwest::Error) -> Self {
+        // reqwest only says "error sending request". The reason is in the innermost error.
+        let e = e.without_url();
+        let mut cause: &dyn std::error::Error = &e;
+        while let Some(inner) = cause.source() {
+            cause = inner;
+        }
+        let message = if e.is_timeout() {
+            "it took too long to answer".to_owned()
+        } else {
+            cause.to_string()
+        };
         Self {
-            message: e.without_url().to_string(),
+            message,
             transient: false,
             host_failed: false,
         }
@@ -677,4 +697,21 @@ fn ureq_and_reqwest_share_dns_cache_entries() {
         .unwrap();
     let addrs: Vec<SocketAddr> = resolved.iter().copied().collect();
     assert_eq!(addrs, vec![SocketAddr::new(ip, 443)]);
+}
+
+#[test]
+fn a_failed_request_says_what_went_wrong() {
+    // Nothing listens here once the listener is gone.
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .and_then(|l| l.local_addr())
+        .unwrap()
+        .port();
+    let request = shared_h2_client().get(format!("http://127.0.0.1:{port}/"));
+    let error = h2_send(request, Some(10)).err().unwrap();
+    assert!(error.transient && error.host_failed);
+    assert!(
+        error.message.to_lowercase().contains("refused"),
+        "{}",
+        error.message
+    );
 }

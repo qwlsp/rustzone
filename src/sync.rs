@@ -1,7 +1,7 @@
 //! Background checks: a timer while the app is open, `rustzone --sync` from a systemd timer,
 //! and Android's job scheduler.
 use crate::{
-    AppMsg, RustZone,
+    AppMsg, RustZone, account,
     alerts::{self, CourseData},
     api::{self, CalendarBatch, Client, Course, Deadline, GradeValue, NewsItem},
     auth, cache, widget,
@@ -126,10 +126,16 @@ struct Fetched {
     deadlines: Option<Vec<Deadline>>,
     news: Option<Vec<NewsItem>>,
     grades: Option<Vec<GradeValue>>,
+    content: Option<api::Toc>,
 }
 
 /// `None` if the check was stopped. A request that has started is allowed to finish.
-fn fetch(client: &Client, courses: Vec<Course>, cancel: &AtomicBool) -> Option<Vec<Fetched>> {
+fn fetch(
+    client: &Client,
+    state: &cache::AppState,
+    courses: Vec<Course>,
+    cancel: &AtomicBool,
+) -> Option<Vec<Fetched>> {
     let stopped = || cancel.load(Ordering::Relaxed);
     let batch = CalendarBatch::new(courses.iter().map(|c| c.id).collect());
     let queue = Mutex::new(courses.into_iter());
@@ -161,6 +167,10 @@ fn fetch(client: &Client, courses: Vec<Course>, cancel: &AtomicBool) -> Option<V
                         deadlines: Some(deadlines),
                         news,
                         grades: client.grades(id).ok(),
+                        // Only a file that was opened can be reported as updated.
+                        content: cache::load_toc(id)
+                            .filter(|toc| state.has_opened_files(toc))
+                            .and_then(|_| client.toc(id).ok()),
                         course,
                     };
                     done.lock().unwrap_or_else(|e| e.into_inner()).push(fetched);
@@ -216,14 +226,26 @@ pub fn run(cookie: &Path, cancel: &Arc<AtomicBool>) -> Result<String> {
         return Ok(STOPPED.into());
     }
     let mut user = state.read_user;
+    let mut organization = None;
     let (fetched, problem) = match session {
         Ok((client, courses)) => {
             user = client.whoami_user_id().or(user);
             cache::save_courses(&courses);
-            let Some(fetched) = fetch(&client, current(&courses).cloned().collect(), cancel) else {
+            let ours = current(&courses).cloned().collect();
+            let (fetched, university) = std::thread::scope(|scope| {
+                let university = scope.spawn(|| {
+                    let organization = client.organization().ok()?;
+                    let news = client.news(organization.id).ok();
+                    Some((organization, news))
+                });
+                let fetched = fetch(&client, &state, ours, cancel);
+                (fetched, university.join().ok().flatten())
+            });
+            let Some(fetched) = fetched else {
                 cache::flush_writes();
                 return Ok(STOPPED.into());
             };
+            organization = university;
             (fetched, None)
         }
         Err(SessionError::NeverSignedIn) => {
@@ -237,6 +259,7 @@ pub fn run(cookie: &Path, cancel: &Arc<AtomicBool>) -> Result<String> {
                     deadlines: cache::load_deadlines(course.id),
                     news: None,
                     grades: None,
+                    content: None,
                     course,
                 })
                 .collect();
@@ -251,7 +274,14 @@ pub fn run(cookie: &Path, cancel: &Arc<AtomicBool>) -> Result<String> {
             deadlines: f.deadlines.as_deref(),
             news: f.news.as_deref(),
             grades: f.grades.as_deref(),
+            content: f.content.as_ref(),
+            enrolled: true,
         })
+        .chain(
+            organization
+                .as_ref()
+                .map(|(o, news)| account::organization_alerts(o, news.as_deref())),
+        )
         .collect();
     let (count, _) = alerts::announce(
         alerts::collect(now, &state, &data),
@@ -393,7 +423,12 @@ impl RustZone {
                 deadlines: self.deadlines_cache.get(&course.id).map(Vec::as_slice),
                 news: self.news_cache.get(&course.id).map(Vec::as_slice),
                 grades: self.grades_cache.get(&course.id).map(Vec::as_slice),
+                content: self.content_cache.get(&course.id).map(|toc| &**toc),
+                enrolled: true,
             })
+            .chain(self.account.organization.as_ref().map(|o| {
+                account::organization_alerts(o, self.news_cache.get(&o.id).map(Vec::as_slice))
+            }))
             .collect();
         let batch = alerts::collect(now, &self.state, &data);
         let payload = cfg!(target_os = "android").then(|| {
@@ -480,8 +515,9 @@ mod tests {
             serde_json::json!({"Id": 1, "Name": "A - CTEC_2026", "Code": "", "ImageUrl": ""}),
         )
         .unwrap();
-        assert!(fetch(&client, vec![course], &AtomicBool::new(true)).is_none());
-        assert!(fetch(&client, vec![], &AtomicBool::new(false)).is_some());
+        let state = cache::AppState::default();
+        assert!(fetch(&client, &state, vec![course], &AtomicBool::new(true)).is_none());
+        assert!(fetch(&client, &state, vec![], &AtomicBool::new(false)).is_some());
     }
 
     #[test]

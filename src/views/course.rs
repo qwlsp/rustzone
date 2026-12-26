@@ -3,11 +3,11 @@ use crate::{
     CourseTab, RustZone,
     api::{DeadlineKind, DeadlineUrgency, format_iso_short, now_unix_secs, today_local_ymd},
     cache::{ResourceSort, ResourceViewMode},
-    motion,
+    motion::{self, MotionExt},
     theme::palette,
     ui::{
-        button, button_icon, caption, divider_subtle, font_mono, font_ui, icon, icon_button,
-        icon_control, pill, r_lg, r_md, r_pill, r_sm, rgb, scroll_spec, tint,
+        button, button_icon, caption, divider_subtle, font_ui, icon, icon_button, icon_control,
+        pill, r_lg, r_md, r_pill, r_sm, rgb, scroll_spec, tint,
     },
     views::{display_file_title, feeds::format_compact_due, kind_icon_and_color},
 };
@@ -486,8 +486,16 @@ fn quiz_summary(quizzes: &[crate::quiz::QuizListItem]) -> El {
     line
 }
 
-fn grade_summary(grades: &[crate::api::GradeValue], is_mobile: bool) -> Option<El> {
-    let items = crate::grade_calc::build_items(grades, &Default::default());
+fn grade_summary(
+    grades: &[crate::api::GradeValue],
+    scheme: Option<&crate::grade_calc::GradeScheme>,
+    is_mobile: bool,
+) -> Option<El> {
+    let mut items = crate::grade_calc::course_items(grades, scheme, &Default::default());
+    // Only work outside the module's mark is marked so far.
+    if items.iter().all(|i| i.actual_pct.is_none()) {
+        items = crate::grade_calc::build_items(grades, &Default::default());
+    }
     let average = crate::grade_calc::summarize(&items).current_pct?;
     let standing = if average >= 40. {
         "Passing"
@@ -911,13 +919,20 @@ impl RustZone {
                     .child(
                         caption(format!("Could not load {what}. {why}"))
                             .grow(1.0)
-                            .min_w(0.0),
+                            .min_w(0.0)
+                            .wrap(),
                     )
-                    .child(
+                    .child(if self.reconnecting() {
+                        icon("loader", 16.0, rgb(palette().accent))
+                            .key("course/load-retrying")
+                            .label("Trying again")
+                            .shrink_by(0.0)
+                            .animate_if_enabled(rune::LoopSpec::rotation(0.85))
+                    } else {
                         button("course/load-retry", "Retry")
                             .shrink_by(0.0)
-                            .on_press(|s: &mut RustZone| s.retry_failed()),
-                    ),
+                            .on_press(|s: &mut RustZone| s.retry_failed())
+                    }),
             );
         }
         root.child(
@@ -2430,15 +2445,7 @@ impl RustZone {
                     .hover_fill(tint(p.foreground, 0x0e))
                     .cursor(Cursor::Pointer)
                     .on_press(move |s: &mut RustZone| {
-                        if let Some(n) = s
-                            .news_cache
-                            .get(&course_id)
-                            .and_then(|list| list.iter().find(|n| n.id == item_id))
-                        {
-                            let title = n.title.clone();
-                            let html = n.body.html.clone();
-                            s.read_announcement(title, html, format!("/d2l/home/{course_id}"));
-                        }
+                        s.open_announcement(course_id, item_id);
                     })
                     .child(
                         text(item.title.as_str())
@@ -2882,18 +2889,21 @@ impl RustZone {
                 let index = self.feed_index();
                 let infos = index.grades(course_id);
                 let comments = infos.iter().filter(|info| info.comment.is_some()).count();
-                let marked = grades.iter().filter(|g| g.display_score() != "—").count();
-                let (earned, possible) = grades
-                    .iter()
+                let scheme = self.grade_schemes.get(&course_id);
+                // A category's own row repeats the marks inside it.
+                let work = || grades.iter().filter(|g| !g.is_total());
+                let total = work().count();
+                let marked = work().filter(|g| g.display_score() != "—").count();
+                let (earned, possible) = work()
                     .filter_map(|g| Some((g.weighted_numerator?, g.weighted_denominator?)))
                     .fold((0., 0.), |(n, d), (gn, gd)| (n + gn, d + gd));
-                let mut hint = format!("{marked} of {} marked", grades.len());
+                let mut hint = format!("{marked} of {total} marked");
                 if let Some(pair) = grade_pair(Some(earned), Some(possible)) {
                     hint.push_str(&format!(", {pair} weight earned"));
                 }
                 if !is_mobile {
                     header = header.child(
-                        small(format!("{marked}/{}", grades.len()))
+                        small(format!("{marked}/{total}"))
                             .font(font_ui(14., 500.))
                             .help(hint),
                     );
@@ -3098,304 +3108,11 @@ impl RustZone {
                     },
                 );
                 layout = layout.child(header);
-                if let Some(summary) = grade_summary(grades, is_mobile) {
-                    layout = layout.child(summary);
-                }
+                // It says more than the summary does, so it takes its place.
                 if self.what_if_open {
-                    let overrides: std::collections::HashMap<String, f64> = self
-                        .what_if_overrides
-                        .iter()
-                        .filter_map(|((cid, gid), &val)| {
-                            (*cid == course_id).then_some((gid.clone(), val))
-                        })
-                        .collect();
-                    let items = crate::grade_calc::build_items(grades, &overrides);
-                    let summary = crate::grade_calc::summarize(&items);
-                    let outcome = crate::grade_calc::needed_for_target(&items, self.what_if_target);
-
-                    let proj_val = summary.projected_pct.unwrap_or(0.0);
-                    let projected_str = summary
-                        .projected_pct
-                        .map(|v| format!("{v:.1}%"))
-                        .unwrap_or_else(|| "—".into());
-                    let proj_color = match summary.projected_pct {
-                        Some(v) if v >= 70.0 => p.green,
-                        Some(v) if v >= 40.0 => p.yellow,
-                        Some(_) => p.red,
-                        None => p.foreground,
-                    };
-                    let subtitle_str = match (summary.current_pct, summary.projected_pct) {
-                        (Some(cur), Some(proj)) if summary.has_overrides => {
-                            let delta = proj - cur;
-                            let sign = if delta >= 0.0 { "+" } else { "" };
-                            format!("Current {cur:.1}% ({sign}{delta:.1}%)")
-                        }
-                        (Some(cur), _) => format!("Current average {cur:.1}%"),
-                        _ => "Adjust sliders below to estimate your grade".into(),
-                    };
-
-                    let (outcome_icon, outcome_text, outcome_color) = match outcome {
-                        crate::grade_calc::TargetOutcome::AlreadyMet => (
-                            "check",
-                            format!("Target {:.0}% reached", self.what_if_target),
-                            p.green,
-                        ),
-                        crate::grade_calc::TargetOutcome::NeededPct(n) => (
-                            "grade",
-                            format!(
-                                "Need {n:.1}% on remaining work for {:.0}%",
-                                self.what_if_target
-                            ),
-                            if n <= 75.0 { p.accent } else { p.yellow },
-                        ),
-                        crate::grade_calc::TargetOutcome::Unreachable { max_possible } => {
-                            ("close", format!("Max possible {max_possible:.1}%"), p.red)
-                        }
-                        crate::grade_calc::TargetOutcome::NoRemainingWeight => {
-                            ("check", "All grade items scored".into(), p.muted)
-                        }
-                    };
-
-                    let status_badge = row()
-                        .items_center()
-                        .gap(6.)
-                        .px(10.)
-                        .py(5.)
-                        .radius(r_pill())
-                        .fill(tint(outcome_color, 0x18))
-                        .border(1., tint(outcome_color, 0x38))
-                        .child(icon(outcome_icon, 13., rgb(outcome_color)))
-                        .child(
-                            text(outcome_text)
-                                .font(font_ui(12., 600.))
-                                .color(rgb(outcome_color)),
-                        );
-
-                    let bar_frac = (proj_val as f32 / 100.0).clamp(0.0, 1.0);
-                    let progress_bar = row()
-                        .w_full()
-                        .h(6.)
-                        .radius(3.)
-                        .clip_rounded(3.)
-                        .fill(tint(p.foreground, 0x10))
-                        .child(
-                            el().w(0.)
-                                .h_full()
-                                .grow(bar_frac)
-                                .radius(3.)
-                                .fill(rgb(proj_color)),
-                        )
-                        .child(el().w(0.).h_full().grow((1.0 - bar_frac).max(0.0)));
-
-                    let mut target_seg = row()
-                        .items_center()
-                        .padding(3.)
-                        .gap(2.)
-                        .radius(r_pill())
-                        .fill(rgb(p.background))
-                        .border(1., divider_subtle());
-                    for &(label, pct) in crate::grade_calc::TARGET_PRESETS {
-                        let active = (self.what_if_target - pct).abs() < 0.1;
-                        target_seg = target_seg.child(
-                            el().key(format!("whatif/target/{pct}"))
-                                .px(if is_mobile { 8. } else { 11. })
-                                .py(4.5)
-                                .radius(r_pill())
-                                .fill(if active {
-                                    rgb(p.raised)
-                                } else {
-                                    rune::Color::TRANSPARENT
-                                })
-                                .hover_fill(if active {
-                                    rgb(p.raised)
-                                } else {
-                                    tint(p.foreground, 0x08)
-                                })
-                                .cursor(Cursor::Pointer)
-                                .on_press(move |s: &mut RustZone| s.what_if_target = pct)
-                                .child(
-                                    text(label)
-                                        .font(font_ui(11.5, if active { 600. } else { 500. }))
-                                        .color(rgb(if active { p.foreground } else { p.muted })),
-                                ),
-                        );
-                    }
-
-                    let mut target_bar = row()
-                        .w_full()
-                        .items_center()
-                        .justify_between()
-                        .gap(10.)
-                        .flex_wrap()
-                        .child(
-                            row()
-                                .items_center()
-                                .gap(10.)
-                                .flex_wrap()
-                                .child(caption("Target"))
-                                .child(target_seg),
-                        );
-                    if summary.has_overrides {
-                        target_bar = target_bar.child(
-                            el().key("whatif/reset")
-                                .px(10.)
-                                .py(5.)
-                                .radius(r_pill())
-                                .fill(tint(p.foreground, 0x08))
-                                .hover_fill(tint(p.red, 0x1a))
-                                .cursor(Cursor::Pointer)
-                                .on_press(move |s: &mut RustZone| {
-                                    s.what_if_overrides.retain(|(cid, _), _| *cid != course_id);
-                                })
-                                .child(
-                                    text("Reset all")
-                                        .font(font_ui(11.5, 600.))
-                                        .color(rgb(p.muted)),
-                                ),
-                        );
-                    }
-
-                    let mut item_rows = col().w_full();
-                    for (ix, item) in items.iter().enumerate() {
-                        let gid = item.id.clone();
-                        let val = item.effective_pct();
-                        let slider_val = val.unwrap_or(70.0) as f32;
-                        let val_label = val
-                            .map(|v| format!("{v:.0}%"))
-                            .unwrap_or_else(|| "—".into());
-                        let is_overridden = item.override_pct.is_some();
-                        let sub = match item.actual_pct {
-                            Some(a) if is_overridden => format!("Actual {a:.0}%"),
-                            Some(_) => "Graded".into(),
-                            None if is_overridden => "Hypothetical".into(),
-                            None => "Ungraded".into(),
-                        };
-
-                        let gid_slide = gid.clone();
-                        let slider = crate::syntax::slider(
-                            format!("whatif/slider/{course_id}/{ix}"),
-                            slider_val,
-                            0.0,
-                            100.0,
-                            1.0,
-                            rgb(if is_overridden { p.accent } else { p.muted }),
-                            true,
-                            move |s: &mut RustZone, v, _, _| {
-                                s.what_if_overrides
-                                    .insert((course_id, gid_slide.clone()), v.round() as f64);
-                            },
-                        );
-
-                        let mut readout = row().items_center().gap(6.).shrink_by(0.).child(
-                            text(val_label)
-                                .w(40.)
-                                .align(rune::Align::End)
-                                .font(font_mono(13., 700.))
-                                .color(rgb(if is_overridden {
-                                    p.accent
-                                } else {
-                                    p.foreground
-                                })),
-                        );
-                        if is_overridden {
-                            let gid_c = gid.clone();
-                            readout = readout.child(
-                                icon_button(
-                                    format!("whatif/clr/{course_id}/{ix}"),
-                                    "close",
-                                    "Reset to actual grade",
-                                )
-                                .size(22., 22.)
-                                .on_press(
-                                    move |s: &mut RustZone| {
-                                        s.what_if_overrides.remove(&(course_id, gid_c.clone()));
-                                    },
-                                ),
-                            );
-                        } else {
-                            readout = readout.child(el().size(22., 22.));
-                        }
-
-                        let title_col = col()
-                            .gap(2.)
-                            .child(
-                                text(item.name.clone())
-                                    .font(font_ui(13., 550.))
-                                    .color(rgb(p.foreground))
-                                    .wrap(),
-                            )
-                            .child(caption(sub));
-
-                        let row_body = if is_mobile {
-                            col()
-                                .w_full()
-                                .px(16.)
-                                .py(11.)
-                                .gap(8.)
-                                .child(
-                                    row()
-                                        .w_full()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap(10.)
-                                        .child(title_col.w(0.).grow(1.).min_w(0.))
-                                        .child(readout),
-                                )
-                                .child(slider.w_full())
-                        } else {
-                            row()
-                                .w_full()
-                                .items_center()
-                                .px(20.)
-                                .py(11.)
-                                .gap(18.)
-                                .child(title_col.w(0.).grow(1.2).min_w(0.))
-                                .child(col().w(220.).shrink_by(0.).child(slider))
-                                .child(readout)
-                        };
-
-                        item_rows = item_rows
-                            .child(el().w_full().h(1.).fill(divider_subtle()))
-                            .child(row_body);
-                    }
-
-                    let calc_card = col()
-                        .key(format!("grades/whatif-card/{course_id}"))
-                        .w_full()
-                        .radius(r_lg())
-                        .continuous_corners()
-                        .clip_rounded(r_lg())
-                        .fill(rgb(p.panel))
-                        .border(1., divider_subtle())
-                        .child(
-                            col()
-                                .w_full()
-                                .padding(if is_mobile { 16. } else { 20. })
-                                .gap(14.)
-                                .child(
-                                    row()
-                                        .w_full()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap(12.)
-                                        .flex_wrap()
-                                        .child(
-                                            col()
-                                                .gap(2.)
-                                                .child(
-                                                    text(projected_str)
-                                                        .font(font_ui(28., 700.))
-                                                        .color(rgb(proj_color)),
-                                                )
-                                                .child(caption(subtitle_str)),
-                                        )
-                                        .child(status_badge),
-                                )
-                                .child(progress_bar)
-                                .child(target_bar),
-                        )
-                        .child(item_rows);
-                    layout = layout.child(calc_card);
+                    layout = layout.child(self.what_if_panel(course_id, grades, scheme, is_mobile));
+                } else if let Some(summary) = grade_summary(grades, scheme, is_mobile) {
+                    layout = layout.child(summary);
                 }
                 layout = layout.child(table.child(list));
             }

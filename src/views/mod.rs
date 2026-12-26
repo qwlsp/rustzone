@@ -1,4 +1,4 @@
-mod assignment;
+pub(crate) mod assignment;
 mod at_risk;
 mod author_quiz;
 pub(crate) mod content;
@@ -20,6 +20,7 @@ mod settings;
 mod shortcuts;
 mod status_badge;
 pub mod submission;
+mod what_if;
 
 use crate::theme::palette;
 

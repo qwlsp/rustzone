@@ -229,6 +229,14 @@ fn protect_unreadable(path: &Path, error: std::io::Error) {
 }
 
 pub(crate) fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+    write_atomic(path, |file| Ok(serde_json::to_writer(file, value)?))
+}
+
+/// Replaces a file all at once, so that nobody reads half of it.
+pub(crate) fn write_atomic(
+    path: &Path,
+    write: impl FnOnce(&mut std::io::BufWriter<fs::File>) -> Result<()>,
+) -> Result<()> {
     if BLOCKED_WRITES
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -254,7 +262,7 @@ pub(crate) fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<
             Err(e) => return Err(e.into()),
         };
         let mut file = std::io::BufWriter::with_capacity(32 * 1024, file);
-        serde_json::to_writer(&mut file, value)?;
+        write(&mut file)?;
         file.flush()?;
         if durable(path) {
             file.get_ref().sync_all()?;
@@ -504,11 +512,13 @@ pub fn load_courses() -> Option<Vec<Course>> {
 }
 
 pub fn save_courses(courses: &[Course]) {
-    let ids: HashSet<_> = courses.iter().map(|c| c.id).collect();
+    let mut ids: HashSet<_> = courses.iter().map(|c| c.id).collect();
     let root = cache_dir();
     let key = root.join("meta");
     if !ids.is_empty() {
         queue_write(key.clone(), move || {
+            // The university has announcements too.
+            ids.extend(crate::account::load_organization().map(|o| o.id));
             for e in fs::read_dir(key).into_iter().flatten().flatten() {
                 let path = e.path();
                 if matches!(
@@ -518,7 +528,16 @@ pub fn save_courses(courses: &[Course]) {
                     .file_stem()
                     .and_then(|n| n.to_str())
                     .and_then(|n| n.rsplit_once('-'))
-                    && matches!(name, "activity" | "toc" | "grades" | "news" | "deadlines")
+                    && matches!(
+                        name,
+                        "activity"
+                            | "toc"
+                            | "grades"
+                            | "news"
+                            | "deadlines"
+                            | "scheme"
+                            | "checklists"
+                    )
                     && let Ok(id) = id.parse::<u64>()
                     && !ids.contains(&id)
                 {
@@ -1457,6 +1476,8 @@ pub struct AppState {
     #[serde(skip)]
     pub transient: bool,
     pub pinned_courses: Vec<u64>,
+    /// The pins LearningZone had at the last sync.
+    pub synced_pins: Vec<u64>,
     pub pinned_topics: Vec<(u64, u64)>,
     pub recent_topics: Vec<RecentTopic>,
     pub reader_font_size: f32,
@@ -1527,7 +1548,8 @@ pub struct AppState {
     #[serde(default)]
     pub file_fingerprints: Shared<HashMap<u64, (u64, String)>>,
     #[serde(default)]
-    pub updated_files: Shared<HashSet<u64>>,
+    /// The version of each file that was last opened, to notice when a lecturer replaces it.
+    pub opened_files: Shared<HashMap<u64, String>>,
 }
 
 impl Default for AppState {
@@ -1535,6 +1557,7 @@ impl Default for AppState {
         Self {
             transient: false,
             pinned_courses: Vec::new(),
+            synced_pins: Vec::new(),
             pinned_topics: Vec::new(),
             recent_topics: Vec::new(),
             reader_font_size: crate::theme::DEFAULT_TEXT_SIZE,
@@ -1582,7 +1605,7 @@ impl Default for AppState {
             media_positions: Default::default(),
             media_playback_rate: default_media_rate(),
             file_fingerprints: Default::default(),
-            updated_files: Default::default(),
+            opened_files: Default::default(),
         }
     }
 }
@@ -1717,7 +1740,12 @@ impl AppState {
                 self.read_notifications.remove(&k);
             }
         }
-        trim_ids(&mut self.updated_files, 2000);
+        if self.opened_files.len() > 20_000 {
+            let mut ids: Vec<u64> = self.opened_files.keys().copied().collect();
+            ids.sort_unstable();
+            let cutoff = ids[ids.len() - 18_000];
+            self.opened_files.retain(|id, _| *id >= cutoff);
+        }
         if self.file_fingerprints.len() > 2000 {
             let mut ids: Vec<u64> = self.file_fingerprints.keys().copied().collect();
             ids.sort_unstable();
@@ -1774,6 +1802,36 @@ impl AppState {
 
     pub fn is_topic_completed(&self, topic_id: u64) -> bool {
         self.completed_topics.contains(&topic_id)
+    }
+
+    /// Whether a file has changed since it was last opened.
+    pub fn file_updated(&self, topic: &Topic) -> bool {
+        topic.file()
+            && self
+                .opened_files
+                .get(&topic.topic_id)
+                .is_some_and(|opened| *opened != topic_revision(topic))
+    }
+
+    /// Whether a course has files that were opened, and so could be reported as updated.
+    pub fn has_opened_files(&self, toc: &Toc) -> bool {
+        !self.opened_files.is_empty()
+            && !crate::notifications::visit_visible_topics(&toc.modules, &mut |t| {
+                !self.opened_files.contains_key(&t.topic_id)
+            })
+    }
+
+    /// Remembers which version was opened. Returns whether that is news.
+    pub fn record_opened(&mut self, topic: &Topic) -> bool {
+        let revision = topic_revision(topic);
+        if !topic.file()
+            || revision.is_empty()
+            || self.opened_files.get(&topic.topic_id) == Some(&revision)
+        {
+            return false;
+        }
+        self.opened_files.insert(topic.topic_id, revision);
+        true
     }
 
     fn save_completion(&mut self) {

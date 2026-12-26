@@ -1,5 +1,6 @@
 #![allow(dead_code)]
 
+mod account;
 mod alerts;
 #[cfg(target_os = "android")]
 pub mod android_bridge;
@@ -50,12 +51,15 @@ mod quiz_export;
 mod read_queue;
 mod reader;
 mod reader_ui;
+mod receipts;
 mod risk;
 mod rubric;
 mod scroll;
 mod search_rank;
 mod startup;
+mod stock_images;
 mod study;
+mod submit_check;
 mod sync;
 mod syntax;
 mod tar;
@@ -749,6 +753,7 @@ pub struct CachedCourseHydration {
     pub news: HashMap<u64, Vec<NewsItem>>,
     pub activity: HashMap<u64, Vec<ActivityPost>>,
     pub grades: HashMap<u64, Vec<GradeValue>>,
+    pub schemes: HashMap<u64, grade_calc::GradeScheme>,
     pub deadlines: HashMap<u64, Vec<Deadline>>,
     pub fresh: HashSet<(u64, fetch::Resource)>,
 }
@@ -765,7 +770,7 @@ pub enum AppMsg {
     StartupThemes(Vec<theme::ThemeEntry>),
     SystemFontsReady,
     SystemThemeChanged,
-    FetchFinished(u64, fetch::Resource, Option<String>),
+    FetchFinished(u64, fetch::Resource, Option<fetch::LoadError>),
     CoursesLoaded(Client, Vec<Course>, Option<u64>),
     LecturerManaged {
         course_id: u64,
@@ -890,6 +895,15 @@ pub enum AppMsg {
         folder_id: u64,
         result: Result<(), String>,
     },
+    UploadChecked {
+        folder_id: u64,
+        path: PathBuf,
+        facts: submit_check::FileFacts,
+    },
+    Receipt {
+        receipt: Box<receipts::Receipt>,
+        checking: bool,
+    },
     AssignmentSubmissionRefreshed {
         course_id: u64,
         folder_id: u64,
@@ -927,7 +941,8 @@ pub enum AppMsg {
         nav: u64,
         result: Result<quiz::QuizAttemptResult, String>,
     },
-    ReadsSynced(Vec<(u64, u64, u64)>, bool),
+    /// What was sent and whether LearningZone accepted it, then whether any is left.
+    ReadsSynced(Vec<((u64, u64, u64), bool)>, bool),
     TopicDownloaded {
         transfer_id: u64,
         topic_id: u64,
@@ -1066,6 +1081,13 @@ pub struct RustZone {
     pub news_cache: HashMap<u64, Vec<NewsItem>>,
     pub activity_cache: HashMap<u64, Vec<ActivityPost>>,
     pub grades_cache: HashMap<u64, Vec<GradeValue>>,
+    pub grade_schemes: HashMap<u64, grade_calc::GradeScheme>,
+    pub account: account::Account,
+    /// Proof of handed-in work, for the assignments opened so far.
+    pub receipts: Vec<receipts::Receipt>,
+    pub receipts_checking: HashSet<PathBuf>,
+    /// By assignment and file.
+    pub upload_facts: HashMap<(u64, PathBuf), submit_check::FileFacts>,
     pub deadlines_cache: HashMap<u64, Vec<Deadline>>,
     course_month_offset: i32,
     course_calendar_day: Option<(i32, u32, u32)>,
@@ -1369,6 +1391,11 @@ impl RustZone {
             news_cache: HashMap::new(),
             activity_cache: HashMap::new(),
             grades_cache: HashMap::new(),
+            grade_schemes: HashMap::new(),
+            account: Default::default(),
+            receipts: Vec::new(),
+            receipts_checking: HashSet::new(),
+            upload_facts: HashMap::new(),
             deadlines_cache: HashMap::new(),
             course_month_offset: 0,
             course_calendar_day: None,
@@ -1841,6 +1868,7 @@ impl RustZone {
                                 news: HashMap::new(),
                                 activity: HashMap::new(),
                                 grades: HashMap::new(),
+                                schemes: HashMap::new(),
                                 deadlines: HashMap::new(),
                                 fresh: HashSet::new(),
                             };
@@ -1883,7 +1911,13 @@ impl RustZone {
                                     h.activity.insert(cid, act);
                                 }
                                 if let Some((grades, mtime)) = cache::load_grades_with_mtime(cid) {
-                                    if mark_fresh && is_fresh(mtime, 1800) {
+                                    if let Some(scheme) = account::load_grade_scheme(cid) {
+                                        h.schemes.insert(cid, scheme);
+                                    }
+                                    if mark_fresh
+                                        && is_fresh(mtime, 1800)
+                                        && account::knows_grade_scheme(cid)
+                                    {
                                         h.fresh.insert((cid, fetch::Resource::Grades));
                                     }
                                     h.grades.insert(cid, grades);
@@ -1909,6 +1943,7 @@ impl RustZone {
                 news: HashMap::new(),
                 activity: HashMap::new(),
                 grades: HashMap::new(),
+                schemes: HashMap::new(),
                 deadlines: HashMap::new(),
                 fresh: HashSet::new(),
             };
@@ -1918,6 +1953,7 @@ impl RustZone {
                 hydration.news.extend(part.news);
                 hydration.activity.extend(part.activity);
                 hydration.grades.extend(part.grades);
+                hydration.schemes.extend(part.schemes);
                 hydration.deadlines.extend(part.deadlines);
                 hydration.fresh.extend(part.fresh);
             }
@@ -1946,6 +1982,7 @@ impl RustZone {
             } else {
                 self.fetches.awaiting_cache = true;
                 self.hydrate_courses_from_disk(active, true);
+                self.hydrate_account();
             }
             self.fetches.startup = true;
             self.index_loading = true;
@@ -2528,6 +2565,7 @@ impl RustZone {
                 }
             });
             alerts::forget();
+            account::forget();
             let result = cookie
                 .map_err(anyhow::Error::from)
                 .and(auth::clear_saved_profile())
@@ -3893,6 +3931,7 @@ impl RustZone {
         if let Some(a) = &mut self.assignment {
             a.measure_files();
         }
+        self.check_uploads(course_id, folder_id);
         if cached.is_none() {
             self.resume_pending_assignment();
         }
@@ -4119,7 +4158,8 @@ impl RustZone {
     pub fn paste_inspector_assignment_files(&mut self, topic_id: u64) {
         self.clipboard_paths(move |s, pasted| {
             let mut added = 0;
-            if let Some(ContentPreview::Assignment { submit, .. }) =
+            let mut ids = None;
+            if let Some(ContentPreview::Assignment { detail, submit, .. }) =
                 s.content_previews.get_mut(&topic_id)
                 && !submit.submitting
             {
@@ -4131,7 +4171,11 @@ impl RustZone {
                 }
                 if added > 0 {
                     submit.show_submission_form = true;
+                    ids = Some((detail.course_id, detail.id));
                 }
+            }
+            if let Some((course, folder)) = ids {
+                s.check_uploads(course, folder);
             }
             if added > 0 {
                 s.push_toast(format!(
@@ -4147,6 +4191,8 @@ impl RustZone {
         let mut added = 0;
         if let Some(av) = &mut self.assignment {
             added = av.attach(pasted);
+            let ids = (av.course_id, av.folder_id);
+            self.check_uploads(ids.0, ids.1);
         }
         added
     }
@@ -4680,6 +4726,15 @@ impl RustZone {
         if submit.submitting || submit.selected_files.is_empty() {
             return;
         }
+        let (known, files) = (detail.as_ref().clone(), submit.selected_files.clone());
+        if self.recheck_uploads(&known, &files) {
+            return;
+        }
+        let Some(ContentPreview::Assignment { detail, submit, .. }) =
+            self.content_previews.get_mut(&topic_id)
+        else {
+            return;
+        };
         let Some(client) = self.client.clone() else {
             submit.error = Some("Not connected".into());
             return;
@@ -4696,6 +4751,8 @@ impl RustZone {
         } else {
             String::new()
         };
+        let before = detail.clone();
+        let receipt = self.new_receipt(&before);
         let label = if files.len() == 1 {
             files[0]
                 .file_name()
@@ -4716,7 +4773,10 @@ impl RustZone {
                     transfer::reporter(transfer_id, tx.clone(), waker.clone()),
                 )
                 .map_err(|e| e.to_string());
-            let succeeded = res.is_ok();
+            let (res, sent) = match res {
+                Ok(sent) => (Ok(()), Some(sent)),
+                Err(e) => (Err(e), None),
+            };
             let message = match &res {
                 Ok(()) => "Assignment submitted!".into(),
                 Err(e) => format!("Assignment submission failed: {e}"),
@@ -4734,19 +4794,20 @@ impl RustZone {
             if let Some(w) = &waker {
                 w();
             }
-            if succeeded {
-                let result = client
-                    .assignment_detail(course_id, folder_id)
-                    .map_err(|e| e.to_string());
-                let _ = tx.send_blocking(AppMsg::AssignmentSubmissionRefreshed {
-                    course_id,
-                    folder_id,
-                    result,
-                });
-            }
+            let Some(sent) = sent else { return };
+            let result = client
+                .assignment_detail(course_id, folder_id)
+                .map_err(|e| e.to_string());
+            let detail = result.as_ref().ok().cloned();
+            let _ = tx.send_blocking(AppMsg::AssignmentSubmissionRefreshed {
+                course_id,
+                folder_id,
+                result,
+            });
             if let Some(w) = &waker {
                 w();
             }
+            receipts::after_upload(&client, receipt, sent, detail, &tx, &waker);
         });
     }
 
@@ -4820,6 +4881,15 @@ impl RustZone {
         if a.submitting || a.selected_files.is_empty() {
             return;
         }
+        let files = a.selected_files.clone();
+        if let Some(detail) = a.detail.clone()
+            && self.recheck_uploads(&detail, &files)
+        {
+            return;
+        }
+        let Some(a) = &mut self.assignment else {
+            return;
+        };
         let client = self.client.clone();
         if client.is_none() && !self.is_demo_scene {
             a.error = Some("Not connected".into());
@@ -4834,6 +4904,12 @@ impl RustZone {
         let folder_id = a.folder_id;
         let files = a.selected_files.clone();
         let comment = self.assignment_comment_edit.text.clone();
+        let before = a.detail.clone().unwrap_or_else(|| AssignmentDetail {
+            id: folder_id,
+            course_id,
+            ..Default::default()
+        });
+        let receipt = self.new_receipt(&before);
         let label = if files.len() == 1 {
             files[0]
                 .file_name()
@@ -4865,7 +4941,10 @@ impl RustZone {
                     transfer::reporter(transfer_id, tx.clone(), waker.clone()),
                 )
                 .map_err(|e| e.to_string());
-            let succeeded = res.is_ok();
+            let (res, sent) = match res {
+                Ok(sent) => (Ok(()), Some(sent)),
+                Err(e) => (Err(e), None),
+            };
             let message = match &res {
                 Ok(()) => "Assignment submitted!".into(),
                 Err(e) => format!("Assignment submission failed: {e}"),
@@ -4883,19 +4962,20 @@ impl RustZone {
             if let Some(w) = &waker {
                 w();
             }
-            if succeeded {
-                let result = client
-                    .assignment_detail(course_id, folder_id)
-                    .map_err(|e| e.to_string());
-                let _ = tx.send_blocking(AppMsg::AssignmentSubmissionRefreshed {
-                    course_id,
-                    folder_id,
-                    result,
-                });
-            }
+            let Some(sent) = sent else { return };
+            let result = client
+                .assignment_detail(course_id, folder_id)
+                .map_err(|e| e.to_string());
+            let detail = result.as_ref().ok().cloned();
+            let _ = tx.send_blocking(AppMsg::AssignmentSubmissionRefreshed {
+                course_id,
+                folder_id,
+                result,
+            });
             if let Some(w) = &waker {
                 w();
             }
+            receipts::after_upload(&client, receipt, sent, detail, &tx, &waker);
         });
     }
 
@@ -5226,10 +5306,18 @@ impl RustZone {
                         .truncate(),
                 )
                 .child(
-                    text(course.label())
-                        .font(font_ui(11.0, 400.0))
-                        .color(rgb(p.muted))
-                        .truncate(),
+                    row()
+                        .min_w(0.0)
+                        .items_center()
+                        .gap(10.0)
+                        .child(
+                            text(course.label())
+                                .font(font_ui(11.0, 400.0))
+                                .color(rgb(p.muted))
+                                .min_w(0.0)
+                                .truncate(),
+                        )
+                        .children(self.group_label(course.id)),
                 );
             row()
                 .items_center()
@@ -5519,15 +5607,22 @@ impl RustZone {
                             .truncate(),
                     )
             } else {
-                text(course.title())
+                let group = self.group_label(course.id);
+                let title = text(course.title())
                     .key("header/course-title")
                     .help(course.title())
                     .font(font_ui(13.5, 600.0).lh(17.0))
                     .color(rgb(p.foreground))
-                    .wrap()
-                    .max_lines(2)
-                    .grow(1.0)
-                    .min_w(0.0)
+                    .min_w(0.0);
+                match group {
+                    Some(group) => col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(1.0)
+                        .child(title.truncate())
+                        .child(group),
+                    None => title.wrap().max_lines(2).grow(1.0),
+                }
             };
             let controls = row()
                 .grow(1.0)
@@ -7950,6 +8045,7 @@ fn demo_scene_viewer(s: &mut RustZone, kind: &str) {
                 outline: true,
                 error: None,
                 is_announcement: false,
+                attachments: Vec::new(),
                 copied_block: None,
             });
         }
@@ -8118,6 +8214,30 @@ fn init_state() -> RustZone {
         return app;
     }
     RustZone::new(options)
+}
+
+impl RustZone {
+    /// The learner's group in a course, when its lecturer has made groups.
+    fn group_label(&self, course: u64) -> Option<El> {
+        let name = self.account.enrolments.groups.get(&course)?;
+        let color = rgb(palette().muted);
+        Some(
+            row()
+                .key("header/group")
+                .min_w(0.0)
+                .items_center()
+                .gap(4.0)
+                .help(format!("Your group: {name}"))
+                .child(icon("people", 11.0, color))
+                .child(
+                    text(name.as_str())
+                        .font(font_ui(11.0, 500.0))
+                        .color(color)
+                        .min_w(0.0)
+                        .truncate(),
+                ),
+        )
+    }
 }
 
 fn view(s: &RustZone, cx: &mut Cx<RustZone>) -> El {
@@ -9180,6 +9300,76 @@ mod assignment_submission_tests {
             rt.click("files/download-cancel");
             assert!(cancel.load(Ordering::Relaxed));
         }
+    }
+
+    #[test]
+    fn a_lost_connection_shows_that_it_is_being_tried_again() {
+        for width in [412., 1280.] {
+            let mut rt = runtime();
+            rt.set_viewport((width, 740.), 1.);
+            rt.update(|s, _| {
+                let course = s.courses[0].clone();
+                s.open_course_at(course, CourseTab::Content);
+            });
+            rt.frame(0.);
+            rt.frame(0.8);
+            rt.update(|s, _| {
+                let job = (s.course.as_ref().unwrap().id, fetch::Resource::Content);
+                s.fetches.fail_for_test(job, "Lost.");
+                s.fetches.note_result(
+                    job,
+                    Some(fetch::LoadError {
+                        why: "Lost.".into(),
+                        lost: true,
+                    }),
+                );
+            });
+            rt.frame(1.);
+            rt.frame(1.8);
+            assert!(rt.presented("course/load-retry").is_some());
+            rt.click("course/load-retry");
+            rt.frame(2.);
+            rt.frame(2.8);
+            // The message stays while the request runs, with a moving icon for the button.
+            assert!(rt.state.reconnecting() && rt.state.fetch_failure().is_some());
+            assert!(rt.presented("course/load-retrying").is_some());
+            assert!(rt.presented("course/load-retry").is_none());
+        }
+    }
+
+    #[test]
+    fn a_lost_connection_is_tried_again_without_a_click() {
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            let course = s.courses[0].clone();
+            s.open_course_at(course, CourseTab::Content);
+        });
+        rt.frame(0.);
+        rt.frame(0.8);
+        let job = (
+            rt.state.course.as_ref().unwrap().id,
+            fetch::Resource::Content,
+        );
+        rt.update(|s, _| {
+            s.fetches.fail_for_test(job, "Lost.");
+            s.fetches.note_result(
+                job,
+                Some(fetch::LoadError {
+                    why: "Lost.".into(),
+                    lost: true,
+                }),
+            );
+            s.client = Some(Client::test_with_teaching_courses(&[]));
+        });
+        rt.update(|s, tx| {
+            s.poll(1., tx);
+        });
+        assert!(!rt.state.fetches.contains(job), "it waits first");
+        rt.update(|s, tx| {
+            s.fetches.lost_job_due_for_test(job);
+            s.poll(1.2, tx);
+        });
+        assert!(rt.state.fetches.contains(job));
     }
 
     #[test]

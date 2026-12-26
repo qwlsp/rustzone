@@ -1681,6 +1681,7 @@ impl RustZone {
                                             .child(file_icon)
                                             .child(labels),
                                     )
+                                    .children(s.updated_mark(topic))
                                     .child(s.content_author_actions(
                                         crate::lecturer::Kind::Lesson,
                                         tid,
@@ -1924,6 +1925,11 @@ impl RustZone {
             sub_card = sub_card.child(files_col);
         }
 
+        let warnings = if submit.submitting {
+            Vec::new()
+        } else {
+            self.submission_warnings(detail, &submit.selected_files)
+        };
         sub_card = sub_card
             .child(
                 el().w_full()
@@ -1949,11 +1955,17 @@ impl RustZone {
                             }),
                     ),
             )
+            .children(crate::submit_check::warning_list(
+                &format!("inspector/assign-warnings/{tid}"),
+                &warnings,
+            ))
             .child(
                 button_accent(
                     format!("inspector/assign-submit/{tid}"),
                     if submit.submitting {
                         "Submitting…"
+                    } else if !warnings.is_empty() {
+                        "Submit anyway"
                     } else {
                         "Submit"
                     },

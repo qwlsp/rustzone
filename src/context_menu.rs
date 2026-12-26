@@ -351,7 +351,8 @@ impl RustZone {
                     ));
                     entries.push(Entry::new(Notes, "Notes", "file_text", 2));
                 }
-                if !topic.is_completed() {
+                // LearningZone cannot take a completed topic back.
+                if !topic.is_completed() && !self.account.viewed.contains(&topic.topic_id) {
                     entries.push(Entry::new(
                         Complete,
                         if self.state.is_topic_completed(topic.topic_id) {
@@ -506,13 +507,7 @@ impl RustZone {
                 Pin => self.toggle_pin_topic_ui(cid, topic.topic_id),
                 Notes => self.open_note_editor(cid, topic.topic_id, topic.title.clone()),
                 Complete => {
-                    let complete = self.state.toggle_topic_completed(topic.topic_id);
-                    self.bump_data_rev();
-                    self.push_toast(if complete {
-                        "Marked as complete"
-                    } else {
-                        "Marked as incomplete"
-                    });
+                    self.toggle_topic_complete(cid, &topic);
                 }
                 _ => {}
             },
@@ -521,6 +516,7 @@ impl RustZone {
                 Browser => self.open_url(&format!("/d2l/home/{}", course.id)),
                 Pin => {
                     self.state.toggle_pin_course(course.id);
+                    self.send_pins();
                     self.rebuild_visible_courses();
                     self.bump_data_rev();
                 }
@@ -1133,23 +1129,33 @@ mod tests {
     }
 
     #[test]
-    fn mobile_content_filter_and_tabs_share_one_row() {
-        for width in [320., 360., 390., 412., 480.] {
+    fn content_filter_and_tabs_share_one_row() {
+        for width in [
+            320., 360., 390., 412., 480., 600., 720., 900., 1000., 1119., 1120., 1240., 1600.,
+        ] {
             let mut rt =
                 rune::Runtime::new(app(), crate::view, (width, 4000.), rune::Env::new(true, 1.));
             rt.frame(0.);
-            let (filter, _) = rt.presented("dash/filter").unwrap();
-            let mut right = filter[0] + filter[2];
-            for ix in 0..3 {
-                let (tab, _) = rt.presented(&format!("dash/files-tab/{ix}")).unwrap();
-                let dy = tab[1] + tab[3] / 2. - filter[1] - filter[3] / 2.;
+            for open in 0..4 {
+                rt.click(&format!("dash/files-tab/{open}"));
+                rt.frame(1.);
+                let (filter, _) = rt.presented("dash/filter").unwrap();
+                let mut right = filter[0] + filter[2];
+                for ix in 0..4 {
+                    let (tab, _) = rt.presented(&format!("dash/files-tab/{ix}")).unwrap();
+                    let dy = tab[1] + tab[3] / 2. - filter[1] - filter[3] / 2.;
+                    assert!(
+                        dy.abs() < 2. && tab[0] >= right,
+                        "{width}: {filter:?} {tab:?}"
+                    );
+                    right = tab[0] + tab[2];
+                }
+                let (head, _) = rt.presented("dash/content-head").unwrap();
                 assert!(
-                    dy.abs() < 2. && tab[0] >= right,
-                    "{width}: {filter:?} {tab:?}"
+                    right <= head[0] + head[2] - 9.,
+                    "{width} {open}: {right} {head:?}"
                 );
-                right = tab[0] + tab[2];
             }
-            assert!(right <= width);
         }
     }
 

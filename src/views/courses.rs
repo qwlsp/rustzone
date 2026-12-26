@@ -333,7 +333,7 @@ impl RustZone {
         if let Some(result) = self
             .grades_cache
             .get(&course_id)
-            .and_then(|grades| super::feeds::module_result(grades))
+            .and_then(|grades| self.course_result(course_id, grades))
         {
             return Some(result);
         }
@@ -352,6 +352,97 @@ impl RustZone {
             }
         }
         (cnt > 0).then_some(sum / cnt as f64)
+    }
+
+    /// Marks a file that changed since it was last opened.
+    pub(super) fn updated_mark(&self, topic: &Topic) -> Option<El> {
+        self.state.file_updated(topic).then(|| {
+            el().key(format!("updated/{}", topic.topic_id))
+                .shrink_by(0.)
+                .label("Updated since you opened it")
+                .help("Updated since you opened it")
+                .child(icon("edit", 14., rgb(palette().accent)))
+        })
+    }
+
+    /// A module whose course has not opened: a course card with nothing to press.
+    fn upcoming_card(&self, module: &Course, ix: usize, is_narrow: bool) -> El {
+        let p = palette();
+        let (width, height) = if is_narrow { (60., 60.) } else { (104., 64.) };
+        let thumb = self.course_thumb(module.id, width, height).opacity(0.7);
+        let status = row()
+            .items_center()
+            .gap(5.)
+            .child(icon("clock", 13., rgb(p.muted)))
+            .child(
+                text("Not open yet")
+                    .font(font_ui(12., 500.))
+                    .color(rgb(p.muted)),
+            );
+        let title = text(module.title())
+            .min_w(0.)
+            .color(tint(p.foreground, 0xb0))
+            .wrap()
+            .max_lines(2);
+        let bar = |height: f32| {
+            el().w_full()
+                .h(height)
+                .radius(2.)
+                .fill(tint(p.foreground, 0x12))
+        };
+        let card = col()
+            .key(format!("dash/upcoming/{ix}"))
+            .grow(1.)
+            .min_w(0.)
+            .radius(r_lg())
+            .continuous_corners()
+            .fill(rgb(p.panel));
+        if is_narrow {
+            card.w_full()
+                .padding(14.)
+                .gap(12.)
+                .border(1., divider_subtle())
+                .child(
+                    row().w_full().items_center().gap(12.).child(thumb).child(
+                        col()
+                            .grow(1.)
+                            .min_w(0.)
+                            .gap(6.)
+                            .child(title.font(font_ui(14.5, 600.)))
+                            .child(status),
+                    ),
+                )
+                .child(bar(4.))
+        } else {
+            let (rim_top, rim_bot) = crate::ui::rim_colors();
+            card.padding(12.)
+                .gap(10.)
+                .justify_between()
+                .border_gradient(1., rim_top, rim_bot)
+                .box_shadow(card_shadow())
+                .child(
+                    row().w_full().items_center().gap(12.).child(thumb).child(
+                        col()
+                            .grow(1.)
+                            .min_w(0.)
+                            .gap(2.)
+                            .child(title.font(font_ui(14., 600.)))
+                            .child(
+                                text(module.label())
+                                    .font(font_ui(11., 400.))
+                                    .color(rgb(p.muted))
+                                    .truncate(),
+                            ),
+                    ),
+                )
+                .child(
+                    col()
+                        .w_full()
+                        .gap(8.)
+                        .child(bar(3.))
+                        .child(row().h(26.).items_center().child(status)),
+                )
+        }
     }
 
     /// Brightspace says nobody has opened this file, and it wasn't opened here either.
@@ -402,7 +493,15 @@ impl RustZone {
             .fill(tint(color, 0x20))
             .border(1.0, tint(color, 0x33))
             .center()
-            .child(icon("book", (height * 0.375).max(16.0), rgb(color)))
+            .child(icon(
+                if self.is_organization(id) {
+                    "news"
+                } else {
+                    "book"
+                },
+                (height * 0.375).max(16.0),
+                rgb(color),
+            ))
     }
 
     fn course_card(&self, course: &Course, is_narrow: bool) -> El {
@@ -447,7 +546,7 @@ impl RustZone {
                 .cursor(Cursor::Pointer)
                 .on_press(move |s: &mut RustZone| {
                     s.state.toggle_pin_course(id);
-                    s.state.save();
+                    s.send_pins();
                     s.rebuild_visible_courses();
                 })
                 .child(icon(
@@ -1514,12 +1613,23 @@ impl RustZone {
                         for item in &self.state.recent_topics {
                             push_topic(item.course_id, item.topic_id);
                         }
+                    } else if self.dashboard_files_tab == 3 {
+                        for item in &self.account.completed {
+                            push_topic(item.course, item.topic);
+                        }
                     } else {
                         for &(cid, tid) in &self.state.pinned_topics {
                             push_topic(cid, tid);
                         }
                     }
                 }
+                let done_at: std::collections::HashMap<(u64, u64), i64> =
+                    if self.dashboard_files_tab == 3 {
+                        let done = self.account.completed.iter();
+                        done.map(|c| ((c.course, c.topic), c.at)).collect()
+                    } else {
+                        Default::default()
+                    };
                 let content_total = entries.len();
                 let shown = FIRST_ROWS + self.dashboard_page * MORE_ROWS;
                 let mut content_dates = Vec::new();
@@ -1528,6 +1638,9 @@ impl RustZone {
                     .take(shown)
                     .map(|(cid, name, source)| {
                         content_dates.push(match source {
+                            Source::Topic(t) if self.dashboard_files_tab == 3 => {
+                                done_at.get(&(cid, t.topic_id)).copied()
+                            }
                             Source::Topic(t) => t
                                 .last_modified_date
                                 .as_deref()
@@ -1563,7 +1676,11 @@ impl RustZone {
                 self.request_app_icons(&icon_kinds);
 
                 let mut news_refs: Vec<(u64, &str, &crate::api::NewsItem)> = Vec::new();
-                for c in &active_courses {
+                for c in active_courses
+                    .iter()
+                    .copied()
+                    .chain(&self.account.organization)
+                {
                     if let Some(list) = self.news_cache.get(&c.id) {
                         news_refs.extend(
                             list.iter()
@@ -1925,24 +2042,30 @@ impl RustZone {
                     .child(actions)
             }
         } else {
+            // Modules that are coming up fill the grid after the courses.
+            let upcoming = self.upcoming_modules();
+            let cards = self.visible_courses_cache.len() + upcoming.len();
             let list_el = self.windowed_rows(
                 col().w_full().gap(if is_narrow { 10. } else { 16. }),
                 "dashboard/course-grid".into(),
-                (0..self.visible_courses_cache.len())
-                    .step_by(card_cols)
-                    .collect(),
+                (0..cards).step_by(card_cols).collect(),
                 240.,
                 |_, i, _| format!("dashboard/grid/{i}"),
                 move |s, _, &start| {
                     let mut r = row().w_full().gap(16.);
-                    let Some(chunk) = s.visible_courses_cache.get(start..) else {
-                        return el();
-                    };
-                    for c in chunk.iter().take(card_cols) {
-                        r = r.child(s.course_card(c, is_narrow));
-                    }
-                    if card_cols == 2 && chunk.len() == 1 {
-                        r = r.child(el().grow(1.).min_w(0.));
+                    let courses = &s.visible_courses_cache;
+                    for ix in start..start + card_cols {
+                        let coming = ix.checked_sub(courses.len());
+                        r = r.child(if let Some(course) = courses.get(ix) {
+                            s.course_card(course, is_narrow)
+                        } else if let Some((ix, module)) =
+                            coming.and_then(|ix| Some((ix, upcoming.get(ix)?)))
+                        {
+                            s.upcoming_card(module, ix, is_narrow)
+                        } else {
+                            // Padded like a card, or the one beside it would be wider.
+                            el().grow(1.).min_w(0.).px(12.)
+                        });
                     }
                     r
                 },
@@ -1956,6 +2079,31 @@ impl RustZone {
 
         // ── Course Content Panel (New / Recent / Pinned — flat rows, no nested cards) ──
         let files_tab = self.dashboard_files_tab;
+        let pad_x = if is_narrow { 18.0 } else { 32.0 };
+        let split = is_wide.then(|| {
+            let avail_w = (viewport_w - pad_x * 2.0 - 20.0).max(600.0);
+            let (left_w, _, splitter) = crate::layout::two_pane_horizontal_splitter(
+                "split/dashboard",
+                crate::layout::SplitterStyle::Gap,
+                avail_w,
+                self.state.dashboard_split,
+                0.64,
+                420.0,
+                280.0,
+                |s| s.state.dashboard_split,
+                |s, r| s.state.dashboard_split = r,
+            );
+            (left_w, splitter)
+        });
+        let is_phone = viewport_w < 480.;
+        let panel_w = match &split {
+            Some((left_w, _)) => *left_w,
+            None if is_narrow => viewport_w - pad_x * 2.,
+            None => (viewport_w - pad_x * 2. - CARD_GAP) / 2.,
+        };
+        // Without room to name every tab beside the filter, only the open one is named.
+        let is_compact = is_phone || (!is_narrow && panel_w < crate::ui::fs(510.));
+        let is_tight = is_phone || (!is_narrow && panel_w < crate::ui::fs(400.));
         let files_tab_btn = |ix: usize, ic: &str, label: &str| {
             let active = files_tab == ix;
             let fg = if active {
@@ -1965,7 +2113,14 @@ impl RustZone {
             };
             let tab = row()
                 .key(format!("dash/files-tab/{ix}"))
-                .px(if is_narrow { 6. } else { 9. })
+                .label(label)
+                .px(if !is_narrow {
+                    9.
+                } else if !active && is_compact {
+                    10.
+                } else {
+                    6.
+                })
                 .py(if is_narrow { 9. } else { 4. })
                 .items_center()
                 .gap(5.0)
@@ -1990,16 +2145,17 @@ impl RustZone {
                         s.dashboard_page = 0;
                     }
                 });
-            let tab = if is_narrow {
-                tab
+            // A phone only has room to name the open tab.
+            let mut tab = if is_compact && !active {
+                tab.help(label).child(icon(ic, 15., fg))
             } else {
-                tab.child(icon(ic, 12., fg))
+                tab.children((!is_narrow && !is_tight).then(|| icon(ic, 12., fg)))
+                    .child(
+                        text(label)
+                            .font(font_ui(11.5, if active { 600.0 } else { 500.0 }))
+                            .color(fg),
+                    )
             };
-            let mut tab = tab.child(
-                text(label)
-                    .font(font_ui(11.5, if active { 600.0 } else { 500.0 }))
-                    .color(fg),
-            );
             if ix == 0 && derived.content_new > 0 {
                 let count = derived.content_new;
                 tab = tab.help(format!("{count} unopened from the last two weeks"));
@@ -2030,11 +2186,12 @@ impl RustZone {
             let prefix = match files_tab {
                 0 => "new",
                 1 => "rec",
+                3 => "done",
                 _ => "pin",
             };
-            // Only the New tab is in date order.
+            // The New and Done tabs are in date order.
             let day = derived.content_dates[ix].and_then(local_day);
-            if files_tab == 0 {
+            if matches!(files_tab, 0 | 3) {
                 let heading = day_group(day, today);
                 if heading != group {
                     files_list = files_list.child(
@@ -2064,7 +2221,9 @@ impl RustZone {
                 }
             };
             let unread = topic.as_ref().is_some_and(|t| self.topic_unread(t));
+            let updated = topic.as_ref().and_then(|t| self.updated_mark(t));
             let done = files_tab == 0
+                && updated.is_none()
                 && topic
                     .as_ref()
                     .is_some_and(|t| t.is_completed() || self.state.is_topic_completed(t.topic_id));
@@ -2092,6 +2251,8 @@ impl RustZone {
                     (None, Some(start)) => Some(short(start)),
                     _ => None,
                 }
+            } else if files_tab == 3 && day.is_some_and(|d| today - d > 1) {
+                derived.content_dates[ix].map(|at| short(&crate::api::utc_iso(at)))
             } else if files_tab == 0 && day.is_some_and(|d| today - d > 1) {
                 topic
                     .as_ref()
@@ -2160,7 +2321,8 @@ impl RustZone {
                     .on_press(move |s: &mut RustZone| s.yank_topic_file(Arc::clone(&file))),
                 );
             }
-            let mut trailing = row().items_center().gap(6.).shrink_by(0.).min_h(28.);
+            let trailing = row().items_center().gap(6.).shrink_by(0.).min_h(28.);
+            let mut trailing = trailing.children(updated);
             if let Some(date) = date {
                 let date = caption(date);
                 trailing = trailing.child(if hovers && has_buttons {
@@ -2261,15 +2423,21 @@ impl RustZone {
             files_list = files_list.child(caption(match files_tab {
                 0 => "No matching course content.",
                 1 => "Course items you open will appear here.",
+                3 => "Course items you complete will appear here.",
                 _ => "Star an item in Content to pin it here.",
             }));
         }
 
-        let header = row().w_full().px(10.).items_center().justify_between();
+        let header = row()
+            .key("dash/content-head")
+            .w_full()
+            .px(10.)
+            .items_center()
+            .justify_between();
         let header = if is_narrow {
             header.gap(4.)
         } else {
-            header.gap(10.).flex_wrap()
+            header.gap(10.)
         };
         let header = header
             .child(
@@ -2279,15 +2447,11 @@ impl RustZone {
                     self.dashboard_filter
                         .as_deref()
                         .map(super::course::kind_label)
-                        .unwrap_or(if viewport_w < 380. {
-                            "All"
-                        } else {
-                            "All content"
-                        }),
+                        .unwrap_or(if is_tight { "All" } else { "All content" }),
                     self.dashboard_filter_open,
                 )
-                .px(if is_narrow { 6. } else { 12. })
-                .gap(if is_narrow { 4. } else { 8. })
+                .px(if is_narrow || is_tight { 6. } else { 12. })
+                .gap(if is_narrow || is_tight { 4. } else { 8. })
                 .min_w(0.)
                 .focusable(true)
                 .on_press(|s: &mut RustZone| s.dashboard_filter_open = !s.dashboard_filter_open),
@@ -2299,7 +2463,8 @@ impl RustZone {
                     .gap(if is_narrow { 2. } else { 4. })
                     .child(files_tab_btn(0, "file_text", "New"))
                     .child(files_tab_btn(1, "clock", "Recent"))
-                    .child(files_tab_btn(2, "star", "Pinned")),
+                    .child(files_tab_btn(2, "star", "Pinned"))
+                    .child(files_tab_btn(3, "clipboard-check", "Done")),
             );
         let files_panel =
             section_card_inset(header, vec![files_list], if is_narrow { 2. } else { 10. });
@@ -2384,21 +2549,7 @@ impl RustZone {
         let news_panel = section_card(heading, vec![news_list]);
 
         // ── Responsive layout: 2-column on wide, clean stack on narrow/half ──
-        let pad_x = if is_narrow { 18.0 } else { 32.0 };
-
-        let content = if is_wide {
-            let avail_w = (viewport_w - pad_x * 2.0 - 20.0).max(600.0);
-            let (left_w, _right_w, splitter) = crate::layout::two_pane_horizontal_splitter(
-                "split/dashboard",
-                crate::layout::SplitterStyle::Gap,
-                avail_w,
-                self.state.dashboard_split,
-                0.64,
-                420.0,
-                280.0,
-                |s| s.state.dashboard_split,
-                |s, r| s.state.dashboard_split = r,
-            );
+        let content = if let Some((left_w, splitter)) = split {
             row()
                 .w_full()
                 .items_stretch()

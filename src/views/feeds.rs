@@ -605,7 +605,9 @@ impl RustZone {
             let completed = self
                 .content_cache
                 .get(&course.id)
-                .map_or((0, 0), |t| t.completion(&self.state.completed_topics));
+                .map(|t| t.completion(&self.state.completed_topics))
+                .or_else(|| self.account.progress.get(&course.id).copied())
+                .unwrap_or_default();
             index
                 .course_stats
                 .insert(course.id, (completed, self.course_avg_grade(course.id)));
@@ -615,6 +617,17 @@ impl RustZone {
                     title: course.title().into(),
                     search: course.title().to_lowercase(),
                     academic: course.year().is_some(),
+                },
+            );
+        }
+
+        if let Some(organization) = &self.account.organization {
+            index.labels.insert(
+                organization.id,
+                CourseLabel {
+                    title: organization.name.as_str().into(),
+                    search: organization.name.to_lowercase(),
+                    academic: false,
                 },
             );
         }
@@ -1061,7 +1074,7 @@ impl RustZone {
     }
 
     /// Opens an announcement to read and marks it read.
-    pub(super) fn open_announcement(&mut self, cid: u64, id: u64) {
+    pub(crate) fn open_announcement(&mut self, cid: u64, id: u64) {
         self.state.seen_announcements.insert(id);
         #[cfg(not(test))]
         self.state.save();
@@ -1073,11 +1086,19 @@ impl RustZone {
         else {
             return;
         };
-        self.read_announcement(
-            item.title.clone(),
-            item.body.html.clone(),
-            format!("/d2l/home/{cid}"),
-        );
+        let html = if item.body.html.is_empty() {
+            (item.body.text)
+                .replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('\n', "<br>")
+        } else {
+            item.body.html.clone()
+        };
+        let files = self.news_files(cid, item);
+        self.read_announcement(item.title.clone(), html, format!("/d2l/home/{cid}"));
+        if let Some(reader) = &mut self.reader {
+            reader.attachments = files;
+        }
     }
 
     pub fn deadlines_view(&self, is_mobile: bool, viewport_w: f32) -> El {
@@ -1462,6 +1483,15 @@ impl RustZone {
                 .font(font_ui(11.5, 400.0))
                 .color(tint(p.foreground, 0x88)),
         );
+        if !item.attachments.is_empty() {
+            let count = item.attachments.len();
+            let label = format!("{count} attachment{}", if count == 1 { "" } else { "s" });
+            side = side.child(el().label(label.clone()).help(label).child(icon(
+                "paperclip",
+                13.0,
+                tint(p.foreground, 0x88),
+            )));
+        }
         if unread {
             side = side.child(
                 el().size(8.0, 8.0)
@@ -1927,12 +1957,13 @@ impl RustZone {
         let any = !years.is_empty();
         for (n, (std::cmp::Reverse(year), modules)) in years.into_iter().enumerate() {
             let open = !q.is_empty() || self.grade_years_open.get(&year).copied().unwrap_or(n == 0);
-            let results: Vec<f64> = modules
+            let results: Vec<Option<f64>> = modules
                 .iter()
-                .filter_map(|(course, _)| module_result(&self.grades_cache[&course.id]))
+                .map(|(course, _)| self.course_result(course.id, &self.grades_cache[&course.id]))
                 .collect();
+            let marked = results.iter().flatten().count();
             let average =
-                (!results.is_empty()).then(|| results.iter().sum::<f64>() / results.len() as f64);
+                (marked > 0).then(|| results.iter().flatten().sum::<f64>() / marked as f64);
             let label = year.map_or_else(|| "Other".to_owned(), |y| y.to_string());
             let mut heading = row()
                 .key(format!("grades/year-{label}"))
@@ -1985,7 +2016,7 @@ impl RustZone {
             }
             let mut section = col().w_full().gap(10.0).child(motion::interactive(heading));
             if open {
-                section = section.child(self.year_grades(modules, &index, page_w));
+                section = section.child(self.year_grades(modules, &results, &index, page_w));
             }
             sections = sections.child(section);
         }
@@ -2024,6 +2055,7 @@ impl RustZone {
     fn year_grades(
         &self,
         modules: Vec<(&crate::api::Course, Vec<usize>)>,
+        results: &[Option<f64>],
         index: &Arc<FeedIndex>,
         width: f32,
     ) -> El {
@@ -2056,7 +2088,7 @@ impl RustZone {
             .fill(rgb(p.panel))
             .border(1.0, divider_subtle())
             .clip_rounded(r_lg());
-        for (n, (course, shown)) in modules.into_iter().enumerate() {
+        for (n, ((course, shown), result_pct)) in modules.into_iter().zip(results).enumerate() {
             let cid = course.id;
             let open = course.clone();
             let title = motion::interactive(
@@ -2100,7 +2132,7 @@ impl RustZone {
                 .pr(12.0)
                 .items_center()
                 .justify_end();
-            if let Some(percent) = module_result(&self.grades_cache[&cid]) {
+            if let Some(percent) = *result_pct {
                 result = result.help("Module result").child(
                     text(format!("{}%", (percent * 10.0).round() / 10.0))
                         .font(font_ui(17.0, 700.0))
@@ -2249,7 +2281,7 @@ fn grade_color(ratio: f64) -> u32 {
 
 /// LearningZone lists a module's overall mark among its work, under the name SAP.
 fn is_overall(grade: &crate::api::GradeValue) -> bool {
-    grade.grade_object_name.trim().eq_ignore_ascii_case("sap") && grade.ratio().is_some()
+    crate::grade_calc::is_overall_name(&grade.grade_object_name) && grade.ratio().is_some()
 }
 
 /// A module's overall mark as a percentage, or the mean of its marks without one.
@@ -2257,8 +2289,21 @@ pub(super) fn module_result(grades: &[crate::api::GradeValue]) -> Option<f64> {
     if let Some(overall) = grades.iter().find(|g| is_overall(g)) {
         return overall.ratio().map(|r| r * 100.0);
     }
-    let marks: Vec<f64> = grades.iter().filter_map(|g| g.ratio()).collect();
+    let work = grades.iter().filter(|g| !g.is_total());
+    let marks: Vec<f64> = work.filter_map(|g| g.ratio()).collect();
     (!marks.is_empty()).then(|| marks.iter().sum::<f64>() / marks.len() as f64 * 100.0)
+}
+
+impl RustZone {
+    /// A module's mark by its gradebook's weights, or from the marks alone without one.
+    pub(super) fn course_result(
+        &self,
+        course: u64,
+        grades: &[crate::api::GradeValue],
+    ) -> Option<f64> {
+        crate::grade_calc::course_mark(grades, self.grade_schemes.get(&course))
+            .or_else(|| module_result(grades))
+    }
 }
 
 /// The marks earned, such as 45/50, unless the grade is a word or a letter.
@@ -2690,6 +2735,7 @@ mod deadline_layout_tests {
             weighted_numerator: None,
             weighted_denominator: None,
             comments: None,
+            grade_object_type: 0,
         }];
         let items = vec![
             make(10, "Early Undated", None, None),

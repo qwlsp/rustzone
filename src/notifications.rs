@@ -44,7 +44,7 @@ fn topic_notice_time(t: &crate::api::Topic) -> Option<i64> {
         .and_then(api::parse_iso_unix)
         .filter(|&ts| ts > 0)
 }
-fn visit_visible_topics<'a>(
+pub(crate) fn visit_visible_topics<'a>(
     mods: &'a [crate::api::Module],
     f: &mut impl FnMut(&'a crate::api::Topic) -> bool,
 ) -> bool {
@@ -147,7 +147,7 @@ impl RustZone {
         let lead = self.state.reminder_window();
         let mut expires = i64::MAX;
         let mut out = Vec::new();
-        for course in &self.courses {
+        for course in self.news_sources() {
             let cid = course.id;
             let course = course.title();
             for d in self.deadlines_cache.get(&cid).into_iter().flatten() {
@@ -169,6 +169,9 @@ impl RustZone {
                 let (kind, glyph, prefix) = match d.kind {
                     DeadlineKind::Assignment => ("Assignment", "file_text", "Due"),
                     DeadlineKind::Quiz => ("Quiz", "clipboard-check", "Due"),
+                    DeadlineKind::Event if d.is_checklist() => {
+                        ("Checklist", "clipboard-check", "Due")
+                    }
                     DeadlineKind::Event => ("Event", "calendar", "Starts"),
                 };
                 let when = format!("{prefix} {}", crate::views::feeds::format_compact_due(iso));
@@ -272,20 +275,22 @@ impl RustZone {
             }
             if let Some(toc) = self.content_cache.get(&cid) {
                 visit_visible_topics(&toc.modules, &mut |t| {
-                    if self.state.updated_files.contains(&t.topic_id) {
-                        return true;
-                    }
                     let Some(time) = topic_notice_time(t) else {
                         return true;
                     };
+                    let updated = self.state.file_updated(t);
                     out.push(Notice {
                         reminder: None,
                         key: format!("content/{cid}/{}/{time}", t.topic_id),
                         course: course.to_owned(),
                         cid,
                         title: t.title.clone(),
-                        kind: "Content added",
-                        glyph: "file_text",
+                        kind: if updated {
+                            "File updated"
+                        } else {
+                            "Content added"
+                        },
+                        glyph: if updated { "edit" } else { "file_text" },
                         score: None,
                         time,
                         news: None,
@@ -294,42 +299,6 @@ impl RustZone {
                     });
                     true
                 });
-            }
-            if !self.state.updated_files.is_empty()
-                && let Some(toc) = self.content_cache.get(&cid)
-            {
-                fn collect_updated(
-                    mods: &[crate::api::Module],
-                    updated: &std::collections::HashSet<u64>,
-                    found: &mut Vec<(u64, String)>,
-                ) {
-                    for m in mods {
-                        for t in &m.topics {
-                            if updated.contains(&t.topic_id) {
-                                found.push((t.topic_id, t.title.clone()));
-                            }
-                        }
-                        collect_updated(&m.modules, updated, found);
-                    }
-                }
-                let mut changed = Vec::new();
-                collect_updated(&toc.modules, &self.state.updated_files, &mut changed);
-                for (tid, title) in changed {
-                    out.push(Notice {
-                        reminder: None,
-                        key: format!("file-updated/{cid}/{tid}"),
-                        course: course.to_owned(),
-                        cid,
-                        title,
-                        score: Some("Updated".into()),
-                        kind: "File changed",
-                        glyph: "file_text",
-                        target: Some((CourseTab::Files, format!("updated/{tid}"))),
-                        time: now,
-                        news: None,
-                        topic: None,
-                    });
-                }
             }
         }
         out.sort_by_key(|n| std::cmp::Reverse(n.time));
@@ -365,7 +334,7 @@ impl RustZone {
         let lead = self.state.reminder_window();
         let mut expires = i64::MAX;
         let mut value = false;
-        'scan: for course in &self.courses {
+        'scan: for course in self.news_sources() {
             let cid = course.id;
             for n in self
                 .news_cache
@@ -436,9 +405,6 @@ impl RustZone {
             if let Some(toc) = self.content_cache.get(&cid) {
                 let mut found = false;
                 visit_visible_topics(&toc.modules, &mut |t| {
-                    if self.state.updated_files.contains(&t.topic_id) {
-                        return true;
-                    }
                     let Some(time) = topic_notice_time(t) else {
                         return true;
                     };
@@ -688,23 +654,7 @@ impl RustZone {
                             tx.scroll_into_view(anchor.clone());
                         }
                     } else if let Some(id) = news {
-                        let html = s
-                            .news_cache
-                            .get(&cid)
-                            .and_then(|list| list.iter().find(|n| n.id == id))
-                            .map(|n| {
-                                if n.body.html.is_empty() {
-                                    n.body
-                                        .text
-                                        .replace('&', "&amp;")
-                                        .replace('<', "&lt;")
-                                        .replace('\n', "<br>")
-                                } else {
-                                    n.body.html.clone()
-                                }
-                            })
-                            .unwrap_or_default();
-                        s.read_announcement(title.clone(), html, format!("/d2l/home/{cid}"));
+                        s.open_announcement(cid, id);
                     }
                 });
             rows = rows.child(crate::motion::interactive_row(item_row));

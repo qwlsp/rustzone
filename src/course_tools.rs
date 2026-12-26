@@ -688,6 +688,15 @@ impl RustZone {
                     rich(&r["Message"])
                 ),
                 Members(_) => r["Members"].as_str().unwrap_or("").into(),
+                Items(_) => {
+                    let due = r["DueDate"]
+                        .as_str()
+                        .filter(|due| !due.trim().is_empty())
+                        .map(|due| format!("Due {}", crate::api::format_iso_short(due)));
+                    let about = Some(rich(&r["Description"])).filter(|s| !s.trim().is_empty());
+                    let lines: Vec<_> = due.into_iter().chain(about).collect();
+                    lines.join("\n")
+                }
                 _ => rich(&r["Description"]),
             };
             let mut card = col()
