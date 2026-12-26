@@ -280,6 +280,7 @@
         else fall(t);
       }
       Engine.update(engine, STEP);
+      settle(home);
     }
 
     function render(alpha = 1) {
@@ -302,8 +303,32 @@
         acc -= STEP;
       }
       render(acc / STEP);
+      running = calm < 40;
+      if (running) requestAnimationFrame(frame);
+    }
+
+    // Once every tile has come to rest there is nothing to work out, so the
+    // loop stops until something can move them again.
+    let running = true;
+    let calm = 0;
+    function wake() {
+      calm = 0;
+      if (running) return;
+      running = true;
+      last = performance.now();
+      acc = 0;
       requestAnimationFrame(frame);
     }
+    function settle(home) {
+      const moved = home || grab || tiles.some(({ body: b, prev: p }) =>
+        Math.abs(b.position.x - p.x) + Math.abs(b.position.y - p.y) > 0.08 || Math.abs(b.angle - p.angle) > 0.001);
+      calm = moved ? 0 : calm + 1;
+    }
+    addEventListener("scroll", () => {
+      if (running) return;
+      const onFloor = () => tiles.some((t) => t.body.bounds.max.y > floorTop - 6);
+      if (atHome() !== wasHome || (viewportFloor() > floorTop && onFloor())) wake();
+    }, { passive: true });
 
     /* --- dragging --- */
 
@@ -325,6 +350,7 @@
       if (!atHome()) b.collisionFilter.mask = TILE | SOLID;
       Composite.add(world, constraint);
       grab = { constraint, tile: t };
+      wake();
 
       const move = (ev) => {
         if (grab) grab.constraint.pointA = { x: ev.pageX, y: ev.pageY };
@@ -369,6 +395,7 @@
         buildStatics();
         if (W !== lastW) buildTiles();
         lastW = W;
+        wake();
       }, 150);
     }).observe(document.body);
   }
@@ -387,7 +414,7 @@
     expand.setAttribute("aria-label", "Enlarge " + image.alt);
     expand.addEventListener("click", () => {
       viewer.querySelector("#viewer-title").textContent = image.alt;
-      preview.src = image.src;
+      preview.src = matchMedia("(prefers-color-scheme: dark)").matches ? image.dataset.fullDark : image.dataset.full;
       zoom.setAttribute("aria-pressed", "false");
       viewer.showModal();
     });

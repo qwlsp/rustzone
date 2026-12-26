@@ -7135,6 +7135,16 @@ fn demo_scene_populate(s: &mut RustZone) {
             image_url: String::new(),
         },
     ];
+    // Pictures for website screenshots: course-101.png and so on.
+    #[cfg(debug_assertions)]
+    if let Some(dir) = std::env::var_os("RUSTZONE_DEMO_COURSE_IMAGES").map(PathBuf::from) {
+        for c in &s.courses {
+            let path = dir.join(format!("course-{}.png", c.id));
+            if path.is_file() {
+                s.images.insert(c.id, path);
+            }
+        }
+    }
     s.year = Some(2026);
     s.state.pinned_courses = vec![101];
     s.state.recent_topics = vec![

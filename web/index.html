@@ -8,14 +8,17 @@
   <meta property="og:title" content="RustZone | LearningZone, finally fast">
   <meta property="og:description" content="A native Brightspace client for students and lecturers, written in Rust.">
   <meta property="og:image" content="assets/desktop.webp">
-  <meta name="theme-color" content="#101010">
+  <meta name="theme-color" content="#eef0f3" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#151618" media="(prefers-color-scheme: dark)">
   <link rel="icon" href="assets/logo.svg" type="image/svg+xml">
-  <link rel="preconnect" href="https://rsms.me">
-  <link rel="stylesheet" href="https://rsms.me/inter/inter.css">
   <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Caveat:wght@600&display=swap">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Caveat:wght@600&family=Schibsted+Grotesk:wght@400..800&display=swap">
   <link rel="stylesheet" href="style.css">
-  <script>document.documentElement.classList.add("js")</script>
+  <script>
+    document.documentElement.classList.add("js");
+    if (/Linux|X11/i.test(navigator.userAgent) && !/Android|CrOS/i.test(navigator.userAgent)) document.documentElement.classList.add("linux");
+  </script>
 </head>
 <body>
   <nav class="nav">
@@ -58,7 +61,7 @@
 
       <div class="hero-stage">
         <figure class="shot shot-desktop" data-solid>
-          <img src="assets/desktop.webp" alt="RustZone dashboard with courses, files and calendar" width="1440" height="940">
+          <picture><source srcset="assets/dark/desktop-small.webp 1440w, assets/dark/desktop.webp 2880w" sizes="(max-width: 900px) 130vw, 74vw" media="(prefers-color-scheme: dark)"><img src="assets/desktop.webp" srcset="assets/desktop-small.webp 1440w, assets/desktop.webp 2880w" sizes="(max-width: 900px) 130vw, 74vw" alt="RustZone dashboard with courses, files and calendar" width="1440" height="940" decoding="async" data-full="assets/desktop.webp" data-full-dark="assets/dark/desktop.webp"></picture>
         </figure>
         <figure class="shot shot-phone" data-solid>
           <div class="phone">
@@ -73,7 +76,7 @@
                   <svg viewBox="0 0 27 12"><rect x=".5" y=".5" width="23" height="11" rx="3.5" fill="none" stroke="currentColor" opacity=".4"/><rect x="2" y="2" width="17" height="8" rx="2"/><path d="M25 4v4c.8-.3 1.3-1.1 1.3-2S25.8 4.3 25 4Z" opacity=".4"/></svg>
                 </span>
               </div>
-              <img src="assets/phone.webp" alt="RustZone on Android" width="390" height="800">
+              <picture><source srcset="assets/dark/phone-small.webp 585w, assets/dark/phone.webp 1170w" sizes="(max-width: 900px) 50vw, 18vw" media="(prefers-color-scheme: dark)"><img src="assets/phone.webp" srcset="assets/phone-small.webp 585w, assets/phone.webp 1170w" sizes="(max-width: 900px) 50vw, 18vw" alt="RustZone on Android" width="390" height="800" decoding="async" data-full="assets/phone.webp" data-full-dark="assets/dark/phone.webp"></picture>
               <span class="home-bar"></span>
             </div>
           </div>
@@ -104,9 +107,9 @@
 
     <!-- FILE TYPES -->
     <section class="section formats" id="viewers">
-      <p class="eyebrow">Built-in viewers</p>
-      <h2>Open course files in RustZone.</h2>
-      <p class="lead">Read PDFs, Word documents and slides. View spreadsheets, HTML and code, browse ZIP archives or watch videos.</p>
+      <p class="eyebrow" data-solid>Built-in viewers</p>
+      <h2 data-solid>Open course files in RustZone.</h2>
+      <p class="lead" data-solid>Read PDFs, Word documents and slides. View spreadsheets, HTML and code, browse ZIP archives or watch videos.</p>
 
       <div class="bento viewers-bento">
         <article class="card card-third" data-solid>
@@ -114,106 +117,127 @@
             <h3>PDFs &amp; Word docs</h3>
             <p>Crisp vector text, coloured highlights, page navigation, zoom and search without leaving the app.</p>
           </div>
-          <div class="card-shot"><img src="assets/viewers/pdf.webp" alt="Built-in PDF and Word document viewer" width="1280" height="800" loading="lazy"></div>
+          <div class="card-shot"><picture><source srcset="assets/dark/viewers/pdf-small.webp 1280w, assets/dark/viewers/pdf.webp 2560w" sizes="(max-width: 700px) 100vw, (min-width: 1700px) 32vw, 48vw" media="(prefers-color-scheme: dark)"><img src="assets/viewers/pdf.webp" srcset="assets/viewers/pdf-small.webp 1280w, assets/viewers/pdf.webp 2560w" sizes="(max-width: 700px) 100vw, (min-width: 1700px) 32vw, 48vw" alt="Built-in PDF and Word document viewer" width="1280" height="800" loading="lazy" decoding="async" data-full="assets/viewers/pdf.webp" data-full-dark="assets/dark/viewers/pdf.webp"></picture></div>
         </article>
         <article class="card card-third" data-solid>
           <div class="card-text">
             <h3>Lecture slides</h3>
             <p>Flip through PowerPoint decks natively with instant slide rendering.</p>
           </div>
-          <div class="card-shot"><img src="assets/viewers/slides.webp" alt="Built-in PowerPoint slide deck viewer" width="1280" height="800" loading="lazy"></div>
+          <div class="card-shot"><picture><source srcset="assets/dark/viewers/slides-small.webp 1280w, assets/dark/viewers/slides.webp 2560w" sizes="(max-width: 700px) 100vw, (min-width: 1700px) 32vw, 48vw" media="(prefers-color-scheme: dark)"><img src="assets/viewers/slides.webp" srcset="assets/viewers/slides-small.webp 1280w, assets/viewers/slides.webp 2560w" sizes="(max-width: 700px) 100vw, (min-width: 1700px) 32vw, 48vw" alt="Built-in PowerPoint slide deck viewer" width="1280" height="800" loading="lazy" decoding="async" data-full="assets/viewers/slides.webp" data-full-dark="assets/dark/viewers/slides.webp"></picture></div>
         </article>
         <article class="card card-third" data-solid>
           <div class="card-text">
             <h3>Spreadsheets</h3>
             <p>Inspect multi-sheet workbooks and lab data in a fast tabbed grid.</p>
           </div>
-          <div class="card-shot"><img src="assets/viewers/sheet.webp" alt="Built-in tabbed spreadsheet viewer" width="1280" height="800" loading="lazy"></div>
+          <div class="card-shot"><picture><source srcset="assets/dark/viewers/sheet-small.webp 1280w, assets/dark/viewers/sheet.webp 2560w" sizes="(max-width: 700px) 100vw, (min-width: 1700px) 32vw, 48vw" media="(prefers-color-scheme: dark)"><img src="assets/viewers/sheet.webp" srcset="assets/viewers/sheet-small.webp 1280w, assets/viewers/sheet.webp 2560w" sizes="(max-width: 700px) 100vw, (min-width: 1700px) 32vw, 48vw" alt="Built-in tabbed spreadsheet viewer" width="1280" height="800" loading="lazy" decoding="async" data-full="assets/viewers/sheet.webp" data-full-dark="assets/dark/viewers/sheet.webp"></picture></div>
         </article>
         <article class="card card-third" data-solid>
           <div class="card-text">
             <h3>HTML lecture pages</h3>
             <p>Clean reader view with a live outline sidebar, callouts and copyable code.</p>
           </div>
-          <div class="card-shot"><img src="assets/viewers/html.webp" alt="Built-in HTML page reader with outline sidebar" width="1280" height="800" loading="lazy"></div>
+          <div class="card-shot"><picture><source srcset="assets/dark/viewers/html-small.webp 1280w, assets/dark/viewers/html.webp 2560w" sizes="(max-width: 700px) 100vw, (min-width: 1700px) 32vw, 48vw" media="(prefers-color-scheme: dark)"><img src="assets/viewers/html.webp" srcset="assets/viewers/html-small.webp 1280w, assets/viewers/html.webp 2560w" sizes="(max-width: 700px) 100vw, (min-width: 1700px) 32vw, 48vw" alt="Built-in HTML page reader with outline sidebar" width="1280" height="800" loading="lazy" decoding="async" data-full="assets/viewers/html.webp" data-full-dark="assets/dark/viewers/html.webp"></picture></div>
         </article>
         <article class="card card-third" data-solid>
           <div class="card-text">
             <h3>Source code</h3>
             <p>Syntax-highlighted code viewer with line wrap and one-click copy.</p>
           </div>
-          <div class="card-shot"><img src="assets/viewers/code.webp" alt="Built-in syntax-highlighted code viewer" width="1280" height="800" loading="lazy"></div>
+          <div class="card-shot"><picture><source srcset="assets/dark/viewers/code-small.webp 1280w, assets/dark/viewers/code.webp 2560w" sizes="(max-width: 700px) 100vw, (min-width: 1700px) 32vw, 48vw" media="(prefers-color-scheme: dark)"><img src="assets/viewers/code.webp" srcset="assets/viewers/code-small.webp 1280w, assets/viewers/code.webp 2560w" sizes="(max-width: 700px) 100vw, (min-width: 1700px) 32vw, 48vw" alt="Built-in syntax-highlighted code viewer" width="1280" height="800" loading="lazy" decoding="async" data-full="assets/viewers/code.webp" data-full-dark="assets/dark/viewers/code.webp"></picture></div>
         </article>
         <article class="card card-third" data-solid>
           <div class="card-text">
             <h3>ZIP archives</h3>
             <p>Browse folders, preview files inside archives or extract everything at once.</p>
           </div>
-          <div class="card-shot"><img src="assets/viewers/zip.webp" alt="Built-in ZIP archive browser" width="1280" height="800" loading="lazy"></div>
+          <div class="card-shot"><picture><source srcset="assets/dark/viewers/zip-small.webp 1280w, assets/dark/viewers/zip.webp 2560w" sizes="(max-width: 700px) 100vw, (min-width: 1700px) 32vw, 48vw" media="(prefers-color-scheme: dark)"><img src="assets/viewers/zip.webp" srcset="assets/viewers/zip-small.webp 1280w, assets/viewers/zip.webp 2560w" sizes="(max-width: 700px) 100vw, (min-width: 1700px) 32vw, 48vw" alt="Built-in ZIP archive browser" width="1280" height="800" loading="lazy" decoding="async" data-full="assets/viewers/zip.webp" data-full-dark="assets/dark/viewers/zip.webp"></picture></div>
         </article>
       </div>
     </section>
 
     <!-- FEATURES -->
     <section class="section" id="features">
-      <p class="eyebrow">For students</p>
-      <h2>Everything LearningZone does.<br><span class="dim">None of the waiting.</span></h2>
+      <p class="eyebrow" data-solid>For students</p>
+      <h2 data-solid>Everything LearningZone does.<br><span class="dim">None of the waiting.</span></h2>
       <div class="bento">
         <article class="card card-wide" data-solid>
           <div class="card-text">
             <h3><kbd>Ctrl</kbd><kbd>K</kbd> Jump anywhere</h3>
-            <p>One search box for every course, file, deadline, command and theme — plus ranked search inside course files.</p>
+            <p>One search box for every course, file, deadline, command and theme. It ranks matches inside course files too.</p>
           </div>
-          <div class="card-shot shot-palette"><img src="assets/features/palette.png" alt="Quick Jump search palette" loading="lazy"></div>
+          <div class="card-shot shot-palette"><picture><source srcset="assets/dark/features/palette-small.webp 1280w, assets/dark/features/palette.webp 2560w" sizes="(max-width: 900px) 140vw, 60vw" media="(prefers-color-scheme: dark)"><img src="assets/features/palette.png" srcset="assets/features/palette-small.webp 1280w, assets/features/palette.png 2560w" sizes="(max-width: 900px) 140vw, 60vw" alt="Quick Jump search palette" loading="lazy" decoding="async" data-full="assets/features/palette.png" data-full-dark="assets/dark/features/palette.webp"></picture></div>
         </article>
         <article class="card card-tall" data-solid>
           <div class="card-text">
             <h3>Nothing slips by</h3>
             <p>Announcements, new content and grades land in one feed, with desktop notifications.</p>
           </div>
-          <div class="card-shot shot-notifications"><img src="assets/features/notifications.png" alt="Notifications panel" loading="lazy"></div>
+          <div class="card-shot shot-notifications"><picture><source srcset="assets/dark/features/notifications-small.webp 1280w, assets/dark/features/notifications.webp 2560w" sizes="(max-width: 900px) 140vw, 60vw" media="(prefers-color-scheme: dark)"><img src="assets/features/notifications.png" srcset="assets/features/notifications-small.webp 1280w, assets/features/notifications.png 2560w" sizes="(max-width: 900px) 140vw, 60vw" alt="Notifications panel" loading="lazy" decoding="async" data-full="assets/features/notifications.png" data-full-dark="assets/dark/features/notifications.webp"></picture></div>
         </article>
         <article class="card card-quiz" data-solid>
           <div class="card-text">
             <h3>Take quizzes</h3>
             <p>Timer, autosave, drag-to-order answers and flagged questions, without the page reloading on you.</p>
           </div>
-          <div class="card-shot"><img src="assets/features/quiz.webp" alt="Quiz in progress" loading="lazy"></div>
+          <div class="card-shot"><picture><source srcset="assets/dark/features/quiz-small.webp 1280w, assets/dark/features/quiz.webp 2560w" sizes="(max-width: 700px) 100vw, (min-width: 1700px) 32vw, 48vw" media="(prefers-color-scheme: dark)"><img src="assets/features/quiz.webp" srcset="assets/features/quiz-small.webp 1280w, assets/features/quiz.webp 2560w" sizes="(max-width: 700px) 100vw, (min-width: 1700px) 32vw, 48vw" alt="Quiz in progress" loading="lazy" decoding="async" data-full="assets/features/quiz.webp" data-full-dark="assets/dark/features/quiz.webp"></picture></div>
         </article>
         <article class="card card-rubric" data-solid>
           <div class="card-text">
             <h3>See exactly where the marks went</h3>
-            <p>Rubrics, scores and feedback for every assignment, laid out so you can actually read them.</p>
+            <p>Rubrics, scores, Turnitin similarity and feedback for every assignment, laid out so you can actually read them.</p>
           </div>
-          <div class="card-shot"><img src="assets/features/rubric.webp" alt="Assignment rubric with scores" loading="lazy"></div>
+          <div class="card-shot"><picture><source srcset="assets/dark/features/rubric-small.webp 1280w, assets/dark/features/rubric.webp 2560w" sizes="(max-width: 700px) 100vw, (min-width: 1700px) 32vw, 48vw" media="(prefers-color-scheme: dark)"><img src="assets/features/rubric.webp" srcset="assets/features/rubric-small.webp 1280w, assets/features/rubric.webp 2560w" sizes="(max-width: 700px) 100vw, (min-width: 1700px) 32vw, 48vw" alt="Assignment rubric with scores" loading="lazy" decoding="async" data-full="assets/features/rubric.webp" data-full-dark="assets/dark/features/rubric.webp"></picture></div>
         </article>
         <article class="card card-report" data-solid>
           <div class="card-text">
-            <h3>Submit and check Turnitin</h3>
-            <p>Hand in work, see your submission history, due dates and similarity score on one page.</p>
+            <h3>Hand in work, watch it land</h3>
+            <p>See each file upload, then find your submission history, feedback and Turnitin similarity on the same page.</p>
           </div>
-          <div class="card-shot"><img src="assets/features/report.webp" alt="Assignment submission with Turnitin score" loading="lazy"></div>
+          <div class="card-shot"><picture><source srcset="assets/dark/features/report-small.webp 1280w, assets/dark/features/report.webp 2560w" sizes="(max-width: 700px) 100vw, (min-width: 1700px) 32vw, 48vw" media="(prefers-color-scheme: dark)"><img src="assets/features/report.webp" srcset="assets/features/report-small.webp 1280w, assets/features/report.webp 2560w" sizes="(max-width: 700px) 100vw, (min-width: 1700px) 32vw, 48vw" alt="Assignment submission uploading, with feedback and history" loading="lazy" decoding="async" data-full="assets/features/report.webp" data-full-dark="assets/dark/features/report.webp"></picture></div>
         </article>
         <article class="card card-settings" data-solid>
           <div class="card-text">
             <h3>Make it yours</h3>
             <p>A dozen themes, your own fonts and zoom from 50% to 250%.</p>
           </div>
-          <div class="card-shot shot-settings"><img src="assets/features/settings.png" alt="Appearance settings with themes" loading="lazy"></div>
+          <div class="card-shot shot-settings"><picture><source srcset="assets/dark/features/settings-small.webp 1280w, assets/dark/features/settings.webp 2560w" sizes="(max-width: 900px) 140vw, 60vw" media="(prefers-color-scheme: dark)"><img src="assets/features/settings.png" srcset="assets/features/settings-small.webp 1280w, assets/features/settings.png 2560w" sizes="(max-width: 900px) 140vw, 60vw" alt="Appearance settings with themes" loading="lazy" decoding="async" data-full="assets/features/settings.png" data-full-dark="assets/dark/features/settings.webp"></picture></div>
+        </article>
+        <article class="card card-third" data-solid>
+          <div class="card-text">
+            <h3>Know where you stand</h3>
+            <p>Averages, weights and feedback for the whole course, with every mark linked to its work.</p>
+          </div>
+          <div class="card-shot"><picture><source srcset="assets/dark/features/grades-small.webp 1280w, assets/dark/features/grades.webp 2560w" sizes="(max-width: 700px) 100vw, (min-width: 1700px) 32vw, 48vw" media="(prefers-color-scheme: dark)"><img src="assets/features/grades.webp" srcset="assets/features/grades-small.webp 1280w, assets/features/grades.webp 2560w" sizes="(max-width: 700px) 100vw, (min-width: 1700px) 32vw, 48vw" alt="Course grades with averages, weights and feedback" width="1280" height="800" loading="lazy" decoding="async" data-full="assets/features/grades.webp" data-full-dark="assets/dark/features/grades.webp"></picture></div>
+        </article>
+        <article class="card card-third" data-solid>
+          <div class="card-text">
+            <h3>Every file in one list</h3>
+            <p>Search, sort and download course files without digging through modules.</p>
+          </div>
+          <div class="card-shot"><picture><source srcset="assets/dark/features/files-small.webp 1280w, assets/dark/features/files.webp 2560w" sizes="(max-width: 700px) 100vw, (min-width: 1700px) 32vw, 48vw" media="(prefers-color-scheme: dark)"><img src="assets/features/files.webp" srcset="assets/features/files-small.webp 1280w, assets/features/files.webp 2560w" sizes="(max-width: 700px) 100vw, (min-width: 1700px) 32vw, 48vw" alt="Course files listed by module" width="1280" height="800" loading="lazy" decoding="async" data-full="assets/features/files.webp" data-full-dark="assets/dark/features/files.webp"></picture></div>
+        </article>
+        <article class="card card-third" data-solid>
+          <div class="card-text">
+            <h3>Follow each course</h3>
+            <p>Posts, open work, dates and announcements share one page.</p>
+          </div>
+          <div class="card-shot"><picture><source srcset="assets/dark/features/activity-small.webp 1280w, assets/dark/features/activity.webp 2560w" sizes="(max-width: 700px) 100vw, (min-width: 1700px) 32vw, 48vw" media="(prefers-color-scheme: dark)"><img src="assets/features/activity.webp" srcset="assets/features/activity-small.webp 1280w, assets/features/activity.webp 2560w" sizes="(max-width: 700px) 100vw, (min-width: 1700px) 32vw, 48vw" alt="Course activity with posts, open work and calendar" width="1280" height="800" loading="lazy" decoding="async" data-full="assets/features/activity.webp" data-full-dark="assets/dark/features/activity.webp"></picture></div>
         </article>
       </div>
 
       <div class="mini-grid">
         <div class="mini">
-          <svg viewBox="0 0 24 24" style="--c:#3ddc6b"><path d="M12 15V3"/><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m7 10 5 5 5-5"/></svg>
+          <svg viewBox="0 0 24 24"><path d="M12 15V3"/><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m7 10 5 5 5-5"/></svg>
           <div><h4>Works offline</h4><p>Sync whole courses before the train.</p></div>
         </div>
         <div class="mini">
-          <svg viewBox="0 0 24 24" style="--c:#5aa8ff"><path d="M8 2v3"/><path d="M16 2v3"/><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M3 9h18"/></svg>
+          <svg viewBox="0 0 24 24"><path d="M8 2v3"/><path d="M16 2v3"/><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M3 9h18"/></svg>
           <div><h4>Deadlines in your calendar</h4><p>Export everything to <code>.ics</code>.</p></div>
         </div>
         <div class="mini">
-          <svg viewBox="0 0 24 24" style="--c:#e6bf1e"><path d="M6 22a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h8a2.4 2.4 0 0 1 1.704.706l3.588 3.588A2.4 2.4 0 0 1 20 8v12a2 2 0 0 1-2 2z"/><path d="M14 2v5a1 1 0 0 0 1 1h5"/><path d="M10 9H8"/><path d="M16 13H8"/><path d="M16 17H8"/></svg>
+          <svg viewBox="0 0 24 24"><path d="M6 22a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h8a2.4 2.4 0 0 1 1.704.706l3.588 3.588A2.4 2.4 0 0 1 20 8v12a2 2 0 0 1-2 2z"/><path d="M14 2v5a1 1 0 0 0 1 1h5"/><path d="M10 9H8"/><path d="M16 13H8"/><path d="M16 17H8"/></svg>
           <div><h4>Notes per topic</h4><p>Markdown notes next to every lecture.</p></div>
         </div>
       </div>
@@ -223,8 +247,8 @@
     <section class="section" id="lecturers">
       <div class="split">
         <div class="split-copy">
-          <p class="eyebrow">For lecturers</p>
-          <h2>Teach from the same app.</h2>
+          <p class="eyebrow" data-solid>For lecturers</p>
+          <h2 data-solid>Teach from the same app.</h2>
           <p class="lead">Lecturer tools switch on automatically on courses where you teach.</p>
           <ul class="ticks">
             <li>Write lessons, announcements, assignments and quizzes</li>
@@ -234,7 +258,7 @@
           </ul>
         </div>
         <figure class="shot shot-lecturer" data-solid>
-          <img src="assets/lecturer.webp" alt="RustZone lecturer lesson authoring workspace" width="1280" height="800" loading="lazy">
+          <picture><source srcset="assets/dark/lecturer-small.webp 1280w, assets/dark/lecturer.webp 2560w" sizes="(max-width: 900px) 100vw, 55vw" media="(prefers-color-scheme: dark)"><img src="assets/lecturer.webp" srcset="assets/lecturer-small.webp 1280w, assets/lecturer.webp 2560w" sizes="(max-width: 900px) 100vw, 55vw" alt="RustZone lecturer lesson authoring workspace" width="1280" height="800" loading="lazy" decoding="async" data-full="assets/lecturer.webp" data-full-dark="assets/dark/lecturer.webp"></picture>
         </figure>
       </div>
 
@@ -244,28 +268,28 @@
             <h3>Build quizzes natively</h3>
             <p>Author multiple-choice, true/false, ordering and written questions with Markdown and instant preview.</p>
           </div>
-          <div class="card-shot"><img src="assets/lecturer/quiz.webp" alt="Lecturer quiz builder with Markdown question editor" width="1280" height="800" loading="lazy"></div>
+          <div class="card-shot"><picture><source srcset="assets/dark/lecturer/quiz-small.webp 1280w, assets/dark/lecturer/quiz.webp 2560w" sizes="(max-width: 700px) 100vw, (min-width: 1700px) 32vw, 48vw" media="(prefers-color-scheme: dark)"><img src="assets/lecturer/quiz.webp" srcset="assets/lecturer/quiz-small.webp 1280w, assets/lecturer/quiz.webp 2560w" sizes="(max-width: 700px) 100vw, (min-width: 1700px) 32vw, 48vw" alt="Lecturer quiz builder with Markdown question editor" width="1280" height="800" loading="lazy" decoding="async" data-full="assets/lecturer/quiz.webp" data-full-dark="assets/dark/lecturer/quiz.webp"></picture></div>
         </article>
         <article class="card card-half" data-solid>
           <div class="card-text">
             <h3>Grade without the click maze</h3>
             <p>Step through submissions with scores, reusable comment snippets, rubrics and feedback attachments.</p>
           </div>
-          <div class="card-shot"><img src="assets/lecturer/marking.webp" alt="Lecturer marking workspace with saved feedback snippets" width="1280" height="800" loading="lazy"></div>
+          <div class="card-shot"><picture><source srcset="assets/dark/lecturer/marking-small.webp 1280w, assets/dark/lecturer/marking.webp 2560w" sizes="(max-width: 700px) 100vw, (min-width: 1700px) 32vw, 48vw" media="(prefers-color-scheme: dark)"><img src="assets/lecturer/marking.webp" srcset="assets/lecturer/marking-small.webp 1280w, assets/lecturer/marking.webp 2560w" sizes="(max-width: 700px) 100vw, (min-width: 1700px) 32vw, 48vw" alt="Lecturer marking workspace with saved feedback snippets" width="1280" height="800" loading="lazy" decoding="async" data-full="assets/lecturer/marking.webp" data-full-dark="assets/dark/lecturer/marking.webp"></picture></div>
         </article>
         <article class="card card-half" data-solid>
           <div class="card-text">
             <h3>Control visibility &amp; release conditions</h3>
             <p>Edit modules, replace lesson files, schedule availability windows and manage release conditions.</p>
           </div>
-          <div class="card-shot"><img src="assets/lecturer/manage.webp" alt="Lecturer item management with availability and release conditions" width="1280" height="800" loading="lazy"></div>
+          <div class="card-shot"><picture><source srcset="assets/dark/lecturer/manage-small.webp 1280w, assets/dark/lecturer/manage.webp 2560w" sizes="(max-width: 700px) 100vw, (min-width: 1700px) 32vw, 48vw" media="(prefers-color-scheme: dark)"><img src="assets/lecturer/manage.webp" srcset="assets/lecturer/manage-small.webp 1280w, assets/lecturer/manage.webp 2560w" sizes="(max-width: 700px) 100vw, (min-width: 1700px) 32vw, 48vw" alt="Lecturer item management with availability and release conditions" width="1280" height="800" loading="lazy" decoding="async" data-full="assets/lecturer/manage.webp" data-full-dark="assets/dark/lecturer/manage.webp"></picture></div>
         </article>
         <article class="card card-half" data-solid>
           <div class="card-text">
             <h3>Spot at-risk students early</h3>
             <p>Surface missing submissions and low marks across the class at configurable thresholds.</p>
           </div>
-          <div class="card-shot"><img src="assets/lecturer/at-risk.webp" alt="Lecturer at-risk student overview" width="1280" height="800" loading="lazy"></div>
+          <div class="card-shot"><picture><source srcset="assets/dark/lecturer/at-risk-small.webp 1280w, assets/dark/lecturer/at-risk.webp 2560w" sizes="(max-width: 700px) 100vw, (min-width: 1700px) 32vw, 48vw" media="(prefers-color-scheme: dark)"><img src="assets/lecturer/at-risk.webp" srcset="assets/lecturer/at-risk-small.webp 1280w, assets/lecturer/at-risk.webp 2560w" sizes="(max-width: 700px) 100vw, (min-width: 1700px) 32vw, 48vw" alt="Lecturer at-risk student overview" width="1280" height="800" loading="lazy" decoding="async" data-full="assets/lecturer/at-risk.webp" data-full-dark="assets/dark/lecturer/at-risk.webp"></picture></div>
         </article>
       </div>
     </section>
@@ -307,6 +331,7 @@
     <button class="viewer-image" aria-label="Full resolution" aria-pressed="false"><img alt=""></button>
   </dialog>
 
+  <script src="shapes.js" defer></script>
   <script src="vendor/matter.min.js" defer></script>
   <script src="main.js" defer></script>
 </body>
