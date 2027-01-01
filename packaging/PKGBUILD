@@ -49,7 +49,7 @@ build() {
 
 check() {
     cd "$startdir/.."
-    cargo test --locked --release
+    cargo test --locked
 }
 
 package() {
