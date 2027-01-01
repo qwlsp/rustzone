@@ -2057,7 +2057,7 @@ impl RustZone {
         motion::interactive(
             row()
                 .key(format!("file-row/{tid}"))
-                .on_secondary_press_local(crate::context_menu::topic_handler(
+                .on_secondary_press_local(crate::context_menu::file_handler(
                     course_id,
                     Arc::clone(&r.topic),
                 ))
@@ -2259,6 +2259,10 @@ impl RustZone {
                 files = files.child(motion::interactive(
                     row()
                         .key(format!("post-att/{ix}/{aix}"))
+                        .on_secondary_press_local(crate::context_menu::post_file_handler(
+                            att.clone(),
+                        ))
+                        .has_popup(rune::HasPopup::Menu)
                         .role("button")
                         .label(&att.name)
                         .min_w(0.0)
@@ -2292,6 +2296,8 @@ impl RustZone {
 
         let mut item = row()
             .key(key)
+            .on_secondary_press_local(crate::context_menu::post_handler(course_id, ix))
+            .has_popup(rune::HasPopup::Menu)
             .w_full()
             .items_start()
             .gap(12.0)
@@ -2640,6 +2646,8 @@ impl RustZone {
             motion::interactive(
                 row()
                     .key(format!("course-dl/{key_prefix}/{ix}"))
+                    .on_secondary_press_local(crate::context_menu::deadline_handler(course_id, dl))
+                    .has_popup(rune::HasPopup::Menu)
                     .role("button")
                     .label(&dl.title)
                     .w_full()
@@ -3256,6 +3264,10 @@ impl RustZone {
                             motion::interactive(
                                 col()
                                     .key(format!("course-quiz/{id}"))
+                                    .on_secondary_press_local(crate::context_menu::quiz_handler(
+                                        course_id, id,
+                                    ))
+                                    .has_popup(rune::HasPopup::Menu)
                                     .w_full()
                                     .border_sides([1., 0., 0., 0.], divider_subtle())
                                     .hover_fill(rgb(palette().raised))

@@ -266,7 +266,7 @@ class RustZoneBridge private constructor(private val appContext: Context) {
         }
     }
 
-    /** Stores what the home screen widget shows and redraws it. An empty payload clears it. */
+    /** Stores what the home screen widgets show and redraws them. An empty payload clears it. */
     fun updateWidget(payload: String) = DeadlineWidget.store(appContext, payload)
 
     fun closePdfIfPath(path: String) {
@@ -347,6 +347,7 @@ class RustZoneBridge private constructor(private val appContext: Context) {
         @JvmStatic external fun nativeFlushWrites()
         @JvmStatic external fun nativeSync(job: Int)
         @JvmStatic external fun nativeStopSync(job: Int)
+        @JvmStatic external fun nativeOpenPage(page: String)
         @JvmStatic external fun nativeTrimMemory(level: Int)
         @JvmStatic external fun nativeSystemThemeChanged()
         private const val NOTIFICATION_CHANNEL_ID = "rustzone_updates"

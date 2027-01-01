@@ -248,10 +248,21 @@ struct DeadlineInfo {
     calendar: Option<(String, u32)>,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum GradeTarget {
+pub(crate) enum GradeTarget {
     Assignment(u64),
     Quiz(u64),
     Details,
+}
+
+/// A grade as its context menu needs it.
+pub(crate) struct GradeMenu {
+    pub course: u64,
+    pub key: String,
+    pub title: String,
+    pub score: String,
+    pub feedback: Option<String>,
+    pub target: GradeTarget,
+    pub expanded: bool,
 }
 
 pub(crate) struct GradeInfo {
@@ -310,15 +321,22 @@ impl GradeInfo {
             GradeTarget::Details => "View grade details",
         };
         let key = grade_key(grade).to_owned();
-        motion::interactive(item.cursor(Cursor::Pointer).help(hint).on_press(
-            move |s: &mut RustZone| match target {
-                GradeTarget::Assignment(id) => s.open_assignment(course_id, id, None),
-                GradeTarget::Quiz(id) => s.open_quiz(course_id, id),
-                GradeTarget::Details => {
-                    s.expanded_grade = (!expanded).then(|| (course_id, key.clone()));
-                }
-            },
-        ))
+        motion::interactive(
+            item.cursor(Cursor::Pointer)
+                .help(hint)
+                .on_secondary_press_local(crate::context_menu::grade_handler(
+                    course_id,
+                    key.clone(),
+                ))
+                .has_popup(rune::HasPopup::Menu)
+                .on_press(move |s: &mut RustZone| match target {
+                    GradeTarget::Assignment(id) => s.open_assignment(course_id, id, None),
+                    GradeTarget::Quiz(id) => s.open_quiz(course_id, id),
+                    GradeTarget::Details => {
+                        s.expanded_grade = (!expanded).then(|| (course_id, key.clone()));
+                    }
+                }),
+        )
     }
 }
 
@@ -570,6 +588,23 @@ fn standalone_topic(d: &Deadline, effective_ts: Option<i64>) -> Arc<Topic> {
 }
 
 impl RustZone {
+    pub(crate) fn grade_menu(&self, course: u64, key: &str) -> Option<GradeMenu> {
+        let grades = self.grades_cache.get(&course)?;
+        let pos = grades.iter().position(|g| grade_key(g) == key)?;
+        let grade = &grades[pos];
+        let index = self.feed_index();
+        let info = index.grades(course).get(pos)?;
+        Some(GradeMenu {
+            course,
+            key: key.to_owned(),
+            title: grade.grade_object_name.clone(),
+            score: grade.display_score(),
+            feedback: info.comment.clone(),
+            target: info.target,
+            expanded: info.expanded(self, course, grade),
+        })
+    }
+
     pub(super) fn deadline_action(cid: u64, d: &Deadline) -> impl Fn(&mut RustZone) + use<> {
         let (kind, id) = (d.kind, d.id);
         let url = (kind == DeadlineKind::Event).then(|| d.url.clone());
@@ -975,6 +1010,8 @@ impl RustZone {
                 .continuous_corners()
                 .hover_fill(rgb(p.raised))
                 .cursor(Cursor::Pointer)
+                .on_secondary_press_local(crate::context_menu::deadline_handler(cid, d))
+                .has_popup(rune::HasPopup::Menu)
                 .on_press(Self::deadline_action(cid, d))
                 .child(lead)
                 .child(lines)
@@ -1512,6 +1549,8 @@ impl RustZone {
                 .continuous_corners()
                 .hover_fill(rgb(p.raised))
                 .cursor(Cursor::Pointer)
+                .on_secondary_press_local(crate::context_menu::news_handler(cid, id))
+                .has_popup(rune::HasPopup::Menu)
                 .on_press(move |s: &mut RustZone| s.open_announcement(cid, id))
                 .child(self.course_thumb(cid, thumb_w, thumb_h))
                 .child(lines.child(super::courses::course_line(cname)))
@@ -2106,6 +2145,8 @@ impl RustZone {
                     .hover_fill(rgb(p.raised))
                     .cursor(Cursor::Pointer)
                     .help(course.label().to_owned())
+                    .on_secondary_press_local(crate::context_menu::course_handler(course.clone()))
+                    .has_popup(rune::HasPopup::Menu)
                     .on_press(move |s: &mut RustZone| {
                         s.open_course_at(open.clone(), crate::CourseTab::Grades);
                     })

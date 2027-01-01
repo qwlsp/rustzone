@@ -289,9 +289,15 @@ pub fn run(cookie: &Path, cancel: &Arc<AtomicBool>) -> Result<String> {
         state.notifications_enabled,
         true,
     );
+    let calendars = if cfg!(target_os = "android") {
+        crate::calendars::stored(problem.is_none(), cancel)
+    } else {
+        Vec::new()
+    };
     widget::publish(Some(&widget::payload(
         data.iter()
             .map(|d| (d.course, d.deadlines.unwrap_or_default())),
+        &calendars,
         now,
         !matches!(problem, Some(SessionError::Expired)),
         problem.is_none(),
@@ -340,6 +346,7 @@ impl RustZone {
         if self.schedule.remind_at.is_some_and(|at| at <= now) {
             self.check_alerts();
         }
+        self.refresh_calendars(false);
         if self.schedule.check_at <= now {
             self.schedule.check_at = now + INTERVAL;
             self.start_background_check();
@@ -431,16 +438,8 @@ impl RustZone {
             }))
             .collect();
         let batch = alerts::collect(now, &self.state, &data);
-        let payload = cfg!(target_os = "android").then(|| {
-            widget::payload(
-                data.iter()
-                    .map(|d| (d.course, d.deadlines.unwrap_or_default())),
-                now,
-                true,
-                !self.offline,
-            )
-        });
         drop(data);
+        let payload = self.widget_payload(!self.offline);
         self.schedule.remind_at = batch.next;
         let user = self.state.read_user;
         let enabled = self.state.notifications_enabled;
@@ -456,6 +455,29 @@ impl RustZone {
                 }
             }
         });
+    }
+
+    /// None until both deadlines and calendars are in, so that the widgets keep what they have.
+    fn widget_payload(&self, fresh: bool) -> Option<String> {
+        if !cfg!(target_os = "android") || !self.background_allowed() {
+            return None;
+        }
+        let calendars = self.loaded_calendars()?;
+        let courses = || {
+            current(&self.courses)
+                .chain(&self.account.organization)
+                .filter_map(|c| Some((c, self.deadlines_cache.get(&c.id)?.as_slice())))
+        };
+        courses().next()?;
+        let now = api::now_unix_secs();
+        Some(widget::payload(courses(), calendars, now, true, fresh))
+    }
+
+    /// Redraws the home screen widgets after a calendar changed.
+    pub(crate) fn publish_widget(&self) {
+        if let Some(payload) = self.widget_payload(false) {
+            self.spawn_bulk(move |_, _| widget::publish(Some(&payload)));
+        }
     }
 
     /// Grades without dates that a background sync noticed while the app was closed.

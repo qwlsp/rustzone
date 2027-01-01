@@ -626,6 +626,7 @@ impl RustZone {
     pub(crate) fn open_notifications(&mut self) {
         self.notification_limit = 30;
         self.notification_grades = false;
+        self.notification_done = false;
         if self.client.is_some() && !self.offline {
             for c in &self.visible_courses_cache {
                 self.fetches.enqueue((c.id, Activity), true);

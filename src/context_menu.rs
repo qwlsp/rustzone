@@ -1,32 +1,62 @@
 //! Themed context actions shared by mouse, touch holds and keyboard menus.
-use std::{path::PathBuf, sync::Arc};
+use std::{borrow::Cow, path::PathBuf, sync::Arc};
 
 use rune::{Cursor, El, Key, KeyEvent, PointerEvent, Tx, col, el, row, text};
 
 use crate::{
-    Course, RustZone, Topic, View,
-    api::BASE,
-    cache, platform,
+    ContentPreview, Course, CourseTab, RustZone, Topic, View,
+    api::{ActivityAttachment, ActivityPost, BASE, Deadline, DeadlineKind, Module},
+    cache, motion, platform,
+    quiz::QuizListItem,
     theme::palette,
-    ui::{divider_subtle, font_ui, fs, icon, modal_shadow, r_md, r_sm, rgb, tint},
+    ui::{
+        alt_key, cmd_key, divider_subtle, font_ui, fs, icon, modal_shadow, r_md, r_sm, rgb, tint,
+    },
+    views::calendar::{event_link, event_when},
+    views::feeds::{GradeMenu, GradeTarget, format_compact_due},
 };
 
 #[derive(Clone)]
-pub enum Target {
+pub(crate) enum Target {
     Topic(u64, Arc<Topic>),
     DocPreview(u64, Arc<Topic>),
     Course(Course),
-    Attachment { name: String, url: Option<String> },
+    Attachment {
+        name: String,
+        url: Option<String>,
+    },
     LocalFile(PathBuf),
+    Deadline(u64, Arc<Deadline>),
+    /// An event in an imported calendar.
+    Event(u64, Arc<crate::ics::Event>),
+    /// An imported calendar.
+    Calendar(u64),
+    /// An announcement: its course and its own number.
+    News(u64, u64),
+    Post(u64, Arc<ActivityPost>),
+    /// A file or link on a post. LearningZone's own files have a topic to act on.
+    PostFile(ActivityAttachment, Arc<Topic>),
+    Grade(Arc<GradeMenu>),
+    Quiz(Arc<QuizListItem>),
+    /// A content folder in the open course.
+    Folder(u64, String),
+    Notice {
+        key: String,
+        course: u64,
+        title: String,
+        unread: bool,
+    },
     Workspace,
 }
 
-pub struct ContextMenu {
+pub(crate) struct ContextMenu {
     target: Target,
     entries: Vec<Entry>,
     point: [f32; 2],
     touch: bool,
     selected: usize,
+    /// Tells one opening from the next, so a new menu never slides over from the last one.
+    serial: u64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -52,24 +82,76 @@ enum Action {
     Refresh,
     Settings,
     Home,
+    Back,
+    Forward,
+    Search,
+    Shortcuts,
+    /// The item's course, at one of its tabs.
+    GoTo(CourseTab),
+    ShowInContent,
+    Select,
+    DownloadSelected,
+    ClearSelection,
+    DownloadAll,
+    ToggleRead,
+    MarkAllRead,
+    Comment,
+    CopyText,
+    CopyDate,
+    CopyScore,
+    CopyFeedback,
+    Review,
+    WhatIf,
+    Remove,
+    CopyPlace,
+    HideCalendar,
+    Rename,
+    Recolor,
 }
 
 struct Entry {
     action: Action,
-    label: &'static str,
+    label: Cow<'static, str>,
     icon: &'static str,
     group: u8,
 }
 
 impl Entry {
-    fn new(action: Action, label: &'static str, icon: &'static str, group: u8) -> Self {
+    fn new(
+        action: Action,
+        label: impl Into<Cow<'static, str>>,
+        icon: &'static str,
+        group: u8,
+    ) -> Self {
         Self {
             action,
-            label,
+            label: label.into(),
             icon,
             group,
         }
     }
+
+    /// The keys that do the same thing, where the action has any.
+    fn keys(&self, target: &Target) -> Option<String> {
+        let cmd = cmd_key();
+        match (target, self.action) {
+            (Target::DocPreview(..), Action::CopySelection) => Some(format!("{cmd} C")),
+            (Target::DocPreview(..), Action::ToggleBookmark) => Some(format!("{cmd} B")),
+            (Target::DocPreview(..), Action::CopyFile) => Some("Y".into()),
+            (Target::DocPreview(..), Action::ResetZoom) => Some("0".into()),
+            (Target::Workspace, Action::Back) => Some(format!("{} ←", alt_key())),
+            (Target::Workspace, Action::Forward) => Some(format!("{} →", alt_key())),
+            (Target::Workspace, Action::Search) => Some(format!("{cmd} K")),
+            (Target::Workspace, Action::Refresh) => Some(format!("{cmd} R")),
+            (Target::Workspace, Action::Settings) => Some(format!("{cmd} ,")),
+            (Target::Workspace, Action::Shortcuts) => Some("?".into()),
+            _ => None,
+        }
+    }
+}
+
+fn files(count: usize) -> String {
+    format!("Download {count} file{}", if count == 1 { "" } else { "s" })
 }
 
 pub fn topic_handler(
@@ -125,12 +207,134 @@ pub fn local_file_handler(path: PathBuf) -> impl Fn(&mut RustZone, PointerEvent,
     move |s, point, tx| s.open_context_menu(Target::LocalFile(path.clone()), point, tx)
 }
 
+/// A row in the Files list, which can also be picked for a shared download.
+pub fn file_handler(
+    course: u64,
+    topic: Arc<Topic>,
+) -> impl Fn(&mut RustZone, PointerEvent, &mut Tx) {
+    move |s, point, tx| {
+        let target = Target::Topic(course, Arc::clone(&topic));
+        let mut entries = s.context_entries(&target);
+        if !point.touch() {
+            entries.extend(s.selection_entries(&topic));
+        }
+        s.show_context_menu(target, entries, point, tx);
+    }
+}
+
+pub fn event_handler(
+    calendar: u64,
+    event: &Arc<crate::ics::Event>,
+) -> impl Fn(&mut RustZone, PointerEvent, &mut Tx) + use<> {
+    let event = Arc::clone(event);
+    move |s, point, tx| s.open_context_menu(Target::Event(calendar, Arc::clone(&event)), point, tx)
+}
+
+pub fn calendar_handler(id: u64) -> impl Fn(&mut RustZone, PointerEvent, &mut Tx) {
+    move |s, point, tx| s.open_context_menu(Target::Calendar(id), point, tx)
+}
+
+pub fn deadline_handler(
+    course: u64,
+    deadline: &Deadline,
+) -> impl Fn(&mut RustZone, PointerEvent, &mut Tx) + use<> {
+    let deadline = Arc::new(deadline.clone());
+    move |s, point, tx| {
+        s.open_context_menu(Target::Deadline(course, Arc::clone(&deadline)), point, tx)
+    }
+}
+
+pub fn news_handler(course: u64, id: u64) -> impl Fn(&mut RustZone, PointerEvent, &mut Tx) {
+    move |s, point, tx| s.open_context_menu(Target::News(course, id), point, tx)
+}
+
+pub fn post_handler(course: u64, ix: usize) -> impl Fn(&mut RustZone, PointerEvent, &mut Tx) {
+    move |s, point, tx| {
+        let post = s.activity_cache.get(&course).and_then(|list| list.get(ix));
+        if let Some(post) = post.cloned() {
+            s.open_context_menu(Target::Post(course, Arc::new(post)), point, tx);
+        }
+    }
+}
+
+pub fn post_file_handler(
+    attachment: ActivityAttachment,
+) -> impl Fn(&mut RustZone, PointerEvent, &mut Tx) {
+    move |s, point, tx| {
+        let topic = Arc::new(crate::attachment_topic(&attachment));
+        s.open_context_menu(Target::PostFile(attachment.clone(), topic), point, tx)
+    }
+}
+
+pub fn grade_handler(course: u64, key: String) -> impl Fn(&mut RustZone, PointerEvent, &mut Tx) {
+    move |s, point, tx| {
+        if let Some(grade) = s.grade_menu(course, &key) {
+            s.open_context_menu(Target::Grade(Arc::new(grade)), point, tx);
+        }
+    }
+}
+
+pub fn quiz_handler(course: u64, id: u64) -> impl Fn(&mut RustZone, PointerEvent, &mut Tx) {
+    move |s, point, tx| {
+        let quizzes = s.course_quizzes.get(&course);
+        let quiz = quizzes.and_then(|list| list.iter().find(|q| q.quiz_id == id));
+        if let Some(quiz) = quiz.cloned() {
+            s.open_context_menu(Target::Quiz(Arc::new(quiz)), point, tx);
+        }
+    }
+}
+
+pub fn folder_handler(
+    id: u64,
+    title: &str,
+) -> impl Fn(&mut RustZone, PointerEvent, &mut Tx) + use<> {
+    let title = title.to_owned();
+    move |s, point, tx| s.open_context_menu(Target::Folder(id, title.clone()), point, tx)
+}
+
+/// The page a piece of work has on LearningZone.
+fn work_url(course: u64, kind: DeadlineKind, id: u64) -> Option<String> {
+    match kind {
+        DeadlineKind::Assignment => Some(format!(
+            "/d2l/lms/dropbox/user/folder_submit_files.d2l?db={id}&ou={course}"
+        )),
+        DeadlineKind::Quiz => Some(format!(
+            "/d2l/lms/quizzing/user/quiz_summary.d2l?qi={id}&ou={course}"
+        )),
+        DeadlineKind::Event => None,
+    }
+}
+
+fn deadline_url(course: u64, d: &Deadline) -> Option<String> {
+    if d.url.is_empty() {
+        work_url(course, d.kind, d.id)
+    } else {
+        Some(d.url.clone())
+    }
+}
+
+/// Menus are as wide as their longest row, within reason.
+fn menu_width(entries: &[Entry], target: &Target, touch: bool) -> f32 {
+    let measure = |label: &str, size| rune::text::measure(label, &[], font_ui(size, 500.0), None).0;
+    let widest = entries
+        .iter()
+        .map(|entry| {
+            let keys = entry.keys(target).filter(|_| !touch);
+            measure(&entry.label, 13.0) + keys.map_or(0.0, |keys| 24.0 + measure(&keys, 11.5))
+        })
+        .fold(0.0, f32::max);
+    // The icon, its gap and the padding on both sides.
+    (widest + 17.0 + 11.0 + 20.0 + 12.0 + 2.0)
+        .ceil()
+        .clamp(196.0, 360.0)
+}
+
 /// Window-safe placement, including narrow windows and keyboard/safe-area insets.
 fn placement(
     size: [f32; 2],
     insets: [f32; 4],
     point: [f32; 2],
-    height: f32,
+    [width, height]: [f32; 2],
     sheet: bool,
 ) -> [f32; 4] {
     let [top, right, bottom, left] = insets;
@@ -138,17 +342,18 @@ fn placement(
     let y0 = top + 12.0;
     let available_w = (size[0] - x0 - right - 12.0).max(1.0);
     let available_h = (size[1] - y0 - bottom - 12.0).max(1.0);
-    let w = available_w.min(if sheet { 480.0 } else { 232.0 });
+    let w = available_w.min(if sheet { 480.0 } else { width });
     let h = height.min(available_h);
     let (x, y) = if sheet {
         (x0 + (available_w - w) * 0.5, y0 + available_h - h)
     } else {
-        let x = if point[0] + w + 4.0 > x0 + available_w {
+        // Open to the other side only where the menu fits there; otherwise slide to stay inside.
+        let x = if point[0] + w + 4.0 > x0 + available_w && point[0] - w >= x0 {
             point[0] - w
         } else {
             point[0] + 4.0
         };
-        let y = if point[1] + h + 4.0 > y0 + available_h {
+        let y = if point[1] + h + 4.0 > y0 + available_h && point[1] - h >= y0 {
             point[1] - h
         } else {
             point[1] + 4.0
@@ -162,8 +367,22 @@ fn placement(
 }
 
 impl RustZone {
-    pub fn open_context_menu(&mut self, target: Target, point: PointerEvent, tx: &mut Tx) {
+    pub(crate) fn open_context_menu(&mut self, target: Target, point: PointerEvent, tx: &mut Tx) {
         let entries = self.context_entries(&target);
+        self.show_context_menu(target, entries, point, tx);
+    }
+
+    fn show_context_menu(
+        &mut self,
+        target: Target,
+        entries: Vec<Entry>,
+        point: PointerEvent,
+        tx: &mut Tx,
+    ) {
+        if entries.is_empty() {
+            return;
+        }
+        self.context_opens += 1;
         self.context_menu = Some(ContextMenu {
             target,
             entries,
@@ -171,6 +390,7 @@ impl RustZone {
             point: [point.window_x, point.window_y],
             touch: point.touch(),
             selected: 0,
+            serial: self.context_opens,
         });
         tx.focus_when_shown("context/item/0", false);
     }
@@ -186,7 +406,10 @@ impl RustZone {
             )
         } else if let Some(reader) = &self.reader {
             Target::Topic(
-                self.course.as_ref().map_or(0, |c| c.id),
+                reader
+                    .course_id
+                    .or_else(|| self.course.as_ref().map(|c| c.id))
+                    .unwrap_or(0),
                 Arc::clone(&reader.topic),
             )
         } else {
@@ -200,8 +423,8 @@ impl RustZone {
         let mut entries = Vec::new();
         match target {
             Target::Attachment { url, .. } => {
-                entries.push(Entry::new(Open, "Open", "external", 0));
-                entries.push(Entry::new(Download, "Download file", "download", 0));
+                entries.push(Entry::new(Open, "Open", "arrow", 0));
+                entries.push(Entry::new(Download, "Download", "download", 0));
                 if !cfg!(target_os = "android") {
                     entries.push(Entry::new(Reveal, "Show in folder", "folder", 0));
                     entries.push(Entry::new(CopyFile, "Copy file", "copy", 1));
@@ -209,15 +432,21 @@ impl RustZone {
                 if url.is_some() {
                     entries.push(Entry::new(CopyLink, "Copy link", "link", 1));
                 }
-                entries.push(Entry::new(CopyTitle, "Copy filename", "file_text", 1));
+                entries.push(Entry::new(CopyTitle, "Copy filename", "type", 1));
             }
-            Target::LocalFile(_) => {
-                entries.push(Entry::new(Open, "Open", "external", 0));
+            Target::LocalFile(path) => {
+                entries.push(Entry::new(Open, "Open", "arrow", 0));
                 if !cfg!(target_os = "android") {
                     entries.push(Entry::new(Reveal, "Show in folder", "folder", 0));
                     entries.push(Entry::new(CopyFile, "Copy file", "copy", 1));
                 }
-                entries.push(Entry::new(CopyTitle, "Copy filename", "file_text", 1));
+                entries.push(Entry::new(CopyTitle, "Copy filename", "type", 1));
+                if self
+                    .staged_files()
+                    .is_some_and(|files| files.contains(path))
+                {
+                    entries.push(Entry::new(Remove, "Remove", "trash", 2));
+                }
             }
             Target::DocPreview(cid, topic) => {
                 let has_selection = self.preview_selected_text().is_some();
@@ -273,7 +502,7 @@ impl RustZone {
                     }
                 }
                 if *cid != 0 {
-                    entries.push(Entry::new(Notes, "Notes", "file_text", 2));
+                    entries.push(Entry::new(Notes, "Notes", "edit", 2));
                     entries.push(Entry::new(ExportMarkdown, "Export Markdown", "download", 2));
                     entries.push(Entry::new(
                         Pin,
@@ -303,56 +532,38 @@ impl RustZone {
                 }
             }
             Target::Topic(cid, topic) => {
-                if !topic.is_locked {
-                    entries.push(Entry::new(Open, "Open", "external", 0));
+                let reading = self.reader.as_ref().is_some_and(|r| {
+                    r.topic.topic_id == topic.topic_id && r.topic.url == topic.url
+                });
+                if !topic.is_locked && !reading {
+                    entries.push(Entry::new(Open, "Open", "arrow", 0));
                 }
                 if !topic.url.is_empty() {
                     entries.push(Entry::new(Browser, "Open in browser", "external", 0));
                 }
-                if topic.file() && !topic.is_locked {
-                    // File actions validate the path on use. Avoid filesystem I/O on right-click.
-                    let cached = self
-                        .downloads
-                        .get_recorded(topic.topic_id, &cache::topic_revision(topic))
-                        .is_some();
-                    if !cached
-                        && !self.downloading.contains(&topic.topic_id)
-                        && self.client.is_some()
-                    {
-                        entries.push(Entry::new(Download, "Download file", "download", 0));
-                    }
-                    if cached && !cfg!(target_os = "android") {
-                        entries.push(Entry::new(Reveal, "Show in folder", "folder", 0));
-                    }
-                    if !cfg!(target_os = "android")
-                        && (cached
-                            || (self.client.is_some()
-                                && !self.downloading.contains(&topic.topic_id)))
-                    {
-                        entries.push(Entry::new(CopyFile, "Copy file", "copy", 1));
-                    }
+                // Announcements are read as topics, but have nothing to pin or finish.
+                let listed = *cid != 0 && topic.topic_id != 0;
+                if listed && self.can_show_in_content(*cid, topic.topic_id) {
+                    entries.push(Entry::new(ShowInContent, "Show in content", "layers", 0));
                 }
-                if !topic.url.is_empty() {
-                    entries.push(Entry::new(CopyLink, "Copy link", "link", 1));
-                }
-                if topic.url.is_empty() || topic.is_locked {
-                    entries.push(Entry::new(CopyTitle, "Copy title", "file_text", 1));
-                }
-                if *cid != 0 {
+                entries.extend(self.file_entries(topic));
+                if listed {
+                    let pinned = self.state.is_topic_pinned(*cid, topic.topic_id);
                     entries.push(Entry::new(
                         Pin,
-                        if self.state.is_topic_pinned(*cid, topic.topic_id) {
+                        if pinned {
                             "Unpin from dashboard"
                         } else {
                             "Pin to dashboard"
                         },
-                        "star",
+                        if pinned { "star_filled" } else { "star" },
                         2,
                     ));
-                    entries.push(Entry::new(Notes, "Notes", "file_text", 2));
+                    entries.push(Entry::new(Notes, "Notes", "edit", 2));
                 }
                 // LearningZone cannot take a completed topic back.
-                if !topic.is_completed() && !self.account.viewed.contains(&topic.topic_id) {
+                if listed && !topic.is_completed() && !self.account.viewed.contains(&topic.topic_id)
+                {
                     entries.push(Entry::new(
                         Complete,
                         if self.state.is_topic_completed(topic.topic_id) {
@@ -364,31 +575,466 @@ impl RustZone {
                         2,
                     ));
                 }
+                if !topic.url.is_empty() {
+                    entries.push(Entry::new(CopyLink, "Copy link", "link", 3));
+                }
+                entries.push(Entry::new(CopyTitle, "Copy title", "type", 3));
             }
-            Target::Course(course) => {
-                entries.push(Entry::new(Open, "Open course", "layers", 0));
+            Target::PostFile(_, topic) => {
+                entries.push(Entry::new(Open, "Open", "arrow", 0));
                 entries.push(Entry::new(Browser, "Open in browser", "external", 0));
-                entries.push(Entry::new(
-                    Pin,
-                    if self.state.pinned_courses.contains(&course.id) {
-                        "Unpin course"
+                entries.extend(self.file_entries(topic));
+                entries.push(Entry::new(CopyLink, "Copy link", "link", 3));
+                entries.push(Entry::new(CopyTitle, "Copy name", "type", 3));
+            }
+            Target::Deadline(cid, d) => {
+                match d.kind {
+                    DeadlineKind::Assignment => {
+                        entries.push(Entry::new(Open, "Open assignment", "file_text", 0));
+                    }
+                    DeadlineKind::Quiz => {
+                        entries.push(Entry::new(Open, "Open quiz", "clipboard-check", 0));
+                    }
+                    // Events only have their page on LearningZone.
+                    DeadlineKind::Event => {}
+                }
+                let linked = deadline_url(*cid, d).is_some();
+                if linked {
+                    entries.push(Entry::new(Browser, "Open in browser", "external", 0));
+                }
+                entries.extend(self.course_entry(*cid, CourseTab::Activity));
+                if linked {
+                    entries.push(Entry::new(CopyLink, "Copy link", "link", 2));
+                }
+                entries.push(Entry::new(CopyTitle, "Copy title", "type", 2));
+                if d.due_date.is_some() {
+                    entries.push(Entry::new(CopyDate, "Copy due date", "calendar", 2));
+                }
+            }
+            Target::Event(id, event) => {
+                entries.push(Entry::new(Open, "Show details", "calendar-day", 0));
+                if event_link(event).is_some() {
+                    entries.push(Entry::new(Browser, "Open link", "external", 0));
+                    entries.push(Entry::new(CopyLink, "Copy link", "link", 2));
+                }
+                entries.push(Entry::new(CopyTitle, "Copy title", "type", 2));
+                entries.push(Entry::new(CopyDate, "Copy time", "clock", 2));
+                if !event.place.is_empty() {
+                    entries.push(Entry::new(CopyPlace, "Copy place", "place", 2));
+                }
+                if let Some(calendar) = self.calendars.get(*id) {
+                    let label = format!("Hide {}", calendar.name);
+                    let label = if label.chars().count() > 32 {
+                        "Hide this calendar".to_owned()
                     } else {
-                        "Pin course"
+                        label
+                    };
+                    entries.push(Entry::new(HideCalendar, label, "eye-off", 3));
+                }
+            }
+            Target::Calendar(id) => {
+                let Some(calendar) = self.calendars.get(*id) else {
+                    return entries;
+                };
+                let (label, glyph) = if calendar.hidden {
+                    ("Show", "eye")
+                } else {
+                    ("Hide", "eye-off")
+                };
+                entries.push(Entry::new(HideCalendar, label, glyph, 0));
+                entries.push(Entry::new(Rename, "Rename", "type", 0));
+                entries.push(Entry::new(Recolor, "Change colour", "edit", 0));
+                if calendar.link.is_some() {
+                    entries.push(Entry::new(Refresh, "Update now", "refresh", 1));
+                }
+                entries.push(Entry::new(Remove, "Remove from RustZone", "trash", 2));
+            }
+            Target::News(cid, id) => {
+                let Some(item) = self.news_item(*cid, *id) else {
+                    return entries;
+                };
+                entries.push(Entry::new(Open, "Read", "book", 0));
+                let unread = self.new_announcements.contains(id);
+                entries.push(Entry::new(
+                    ToggleRead,
+                    if unread {
+                        "Mark as read"
+                    } else {
+                        "Mark as unread"
                     },
-                    "star",
+                    if unread { "eye" } else { "bell" },
                     1,
                 ));
-                entries.push(Entry::new(CopyLink, "Copy course link", "link", 1));
+                if self.new_announcements.iter().any(|other| other != id) {
+                    entries.push(Entry::new(MarkAllRead, "Mark all as read", "news", 1));
+                }
+                if !item.attachments.is_empty() && self.client.is_some() {
+                    let label = files(item.attachments.len());
+                    entries.push(Entry::new(DownloadAll, label, "download", 2));
+                }
+                entries.extend(self.course_entry(*cid, CourseTab::Activity));
+                entries.push(Entry::new(CopyText, "Copy text", "copy", 3));
+                entries.push(Entry::new(CopyTitle, "Copy title", "type", 3));
+            }
+            Target::Post(_, post) => {
+                entries.push(Entry::new(Open, "Open in reader", "book", 0));
+                entries.push(Entry::new(Comment, "Comments", "discussion", 0));
+                let count = self.missing_post_files(post).len();
+                if count > 0 && self.client.is_some() {
+                    entries.push(Entry::new(DownloadAll, files(count), "download", 1));
+                }
+                if !post.text.trim().is_empty() {
+                    entries.push(Entry::new(CopyText, "Copy text", "copy", 2));
+                }
+            }
+            Target::Grade(grade) => {
+                let (label, glyph) = match grade.target {
+                    GradeTarget::Assignment(_) => ("Open assignment", "file_text"),
+                    GradeTarget::Quiz(_) => ("Open quiz", "clipboard-check"),
+                    GradeTarget::Details if grade.expanded => ("Hide details", "list"),
+                    GradeTarget::Details => ("Show details", "list"),
+                };
+                entries.push(Entry::new(Open, label, glyph, 0));
+                if self.grade_url(grade).is_some() {
+                    entries.push(Entry::new(Browser, "Open in browser", "external", 0));
+                }
+                entries.extend(self.course_entry(grade.course, CourseTab::Grades));
+                let calculating = self.what_if_open && self.view == View::Course;
+                if !calculating && self.courses.iter().any(|c| c.id == grade.course) {
+                    entries.push(Entry::new(
+                        WhatIf,
+                        "What-If calculator",
+                        "question-calculator",
+                        1,
+                    ));
+                }
+                if grade.score != "—" {
+                    entries.push(Entry::new(CopyScore, "Copy mark", "copy", 2));
+                }
+                if grade.feedback.is_some() {
+                    entries.push(Entry::new(CopyFeedback, "Copy feedback", "discussion", 2));
+                }
+                entries.push(Entry::new(CopyTitle, "Copy title", "type", 2));
+            }
+            Target::Quiz(quiz) => {
+                entries.push(Entry::new(Open, "Open quiz", "clipboard-check", 0));
+                if quiz.history.as_ref().is_some_and(|h| h.review.is_some()) {
+                    entries.push(Entry::new(Review, "Review latest attempt", "eye", 0));
+                }
+                entries.push(Entry::new(Browser, "Open in browser", "external", 0));
+                entries.push(Entry::new(CopyLink, "Copy link", "link", 1));
+                entries.push(Entry::new(CopyTitle, "Copy title", "type", 1));
+                if quiz.due_date.is_some() {
+                    entries.push(Entry::new(CopyDate, "Copy due date", "calendar", 1));
+                }
+            }
+            Target::Folder(id, _) => {
+                if self.module != Some(*id) {
+                    entries.push(Entry::new(Open, "Open folder", "folder_open", 0));
+                }
+                let count = self.missing_folder_files(*id).len();
+                if count > 0 && self.client.is_some() {
+                    entries.push(Entry::new(DownloadAll, files(count), "download", 0));
+                }
+                entries.push(Entry::new(CopyTitle, "Copy folder name", "type", 1));
+            }
+            Target::Notice { course, unread, .. } => {
+                if *unread {
+                    entries.push(Entry::new(ToggleRead, "Mark as read", "eye", 0));
+                }
+                entries.extend(self.course_entry(*course, CourseTab::Activity));
+                entries.push(Entry::new(CopyText, "Copy text", "copy", 2));
+            }
+            Target::Course(course) => {
+                entries.push(Entry::new(Open, "Open course", "arrow", 0));
+                entries.push(Entry::new(Browser, "Open in browser", "external", 0));
+                for (tab, label, glyph) in [
+                    (CourseTab::Content, "Content", "layers"),
+                    (CourseTab::Files, "Files", "folder"),
+                    (CourseTab::Quizzes, "Quizzes", "clipboard-check"),
+                    (CourseTab::Grades, "Grades", "grade"),
+                ] {
+                    entries.push(Entry::new(GoTo(tab), label, glyph, 1));
+                }
+                let pinned = self.state.pinned_courses.contains(&course.id);
+                entries.push(Entry::new(
+                    Pin,
+                    if pinned { "Unpin course" } else { "Pin course" },
+                    if pinned { "star_filled" } else { "star" },
+                    2,
+                ));
+                entries.push(Entry::new(CopyLink, "Copy course link", "link", 2));
+                entries.push(Entry::new(CopyTitle, "Copy course name", "type", 2));
             }
             Target::Workspace => {
-                if self.view != View::Courses {
-                    entries.push(Entry::new(Home, "All courses", "layers", 0));
+                if self.can_navigate_back() {
+                    entries.push(Entry::new(Back, "Back", "back", 0));
                 }
-                entries.push(Entry::new(Refresh, "Refresh", "refresh", 0));
-                entries.push(Entry::new(Settings, "Settings", "settings", 1));
+                if self.can_navigate_forward() {
+                    entries.push(Entry::new(Forward, "Forward", "arrow", 0));
+                }
+                if self.view != View::Courses {
+                    entries.push(Entry::new(Home, "All courses", "home", 0));
+                }
+                entries.push(Entry::new(Search, "Search", "search", 1));
+                entries.push(Entry::new(Refresh, "Refresh", "refresh", 1));
+                if self.view == View::Announcements && !self.new_announcements.is_empty() {
+                    entries.push(Entry::new(MarkAllRead, "Mark all as read", "news", 1));
+                }
+                if self.page_url().is_some() {
+                    entries.push(Entry::new(Browser, "Open in browser", "external", 2));
+                    entries.push(Entry::new(CopyLink, "Copy link", "link", 2));
+                }
+                entries.push(Entry::new(Settings, "Settings", "settings", 3));
+                entries.push(Entry::new(Shortcuts, "Keyboard shortcuts", "key", 3));
             }
         }
         entries
+    }
+
+    /// What can be done with a topic's file, wherever it is listed.
+    fn file_entries(&self, topic: &Topic) -> Vec<Entry> {
+        let mut entries = Vec::new();
+        if !topic.file() || topic.is_locked {
+            return entries;
+        }
+        // File actions validate the path on use. Avoid filesystem I/O on right-click.
+        let cached = self.is_downloaded(topic);
+        let fetchable = self.client.is_some() && !self.downloading.contains(&topic.topic_id);
+        if !cached && fetchable {
+            entries.push(Entry::new(Action::Download, "Download", "download", 1));
+        }
+        if !cfg!(target_os = "android") && (cached || fetchable) {
+            entries.push(Entry::new(
+                Action::OpenExternal,
+                "Open in default app",
+                "file",
+                1,
+            ));
+            if cached {
+                entries.push(Entry::new(Action::Reveal, "Show in folder", "folder", 1));
+            }
+            entries.push(Entry::new(Action::CopyFile, "Copy file", "copy", 1));
+        }
+        entries
+    }
+
+    /// Picking files in the Files list, and what to do with the ones already picked.
+    fn selection_entries(&self, topic: &Topic) -> Vec<Entry> {
+        let mut entries = Vec::new();
+        let picked = self.selected_downloads.contains(&topic.topic_id);
+        if topic.file()
+            && !topic.is_locked
+            && !self.is_downloaded(topic)
+            && !self.downloading.contains(&topic.topic_id)
+        {
+            entries.push(Entry::new(
+                Action::Select,
+                if picked { "Deselect" } else { "Select" },
+                if picked { "minus" } else { "plus" },
+                4,
+            ));
+        }
+        let count = self.selected_downloads.len();
+        if count > 0 {
+            entries.push(Entry::new(
+                Action::DownloadSelected,
+                format!("Download {count} selected"),
+                "download",
+                4,
+            ));
+            entries.push(Entry::new(
+                Action::ClearSelection,
+                "Clear selection",
+                "close",
+                4,
+            ));
+        }
+        entries
+    }
+
+    fn is_downloaded(&self, topic: &Topic) -> bool {
+        self.downloads
+            .get_recorded(topic.topic_id, &cache::topic_revision(topic))
+            .is_some()
+    }
+
+    /// The way to an item's course, unless that is already on screen.
+    fn course_entry(&self, course: u64, tab: CourseTab) -> Option<Entry> {
+        let here =
+            self.view == View::Course && self.course.as_ref().is_some_and(|c| c.id == course);
+        let label = if tab == CourseTab::Grades {
+            "Course grades"
+        } else {
+            "Go to course"
+        };
+        (!here && self.courses.iter().any(|c| c.id == course))
+            .then(|| Entry::new(Action::GoTo(tab), label, "cap", 1))
+    }
+
+    fn go_to_course(&mut self, course: u64, tab: CourseTab) -> bool {
+        let course = self.courses.iter().find(|c| c.id == course).cloned();
+        let found = course.is_some();
+        if let Some(course) = course {
+            self.notification_limit = 0;
+            self.open_course_at(course, tab);
+        }
+        found
+    }
+
+    fn can_show_in_content(&self, course: u64, topic: u64) -> bool {
+        let here = self.view == View::Course && self.course_tab == CourseTab::Content;
+        !here
+            && self.reader.is_none()
+            && self.courses.iter().any(|c| c.id == course)
+            && self
+                .content_cache
+                .get(&course)
+                .is_some_and(|toc| toc.modules.iter().any(|m| m.find_topic(topic).is_some()))
+    }
+
+    fn news_item(&self, course: u64, id: u64) -> Option<&crate::api::NewsItem> {
+        self.news_cache.get(&course)?.iter().find(|n| n.id == id)
+    }
+
+    fn mark_all_news_read(&mut self) {
+        let ids = std::mem::take(&mut self.new_announcements);
+        self.state.seen_announcements.extend(ids);
+        #[cfg(not(test))]
+        self.state.save();
+        self.push_toast("Marked all announcements as read");
+    }
+
+    /// A post's own files that aren't on this device yet.
+    fn missing_post_files(&self, post: &ActivityPost) -> Vec<Arc<Topic>> {
+        post.attachments
+            .iter()
+            .map(crate::attachment_topic)
+            .filter(|topic| topic.file() && !self.is_downloaded(topic))
+            .map(Arc::new)
+            .collect()
+    }
+
+    /// Everything in a folder, and the folders in it, that isn't on this device yet.
+    fn missing_folder_files(&self, id: u64) -> Vec<Arc<Topic>> {
+        fn collect<'a>(module: &'a Module, out: &mut Vec<&'a Topic>) {
+            if module.is_locked || module.is_hidden {
+                return;
+            }
+            out.extend(&module.topics);
+            for child in &module.modules {
+                collect(child, out);
+            }
+        }
+        let mut topics = Vec::new();
+        if let Some(toc) = &self.toc
+            && let Some(module) = toc.modules.iter().find_map(|m| m.find(id))
+        {
+            collect(module, &mut topics);
+        }
+        topics
+            .into_iter()
+            .filter(|t| {
+                t.file()
+                    && !t.is_locked
+                    && !t.is_hidden
+                    && !self.downloading.contains(&t.topic_id)
+                    && !self.is_downloaded(t)
+            })
+            .map(|t| Arc::new(t.clone()))
+            .collect()
+    }
+
+    fn grade_url(&self, grade: &GradeMenu) -> Option<String> {
+        match grade.target {
+            GradeTarget::Assignment(id) => work_url(grade.course, DeadlineKind::Assignment, id),
+            GradeTarget::Quiz(id) => work_url(grade.course, DeadlineKind::Quiz, id),
+            GradeTarget::Details => None,
+        }
+    }
+
+    /// Where the page on screen lives on LearningZone.
+    fn page_url(&self) -> Option<String> {
+        if let Some(quiz) = &self.quiz {
+            work_url(quiz.course_id, DeadlineKind::Quiz, quiz.quiz_id)
+        } else if let Some(a) = &self.assignment {
+            work_url(a.course_id, DeadlineKind::Assignment, a.folder_id)
+        } else if self.view == View::Course {
+            self.course.as_ref().map(|c| format!("/d2l/home/{}", c.id))
+        } else {
+            None
+        }
+    }
+
+    /// The files waiting to be handed in, in the form on screen.
+    fn staged_files(&self) -> Option<&Vec<PathBuf>> {
+        if let Some(a) = &self.assignment {
+            return (!a.submitting).then_some(&a.selected_files);
+        }
+        let topic = self.selected_content_topic()?.topic_id;
+        match self.content_previews.get(&topic) {
+            Some(ContentPreview::Assignment { submit, .. }) if !submit.submitting => {
+                Some(&submit.selected_files)
+            }
+            _ => None,
+        }
+    }
+
+    fn unstage_file(&mut self, path: &PathBuf) {
+        if let Some(a) = &mut self.assignment {
+            a.selected_files.retain(|file| file != path);
+        } else if let Some(topic) = self.selected_content_topic()
+            && let Some(ContentPreview::Assignment { submit, .. }) =
+                self.content_previews.get_mut(&topic.topic_id)
+        {
+            submit.selected_files.retain(|file| file != path);
+        }
+    }
+
+    fn copy_text(&mut self, tx: &mut Tx, text: impl Into<String>, what: &str) {
+        tx.copy(text.into());
+        self.push_toast(format!("{what} copied"));
+    }
+
+    fn run_topic_action(&mut self, cid: u64, topic: Arc<Topic>, action: Action, tx: &mut Tx) {
+        use Action::*;
+        match action {
+            Open => {
+                if cid != 0 {
+                    self.open_topic_in_course(Some(cid), topic);
+                } else {
+                    self.open_topic(topic);
+                }
+            }
+            Browser => self.open_url(&topic.url),
+            Download => self.resource(topic, false, false),
+            OpenExternal => self.resource(topic, true, false),
+            Reveal => self.resource(topic, false, true),
+            CopyFile => self.yank_topic_file(topic),
+            CopyLink => self.copy_text(tx, absolute_url(&topic.url), "Link"),
+            CopyTitle => self.copy_text(tx, topic.title.clone(), "Title"),
+            Pin => self.toggle_pin_topic_ui(cid, topic.topic_id),
+            Notes => self.open_note_editor(cid, topic.topic_id, topic.title.clone()),
+            Complete => self.toggle_topic_complete(cid, &topic),
+            ShowInContent => {
+                let here =
+                    self.view == View::Course && self.course.as_ref().is_some_and(|c| c.id == cid);
+                if here {
+                    self.show_file_in_content(topic.topic_id);
+                } else if self.go_to_course(cid, CourseTab::Content) {
+                    self.focus_content_topic(topic.topic_id);
+                }
+            }
+            Select => {
+                let id = topic.topic_id;
+                if !self.selected_downloads.remove(&id) {
+                    self.selected_downloads.insert(id);
+                }
+            }
+            DownloadSelected => self.download_resources(true),
+            ClearSelection => self.selected_downloads.clear(),
+            _ => {}
+        }
     }
 
     fn run_context_action(&mut self, index: usize, tx: &mut Tx) {
@@ -432,6 +1078,7 @@ impl RustZone {
                     }
                 }
                 CopyFile => self.yank_file_to_clipboard(&path, "file", None),
+                Remove => self.unstage_file(&path),
                 CopyTitle => {
                     tx.copy(
                         path.file_name()
@@ -484,31 +1131,188 @@ impl RustZone {
                 }
                 _ => {}
             },
-            Target::Topic(cid, topic) => match entry {
-                Open => {
-                    if cid != 0 {
-                        self.open_topic_in_course(Some(cid), topic);
-                    } else {
-                        self.open_topic(topic);
+            Target::Topic(cid, topic) => self.run_topic_action(cid, topic, entry, tx),
+            Target::PostFile(attachment, topic) => match entry {
+                Open => self.open_activity_attachment(attachment),
+                _ => self.run_topic_action(0, topic, entry, tx),
+            },
+            Target::Deadline(cid, d) => match entry {
+                Open if d.kind == DeadlineKind::Quiz => self.open_quiz(cid, d.id),
+                Open => self.open_assignment(cid, d.id, None),
+                Browser => {
+                    if let Some(url) = deadline_url(cid, &d) {
+                        self.open_url(&url);
                     }
                 }
-                Browser => self.open_url(&topic.url),
-                Download => self.resource(topic, false, false),
-                Reveal => self.resource(topic, false, true),
-                CopyFile => self.yank_topic_file(topic),
+                GoTo(tab) => {
+                    self.go_to_course(cid, tab);
+                }
                 CopyLink => {
-                    tx.copy(absolute_url(&topic.url));
-                    self.push_toast("Link copied");
+                    if let Some(url) = deadline_url(cid, &d) {
+                        self.copy_text(tx, absolute_url(&url), "Link");
+                    }
+                }
+                CopyTitle => self.copy_text(tx, d.title.clone(), "Title"),
+                CopyDate => {
+                    let due = d.due_date.as_deref().map(format_compact_due);
+                    self.copy_text(tx, due.unwrap_or_default(), "Due date");
+                }
+                _ => {}
+            },
+            Target::Event(id, event) => match entry {
+                Open => self.calendars.show(id, event),
+                Browser => {
+                    if let Some(link) = event_link(&event) {
+                        self.open_url(&link);
+                    }
+                }
+                CopyLink => {
+                    if let Some(link) = event_link(&event) {
+                        self.copy_text(tx, link, "Link");
+                    }
+                }
+                CopyTitle => self.copy_text(tx, event.title.clone(), "Title"),
+                CopyDate => self.copy_text(tx, event_when(&event), "Time"),
+                CopyPlace => self.copy_text(tx, event.place.clone(), "Place"),
+                HideCalendar => self.toggle_calendar(id),
+                _ => {}
+            },
+            Target::Calendar(id) => match entry {
+                HideCalendar => self.toggle_calendar(id),
+                Rename => {
+                    self.start_renaming_calendar(id);
+                    tx.focus("cal/rename", true);
+                }
+                Recolor => self.recolor_calendar(id),
+                Refresh => self.refresh_calendars(true),
+                Remove => self.remove_calendar(id),
+                _ => {}
+            },
+            Target::News(cid, id) => match entry {
+                Open => self.open_announcement(cid, id),
+                ToggleRead => {
+                    if self.new_announcements.remove(&id) {
+                        self.state.seen_announcements.insert(id);
+                    } else {
+                        self.state.seen_announcements.remove(&id);
+                        self.new_announcements.insert(id);
+                    }
+                    #[cfg(not(test))]
+                    self.state.save();
+                }
+                MarkAllRead => self.mark_all_news_read(),
+                GoTo(tab) => {
+                    self.go_to_course(cid, tab);
+                }
+                DownloadAll => {
+                    let files = self
+                        .news_item(cid, id)
+                        .map(|item| self.news_files(cid, item))
+                        .unwrap_or_default();
+                    for file in files {
+                        self.open_assignment_file(file.name, file.url, true);
+                    }
+                }
+                CopyText => {
+                    let text = self.news_item(cid, id).map(|item| {
+                        if item.body.text.trim().is_empty() {
+                            crate::api::strip_html_plain(&item.body.html)
+                        } else {
+                            item.body.text.clone()
+                        }
+                    });
+                    self.copy_text(tx, text.unwrap_or_default().trim(), "Text");
                 }
                 CopyTitle => {
-                    tx.copy(topic.title.clone());
-                    self.push_toast("Title copied");
+                    let title = self.news_item(cid, id).map(|item| item.title.clone());
+                    self.copy_text(tx, title.unwrap_or_default(), "Title");
                 }
-                Pin => self.toggle_pin_topic_ui(cid, topic.topic_id),
-                Notes => self.open_note_editor(cid, topic.topic_id, topic.title.clone()),
-                Complete => {
-                    self.toggle_topic_complete(cid, &topic);
+                _ => {}
+            },
+            Target::Post(cid, post) => match entry {
+                Open => {
+                    let date = post.published.as_deref().map(crate::api::format_iso_short);
+                    self.read_announcement(
+                        format!("{} — {}", post.author, date.unwrap_or_default()),
+                        post.html.clone(),
+                        format!("/d2l/home/{cid}"),
+                    );
                 }
+                Comment => self.activity_window(cid, Some(&post.text)),
+                DownloadAll => {
+                    let files = self.missing_post_files(&post);
+                    self.download_topics(files);
+                }
+                CopyText => self.copy_text(tx, post.text.trim(), "Text"),
+                _ => {}
+            },
+            Target::Grade(grade) => match entry {
+                Open => match grade.target {
+                    GradeTarget::Assignment(id) => self.open_assignment(grade.course, id, None),
+                    GradeTarget::Quiz(id) => self.open_quiz(grade.course, id),
+                    GradeTarget::Details => {
+                        self.expanded_grade =
+                            (!grade.expanded).then(|| (grade.course, grade.key.clone()));
+                    }
+                },
+                Browser => {
+                    if let Some(url) = self.grade_url(&grade) {
+                        self.open_url(&url);
+                    }
+                }
+                GoTo(tab) => {
+                    self.go_to_course(grade.course, tab);
+                }
+                WhatIf => {
+                    let here = self.view == View::Course
+                        && self.course.as_ref().is_some_and(|c| c.id == grade.course);
+                    if here || self.go_to_course(grade.course, CourseTab::Grades) {
+                        self.what_if_open = true;
+                    }
+                }
+                CopyScore => self.copy_text(tx, grade.score.clone(), "Mark"),
+                CopyFeedback => {
+                    self.copy_text(tx, grade.feedback.clone().unwrap_or_default(), "Feedback");
+                }
+                CopyTitle => self.copy_text(tx, grade.title.clone(), "Title"),
+                _ => {}
+            },
+            Target::Quiz(quiz) => {
+                let url = work_url(quiz.course_id, DeadlineKind::Quiz, quiz.quiz_id);
+                let url = url.unwrap_or_default();
+                match entry {
+                    Open => self.open_quiz(quiz.course_id, quiz.quiz_id),
+                    Review => {
+                        let attempt = quiz.history.as_ref().and_then(|h| h.review);
+                        self.open_quiz_view(quiz.course_id, quiz.quiz_id, attempt);
+                    }
+                    Browser => self.open_url(&url),
+                    CopyLink => self.copy_text(tx, absolute_url(&url), "Link"),
+                    CopyTitle => self.copy_text(tx, quiz.name.clone(), "Title"),
+                    CopyDate => {
+                        let due = quiz.due_date.as_deref().map(format_compact_due);
+                        self.copy_text(tx, due.unwrap_or_default(), "Due date");
+                    }
+                    _ => {}
+                }
+            }
+            Target::Folder(id, title) => match entry {
+                Open => self.select_module(Some(id)),
+                DownloadAll => {
+                    let files = self.missing_folder_files(id);
+                    self.download_topics(files);
+                }
+                CopyTitle => self.copy_text(tx, title, "Folder name"),
+                _ => {}
+            },
+            Target::Notice {
+                key, course, title, ..
+            } => match entry {
+                ToggleRead => self.mark_notice_read(&key),
+                GoTo(tab) => {
+                    self.go_to_course(course, tab);
+                }
+                CopyText => self.copy_text(tx, title, "Text"),
                 _ => {}
             },
             Target::Course(course) => match entry {
@@ -524,12 +1328,29 @@ impl RustZone {
                     tx.copy(format!("{BASE}/d2l/home/{}", course.id));
                     self.push_toast("Course link copied");
                 }
+                CopyTitle => self.copy_text(tx, course.title(), "Course name"),
+                GoTo(tab) => self.open_course_at(course, tab),
                 _ => {}
             },
             Target::Workspace => match entry {
                 Home => self.set_view(View::Courses),
                 Refresh => self.refresh(),
                 Settings => self.open_settings(),
+                Back => self.navigate_back(),
+                Forward => self.navigate_forward(),
+                Search => self.open_palette(tx),
+                Shortcuts => self.toggle_help(tx),
+                MarkAllRead => self.mark_all_news_read(),
+                Browser => {
+                    if let Some(url) = self.page_url() {
+                        self.open_url(&url);
+                    }
+                }
+                CopyLink => {
+                    if let Some(url) = self.page_url() {
+                        self.copy_text(tx, absolute_url(&url), "Link");
+                    }
+                }
                 _ => {}
             },
         }
@@ -554,6 +1375,13 @@ impl RustZone {
             Key::Up => Some((selected + count - 1) % count),
             Key::Home => Some(0),
             Key::End => Some(count - 1),
+            // A letter jumps to the next row that starts with it, as in native menus.
+            Key::Text(ref typed) if typed.trim().chars().count() == 1 => {
+                let typed = typed.to_lowercase();
+                (1..=count)
+                    .map(|step| (selected + step) % count)
+                    .find(|&index| menu.entries[index].label.to_lowercase().starts_with(&typed))
+            }
             Key::Enter => {
                 self.run_context_action(selected, tx);
                 return true;
@@ -577,13 +1405,16 @@ impl RustZone {
         let p = palette();
         let entries = &menu.entries;
         let sheet = mobile && menu.touch;
-        let row_h = (fs(13.0) * 1.4 + 12.0).max(if sheet || menu.touch { 48.0 } else { 32.0 });
+        let row_h = (fs(13.0) * 1.4 + 12.0).max(if menu.touch { 48.0 } else { 30.0 });
         let groups = entries
             .windows(2)
             .filter(|pair| pair[0].group != pair[1].group)
             .count();
-        let height = 12.0 + entries.len() as f32 * row_h + groups as f32 * 9.0;
-        let [x, y, w, h] = placement(size, insets, menu.point, height, sheet);
+        // A sheet covers what was held, so it says what the actions are for.
+        let header_h = if sheet { fs(13.0) * 1.4 + 20.0 } else { 0.0 };
+        let height = header_h + 12.0 + entries.len() as f32 * row_h + groups as f32 * 9.0;
+        let width = menu_width(entries, &menu.target, menu.touch);
+        let [x, y, w, h] = placement(size, insets, menu.point, [width, height], sheet);
         let title = match &menu.target {
             Target::Attachment { name, .. } => name.as_str(),
             Target::LocalFile(path) => path
@@ -591,46 +1422,87 @@ impl RustZone {
                 .and_then(|name| name.to_str())
                 .unwrap_or("File"),
             Target::Topic(_, topic) | Target::DocPreview(_, topic) => topic.title.as_str(),
+            Target::PostFile(attachment, _) => attachment.name.as_str(),
             Target::Course(course) => course.title(),
+            Target::Deadline(_, d) => d.title.as_str(),
+            Target::Event(_, event) => event.title.as_str(),
+            Target::Calendar(id) => self
+                .calendars
+                .get(*id)
+                .map_or("Calendar", |c| c.name.as_str()),
+            Target::News(cid, id) => self
+                .news_item(*cid, *id)
+                .map_or("Announcement", |item| item.title.as_str()),
+            Target::Post(_, post) => post.author.as_str(),
+            Target::Grade(grade) => grade.title.as_str(),
+            Target::Quiz(quiz) => quiz.name.as_str(),
+            Target::Folder(_, title) | Target::Notice { title, .. } => title.as_str(),
             Target::Workspace => "RustZone",
         };
         let mut items = col().w_full().padding(6.0);
+        if sheet {
+            items = items.child(
+                row().w_full().h(header_h).px(10.0).items_center().child(
+                    text(title)
+                        .font(font_ui(13.0, 650.0))
+                        .color(tint(p.foreground, 0xa8))
+                        .truncate()
+                        .min_w(0.0)
+                        .grow(1.0),
+                ),
+            );
+        }
         let mut previous = entries.first().map_or(0, |e| e.group);
         for (index, entry) in entries.iter().enumerate() {
             if entry.group != previous {
                 items = items.child(el().w_full().h(1.0).my(4.0).fill(divider_subtle()));
             }
             previous = entry.group;
+            let keys = entry.keys(&menu.target).filter(|_| !menu.touch);
             items = items.child(
                 row()
                     .key(format!("context/item/{index}"))
                     .role("menuitem")
-                    .label(entry.label)
+                    .label(entry.label.as_ref())
                     .focusable(true)
                     .w_full()
                     .h(row_h)
-                    .px(12.0)
-                    .gap(12.0)
+                    .px(10.0)
+                    .gap(11.0)
                     .items_center()
                     .radius(r_sm())
                     .continuous_corners()
                     .hover_fill(tint(p.accent, 0x20))
+                    .hover_motion(motion::menu_hover(), motion::menu_hover())
                     .focus_highlight(tint(p.accent, 0x28))
                     .cursor(Cursor::Pointer)
-                    .child(icon(entry.icon, 17.0, rgb(p.accent)))
+                    .child(icon(entry.icon, 17.0, tint(p.foreground, 0xb0)).shrink_by(0.0))
                     .child(
-                        text(entry.label)
+                        text(entry.label.as_ref())
                             .font(font_ui(13.0, 500.0))
                             .color(rgb(p.foreground))
                             .truncate()
                             .min_w(0.0)
                             .grow(1.0),
                     )
+                    .children(keys.map(|keys| {
+                        text(keys)
+                            .font(font_ui(11.5, 500.0))
+                            .color(tint(p.foreground, 0x80))
+                            .shrink_by(0.0)
+                    }))
                     .on_press_tx(move |s: &mut RustZone, tx| s.run_context_action(index, tx)),
             );
         }
+        // It grows out of the pointer, wherever along the card that is.
+        let origin = [
+            ((menu.point[0] - x) / w).clamp(0.0, 1.0),
+            ((menu.point[1] - y) / h).clamp(0.0, 1.0),
+        ];
         let card = col()
             .key("context/card")
+            .transition(motion::menu_transition(origin, sheet))
+            .transition_motion(motion::menu_enter(sheet), motion::menu_exit(sheet))
             .role("menu")
             .label(format!("{title} actions"))
             .absolute(x, y)
@@ -638,7 +1510,8 @@ impl RustZone {
             .h(h)
             .min_h(0.0)
             .fill(rgb(p.panel))
-            .border_gradient(1.0, crate::ui::rim_colors().0, crate::ui::rim_colors().1)
+            // The usual rim fades out at the bottom, which loses the edge over dark panels.
+            .border(1.0, tint(p.foreground, 0x26))
             .radius(r_md() + 3.0)
             .continuous_corners()
             .box_shadow(modal_shadow())
@@ -657,7 +1530,9 @@ impl RustZone {
                     .child(items),
             );
         Some(
-            el().key("context/backdrop")
+            el().key(format!("context/backdrop/{}", menu.serial))
+                .transition(motion::backdrop_transition())
+                .transition_motion(motion::menu_backdrop_enter(sheet), motion::menu_exit(sheet))
                 .absolute(0.0, 0.0)
                 .w_full()
                 .h_full()
@@ -1002,6 +1877,12 @@ mod tests {
         let menu = rt.state.context_menu.as_ref().expect("hold opens menu");
         assert!(menu.touch);
         assert!(matches!(&menu.target, Target::Course(c) if c.id == 101));
+        let last = menu.entries.len() - 1;
+        let ([_, top, _, height], _) = rt.presented("context/card").unwrap();
+        let ([_, first_y, ..], _) = rt.presented("context/item/0").unwrap();
+        let ([_, last_y, _, last_h], _) = rt.presented(&format!("context/item/{last}")).unwrap();
+        assert!(first_y - top > 30.0, "the sheet names what was held");
+        assert!(last_y + last_h <= top + height && top + height <= 844.0);
         rt.touch(1, rune::TouchPhase::Ended, x, y, 0.7);
         rt.frame(1.0 / 60.0);
         assert!(rt.state.context_menu.is_some());
@@ -1520,10 +2401,13 @@ mod tests {
                 rt.secondary_down(x, y);
                 rt.secondary_up(x, y);
                 rt.frame(0.0);
+                rt.frame(0.1);
                 let ([left, top, w, h], _) = rt.presented("context/card").unwrap();
                 if x == 180.0 {
                     assert!((left - x - 4.0).abs() < 1.0);
-                    assert!((top - y - 4.0).abs() < 1.0);
+                    // At the largest zoom it is too tall to start at the pointer.
+                    let lowest = 900.0 / zoom - 12.0 - h;
+                    assert!((top - (y + 4.0).min(lowest)).abs() < 1.0);
                 } else {
                     assert!((left + w - x).abs() < 1.0);
                     assert!((top + h - y).abs() < 1.0);
@@ -1547,12 +2431,213 @@ mod tests {
                     [size[0], size[1]],
                     [size[0] / 2.0, size[1] / 2.0],
                 ] {
-                    let [x, y, w, h] = placement(size, [24.0, 0.0, 34.0, 0.0], point, 650.0, sheet);
+                    let [x, y, w, h] =
+                        placement(size, [24.0, 0.0, 34.0, 0.0], point, [232.0, 650.0], sheet);
                     assert!(x >= 12.0 && y >= 36.0);
                     assert!(x + w <= size[0] - 12.0 + 0.01);
                     assert!(y + h <= size[1] - 46.0 + 0.01);
                 }
             }
+        }
+    }
+
+    fn open_menu<'a>(rt: &'a mut rune::Runtime<RustZone>, key: &str) -> &'a ContextMenu {
+        let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
+        rt.secondary_down(x, y);
+        rt.secondary_up(x, y);
+        rt.frame(0.0);
+        rt.state
+            .context_menu
+            .as_ref()
+            .unwrap_or_else(|| panic!("no menu for {key}"))
+    }
+
+    fn has(menu: &ContextMenu, action: Action) -> bool {
+        menu.entries.iter().any(|e| e.action == action)
+    }
+
+    fn run(rt: &mut rune::Runtime<RustZone>, action: Action) {
+        let menu = rt.state.context_menu.as_ref().unwrap();
+        let index = menu.entries.iter().position(|e| e.action == action);
+        rt.click(&format!("context/item/{}", index.unwrap()));
+        rt.frame(0.0);
+    }
+
+    fn escape(rt: &mut rune::Runtime<RustZone>) {
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Default::default(),
+        });
+        rt.frame(0.0);
+        rt.frame(0.5);
+    }
+
+    /// The first row whose key has `depth` slashes and ends in a number.
+    fn first_key(rt: &rune::Runtime<RustZone>, prefix: &str, depth: usize) -> String {
+        rt.elements()
+            .iter()
+            .filter_map(|e| e.key.clone())
+            .find(|k| {
+                k.starts_with(prefix)
+                    && k.matches('/').count() == depth
+                    && k.rsplit('/').next().unwrap().parse::<u64>().is_ok()
+            })
+            .unwrap_or_else(|| panic!("nothing starts with {prefix}"))
+    }
+
+    #[test]
+    fn menus_open_and_close_in_a_few_frames() {
+        let mut rt =
+            rune::Runtime::new(app(), crate::view, (1240., 820.), rune::Env::new(true, 1.));
+        rt.frame(0.);
+        open_menu(&mut rt, "course-card/101");
+        rt.frame(0.07);
+        let (_, opacity) = rt.presented("context/card").unwrap();
+        assert!(opacity > 0.99, "still fading in at {opacity}");
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Default::default(),
+        });
+        rt.frame(0.);
+        rt.frame(0.05);
+        rt.frame(0.);
+        assert!(
+            rt.presented("context/backdrop/1")
+                .is_none_or(|(_, o)| o < 0.01)
+        );
+    }
+
+    #[test]
+    fn announcements_toggle_read_from_their_menu() {
+        let mut state = app();
+        state.view = View::Announcements;
+        state.news_cache.insert(
+            101,
+            vec![
+                serde_json::from_value(serde_json::json!({
+                    "Id": 77, "Title": "Room change", "IsPublished": true,
+                    "Body": { "Text": "We moved.", "Html": "" }
+                }))
+                .unwrap(),
+            ],
+        );
+        state.new_announcements.insert(77);
+        state.bump_data_rev();
+        let mut rt =
+            rune::Runtime::new(state, crate::view, (1240., 1200.), rune::Env::new(true, 1.));
+        rt.frame(0.);
+        let key = first_key(&rt, "news/", 2);
+        let id: u64 = key.rsplit('/').next().unwrap().parse().unwrap();
+        let before = rt.state.new_announcements.contains(&id);
+        let menu = open_menu(&mut rt, &key);
+        assert!(matches!(menu.target, Target::News(_, n) if n == id));
+        assert!(has(menu, Action::GoTo(CourseTab::Activity)));
+        run(&mut rt, Action::ToggleRead);
+        assert_ne!(rt.state.new_announcements.contains(&id), before);
+        rt.frame(0.5);
+        open_menu(&mut rt, &key);
+        run(&mut rt, Action::ToggleRead);
+        assert_eq!(rt.state.new_announcements.contains(&id), before);
+    }
+
+    #[test]
+    fn deadlines_grades_and_quizzes_have_their_own_menus() {
+        let mut state = app();
+        state.view = View::Deadlines;
+        let mut rt =
+            rune::Runtime::new(state, crate::view, (1240., 1600.), rune::Env::new(true, 1.));
+        rt.frame(0.);
+        let row = first_key(&rt, "deadline/", 3);
+        let menu = open_menu(&mut rt, &row);
+        assert!(matches!(menu.target, Target::Deadline(..)));
+        assert!(has(menu, Action::Open) && has(menu, Action::CopyTitle));
+        escape(&mut rt);
+
+        rt.update(|s, _| {
+            s.set_view(View::Grades);
+            s.grades_cache.insert(
+                101,
+                vec![
+                    serde_json::from_value(serde_json::json!({
+                        "GradeObjectIdentifier": "9",
+                        "GradeObjectName": "Essay",
+                        "DisplayedGrade": "72 %",
+                        "Comments": { "Text": "Good work", "Html": "" }
+                    }))
+                    .unwrap(),
+                ],
+            );
+            s.bump_data_rev();
+        });
+        rt.frame(0.5);
+        let menu = open_menu(&mut rt, "grade/101/0");
+        let Target::Grade(grade) = &menu.target else {
+            panic!("not a grade");
+        };
+        assert_eq!(
+            (grade.title.as_str(), grade.score.as_str()),
+            ("Essay", "72 %")
+        );
+        assert!(has(menu, Action::CopyScore) && has(menu, Action::CopyFeedback));
+        run(&mut rt, Action::WhatIf);
+        assert!(rt.state.what_if_open && rt.state.course_tab == CourseTab::Grades);
+    }
+
+    #[test]
+    fn folders_open_from_their_menu_and_a_course_jumps_to_its_tabs() {
+        let mut rt =
+            rune::Runtime::new(app(), crate::view, (1240., 820.), rune::Env::new(true, 1.));
+        rt.frame(0.);
+        open_menu(&mut rt, "course-card/101");
+        run(&mut rt, Action::GoTo(CourseTab::Files));
+        assert!(rt.state.view == View::Course && rt.state.course_tab == CourseTab::Files);
+        rt.frame(0.5);
+        let menu = open_menu(&mut rt, "file-row/1001");
+        assert!(has(menu, Action::ShowInContent));
+        run(&mut rt, Action::ShowInContent);
+        assert!(rt.state.course_tab == CourseTab::Content);
+        let module = rt.state.toc.as_ref().unwrap().modules[0].clone();
+        rt.update(|s, _| s.module = None);
+        let entries = rt
+            .state
+            .context_entries(&Target::Folder(module.module_id, module.title.clone()));
+        assert!(entries.iter().any(|e| e.action == Action::Open));
+    }
+
+    #[test]
+    fn typing_a_letter_jumps_to_the_matching_row() {
+        let mut rt =
+            rune::Runtime::new(app(), crate::view, (1240., 820.), rune::Env::new(true, 1.));
+        rt.frame(0.);
+        open_menu(&mut rt, "course-card/101");
+        rt.key(KeyEvent {
+            key: Key::Text("g".into()),
+            mods: Default::default(),
+        });
+        rt.frame(0.);
+        let menu = rt.state.context_menu.as_ref().unwrap();
+        assert_eq!(menu.entries[menu.selected].label, "Grades");
+    }
+
+    #[test]
+    fn no_menu_lists_an_action_twice_and_rows_fit_their_labels() {
+        let s = app();
+        let topic = s.content_cache[&101].modules[0].topics[0].clone();
+        for target in [
+            Target::Workspace,
+            Target::Course(s.courses[0].clone()),
+            Target::Topic(101, Arc::new(topic)),
+        ] {
+            let entries = s.context_entries(&target);
+            for (ix, entry) in entries.iter().enumerate() {
+                assert!(!entries[..ix].iter().any(|e| e.action == entry.action));
+            }
+            assert!(
+                entries
+                    .windows(2)
+                    .all(|pair| pair[0].group <= pair[1].group)
+            );
+            assert!((196.0..=360.0).contains(&menu_width(&entries, &target, false)));
         }
     }
 }

@@ -44,6 +44,8 @@ class RustZoneActivity : RuneActivity() {
         // which immediately resolves filesDir / cacheDir / cookie path.
         System.loadLibrary(nativeLibraryName())
         RustZoneBridge.attach(this)
+        // A recreated activity still has the intent it was first opened with.
+        if (savedInstanceState == null) openPage(intent)
         super.onCreate(savedInstanceState)
         SyncJobService.schedule(this)
         configureCutoutAndSystemBars()
@@ -71,6 +73,18 @@ class RustZoneActivity : RuneActivity() {
             getPreferences(MODE_PRIVATE).edit().putBoolean("notificationAsked", true).apply()
             requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 701)
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        openPage(intent)
+    }
+
+    /** Goes to the page a widget was pressed for. */
+    private fun openPage(intent: Intent?) {
+        // Opening the app again from the list of recent ones repeats its last intent.
+        if (intent == null || intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0) return
+        intent.getStringExtra(EXTRA_PAGE)?.let { RustZoneBridge.nativeOpenPage(it) }
     }
 
     override fun onResume() {
@@ -246,6 +260,8 @@ class RustZoneActivity : RuneActivity() {
     }
 
     companion object {
+        /** The page to open the app at, from a widget. */
+        const val EXTRA_PAGE = "page"
         private const val REQUEST_CODE_WEB_LOGIN: Int = 0x525A
     }
 }

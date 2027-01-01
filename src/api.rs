@@ -1424,8 +1424,28 @@ pub(crate) fn local_day(ts: i64) -> i64 {
     days_from_civil(i64::from(y), i64::from(m), i64::from(d))
 }
 
+/// Seconds since 1970 as the clock on the wall shows them, to the minute.
+pub(crate) fn local_clock(ts: i64) -> i64 {
+    let Some((y, m, d, h, min)) = local_ymd_hm(ts) else {
+        return ts;
+    };
+    days_from_civil(i64::from(y), i64::from(m), i64::from(d)) * 86_400
+        + i64::from(h) * 3600
+        + i64::from(min) * 60
+}
+
+/// The moment a clock here shows `clock`, which is [`local_clock`] the other way round.
+pub(crate) fn local_to_unix(clock: i64) -> i64 {
+    let mut ts = clock;
+    // The second look is for times near a clock change.
+    for _ in 0..2 {
+        ts = clock - (local_clock(ts) - ts.div_euclid(60) * 60);
+    }
+    ts
+}
+
 /// The inverse of `civil_from_days`, also by Howard Hinnant.
-fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+pub(crate) fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     let y = if m <= 2 { y - 1 } else { y };
     let era = y.div_euclid(400);
     let yoe = y.rem_euclid(400);

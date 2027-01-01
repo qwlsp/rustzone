@@ -250,6 +250,8 @@ impl RustZone {
                     act("2", "Deadlines", |s, _| s.set_view(View::Deadlines)),
                     act("3", "News", |s, _| s.set_view(View::Announcements)),
                     act("4", "Grades", |s, _| s.set_view(View::Grades)),
+                    act("5", "Calendar", |s, _| s.set_view(View::Calendar)),
+                    key("←|→", "Earlier or later in the calendar"),
                     act("alt ←|Backspace", "Back", |s, _| {
                         if s.can_navigate_back() {
                             s.navigate_back();
@@ -342,7 +344,7 @@ impl RustZone {
                 icon: "open",
                 here: false,
                 items: vec![
-                    key("Right-click", "Actions for a file or course"),
+                    key("Right-click", "Actions for almost anything"),
                     key("Middle-click", "Open in the browser"),
                 ],
             },

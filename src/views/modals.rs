@@ -323,7 +323,8 @@ fn palette_glyph(item: &PaletteItem) -> (&'static str, u32) {
         PaletteAction::Assignment(..) => ("file_text", p.accent),
         PaletteAction::Topic(..) | PaletteAction::TopicAtPage(..) => ("file_text", p.blue),
         PaletteAction::OpenNote(..) => ("edit", p.blue),
-        PaletteAction::View(View::Deadlines) => ("calendar", p.red),
+        PaletteAction::View(View::Deadlines) => ("clock", p.red),
+        PaletteAction::View(View::Calendar) => ("calendar", p.blue),
         PaletteAction::View(View::Announcements) => ("bell", p.purple),
         PaletteAction::View(View::Grades) => ("grade", p.accent),
         PaletteAction::View(_) => ("layers", p.green),
@@ -824,6 +825,13 @@ impl RustZone {
                     "View",
                     None,
                     PaletteAction::View(View::Grades),
+                ),
+                (
+                    "Calendar",
+                    "Deadlines, events and your own calendars",
+                    "View",
+                    None,
+                    PaletteAction::View(View::Calendar),
                 ),
                 (
                     "Switch Theme…",

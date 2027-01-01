@@ -13,6 +13,7 @@ mod auth;
 mod author_quiz;
 mod author_resources;
 mod cache;
+mod calendars;
 mod cli;
 mod context_menu;
 mod course_search;
@@ -27,6 +28,7 @@ mod gradebook;
 mod highlights;
 mod hosted;
 mod html;
+mod ics;
 mod instance;
 mod keyboard;
 mod layout;
@@ -114,8 +116,24 @@ pub enum View {
     Deadlines,
     Announcements,
     Grades,
+    Calendar,
     Course,
 }
+
+/// Where an item of the phone's bottom bar goes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NavTarget {
+    Page(View),
+    Tab(CourseTab),
+    /// Between a course's own tabs and the ones for teaching it.
+    SwitchTeaching,
+}
+
+/// Its key, label and icon, and where it goes.
+type NavItem = (&'static str, &'static str, &'static str, NavTarget);
+
+/// How many items the phone's bar shows; the rest are under More.
+const NAV_PINNED: usize = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Destination {
@@ -130,6 +148,7 @@ impl Destination {
             Destination::Page(View::Deadlines) => Some("scroll/deadlines"),
             Destination::Page(View::Announcements) => Some("scroll/announcements"),
             Destination::Page(View::Grades) => Some("scroll/grades"),
+            Destination::Page(View::Calendar) => Some("scroll/calendar"),
             Destination::Page(View::Course) => None,
             Destination::Course(_, CourseTab::Files) => Some("scroll/resources"),
             Destination::Course(_, CourseTab::Content) => Some("scroll/content-list"),
@@ -162,6 +181,38 @@ pub(crate) enum CalendarFor {
     Dashboard,
     Deadlines,
     Course(u64),
+}
+
+fn attachment_on_learningzone(att: &ActivityAttachment) -> bool {
+    att.url.starts_with(&format!("{BASE}/content/"))
+        || att.url.starts_with("/content/")
+        || att.url.starts_with("/d2l/")
+}
+
+/// A post's attachment as a topic, so it can be opened, saved and copied like one.
+fn attachment_topic(att: &ActivityAttachment) -> Topic {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    att.url.hash(&mut h);
+    Topic {
+        media_course: 0,
+        topic_id: h.finish(),
+        title: att.name.clone(),
+        url: att.url.clone(),
+        type_identifier: if attachment_on_learningzone(att) {
+            "File"
+        } else {
+            "Link"
+        }
+        .into(),
+        is_locked: false,
+        is_hidden: false,
+        created_date: None,
+        last_modified_date: None,
+        tool_item_id: None,
+        activity_type: None,
+        unread: None,
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -1047,6 +1098,7 @@ pub struct RustZone {
     expanded_grade: Option<(u64, String)>,
     course_tools: course_tools::Panel,
     context_menu: Option<context_menu::ContextMenu>,
+    context_opens: u64,
     pub tx_msg: async_channel::Sender<AppMsg>,
     pub rx_msg: async_channel::Receiver<AppMsg>,
     pub waker: Option<Waker>,
@@ -1083,6 +1135,7 @@ pub struct RustZone {
     pub grades_cache: HashMap<u64, Vec<GradeValue>>,
     pub grade_schemes: HashMap<u64, grade_calc::GradeScheme>,
     pub account: account::Account,
+    pub(crate) calendars: calendars::Calendars,
     /// Proof of handed-in work, for the assignments opened so far.
     pub receipts: Vec<receipts::Receipt>,
     pub receipts_checking: HashSet<PathBuf>,
@@ -1183,6 +1236,7 @@ pub struct RustZone {
     pub deadline_filter: DeadlineFilter,
     notification_limit: usize,
     notification_grades: bool,
+    notification_done: bool,
     pub news_unread_only: bool,
     /// Years opened or folded by hand on the Grades page; the newest starts open.
     grade_years_open: HashMap<Option<u32>, bool>,
@@ -1192,6 +1246,7 @@ pub struct RustZone {
     /// How many times "Show more" was pressed.
     dashboard_page: usize,
     deadline_filter_open: bool,
+    nav_more_open: bool,
     deadline_month_offset: i32,
     deadline_day: Option<(i32, u32, u32)>,
     /// The deadlines page's sections that start folded, once opened.
@@ -1358,6 +1413,7 @@ impl RustZone {
 
         let mut app = Self {
             context_menu: None,
+            context_opens: 0,
             tx_msg,
             rx_msg,
             waker: None,
@@ -1392,6 +1448,7 @@ impl RustZone {
             activity_cache: HashMap::new(),
             grades_cache: HashMap::new(),
             grade_schemes: HashMap::new(),
+            calendars: Default::default(),
             account: Default::default(),
             receipts: Vec::new(),
             receipts_checking: HashSet::new(),
@@ -1487,6 +1544,7 @@ impl RustZone {
             deadline_filter: DeadlineFilter::All,
             notification_limit: 0,
             notification_grades: false,
+            notification_done: false,
             news_unread_only: false,
             grade_years_open: HashMap::new(),
             dashboard_files_tab: 0,
@@ -1494,6 +1552,7 @@ impl RustZone {
             dashboard_filter_open: false,
             dashboard_page: 0,
             deadline_filter_open: false,
+            nav_more_open: false,
             deadline_month_offset: 0,
             deadline_day: None,
             show_overdue_deadlines: false,
@@ -1985,6 +2044,7 @@ impl RustZone {
                 self.hydrate_account();
             }
             self.fetches.startup = true;
+            self.load_calendars();
             self.index_loading = true;
             self.spawn_bulk(|tx, w| {
                 let _s = crate::prof_span!("DownloadManifest::load");
@@ -2143,6 +2203,7 @@ impl RustZone {
             self.push_toast("Lecturer UI preview — live requests are disabled");
             return;
         }
+        self.refresh_calendars(true);
         if self.checking_reauth
             || self.auth_in_progress
             || self.fetches.listing
@@ -2491,6 +2552,8 @@ impl RustZone {
         let available_themes = std::mem::take(&mut self.available_themes);
         let available_fonts = std::mem::take(&mut self.available_fonts);
         let keyring_available = self.keyring_available;
+        // These belong to the device, not to the account.
+        let calendars = std::mem::take(&mut self.calendars);
         self.reader_gen.fetch_add(1, Ordering::Relaxed);
         self.clear_inline_previews();
         let preferences = cache::AppState {
@@ -2517,6 +2580,7 @@ impl RustZone {
             preferences,
         );
         self.image_cache = image_cache;
+        self.restore_calendars(calendars);
         self.available_themes = available_themes;
         self.available_fonts = available_fonts;
         self.keyring_available = keyring_available;
@@ -2700,6 +2764,7 @@ impl RustZone {
                 View::Deadlines => ("Deadlines", "Upcoming assignments & quizzes"),
                 View::Announcements => ("Announcements", "Course news feed"),
                 View::Grades => ("Grades", "All grades overview"),
+                View::Calendar => ("Calendar", "Deadlines, events and your own calendars"),
                 View::Course => ("Course", ""),
             };
             self.record_mru(MruEntry {
@@ -3423,30 +3488,8 @@ impl RustZone {
     }
 
     pub fn open_activity_attachment(&mut self, att: ActivityAttachment) {
-        let is_content = att.url.starts_with(&format!("{BASE}/content/"))
-            || att.url.starts_with("/content/")
-            || att.url.starts_with("/d2l/");
-        if is_content {
-            let topic_id = {
-                use std::hash::{Hash, Hasher};
-                let mut h = std::collections::hash_map::DefaultHasher::new();
-                att.url.hash(&mut h);
-                h.finish()
-            };
-            let topic = Arc::new(Topic {
-                media_course: 0,
-                topic_id,
-                title: att.name,
-                url: att.url,
-                type_identifier: "File".into(),
-                is_locked: false,
-                is_hidden: false,
-                created_date: None,
-                last_modified_date: None,
-                tool_item_id: None,
-                activity_type: None,
-                unread: None,
-            });
+        if attachment_on_learningzone(&att) {
+            let topic = Arc::new(attachment_topic(&att));
             let kind = if !att.kind.is_empty() {
                 att.kind.to_ascii_uppercase()
             } else {
@@ -5053,6 +5096,24 @@ impl RustZone {
             .filter(|r| r.topic.file() && !r.is_cached && self.downloading.insert(r.topic.topic_id))
             .map(|r| Arc::clone(&r.topic))
             .collect();
+        self.run_batch_download(client, topics);
+    }
+
+    /// Downloads files that may not be in the list on screen, such as a folder's.
+    fn download_topics(&mut self, mut topics: Vec<Arc<Topic>>) {
+        if self.batch_cancel.is_some() {
+            self.push_toast("Other files are still downloading");
+            return;
+        }
+        let Some(client) = self.client.clone() else {
+            self.push_toast("Offline — cannot download files");
+            return;
+        };
+        topics.retain(|t| self.downloading.insert(t.topic_id));
+        self.run_batch_download(client, topics);
+    }
+
+    fn run_batch_download(&mut self, client: Client, topics: Vec<Arc<Topic>>) {
         if topics.is_empty() {
             self.push_toast("All visible files are already downloaded");
             return;
@@ -5130,7 +5191,7 @@ impl RustZone {
             let (label_w, _) = rune::text::measure(label, &[], font_ui(12.5, 600.0), None);
             (TAB_PAD_X * 2.0 + TAB_ICON + TAB_GAP + label_w).ceil()
         };
-        let tabs_w: f32 = ["Courses", "Deadlines", "News", "Grades"]
+        let tabs_w: f32 = ["Courses", "Deadlines", "News", "Grades", "Calendar"]
             .map(tab_w)
             .iter()
             .sum();
@@ -5147,11 +5208,12 @@ impl RustZone {
             tint(p.foreground, 0xb4)
         };
         let nav_tabs = || {
-            const TABS: [(&str, &str, &str, View); 4] = [
+            const TABS: [(&str, &str, &str, View); 5] = [
                 ("nav/courses", "Courses", "grid", View::Courses),
-                ("nav/deadlines", "Deadlines", "calendar", View::Deadlines),
+                ("nav/deadlines", "Deadlines", "clock", View::Deadlines),
                 ("nav/announcements", "News", "news", View::Announcements),
                 ("nav/grades", "Grades", "grade", View::Grades),
+                ("nav/calendar", "Calendar", "calendar-day", View::Calendar),
             ];
             const PAD: f32 = 3.0;
             const TAB_H: f32 = 28.0;
@@ -5386,6 +5448,7 @@ impl RustZone {
                 View::Deadlines => "Deadlines",
                 View::Announcements => "News",
                 View::Grades => "Grades",
+                View::Calendar => "Calendar",
                 View::Course => "Course",
             };
             text(title)
@@ -5823,6 +5886,265 @@ impl RustZone {
         hdr
     }
 
+    /// What the phone's bar offers on this page, the most used first.
+    fn phone_nav_items(&self) -> Vec<NavItem> {
+        use NavTarget::{Page, SwitchTeaching, Tab};
+        use lecturer_manage::ManageTab;
+        if self.view != View::Course {
+            return vec![
+                ("mnav/courses", "Courses", "grid", Page(View::Courses)),
+                (
+                    "mnav/deadlines",
+                    "Deadlines",
+                    "clock",
+                    Page(View::Deadlines),
+                ),
+                (
+                    "mnav/calendar",
+                    "Calendar",
+                    "calendar-day",
+                    Page(View::Calendar),
+                ),
+                (
+                    "mnav/announcements",
+                    "News",
+                    "news",
+                    Page(View::Announcements),
+                ),
+                ("mnav/grades", "Grades", "grade", Page(View::Grades)),
+            ];
+        }
+        let teaching = |tab| Tab(CourseTab::Teaching(tab));
+        if matches!(self.course_tab, CourseTab::Teaching(_)) {
+            return vec![
+                (
+                    "cmnav/create",
+                    "Create",
+                    "plus",
+                    teaching(ManageTab::Create),
+                ),
+                (
+                    "cmnav/manage",
+                    "Manage",
+                    "settings",
+                    teaching(ManageTab::Items),
+                ),
+                (
+                    "cmnav/marking",
+                    "Marking",
+                    "clipboard-check",
+                    teaching(ManageTab::Marking),
+                ),
+                (
+                    "cmnav/classlist",
+                    "Classlist",
+                    "people",
+                    teaching(ManageTab::Classlist),
+                ),
+                (
+                    "cmnav/at-risk",
+                    "At risk",
+                    "eye",
+                    teaching(ManageTab::AtRisk),
+                ),
+                ("cmnav/teach", "Back to course", "layers", SwitchTeaching),
+            ];
+        }
+        let mut items = vec![
+            (
+                "cmnav/activity",
+                "Activity",
+                "bell",
+                Tab(CourseTab::Activity),
+            ),
+            (
+                "cmnav/content",
+                "Content",
+                "layers",
+                Tab(CourseTab::Content),
+            ),
+            ("cmnav/files", "Files", "folder", Tab(CourseTab::Files)),
+            (
+                "cmnav/quizzes",
+                "Quizzes",
+                "clipboard-check",
+                Tab(CourseTab::Quizzes),
+            ),
+            ("cmnav/grades", "Grades", "grade", Tab(CourseTab::Grades)),
+            ("cmnav/tools", "Tools", "grid", Tab(CourseTab::Tools)),
+        ];
+        if self
+            .course
+            .as_ref()
+            .is_some_and(|c| self.has_teaching_access(c.id))
+        {
+            items.push(("cmnav/teach", "Teach", "cap", SwitchTeaching));
+        }
+        items
+    }
+
+    fn nav_target_active(&self, target: NavTarget) -> bool {
+        match target {
+            NavTarget::Page(view) => self.view == view,
+            NavTarget::Tab(tab) => self.course_tab == tab,
+            NavTarget::SwitchTeaching => false,
+        }
+    }
+
+    fn go_to_nav_target(&mut self, target: NavTarget, tx: &mut Tx) {
+        self.nav_more_open = false;
+        match target {
+            NavTarget::Page(view) => self.set_view(view),
+            NavTarget::Tab(tab) => self.press_course_tab(tab, tx),
+            NavTarget::SwitchTeaching => self.switch_teaching_tabs(),
+        }
+    }
+
+    /// The floating bar at the bottom of a phone: a few big tabs, and More for the others.
+    fn phone_nav(
+        &self,
+        key: &str,
+        [viewport_w, viewport_h]: [f32; 2],
+        [safe_left, safe_right, safe_bottom]: [f32; 3],
+    ) -> El {
+        const HEIGHT: f32 = 66.0;
+        const PAD: f32 = 5.0;
+        let p = palette();
+        let items = self.phone_nav_items();
+        let (pinned, others) = items.split_at(NAV_PINNED);
+        let active = pinned
+            .iter()
+            .position(|item| self.nav_target_active(item.3));
+        // While one of the others is open, its name stands in for More.
+        let other = others.iter().find(|item| self.nav_target_active(item.3));
+        let room = (viewport_w - safe_left - safe_right).max(1.0);
+        let bar_w = (room - 24.0).clamp(1.0, 420.0);
+        let tab_w = (bar_w - PAD * 2.0) / (NAV_PINNED + 1) as f32;
+        let tab_h = HEIGHT - PAD * 2.0;
+        // One size for every label, smaller on the narrowest phones to keep them whole.
+        let width = |label| rune::text::measure(label, &[], font_ui(11.5, 650.0), None).0;
+        let widest = items.iter().map(|item| width(item.1));
+        let widest = widest.take(NAV_PINNED).fold(1.0, f32::max);
+        let size = (11.5 * (tab_w - 8.0) / widest).clamp(9.0, 11.5);
+        let tab = |key: &str, label: &str, glyph: &str, active: bool| {
+            let fg = if active {
+                rgb(p.accent)
+            } else {
+                tint(p.foreground, 0xb4)
+            };
+            motion::interactive(
+                col()
+                    .key(key)
+                    .role("tab")
+                    .size(tab_w, tab_h)
+                    .center()
+                    .gap(4.0)
+                    .radius(tab_h * 0.5)
+                    .cursor(Cursor::Pointer)
+                    .child(icon(glyph, 21.0, fg))
+                    .child(
+                        text(label)
+                            .max_w((tab_w - 6.0).max(1.0))
+                            .truncate()
+                            .font(font_ui(size, if active { 650.0 } else { 500.0 }))
+                            .color(fg),
+                    ),
+            )
+        };
+        let mut tabs = row().absolute(PAD, PAD).size(bar_w - PAD * 2.0, tab_h);
+        for &(key, label, glyph, target) in pinned {
+            tabs = tabs.child(
+                tab(key, label, glyph, self.nav_target_active(target))
+                    .on_press_tx(move |s: &mut RustZone, tx| s.go_to_nav_target(target, tx)),
+            );
+        }
+        let (label, glyph) = other.map_or(("More", "more"), |item| (item.1, item.2));
+        tabs = tabs.child(
+            tab("nav/more", label, glyph, other.is_some())
+                .label("More pages")
+                .has_popup(rune::HasPopup::Menu)
+                .on_press(|s: &mut RustZone| s.nav_more_open = !s.nav_more_open),
+        );
+        let mut bar = el()
+            .key(key)
+            .absolute(
+                safe_left + (room - bar_w) * 0.5,
+                (viewport_h - HEIGHT - safe_bottom.max(10.0) - 10.0).max(0.0),
+            )
+            .size(bar_w, HEIGHT)
+            .radius(HEIGHT * 0.5)
+            .continuous_corners()
+            // Solid, so that the page doesn't show through the labels.
+            .fill(rgb(p.panel))
+            .border(1.0, tint(p.foreground, 0x24))
+            .shadow(10.0, 28.0, tint(0x000000, 0x5c));
+        if let Some(ix) = active.or(other.map(|_| NAV_PINNED)) {
+            bar = bar.child(
+                el().key("nav/active-pill")
+                    .absolute(PAD + ix as f32 * tab_w, PAD)
+                    .size(tab_w, tab_h)
+                    .radius(tab_h * 0.5)
+                    .continuous_corners()
+                    .fill(tint(p.accent, 0x24))
+                    .border(1.0, tint(p.accent, 0x52))
+                    .motion(motion::pop()),
+            );
+        }
+        bar.child(tabs)
+    }
+
+    /// The pages that don't fit in the phone's bar.
+    fn phone_nav_menu(&self) -> El {
+        let p = palette();
+        let mut rows = col().w_full().gap(2.0);
+        for (key, label, glyph, target) in self.phone_nav_items().split_off(NAV_PINNED) {
+            let active = self.nav_target_active(target);
+            let fg = rgb(if active { p.accent } else { p.foreground });
+            rows = rows.child(motion::interactive_row(
+                row()
+                    .key(key)
+                    .role("menuitem")
+                    .w_full()
+                    .h(50.0)
+                    .px(14.0)
+                    .gap(14.0)
+                    .items_center()
+                    .radius(r_md())
+                    .continuous_corners()
+                    .fill(if active {
+                        tint(p.accent, 0x20)
+                    } else {
+                        Color::TRANSPARENT
+                    })
+                    .hover_fill(tint(p.foreground, 0x10))
+                    .cursor(Cursor::Pointer)
+                    .on_press_tx(move |s: &mut RustZone, tx| s.go_to_nav_target(target, tx))
+                    .child(icon(glyph, 21.0, fg))
+                    .child(text(label).font(font_ui(14.5, 550.0)).color(fg)),
+            ));
+        }
+        let menu = col()
+            .key("nav/more-menu")
+            .role("menu")
+            .label("More pages")
+            .w(210.0)
+            .padding(6.0)
+            .radius(ui::r_lg())
+            .continuous_corners()
+            .fill(rgb(p.panel))
+            .border(1.0, tint(p.foreground, 0x24))
+            .box_shadow(ui::modal_shadow())
+            .transition(motion::menu_transition([1.0, 1.0], false))
+            .anchored_fit("nav/more", rune::Side::Top, rune::Align::End, 12.0)
+            .modal(true, |s: &mut RustZone| s.nav_more_open = false)
+            .child(rows);
+        el().key("nav/more-backdrop")
+            .absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .child(menu)
+    }
+
     fn mobile_bottom_nav(
         &self,
         viewport_w: f32,
@@ -5831,137 +6153,35 @@ impl RustZone {
         safe_left: f32,
         safe_right: f32,
     ) -> El {
-        let p = palette();
-        let bg_luma = (((p.background >> 16) & 0xff) as f32 * 0.299)
-            + (((p.background >> 8) & 0xff) as f32 * 0.587)
-            + ((p.background & 0xff) as f32 * 0.114);
-        let is_light = bg_luma > 128.0;
+        self.phone_nav(
+            "app/mobile-bottom-nav",
+            [viewport_w, viewport_h],
+            [safe_left, safe_right, safe_bottom],
+        )
+        .transition(motion::toast_transition())
+        .transition_motion(motion::pop(), motion::snappy())
+    }
 
-        let bar_h = 62.0;
-        let horiz_margin = 16.0;
-        let inner_w_avail = (viewport_w - safe_left - safe_right).max(1.0);
-        let bar_w = (inner_w_avail - horiz_margin * 2.0).clamp(1.0, 392.0);
-        let bar_left = safe_left + ((inner_w_avail - bar_w) * 0.5).max(horiz_margin);
-        let bar_bottom_gap = safe_bottom.max(10.0) + 10.0;
-        let bar_top = (viewport_h - bar_h - bar_bottom_gap).max(0.0);
-
-        let pad = 5.0;
-        let tab_w = (bar_w - pad * 2.0) / 4.0;
-        let pill_h = bar_h - pad * 2.0;
-        let active_ix = match self.view {
-            View::Courses => 0,
-            View::Deadlines => 1,
-            View::Announcements => 2,
-            View::Grades => 3,
-            View::Course => 0,
-        };
-        let pill_x = pad + active_ix as f32 * tab_w;
-        let liquid_spring = motion::pop();
-
-        let tab = |key: &str, label: &str, icon_name: &str, active: bool, target: View| {
-            let fg = if active { rgb(p.accent) } else { rgb(p.muted) };
-            motion::interactive(
-                col()
-                    .key(key)
-                    .role("tab")
-                    .w(tab_w)
-                    .h(pill_h)
-                    .center()
-                    .gap(2.5)
-                    .radius(pill_h * 0.5)
-                    .continuous_corners()
-                    .motion(motion::snappy())
-                    .cursor(Cursor::Pointer)
-                    .on_press(move |s: &mut RustZone| s.set_view(target))
-                    .child(icon(icon_name, 17.5, fg))
-                    .child(
-                        text(label)
-                            .max_w((tab_w - 8.0).max(1.0))
-                            .truncate()
-                            .font(font_ui(10.5, if active { 600.0 } else { 500.0 }))
-                            .color(fg),
-                    ),
-            )
-        };
-
-        let glass_fill = tint(p.panel, if is_light { 0xec } else { 0xe6 });
-        let glass_rim = if is_light {
-            tint(0xffffff, 0x8C)
+    fn press_course_tab(&mut self, target: CourseTab, tx: &mut Tx) {
+        // Pressing Content while in one of its folders goes back to the modules.
+        if target == CourseTab::Content
+            && self.course_tab == target
+            && self.lecturer.content_mode == lecturer::ContentMode::Browse
+        {
+            self.open_folder(None, tx);
         } else {
-            tint(0xffffff, 0x28)
-        };
-        let glass_shadow = if is_light {
-            tint(0x000000, 0x24)
-        } else {
-            tint(0x000000, 0x5C)
-        };
-        let pill_fill = if is_light {
-            tint(p.accent, 0x26)
-        } else {
-            tint(p.accent, 0x24)
-        };
-        let pill_rim = if is_light {
-            tint(p.accent, 0x4A)
-        } else {
-            tint(p.accent, 0x52)
-        };
+            self.set_course_tab(target);
+        }
+    }
 
-        el().key("app/mobile-bottom-nav")
-            .absolute(bar_left, bar_top)
-            .size(bar_w, bar_h)
-            .radius(bar_h * 0.5)
-            .continuous_corners()
-            .fill(glass_fill)
-            .border(1.0, glass_rim)
-            .shadow(10.0, 28.0, glass_shadow)
-            .clip_rounded(bar_h * 0.5)
-            .transition(motion::toast_transition())
-            .transition_motion(motion::pop(), motion::snappy())
-            .child(
-                el().key("mnav/active-pill")
-                    .absolute(pill_x, pad)
-                    .size(tab_w, pill_h)
-                    .radius(pill_h * 0.5)
-                    .continuous_corners()
-                    .fill(pill_fill)
-                    .border(1.0, pill_rim)
-                    .motion(liquid_spring),
-            )
-            .child(
-                row()
-                    .w_full()
-                    .h_full()
-                    .px(pad)
-                    .items_center()
-                    .child(tab(
-                        "mnav/courses",
-                        "Courses",
-                        "grid",
-                        self.view == View::Courses,
-                        View::Courses,
-                    ))
-                    .child(tab(
-                        "mnav/deadlines",
-                        "Deadlines",
-                        "calendar",
-                        self.view == View::Deadlines,
-                        View::Deadlines,
-                    ))
-                    .child(tab(
-                        "mnav/announcements",
-                        "News",
-                        "news",
-                        self.view == View::Announcements,
-                        View::Announcements,
-                    ))
-                    .child(tab(
-                        "mnav/grades",
-                        "Grades",
-                        "grade",
-                        self.view == View::Grades,
-                        View::Grades,
-                    )),
-            )
+    /// Between a course's own tabs and the ones for teaching it.
+    fn switch_teaching_tabs(&mut self) {
+        let target = if matches!(self.course_tab, CourseTab::Teaching(_)) {
+            self.last_student_tab
+        } else {
+            CourseTab::Teaching(self.last_teaching_tab)
+        };
+        self.set_course_tab(target);
     }
 
     fn course_bottom_nav(
@@ -5972,6 +6192,21 @@ impl RustZone {
         safe_left: f32,
         safe_right: f32,
     ) -> El {
+        if viewport_w < 720.0 {
+            // A status line sits under the bar.
+            let lift = if self.status_message.is_some() {
+                34.0
+            } else {
+                0.0
+            };
+            return self
+                .phone_nav(
+                    "app/mobile-course-nav",
+                    [viewport_w, viewport_h - lift],
+                    [safe_left, safe_right, safe_bottom],
+                )
+                .transition(rune::Transition::identity());
+        }
         let p = palette();
         let bg_luma = (((p.background >> 16) & 0xff) as f32 * 0.299)
             + (((p.background >> 8) & 0xff) as f32 * 0.587)
@@ -6092,17 +6327,7 @@ impl RustZone {
                 })
                 .motion(motion::snappy())
                 .cursor(Cursor::Pointer)
-                .on_press_tx(move |s: &mut RustZone, tx: &mut Tx| {
-                    // Pressing Content while in one of its folders goes back to the modules.
-                    if target == CourseTab::Content
-                        && s.course_tab == target
-                        && s.lecturer.content_mode == lecturer::ContentMode::Browse
-                    {
-                        s.open_folder(None, tx);
-                    } else {
-                        s.set_course_tab(target);
-                    }
-                })
+                .on_press_tx(move |s: &mut RustZone, tx: &mut Tx| s.press_course_tab(target, tx))
                 .child(icon(icon_name, 16.5, fg))
                 .child(
                     text(label)
@@ -6224,15 +6449,7 @@ impl RustZone {
                     .hover_border(pill_rim)
                     .shadow(10.0, 28.0, glass_shadow)
                     .cursor(Cursor::Pointer)
-                    .on_press(move |s: &mut RustZone| {
-                        if in_teaching {
-                            let target = s.last_student_tab;
-                            s.set_course_tab(target);
-                        } else {
-                            let target = CourseTab::Teaching(s.last_teaching_tab);
-                            s.set_course_tab(target);
-                        }
-                    })
+                    .on_press(|s: &mut RustZone| s.switch_teaching_tabs())
                     .child(toggle_body),
             );
             nav_group = nav_group.child(mode_toggle);
@@ -6599,6 +6816,16 @@ impl RustZone {
                     let _s = crate::prof_span!("view::grades");
                     ("body/grades", self.all_grades_view(is_mobile, viewport_w))
                 }
+                View::Calendar => {
+                    let _s = crate::prof_span!("view::calendar");
+                    (
+                        "body/calendar",
+                        self.calendar_view(
+                            is_mobile,
+                            [viewport_w, viewport_h - safe_top - bottom_inset],
+                        ),
+                    )
+                }
                 View::Course => {
                     let _s = crate::prof_span!("view::course");
                     (
@@ -6910,10 +7137,9 @@ impl RustZone {
         };
         if self.notification_limit > 0 {
             shell = shell.child(self.notification_panel(
-                viewport_w - safe_left,
-                viewport_h - bottom_inset,
-                safe_top + 58.,
-                safe_right + chrome_insets.trailing + 10.,
+                [viewport_w - safe_left, viewport_h - bottom_inset],
+                [safe_top + 58., safe_right + chrome_insets.trailing + 10.],
+                [safe_top, bottom_inset],
             ));
         }
         if self.palette_open {
@@ -6933,6 +7159,12 @@ impl RustZone {
         }
         if self.settings_modal {
             shell = shell.child(safe_pad(self.settings_modal(is_mobile)));
+        }
+        if self.calendars.dialog {
+            shell = shell.child(safe_pad(self.calendar_dialog()));
+        }
+        if self.calendars.open.is_some() {
+            shell = shell.child(safe_pad(self.calendar_event_modal()));
         }
         if self.cookie_modal {
             shell = shell.child(safe_pad(self.cookie_modal(is_mobile)));
@@ -6979,6 +7211,9 @@ impl RustZone {
         if let Some(menu) = self.content_add_menu() {
             shell = shell.child(menu);
         }
+        if self.nav_more_open && is_mobile && (show_mobile_nav || show_course_nav) {
+            shell = shell.child(self.phone_nav_menu());
+        }
         if self.deadline_filter_open && self.view == View::Deadlines {
             shell = shell.child(self.deadline_type_menu());
         }
@@ -7009,6 +7244,10 @@ impl RustZone {
                 .on_drop_hover_within(|s: &mut RustZone, active, _| {
                     s.lecturer.attachment_hover = active
                 })
+        } else if self.view == View::Calendar {
+            shell.on_drop_file_handles(|s: &mut RustZone, files, _| {
+                s.add_calendar_files(files.to_vec())
+            })
         } else {
             shell
         };
@@ -7525,6 +7764,37 @@ fn demo_scene_deadlines(s: &mut RustZone) {
     s.deadlines_cache.insert(101, items);
     s.bump_data_rev();
     s.set_view(View::Deadlines);
+}
+
+/// This month with a timetable and a personal calendar, and work due in the same week.
+fn demo_scene_calendar(s: &mut RustZone) {
+    demo_scene_populate(s);
+    let now = api::now_unix_secs();
+    let noon = now - now.rem_euclid(86_400) + 12 * 3600;
+    let work = |id, title: &str, days: i64, submitted| api::Deadline {
+        id,
+        course_id: 101,
+        kind: api::DeadlineKind::Assignment,
+        title: title.into(),
+        start_date: None,
+        end_date: None,
+        due_date: Some(api::utc_iso(noon + days * 86_400)),
+        url: String::new(),
+        submitted,
+        score: None,
+    };
+    s.deadlines_cache.clear();
+    s.deadlines_cache.insert(
+        101,
+        vec![
+            work(941, "Scheduler report", 0, Some(false)),
+            work(942, "Lab 4", -2, Some(true)),
+            work(943, "Memory coursework", 6, Some(false)),
+        ],
+    );
+    calendars::demo(s);
+    s.bump_data_rev();
+    s.set_view(View::Calendar);
 }
 
 /// Marks from three years, with the dashboard showing only the latest.
@@ -8378,6 +8648,33 @@ fn build_app_spec() -> AppSpec<RustZone> {
                 s.set_view(View::Announcements);
             }),
             ("deadlines", demo_scene_deadlines),
+            ("calendar", demo_scene_calendar),
+            ("calendar-empty", |s| {
+                demo_scene_populate(s);
+                s.set_view(View::Calendar);
+            }),
+            ("calendar-week", |s| {
+                demo_scene_calendar(s);
+                s.calendars.saved.week = true;
+            }),
+            ("calendar-import", |s| {
+                demo_scene_calendar(s);
+                s.open_calendar_dialog();
+            }),
+            ("calendar-event", |s| {
+                demo_scene_calendar(s);
+                let call = |e: &&Arc<ics::Event>| e.title == "Project call";
+                let event = s.calendars.saved.list[1].events.iter().find(call).cloned();
+                s.calendars.open = event.map(|event| (2, event));
+            }),
+            ("calendar-class", |s| {
+                demo_scene_calendar(s);
+                let today = api::now_unix_secs();
+                let class =
+                    |e: &&Arc<ics::Event>| e.title.ends_with("Systems lecture") && e.start > today;
+                let event = s.calendars.saved.list[0].events.iter().find(class).cloned();
+                s.calendars.open = event.map(|event| (1, event));
+            }),
             ("dashboard-quizzes", |s| {
                 demo_scene_deadlines(s);
                 s.set_view(View::Courses);
@@ -8503,6 +8800,24 @@ fn build_app_spec() -> AppSpec<RustZone> {
                     "DisplayedGrade":"99 %","LastModified":api::utc_iso(api::now_unix_secs()-4000)
                 })).unwrap()],
                 );
+                let due = |id, title: &str, hours: i64, submitted| api::Deadline {
+                    start_date: None,
+                    end_date: None,
+                    id,
+                    course_id: 101,
+                    kind: api::DeadlineKind::Assignment,
+                    title: title.into(),
+                    due_date: Some(api::utc_iso(api::now_unix_secs() + hours * 3600)),
+                    url: String::new(),
+                    submitted: Some(submitted),
+                    score: None,
+                };
+                s.deadlines_cache.entry(101).or_default().extend([
+                    due(9001, "Practical 2: Process Scheduling", 6, false),
+                    due(9002, "Practical 1: Threads and Locks", 7, true),
+                    due(9003, "Practical 1: Threads and Locks (Part 2)", 7, true),
+                ]);
+                s.bump_data_rev();
                 s.notification_limit = 8;
             }),
             ("tools", |s| {

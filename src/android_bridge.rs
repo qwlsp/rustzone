@@ -16,6 +16,42 @@ type TrimTarget = (async_channel::Sender<crate::AppMsg>, rune::Waker);
 static TRIM: Mutex<Option<TrimTarget>> = Mutex::new(None);
 pub fn register_trim(tx: async_channel::Sender<crate::AppMsg>, wake: rune::Waker) {
     *TRIM.lock().unwrap_or_else(|e| e.into_inner()) = Some((tx, wake));
+    show_asked_page();
+}
+
+/// The page a widget was pressed for, until the app is there to show it.
+static ASKED_PAGE: Mutex<Option<crate::View>> = Mutex::new(None);
+
+fn show_asked_page() {
+    let asked = || ASKED_PAGE.lock().unwrap_or_else(|e| e.into_inner());
+    if asked().is_none() {
+        return;
+    }
+    if let Some((tx, wake)) = TRIM.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+        let _ = tx.try_send(crate::AppMsg::Ui(Box::new(move |s| {
+            if let Some(view) = asked().take() {
+                s.set_view(view);
+            }
+        })));
+        wake();
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_qwlp_rustzone_RustZoneBridge_nativeOpenPage<'local>(
+    mut env: JNIEnv<'local>,
+    _: JClass<'local>,
+    page: JString<'local>,
+) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let view = match java_text(&mut env, &page).as_str() {
+            "calendar" => crate::View::Calendar,
+            "deadlines" => crate::View::Deadlines,
+            _ => return,
+        };
+        *ASKED_PAGE.lock().unwrap_or_else(|e| e.into_inner()) = Some(view);
+        show_asked_page();
+    }));
 }
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_io_github_qwlp_rustzone_RustZoneBridge_nativeTrimMemory(
@@ -388,7 +424,7 @@ pub fn send_notification(title: &str, body: &str) {
     });
 }
 
-/// Hands the widget its deadlines. An empty payload clears it.
+/// Hands the widgets what they show. An empty payload clears it.
 pub fn update_widget(payload: &str) {
     let _ = with_bridge(|env, bridge| {
         let json = env.new_string(payload)?;

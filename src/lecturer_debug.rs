@@ -1083,12 +1083,18 @@ mod tests {
                 .find(|e| e.key.as_deref() == Some("notifications/card"))
                 .unwrap()
                 .rect;
-            assert!(card[0] >= 0. && card[0] + card[2] <= width && card[1] + card[3] < 760.);
+            assert!(card[0] >= 0. && card[0] + card[2] <= width && card[1] + card[3] <= 760.);
             rt.pointer_down(card[0] + 20., card[1] + 20.);
             rt.pointer_up(card[0] + 20., card[1] + 20.);
             rt.frame(0.4);
             assert!(rt.state.notification_limit > 0);
-            let (x, y) = rt.find("header/settings").unwrap();
+            // A phone's page has nothing outside it to press.
+            let out = if width == 360. {
+                "notifications/close"
+            } else {
+                "header/settings"
+            };
+            let (x, y) = rt.find(out).unwrap();
             rt.pointer_down(x, y);
             rt.pointer_up(x, y);
             rt.frame(0.6);
@@ -1180,6 +1186,10 @@ mod tests {
                 "cmnav/classlist",
                 "cmnav/teach",
             ] {
+                if width < 720.0 && matches!(key, "cmnav/classlist" | "cmnav/teach") {
+                    assert!(rt.find(key).is_none(), "{key} is under More on a phone");
+                    continue;
+                }
                 let tab = bounds(key);
                 assert!(
                     tab[0] >= bar[0] - 0.1 && tab[0] + tab[2] <= bar[0] + bar[2] + 0.1,
@@ -1221,6 +1231,12 @@ mod tests {
                 "cmnav/tools",
                 "cmnav/teach",
             ] {
+                if width < 720.0
+                    && !matches!(key, "cmnav/activity" | "cmnav/content" | "cmnav/files")
+                {
+                    assert!(rt.find(key).is_none(), "{key} is under More on a phone");
+                    continue;
+                }
                 let item = rt
                     .elements()
                     .iter()
@@ -1234,6 +1250,27 @@ mod tests {
                         && item[1] + item[3] <= course_bar[1] + course_bar[3] + 0.1,
                     "{width}: {key} overflows course nav"
                 );
+            }
+            if width < 720.0 {
+                rt.click("nav/more");
+                rt.frame(2.0);
+                for key in [
+                    "cmnav/quizzes",
+                    "cmnav/grades",
+                    "cmnav/tools",
+                    "cmnav/teach",
+                ] {
+                    assert!(rt.find(key).is_some(), "{key} is in the menu");
+                }
+                rt.click("cmnav/grades");
+                rt.frame(3.0);
+                assert_eq!(rt.state.course_tab, crate::CourseTab::Grades);
+                assert!(!rt.state.nav_more_open);
+                rt.click("nav/more");
+                rt.frame(4.0);
+                rt.click("cmnav/teach");
+                rt.frame(5.0);
+                assert!(matches!(rt.state.course_tab, crate::CourseTab::Teaching(_)));
             }
         }
     }

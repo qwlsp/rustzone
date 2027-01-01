@@ -2,7 +2,7 @@
 //!
 //! Icons are Microsoft Fluent System Icons, 20px regular (MIT, see `THIRD_PARTY_NOTICES.md`).
 //! The thin outline stroke keeps their 1px lines visible at the 11-16px sizes used here.
-//! The brand mark, loading animations, and grade, send and upload icons are RustZone's own.
+//! The brand mark, loading animations, and grade, send, upload, eye, place and calendar view icons are RustZone's own.
 use rune::Icon;
 
 pub static ICON_ARCHIVE: Icon = Icon::svg(
@@ -91,11 +91,11 @@ pub static ICON_BRAND_BAR: Icon = Icon::svg(
 );
 pub static ICON_EYE: Icon = Icon::svg(
     "eye",
-    r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width=".25" stroke-linejoin="round"><path fill="currentColor" d="M3.26 11.602C3.942 8.327 6.793 6 10 6s6.057 2.327 6.74 5.602a.5.5 0 0 0 .98-.204C16.943 7.673 13.693 5 10 5s-6.943 2.673-7.72 6.398a.5.5 0 0 0 .98.204M10 8a3.5 3.5 0 1 0 0 7a3.5 3.5 0 0 0 0-7m-2.5 3.5a2.5 2.5 0 1 1 5 0a2.5 2.5 0 0 1-5 0"/></svg>"#,
+    r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"><path d="M2 10C3.9 6.6 6.7 4.9 10 4.9S16.1 6.6 18 10C16.1 13.4 13.3 15.1 10 15.1S3.9 13.4 2 10Z"/><circle cx="10" cy="10" r="2.5"/></svg>"#,
 );
 pub static ICON_EYE_OFF: Icon = Icon::svg(
     "eye-off",
-    r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width=".25" stroke-linejoin="round"><path fill="currentColor" d="M2.854 2.146a.5.5 0 1 0-.708.708l3.5 3.498a8.1 8.1 0 0 0-3.366 5.046a.5.5 0 1 0 .98.204a7.1 7.1 0 0 1 3.107-4.528L7.953 8.66a3.5 3.5 0 1 0 4.886 4.886l4.307 4.308a.5.5 0 0 0 .708-.708zm9.265 10.68A2.5 2.5 0 1 1 8.673 9.38zm-1.995-4.824l3.374 3.374a3.5 3.5 0 0 0-3.374-3.374M10 6c-.57 0-1.129.074-1.666.213l-.803-.803A7.7 7.7 0 0 1 10 5c3.693 0 6.942 2.673 7.72 6.398a.5.5 0 0 1-.98.204C16.058 8.327 13.207 6 10 6"/></svg>"#,
+    r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"><path d="M7.9 5.2C8.6 5 9.3 4.9 10 4.9C13.3 4.9 16.1 6.6 18 10C17.4 11.1 16.7 12 15.9 12.8M13 14.6C12 14.9 11 15.1 10 15.1C6.7 15.1 3.9 13.4 2 10C2.9 8.4 4 7.2 5.2 6.4M8.3 8.3A2.5 2.5 0 0 0 11.7 11.7M3.4 3.4L16.6 16.6"/></svg>"#,
 );
 pub static ICON_EDIT: Icon = Icon::svg(
     "edit",
@@ -104,6 +104,31 @@ pub static ICON_EDIT: Icon = Icon::svg(
 pub static ICON_CALENDAR: Icon = Icon::svg(
     "calendar",
     r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width=".25" stroke-linejoin="round"><path fill="currentColor" d="M7 11a1 1 0 1 0 0-2a1 1 0 0 0 0 2m1 2a1 1 0 1 1-2 0a1 1 0 0 1 2 0m2-2a1 1 0 1 0 0-2a1 1 0 0 0 0 2m1 2a1 1 0 1 1-2 0a1 1 0 0 1 2 0m2-2a1 1 0 1 0 0-2a1 1 0 0 0 0 2m4-5.5A2.5 2.5 0 0 0 14.5 3h-9A2.5 2.5 0 0 0 3 5.5v9A2.5 2.5 0 0 0 5.5 17h9a2.5 2.5 0 0 0 2.5-2.5zM4 7h12v7.5a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 4 14.5zm1.5-3h9A1.5 1.5 0 0 1 16 5.5V6H4v-.5A1.5 1.5 0 0 1 5.5 4"/></svg>"#,
+);
+/// The calendar's own icons, drawn to stay clear at 14px.
+pub static ICON_CALENDAR_DAY: Icon = Icon::svg(
+    "calendar-day",
+    r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"><rect x="2.8" y="4" width="14.4" height="13" rx="3"/><path d="M6.6 2.4V5.2M13.4 2.4V5.2"/><path d="M2.8 8.2H17.2"/><rect x="10.7" y="11" width="3.4" height="3.2" rx="1" fill="currentColor"/></svg>"#,
+);
+pub static ICON_CALENDAR_MONTH: Icon = Icon::svg(
+    "calendar-month",
+    r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"><rect x="2.8" y="3" width="14.4" height="14" rx="3"/><path d="M2.8 7.7H17.2M2.8 12.3H17.2M7.6 7.7V17M12.4 7.7V17"/></svg>"#,
+);
+pub static ICON_CALENDAR_WEEK: Icon = Icon::svg(
+    "calendar-week",
+    r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"><rect x="2.8" y="3" width="14.4" height="14" rx="3"/><path d="M7.6 3V17M12.4 3V17"/></svg>"#,
+);
+pub static ICON_CALENDAR_ADD: Icon = Icon::svg(
+    "calendar-add",
+    r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"><path d="M17.2 9.4V7A3 3 0 0 0 14.2 4H5.8A3 3 0 0 0 2.8 7V14A3 3 0 0 0 5.8 17H9.6M2.8 8.2H17.2M6.6 2.4V5.2M13.4 2.4V5.2M14.6 12V17.6M11.8 14.8H17.4"/></svg>"#,
+);
+pub static ICON_PLACE: Icon = Icon::svg(
+    "place",
+    r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"><path d="M10 17.6C10 17.6 4.4 12.9 4.4 8.2A5.6 5.6 0 0 1 15.6 8.2C15.6 12.9 10 17.6 10 17.6Z"/><circle cx="10" cy="8.2" r="2"/></svg>"#,
+);
+pub static ICON_MORE: Icon = Icon::svg(
+    "more",
+    r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor"><circle cx="4.4" cy="10" r="1.5"/><circle cx="10" cy="10" r="1.5"/><circle cx="15.6" cy="10" r="1.5"/></svg>"#,
 );
 pub static ICON_CAP: Icon = Icon::svg(
     "cap",
@@ -375,6 +400,12 @@ pub fn icon_by_name(name: &str) -> &'static Icon {
         "brand" => &ICON_BRAND,
         "brand-bar" => &ICON_BRAND_BAR,
         "calendar" => &ICON_CALENDAR,
+        "more" => &ICON_MORE,
+        "calendar-day" => &ICON_CALENDAR_DAY,
+        "calendar-month" => &ICON_CALENDAR_MONTH,
+        "calendar-week" => &ICON_CALENDAR_WEEK,
+        "calendar-add" => &ICON_CALENDAR_ADD,
+        "place" => &ICON_PLACE,
         "eye" => &ICON_EYE,
         "eye-off" => &ICON_EYE_OFF,
         "edit" => &ICON_EDIT,

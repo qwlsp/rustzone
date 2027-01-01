@@ -1,6 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="widget_name">Upcoming deadlines</string>
-    <string name="widget_description">Your next assignments, quizzes and events</string>
-    <string name="widget_refresh">Update deadlines</string>
+    <string name="widget_name">Upcoming</string>
+    <string name="widget_description">Your classes, events and deadlines</string>
+    <string name="widget_refresh">Update</string>
+    <string name="class_widget_name">Next class</string>
+    <string name="class_widget_description">When and where your next class is</string>
 </resources>

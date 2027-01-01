@@ -211,6 +211,8 @@ impl RustZone {
             .hover_fill(rgb(p.raised))
             .hover_border(tint(p.foreground, 0x30))
             .cursor(Cursor::Pointer)
+            .on_secondary_press_local(crate::context_menu::folder_handler(mid, title))
+            .has_popup(rune::HasPopup::Menu)
             .on_press(move |s: &mut RustZone| {
                 s.content_pane = if sidebar {
                     ContentPane::Modules
@@ -603,7 +605,7 @@ impl RustZone {
         }
     }
 
-    pub(super) fn show_file_in_content(&mut self, tid: u64) {
+    pub(crate) fn show_file_in_content(&mut self, tid: u64) {
         let previous = self.destination();
         self.course_search.files_return = Some(std::mem::take(&mut self.course_search.edit));
         self.focus_content_topic(tid);
@@ -1472,6 +1474,11 @@ impl RustZone {
                             motion::interactive_row(look(
                                 row()
                                     .key(format!("entry/mod/{sid}"))
+                                    .on_secondary_press_local(crate::context_menu::folder_handler(
+                                        sid,
+                                        sub.title.as_str(),
+                                    ))
+                                    .has_popup(rune::HasPopup::Menu)
                                     .w_full()
                                     .px(14.0)
                                     .py(11.0)
@@ -2320,6 +2327,11 @@ impl RustZone {
                             false,
                         )
                         .child(icon("chevron", 13., rgb(p.muted)))
+                        .on_secondary_press_local(crate::context_menu::folder_handler(
+                            id,
+                            child.title.as_str(),
+                        ))
+                        .has_popup(rune::HasPopup::Menu)
                         .on_press(move |s: &mut RustZone| s.select_module(Some(id)));
                         contents = contents.child(shade(folder, ix));
                     }
@@ -2339,7 +2351,12 @@ impl RustZone {
                         let item = shade(item, module.modules.len() + ix);
                         let topic = Arc::new(topic.clone());
                         contents = contents.child(
-                            item.on_press(move |s: &mut RustZone| s.open_topic(topic.clone())),
+                            item.on_secondary_press_local(crate::context_menu::topic_handler(
+                                course_id,
+                                topic.clone(),
+                            ))
+                            .has_popup(rune::HasPopup::Menu)
+                            .on_press(move |s: &mut RustZone| s.open_topic(topic.clone())),
                         );
                     }
                     body = body.child(contents.pb(104.));

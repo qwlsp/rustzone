@@ -1,6 +1,7 @@
 pub(crate) mod assignment;
 mod at_risk;
 mod author_quiz;
+pub(crate) mod calendar;
 pub(crate) mod content;
 mod content_author;
 mod course;

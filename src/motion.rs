@@ -116,6 +116,42 @@ pub fn palette_exit() -> Curve {
     Curve::tween(seconds, Easing::EASE_OUT)
 }
 
+/// Context menus open at the pointer all day long, so they only hint at where they came from.
+pub fn menu_transition(origin: [f32; 2], sheet: bool) -> Transition {
+    if reduced_motion() {
+        Transition::identity()
+    } else if sheet {
+        Transition::opacity().combined(Transition::offset(0.0, 24.0))
+    } else {
+        Transition::scale_anchor(0.97, rune::Vec2::new(origin[0], origin[1]))
+    }
+}
+
+pub fn menu_enter(sheet: bool) -> Curve {
+    menu_curve(if sheet { 0.12 } else { 0.06 })
+}
+
+pub fn menu_exit(sheet: bool) -> Curve {
+    menu_curve(if sheet { 0.08 } else { 0.04 })
+}
+
+/// Only a sheet dims the page. Elsewhere the backdrop must not slow the card down.
+pub fn menu_backdrop_enter(sheet: bool) -> Curve {
+    menu_curve(if sheet { 0.1 } else { 0.0 })
+}
+
+/// The highlight keeps up with the pointer as it runs down the rows.
+pub fn menu_hover() -> Curve {
+    menu_curve(0.0)
+}
+
+fn menu_curve(seconds: f32) -> Curve {
+    Curve::tween(
+        if reduced_motion() { 0.0 } else { seconds },
+        Easing::EASE_OUT,
+    )
+}
+
 /// A highlight following the selection from row to row.
 pub fn glide() -> Spring {
     if reduced_motion() {

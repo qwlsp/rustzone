@@ -675,6 +675,16 @@ impl RustZone {
                 self.settings_modal = false;
                 return true;
             }
+            if std::mem::take(&mut self.nav_more_open) {
+                return true;
+            }
+            if self.calendars.open.take().is_some() || self.calendars.renaming.take().is_some() {
+                return true;
+            }
+            if self.calendars.dialog {
+                self.calendars.dialog = false;
+                return true;
+            }
             if self.cookie_modal {
                 self.cookie_modal = false;
                 return true;
@@ -776,6 +786,8 @@ impl RustZone {
 
         let modal_open = self.settings_modal
             || self.cookie_modal
+            || self.calendars.dialog
+            || self.calendars.open.is_some()
             || self.onboarding_open
             || self.lightbox_image.is_some()
             || self.note_editor.is_some();
@@ -1033,9 +1045,21 @@ impl RustZone {
                 if self.view == View::Course && self.reader.is_none() && self.doc_preview.is_none()
                 {
                     self.set_course_tab(CourseTab::Grades);
-                    return true;
+                } else {
+                    self.set_view(View::Calendar);
                 }
-                false
+                true
+            }
+            Key::Left | Key::Right
+                if !modal_open
+                    && self.view == View::Calendar
+                    && self.reader.is_none()
+                    && self.doc_preview.is_none()
+                    && self.assignment.is_none()
+                    && self.quiz.is_none() =>
+            {
+                self.step_calendar(if event.key == Key::Left { -1 } else { 1 });
+                true
             }
             Key::Text(t) if t == "r" => {
                 self.refresh();

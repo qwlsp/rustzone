@@ -6,4 +6,17 @@
     <color name="widget_accent">#2F6FDE</color>
     <color name="widget_soon">#B85C00</color>
     <color name="widget_urgent">#C62828</color>
+    <color name="widget_now">#2E7D32</color>
+    <!-- In the order of calendar_color in src/views/calendar.rs. -->
+    <color name="widget_calendar_0">#2F6FDE</color>
+    <color name="widget_calendar_1">#7A4FC9</color>
+    <color name="widget_calendar_2">#9A6A00</color>
+    <color name="widget_calendar_3">#2E7D32</color>
+    <color name="widget_calendar_4">#C62828</color>
+    <!-- Behind white text, so the same by day and night. -->
+    <color name="widget_cover_0">#2A5CB8</color>
+    <color name="widget_cover_1">#6742AD</color>
+    <color name="widget_cover_2">#8A5F00</color>
+    <color name="widget_cover_3">#2A6E2E</color>
+    <color name="widget_cover_4">#A82727</color>
 </resources>

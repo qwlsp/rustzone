@@ -1101,6 +1101,8 @@ impl RustZone {
                     .hover_fill(rgb(p.raised))
                     .cursor(Cursor::Pointer)
                     .help(tip)
+                    .on_secondary_press_local(crate::context_menu::deadline_handler(cid, d))
+                    .has_popup(rune::HasPopup::Menu)
                     .on_press(Self::deadline_action(cid, d))
                     .child(self.course_thumb(cid, 52.0, 36.0))
                     .child(
@@ -2360,6 +2362,10 @@ impl RustZone {
                 item_row = item_row
                     .on_secondary_press_local(crate::context_menu::topic_handler(cid, t))
                     .has_popup(rune::HasPopup::Menu);
+            } else if let Some(d) = assessment {
+                item_row = item_row
+                    .on_secondary_press_local(crate::context_menu::deadline_handler(cid, d))
+                    .has_popup(rune::HasPopup::Menu);
             }
             files_list = files_list.child(motion::interactive(
                 item_row
@@ -2512,6 +2518,8 @@ impl RustZone {
                         .fill(file_stripe(ix))
                         .hover_fill(rgb(p.raised))
                         .cursor(Cursor::Pointer)
+                        .on_secondary_press_local(crate::context_menu::news_handler(cid, id))
+                        .has_popup(rune::HasPopup::Menu)
                         .on_press(move |s: &mut RustZone| s.open_announcement(cid, id))
                         .child(self.course_thumb(cid, 52.0, 36.0))
                         .child(

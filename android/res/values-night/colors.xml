@@ -6,4 +6,10 @@
     <color name="widget_accent">#7FB0FF</color>
     <color name="widget_soon">#FFB454</color>
     <color name="widget_urgent">#FF7B72</color>
+    <color name="widget_now">#8BD48F</color>
+    <color name="widget_calendar_0">#7FB0FF</color>
+    <color name="widget_calendar_1">#C3A6FF</color>
+    <color name="widget_calendar_2">#FFC95C</color>
+    <color name="widget_calendar_3">#8BD48F</color>
+    <color name="widget_calendar_4">#FF8F87</color>
 </resources>

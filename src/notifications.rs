@@ -24,6 +24,8 @@ struct Reminder {
 }
 
 struct Notice {
+    /// A deadline whose work is already in, so there is nothing left to do.
+    done: bool,
     reminder: Option<Reminder>,
     key: String,
     course: String,
@@ -176,6 +178,7 @@ impl RustZone {
                 };
                 let when = format!("{prefix} {}", crate::views::feeds::format_compact_due(iso));
                 out.push(Notice {
+                    done: d.submitted == Some(true),
                     key: format!("deadline/{cid}/{}/{}/{due}", d.kind.label(), d.id),
                     course: course.to_owned(),
                     cid,
@@ -203,6 +206,7 @@ impl RustZone {
                     .unwrap_or_default();
                 let title = a.text.clone();
                 out.push(Notice {
+                    done: false,
                     reminder: None,
                     key: format!("post/{cid}/{}/{time}", a.id),
                     course: course.to_owned(),
@@ -229,6 +233,7 @@ impl RustZone {
                 .filter(|n| !n.is_hidden)
             {
                 out.push(Notice {
+                    done: false,
                     reminder: None,
                     key: format!("news/{cid}/{}", n.id),
                     course: course.to_owned(),
@@ -259,6 +264,7 @@ impl RustZone {
                     continue;
                 };
                 out.push(Notice {
+                    done: false,
                     reminder: None,
                     key: format!("grade/{key}/{time}"),
                     course: course.to_owned(),
@@ -280,6 +286,7 @@ impl RustZone {
                     };
                     let updated = self.state.file_updated(t);
                     out.push(Notice {
+                        done: false,
                         reminder: None,
                         key: format!("content/{cid}/{}/{time}", t.topic_id),
                         course: course.to_owned(),
@@ -309,12 +316,19 @@ impl RustZone {
         }
     }
     fn unread_notice(&self, n: &Notice) -> bool {
-        if let Some(id) = n.news {
+        if n.done {
+            false
+        } else if let Some(id) = n.news {
             !self.state.seen_announcements.contains(&id)
         } else {
             n.time > self.state.notifications_seen
                 && !self.state.read_notifications.contains(&n.key)
         }
+    }
+    pub(crate) fn mark_notice_read(&mut self, key: &str) {
+        self.state.read_notifications.insert(key.to_owned());
+        #[cfg(not(test))]
+        self.state.save();
     }
     pub(crate) fn has_notifications(&self) -> bool {
         let now = api::now_unix_secs();
@@ -361,7 +375,8 @@ impl RustZone {
                     continue;
                 }
                 expires = expires.min(due);
-                if time > since
+                if d.submitted != Some(true)
+                    && time > since
                     && !self.state.read_notifications.contains(&format!(
                         "deadline/{cid}/{}/{}/{due}",
                         d.kind.label(),
@@ -436,7 +451,13 @@ impl RustZone {
             }));
         value
     }
-    pub(crate) fn notification_panel(&self, width: f32, height: f32, top: f32, right: f32) -> El {
+    /// A dropdown under the bell, or a page of its own on a phone.
+    pub(crate) fn notification_panel(
+        &self,
+        [width, height]: [f32; 2],
+        [top, right]: [f32; 2],
+        [safe_top, safe_bottom]: [f32; 2],
+    ) -> El {
         let p = palette();
         let is_mobile = width < 600.0;
         let notices = self.notices();
@@ -449,13 +470,23 @@ impl RustZone {
             items.retain(|n| matches!(n.target, Some((CourseTab::Grades, _))));
         }
         // Upcoming deadlines lead; everything else stays newest first.
-        items.sort_by_key(|n| n.reminder.is_none());
+        items.sort_by_key(|n| (n.reminder.is_none(), n.done));
+        // A phone keeps finished work folded away under what is still due.
+        let done_total = items.iter().filter(|n| n.done).count();
+        let due_total = items.iter().filter(|n| n.reminder.is_some()).count() - done_total;
+        let fold = is_mobile && done_total > 0;
+        if fold && !self.notification_done {
+            items.retain(|n| !n.done);
+        }
         let unread_total = items.iter().filter(|n| self.unread_notice(n)).count();
         // Theme `muted` can be too faint for small text, so derive it from the foreground.
         let secondary = tint(p.foreground, 0x99);
 
-        let mut rows = col().w_full().px(6.).pb(8.);
-        if items.is_empty() {
+        let mut rows = col()
+            .w_full()
+            .px(6.)
+            .pb(if is_mobile { safe_bottom + 20. } else { 8. });
+        if items.is_empty() && !fold {
             rows = rows.child(
                 col()
                     .w_full()
@@ -473,8 +504,15 @@ impl RustZone {
         let now_secs = api::now_unix_secs();
         let now = api::format_iso_short(&api::utc_iso(now_secs));
         let yesterday = api::format_iso_short(&api::utc_iso(now_secs - 86_400));
+        let tomorrow = api::format_iso_short(&api::utc_iso(now_secs + 86_400));
         let mut section = "";
-        for n in items.iter().take(self.notification_limit) {
+        if fold && due_total == 0 {
+            rows = rows.child(self.submitted_fold(done_total));
+        }
+        for (ix, n) in items.iter().take(self.notification_limit).enumerate() {
+            if fold && due_total > 0 && ix == due_total {
+                rows = rows.child(self.submitted_fold(done_total));
+            }
             let unread = self.unread_notice(n);
             let color = match n.glyph {
                 "grade" => p.green,
@@ -483,17 +521,27 @@ impl RustZone {
             };
             let reminder = n.reminder.clone();
             let (time_label, time_full, time_color) = if let Some(r) = &reminder {
+                let due =
+                    api::format_iso_short(&api::utc_iso(n.time + self.state.reminder_window()));
+                let clock = due.get(11..16).unwrap_or_default();
+                let label = if is_mobile && due.get(..10) == now.get(..10) {
+                    format!("Today {clock}")
+                } else if is_mobile && due.get(..10) == tomorrow.get(..10) {
+                    format!("Tomorrow {clock}")
+                } else {
+                    r.when.clone()
+                };
                 (
-                    r.when.clone(),
+                    label,
                     format!("{} ({})", n.kind, r.when),
-                    rgb(p.accent),
+                    if n.done { secondary } else { rgb(p.accent) },
                 )
             } else if n.time > 0 {
                 let iso = api::utc_iso(n.time);
                 let full = api::format_iso_short(&iso);
                 let date = if [now.get(..10), yesterday.get(..10)].contains(&full.get(..10)) {
                     full.get(11..16).unwrap_or(&full).to_owned()
-                } else if now.get(..4) == full.get(..4) {
+                } else if now_secs - n.time < 300 * 86_400 {
                     crate::views::feeds::format_compact_due(&iso)
                         .split(',')
                         .next()
@@ -517,14 +565,14 @@ impl RustZone {
             } else {
                 "Earlier"
             };
-            if group != section {
+            if group != section && !(fold && n.done) {
                 section = group;
                 rows = rows.child(
                     text(group)
                         .px(10.)
-                        .pt(12.)
-                        .pb(4.)
-                        .font(font_ui(11., 600.))
+                        .pt(if is_mobile { 18. } else { 12. })
+                        .pb(if is_mobile { 6. } else { 4. })
+                        .font(font_ui(if is_mobile { 13. } else { 11. }, 600.))
                         .color(secondary),
                 );
             }
@@ -547,14 +595,18 @@ impl RustZone {
                     .min_w(0.)
                     .max_lines(2)
                     .help_when_truncated(preview.to_owned())
-                    .font(font_ui(13., if unread { 600. } else { 400. }))
+                    .font(font_ui(
+                        if is_mobile { 15. } else { 13. },
+                        if unread { 600. } else { 400. },
+                    ))
                     .color(if unread {
                         rgb(p.foreground)
                     } else {
                         tint(p.foreground, 0xd8)
                     }),
             );
-            if let Some(score) = &n.score {
+            // On a phone finished work sits under "Submitted", so it needn't say so again.
+            if let Some(score) = n.score.as_ref().filter(|_| !(fold && n.done)) {
                 headline = headline.child(pill(score.clone(), color).shrink_by(0.));
             }
             if unread {
@@ -569,7 +621,7 @@ impl RustZone {
 
             let mut subline = row().w_full().items_center().gap(12.).child(
                 text(n.course.to_owned())
-                    .font(font_ui(11.5, 400.))
+                    .font(font_ui(if is_mobile { 13. } else { 11.5 }, 400.))
                     .color(secondary)
                     .grow(1.)
                     .min_w(0.)
@@ -578,7 +630,7 @@ impl RustZone {
             if !time_label.is_empty() {
                 subline = subline.child(
                     text(time_label)
-                        .font(font_ui(11.5, 400.))
+                        .font(font_ui(if is_mobile { 13. } else { 11.5 }, 400.))
                         .color(time_color)
                         .shrink_by(0.)
                         .help(time_full),
@@ -595,28 +647,56 @@ impl RustZone {
                 n.score.as_deref().unwrap_or_default()
             );
 
+            let lead = if is_mobile { [48., 44.] } else { [30., 30.] };
+            let picture = is_mobile.then(|| self.course_cover(cid)).flatten();
+            let glyph_color = if picture.is_some() {
+                Color::WHITE
+            } else {
+                rgb(color)
+            };
+            let menu_key = n.key.clone();
+            let menu_title = title.clone();
             let item_row = row()
                 .key(format!("notifications/{}", n.key))
+                .on_secondary_press_local(move |s: &mut RustZone, point, tx| {
+                    let target = match news {
+                        Some(id) => crate::context_menu::Target::News(cid, id),
+                        None => crate::context_menu::Target::Notice {
+                            key: menu_key.clone(),
+                            course: cid,
+                            title: menu_title.clone(),
+                            unread,
+                        },
+                    };
+                    s.open_context_menu(target, point, tx);
+                })
+                .has_popup(rune::HasPopup::Menu)
                 .role("button")
                 .label(&hint)
                 .w_full()
                 .items_start()
-                .gap(12.)
+                .gap(if is_mobile { 14. } else { 12. })
                 .px(10.)
-                .py(9.)
+                .py(if is_mobile { 12. } else { 9. })
                 .radius(r_md())
                 .continuous_corners()
                 .cursor(Cursor::Pointer)
                 .hover_fill(tint(p.foreground, 0x0e))
                 .child(
-                    el().size(30., 30.)
-                        .mt(2.)
+                    el().size(lead[0], lead[1])
+                        .mt(if is_mobile { 0. } else { 2. })
                         .radius(r_md())
+                        .clip_rounded(r_md())
                         .shrink_by(0.)
                         .center()
                         .fill(tint(color, 0x18))
                         .help(n.kind)
-                        .child(icon(n.glyph, 15., rgb(color))),
+                        .children(picture)
+                        .child(icon(
+                            n.glyph,
+                            if is_mobile { 20. } else { 15. },
+                            glyph_color,
+                        )),
                 )
                 .child(
                     col()
@@ -660,6 +740,9 @@ impl RustZone {
             rows = rows.child(crate::motion::interactive_row(item_row));
         }
 
+        if fold && due_total > 0 && items.len() == due_total {
+            rows = rows.child(self.submitted_fold(done_total));
+        }
         if items.len() > self.notification_limit {
             let remaining = items.len() - self.notification_limit;
             let hint = format!("Show {} older notifications", remaining.min(12));
@@ -674,15 +757,19 @@ impl RustZone {
                             .cursor(Cursor::Pointer)
                             .items_center()
                             .gap(6.)
-                            .h(30.)
-                            .px(12.)
+                            .h(if is_mobile { 44. } else { 30. })
+                            .px(if is_mobile { 20. } else { 12. })
                             .radius(r_sm())
                             .fill(tint(p.foreground, 0x0c))
                             .hover_fill(tint(p.foreground, 0x16))
                             .child(
-                                text(format!("Load {remaining} older"))
-                                    .font(font_ui(12., 500.))
-                                    .color(rgb(p.foreground)),
+                                text(if is_mobile {
+                                    "Show older".to_owned()
+                                } else {
+                                    format!("Load {remaining} older")
+                                })
+                                .font(font_ui(if is_mobile { 14. } else { 12. }, 500.))
+                                .color(rgb(p.foreground)),
                             )
                             .on_press(|s: &mut RustZone| s.notification_limit += 12),
                     ),
@@ -690,7 +777,7 @@ impl RustZone {
             );
         }
 
-        let max_card_h = (height - top - if is_mobile { 16. } else { 24. }).clamp(220., 600.);
+        let max_card_h = (height - top - 24.).clamp(220., 600.);
         let max_list_h = (max_card_h - 96.).clamp(80., 504.);
 
         let scroll_list = col()
@@ -701,11 +788,15 @@ impl RustZone {
             })
             .w_full()
             .min_h(0.)
-            .max_h(max_list_h)
             .scroll(scroll_spec())
             .scroll_edge_fade(16.0)
             .scroll_margin(20.0)
             .child(rows);
+        let scroll_list = if is_mobile {
+            scroll_list.grow(1.)
+        } else {
+            scroll_list.max_h(max_list_h)
+        };
 
         let filter_tab =
             |key: &'static str, label: &str, count: usize, active: bool, to_grades: bool| {
@@ -715,9 +806,10 @@ impl RustZone {
                         .role("tab")
                         .items_center()
                         .gap(7.)
-                        .px(10.)
-                        .py(5.)
-                        .radius(r_sm())
+                        .justify_center()
+                        .px(if is_mobile { 18. } else { 10. })
+                        .h(if is_mobile { 40. } else { 28. })
+                        .radius(if is_mobile { 20. } else { r_sm() })
                         .continuous_corners()
                         .cursor(Cursor::Pointer)
                         .fill(if active {
@@ -739,30 +831,42 @@ impl RustZone {
                         })
                         .child(
                             text(label)
-                                .font(font_ui(12., if active { 600. } else { 500. }))
+                                .font(font_ui(
+                                    if is_mobile { 14. } else { 12. },
+                                    if active { 600. } else { 500. },
+                                ))
                                 .color(if active { rgb(p.foreground) } else { secondary }),
                         )
-                        .child(
+                        .children((!is_mobile).then(|| {
                             text(count.to_string())
                                 .font(font_ui(11., 400.))
-                                .color(secondary),
-                        ),
+                                .color(secondary)
+                        })),
                 )
             };
 
         let mut header_left = row().items_center().gap(10.).grow(1.).min_w(0.).child(
             text("Notifications")
-                .font(font_ui(15., 650.))
+                .font(font_ui(
+                    if is_mobile { 24. } else { 15. },
+                    if is_mobile { 750. } else { 650. },
+                ))
                 .color(rgb(p.foreground)),
         );
-        if unread_total > 0 {
-            header_left = header_left.child(
-                text(format!("{unread_total} new"))
-                    .font(font_ui(11.5, 500.))
-                    .color(rgb(p.accent)),
-            );
-        }
+        let new_count = (unread_total > 0).then(|| {
+            text(format!("{unread_total} new"))
+                .font(font_ui(if is_mobile { 13.5 } else { 11.5 }, 500.))
+                .color(rgb(p.accent))
+        });
+        // Beside the title there's no room for it on a phone.
+        let (title_count, tabs_count) = if is_mobile {
+            (None, new_count)
+        } else {
+            (new_count, None)
+        };
+        header_left = header_left.children(title_count);
 
+        let button = if is_mobile { 44. } else { 30. };
         let header = col()
             .w_full()
             .shrink_by(0.)
@@ -776,9 +880,9 @@ impl RustZone {
                     .gap(6.)
                     .items_center()
                     .child(header_left)
-                    .child(
+                    .children((!is_mobile || unread_total > 0).then(|| {
                         icon_button("notifications/read", "check", "Mark all as read")
-                            .size(30., 30.)
+                            .size(button, button)
                             .on_press(|s: &mut RustZone| {
                                 if s.notification_grades {
                                     let keys = s
@@ -800,18 +904,19 @@ impl RustZone {
                                     s.new_announcements.remove(&n.id);
                                 }
                                 s.state.save();
-                            }),
-                    )
+                            })
+                    }))
                     .child(
                         icon_button("notifications/close", "close", "Close")
-                            .size(30., 30.)
+                            .size(button, button)
                             .on_press(|s: &mut RustZone| s.notification_limit = 0),
                     ),
             )
             .child(
                 row()
                     .w_full()
-                    .px(12.)
+                    .pl(if is_mobile { 16. } else { 12. })
+                    .pr(if is_mobile { 20. } else { 12. })
                     .pb(8.)
                     .gap(4.)
                     .items_center()
@@ -828,15 +933,31 @@ impl RustZone {
                         grade_total,
                         self.notification_grades,
                         true,
-                    )),
+                    ))
+                    .child(el().grow(1.))
+                    .children(tabs_count),
             )
-            .child(crate::ui::h_divider());
+            .children((!is_mobile).then(crate::ui::h_divider));
 
-        let card_w = if is_mobile {
-            (width - 16.).clamp(240., 480.)
-        } else {
-            (width - right - 10.).clamp(280., 424.)
-        };
+        if is_mobile {
+            return col()
+                .key("notifications/card")
+                .absolute(0., 0.)
+                .w_full()
+                .h_full()
+                .pt(safe_top)
+                .fill(rgb(p.background))
+                .transition(crate::motion::menu_transition([0.5, 1.], true))
+                .transition_motion(
+                    crate::motion::menu_enter(true),
+                    crate::motion::menu_exit(true),
+                )
+                .modal(true, |s: &mut RustZone| s.notification_limit = 0)
+                .child(header)
+                .child(scroll_list);
+        }
+
+        let card_w = (width - right - 10.).clamp(280., 424.);
 
         let (rim_top, rim_bot) = crate::ui::rim_colors();
         let card = col()
@@ -853,33 +974,55 @@ impl RustZone {
             .child(header)
             .child(scroll_list);
 
-        let backdrop = el()
-            .key("notifications/backdrop")
+        el().key("notifications/backdrop")
             .absolute(0., 0.)
             .w_full()
             .h_full()
-            .fill(if is_mobile {
-                Color::BLACK.alpha(0.46)
-            } else {
-                Color::TRANSPARENT
-            });
-
-        if is_mobile {
-            backdrop.child(
-                col()
-                    .w_full()
-                    .h_full()
-                    .pt(top)
-                    .px(8.)
-                    .items_center()
-                    .child(card.modal(true, |s: &mut RustZone| s.notification_limit = 0)),
-            )
-        } else {
-            backdrop.child(
+            .child(
                 card.pin(None, Some(top), Some(right), None)
                     .modal(true, |s: &mut RustZone| s.notification_limit = 0),
             )
-        }
+    }
+
+    /// Shows or hides the deadlines whose work is already in.
+    fn submitted_fold(&self, count: usize) -> El {
+        let p = palette();
+        let open = self.notification_done;
+        let secondary = tint(p.foreground, 0x99);
+        crate::motion::interactive_row(
+            row()
+                .key("notifications/submitted")
+                .role("button")
+                .w_full()
+                .h(48.)
+                .px(10.)
+                .gap(8.)
+                .items_center()
+                .radius(r_md())
+                .continuous_corners()
+                .cursor(Cursor::Pointer)
+                .hover_fill(tint(p.foreground, 0x0e))
+                .on_press(|s: &mut RustZone| s.notification_done = !s.notification_done)
+                .child(
+                    text(format!("Submitted ({count})"))
+                        .font(font_ui(13., 600.))
+                        .color(secondary)
+                        .grow(1.),
+                )
+                .child(dropdown_arrow(open)),
+        )
+    }
+
+    /// A module's picture, darkened so that an icon can go over it.
+    fn course_cover(&self, course: u64) -> Option<El> {
+        let image = self.cached_image(self.images.get(&course)?)?;
+        image.size()?;
+        let layer = || el().absolute(0., 0.).w_full().h_full();
+        Some(
+            layer()
+                .pixels_fit(image.pixels(), rune::SurfaceFit::Fill)
+                .child(layer().fill(Color::BLACK.alpha(0.5))),
+        )
     }
 }
 
@@ -1059,5 +1202,39 @@ mod tests {
         );
         rt.state.bump_data_rev();
         assert!(!rt.state.has_notifications());
+    }
+
+    #[test]
+    fn submitted_work_is_never_new_and_folds_away_on_a_phone() {
+        let mut rt = crate::assignment_submission_tests::runtime();
+        rt.set_viewport((390., 760.), 1.);
+        let due = api::now_unix_secs() + 3600;
+        rt.update(|s, tx| {
+            s.home();
+            s.client = None;
+            s.courses.truncate(1);
+            s.courses[0].id = 101;
+            s.activity_cache.clear();
+            s.grades_cache.clear();
+            s.news_cache.clear();
+            s.content_cache.clear();
+            let mut d = s.deadlines_cache[&101][0].clone();
+            d.due_date = Some(api::utc_iso(due));
+            d.submitted = Some(true);
+            s.deadlines_cache.insert(101, vec![d]);
+            s.bump_data_rev();
+            s.notification_limit = 8;
+            tx.instant();
+        });
+        rt.frame(0.1);
+        assert!(!rt.state.has_notifications());
+        let key = format!("notifications/deadline/101/ASSIGNMENT/42/{due}");
+        assert!(rt.find(&key).is_none());
+        rt.click("notifications/submitted");
+        rt.frame(0.2);
+        assert!(rt.find(&key).is_some());
+        rt.click("notifications/close");
+        rt.frame(0.3);
+        assert_eq!(rt.state.notification_limit, 0);
     }
 }

@@ -15,7 +15,7 @@ A fast, native Brightspace and DMU LearningZone client for students and lecturer
 - Save local Markdown study notes per topic and sync whole courses for offline use
 - Jump anywhere with `Ctrl+K` global search
 - Get system notifications for new grades, feedback, and announcements, and reminders before deadlines at the times you choose
-- See your next deadlines in an Android home screen widget
+- See your next class and what is coming up in Android home screen widgets
 
 ### For lecturers
 - Automatically enabled on courses where your account has a teaching role
@@ -66,7 +66,7 @@ RustZone checks for updates every 30 minutes while it is open. Turn notification
   systemctl --user enable --now rustzone-sync.timer
   ```
   The timer runs `rustzone --sync`, which does one check without opening a window. Outside a package install, copy both `packaging/rustzone-sync.*` files to `~/.config/systemd/user` and change the path in `ExecStart`.
-- **Android**: Checks run about once an hour, also while RustZone is closed. Add the **Upcoming deadlines** widget from your home screen's widget list.
+- **Android**: Checks run about once an hour, also while RustZone is closed. They also update the calendars you added by link. Add the **Next class** and **Upcoming** widgets from your home screen's widget list.
 
 If your session expires, RustZone tries once to renew it without a window, using your saved sign-in. If that fails, it sends one notification asking you to sign in.
 
