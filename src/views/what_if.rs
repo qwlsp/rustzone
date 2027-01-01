@@ -351,7 +351,7 @@ impl RustZone {
         // What is still to come is what the calculator is for, so it goes first.
         let share = |item: &WhatIfItem| {
             let known = scheme.is_some() && summary.total_weight > 0.;
-            known.then(|| item.weight / summary.total_weight * 100.)
+            known.then_some(item.weight / summary.total_weight * 100.)
         };
         let needed = needed_mark(&outcome);
         let mut body = col().w_full().child(
