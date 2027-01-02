@@ -512,7 +512,7 @@ impl RustZone {
                         nav,
                         zoom_gen: 1,
                         page_ix: ix,
-                        pixels: px,
+                        image: px.tiles(),
                         aspect,
                     });
                     true
@@ -558,7 +558,19 @@ impl RustZone {
         prev.display_scale = preview::preview_display_scale(display_scale);
         let zoom_settled =
             (prev.zoom_target - prev.zoom).abs() <= 0.0008 && prev.zoom_reraster_at.is_none();
-        if zoom_settled && preview::preview_resolution_changed(prev.raster_width, requested_w) {
+        // Zooming out brings more pages into view. Left at the zoomed-in size until the zoom
+        // settles, each would cost many times the memory it needs.
+        let oversized = requested_w * 2.0 < prev.raster_width;
+        if (zoom_settled || oversized)
+            && preview::preview_resolution_changed(prev.raster_width, requested_w)
+            && {
+                let widest = preview::widest_raster(prev.page_layouts.iter().map(|l| l.aspect));
+                preview::preview_resolution_changed(
+                    prev.raster_width.min(widest),
+                    requested_w.min(widest),
+                )
+            }
+        {
             // Keep existing images visible while replacing them at the new density.
             // Cancel old-size batches so they cannot overwrite the sharper pages.
             prev.zoom_gen += 1;
@@ -968,5 +980,97 @@ impl RustZone {
         } else {
             false
         }
+    }
+}
+
+#[cfg(all(test, not(target_os = "android")))]
+mod tests {
+    use super::*;
+
+    /// Opens a long PDF with the real render worker behind it.
+    fn open(name: &str) -> (rune::Runtime<RustZone>, PathBuf) {
+        let text = (0..4000).map(|n| format!("Line {n}\n")).collect::<String>();
+        let path = std::env::temp_dir().join(format!("rustzone-{name}-{}.pdf", std::process::id()));
+        std::fs::write(&path, preview::listing::plain_text_to_pdf(&text)).unwrap();
+        let (total, aspects) = preview::inspect_pdf_aspects(&path).unwrap();
+        assert!(total > 40, "{total} pages");
+        let mut rt = crate::assignment_submission_tests::runtime();
+        rt.set_viewport((1400.0, 900.0), 1.0);
+        let document = preview::PageDocument::Pdf(path.clone());
+        rt.update(move |s, tx| {
+            crate::demo_scene_viewer(s, "pdf");
+            let prev = s.doc_preview.as_mut().unwrap();
+            prev.document = Some(document);
+            prev.total_pages = total;
+            prev.page_layouts = aspects
+                .into_iter()
+                .map(|aspect| preview::PdfPageLayout {
+                    aspect,
+                    ..Default::default()
+                })
+                .collect();
+            prev.page_images.clear();
+            prev.fresh_pages.clear();
+            prev.in_flight_pages.clear();
+            prev.loading_more = false;
+            tx.instant();
+        });
+        (rt, path)
+    }
+
+    /// Polls until no render is outstanding.
+    fn settle(rt: &mut rune::Runtime<RustZone>) {
+        let end = Instant::now() + Duration::from_secs(20);
+        loop {
+            rt.update(|s, tx| {
+                s.poll(0.0, tx);
+            });
+            let prev = rt.state.doc_preview.as_ref().unwrap();
+            if !prev.loading_more && !prev.page_images.is_empty() {
+                return;
+            }
+            assert!(Instant::now() < end, "pages did not render");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn zoom_to(rt: &mut rune::Runtime<RustZone>, zoom: f32, settled: bool) {
+        rt.update(move |s, tx| {
+            s.doc_preview.as_mut().unwrap().zoom_target = zoom;
+            s.apply_preview_zoom_value(zoom, None, tx, settled);
+        });
+    }
+
+    #[test]
+    fn zooming_past_the_sharpest_raster_does_not_render_again() {
+        let (mut rt, path) = open("zoom-cap");
+        zoom_to(&mut rt, 6.0, true);
+        settle(&mut rt);
+        let rendered = rt.state.doc_preview.as_ref().unwrap().zoom_gen;
+        for zoom in [8.0, 10.0, 7.0] {
+            zoom_to(&mut rt, zoom, true);
+            settle(&mut rt);
+        }
+        assert_eq!(rt.state.doc_preview.as_ref().unwrap().zoom_gen, rendered);
+        zoom_to(&mut rt, 1.0, true);
+        settle(&mut rt);
+        assert!(rt.state.doc_preview.as_ref().unwrap().zoom_gen > rendered);
+        std::fs::remove_file(path).ok();
+    }
+
+    #[test]
+    fn pages_revealed_while_zooming_out_are_not_rendered_at_the_old_size() {
+        let (mut rt, path) = open("zoom-out");
+        zoom_to(&mut rt, 6.0, true);
+        settle(&mut rt);
+        zoom_to(&mut rt, 0.5, false);
+        rt.update(|s, _| {
+            // Still easing towards a smaller zoom.
+            s.doc_preview.as_mut().unwrap().zoom_target = 0.25;
+            s.ensure_preview_pages();
+        });
+        let prev = rt.state.doc_preview.as_ref().unwrap();
+        assert!(prev.raster_width < 1000.0, "{}", prev.raster_width);
+        std::fs::remove_file(path).ok();
     }
 }

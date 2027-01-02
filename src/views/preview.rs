@@ -596,21 +596,24 @@ impl RustZone {
                     .map_or(1.414, |layout| layout.aspect);
                 let page_h = crate::preview::preview_page_height(page_w, aspect, display_scale);
                 let page_sep = tint(0x000000, 0x1a);
-                if let Some(px) = prev.page_images.get(&ix) {
+                if let Some(image) = prev.page_images.get(&ix) {
+                    let filter = if (image.size().0 as f32 - page_w * display_scale).abs() <= 1.0 {
+                        // MuPDF already antialiases vector text at this size.
+                        // A second bilinear/mipmap pass softens those edges.
+                        rune::ImageFilter::Nearest
+                    } else {
+                        rune::ImageFilter::Linear
+                    };
                     let mut pg = el()
                         .key(format!("pdf-page/{ix}"))
                         .size(page_w, page_h)
                         .fill(rgb(0xffffff))
-                        .pixels_fit(px, SurfaceFit::Fill)
-                        .image_filter(
-                            if (px.size().0 as f32 - page_w * display_scale).abs() <= 1.0 {
-                                // MuPDF already antialiases vector text at this size.
-                                // A second bilinear/mipmap pass softens those edges.
-                                rune::ImageFilter::Nearest
-                            } else {
-                                rune::ImageFilter::Linear
-                            },
-                        );
+                        .children(image.place((page_w, page_h)).map(|([x, y, w, h], px)| {
+                            el().absolute(x, y)
+                                .size(w, h)
+                                .pixels(px)
+                                .image_filter(filter)
+                        }));
                     if ix > 0 {
                         pg = pg.border_sides([1.0, 0.0, 0.0, 0.0], page_sep);
                     }

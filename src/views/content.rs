@@ -1005,7 +1005,7 @@ impl RustZone {
                         if gen_counter.load(Ordering::Relaxed) != my_gen {
                             return false;
                         }
-                        batch.push((ix, px, aspect));
+                        batch.push((ix, px.into_pixels(), aspect));
                         true
                     },
                 );

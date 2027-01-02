@@ -1102,7 +1102,7 @@ impl RustZone {
                     nav,
                     zoom_gen,
                     page_ix,
-                    pixels,
+                    image,
                     aspect,
                 } => {
                     if nav == self.navigation
@@ -1115,7 +1115,7 @@ impl RustZone {
                             layout.aspect = aspect;
                             prev.bottoms.get_mut().take();
                         }
-                        prev.page_images.insert(page_ix, pixels);
+                        prev.page_images.insert(page_ix, image);
                         prev.fresh_pages.insert(page_ix);
                         prev.in_flight_pages.remove(&page_ix);
                         prev.failed_attempts.remove(&page_ix);

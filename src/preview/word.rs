@@ -1,6 +1,5 @@
-use super::{PdfLink, PdfPageLayout, PdfWord, bounded_raster_width, pdf_pixels};
+use super::{PdfLink, PdfPageLayout, PdfWord, Raster, bounded_raster_width};
 use anyhow::{Result, ensure};
-use rune::Pixels;
 use wordcraft_doc::Document;
 use wordcraft_layout::{DocLayout, LayoutCache, LayoutOptions, Placed};
 use wordcraft_render::{RenderOptions, render_page};
@@ -44,7 +43,7 @@ impl WordDoc {
         self.aspects.get(page).copied().unwrap_or(1.414)
     }
 
-    pub(super) fn render(&self, page_ix: usize, target: f32) -> Result<Pixels> {
+    pub(super) fn render(&self, page_ix: usize, target: f32) -> Result<Raster> {
         let page = self
             .layout
             .pages
@@ -61,7 +60,7 @@ impl WordDoc {
             image.height,
             super::straight_rgba(image.pixels),
         );
-        Ok(pdf_pixels(w, h, rgba))
+        Ok(Raster::new(w, h, rgba))
     }
 
     pub(super) fn layout(&self, page_ix: usize) -> PdfPageLayout {

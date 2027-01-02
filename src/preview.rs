@@ -39,6 +39,89 @@ fn pdf_pixels(width: u32, height: u32, rgba: impl Into<Arc<[u8]>>) -> Pixels {
     pixels
 }
 
+/// A page as rendered, before it is handed to the view.
+pub struct Raster {
+    width: u32,
+    height: u32,
+    rgba: Vec<u8>,
+}
+
+impl Raster {
+    pub(crate) fn new(width: u32, height: u32, rgba: Vec<u8>) -> Self {
+        Self {
+            width,
+            height,
+            rgba,
+        }
+    }
+
+    pub fn size(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    /// The whole page as one image, for small previews.
+    pub fn into_pixels(self) -> Pixels {
+        pdf_pixels(self.width, self.height, self.rgba)
+    }
+
+    /// The page cut into tiles, for the zoomable reader.
+    pub fn tiles(&self) -> PageImage {
+        let (w, h) = self.size();
+        let row = w as usize * 4;
+        let mut tiles = Vec::new();
+        for y in (0..h).step_by(TILE_SIDE as usize) {
+            for x in (0..w).step_by(TILE_SIDE as usize) {
+                let (tw, th) = (TILE_SIDE.min(w - x), TILE_SIDE.min(h - y));
+                let mut rgba = Vec::with_capacity(tw as usize * th as usize * 4);
+                for line in y..y + th {
+                    let at = line as usize * row + x as usize * 4;
+                    rgba.extend_from_slice(&self.rgba[at..at + tw as usize * 4]);
+                }
+                tiles.push(Tile {
+                    rect: [x, y, tw, th],
+                    pixels: pdf_pixels(tw, th, rgba),
+                });
+            }
+        }
+        PageImage {
+            size: (w, h),
+            tiles,
+        }
+    }
+}
+
+/// Side of a page tile in pixels, 1 MiB each.
+const TILE_SIDE: u32 = 512;
+
+/// One page in the reader. Only tiles on screen reach the GPU. A zoomed page is up to
+/// 72 MB, and uploading it whole can exhaust the memory window the GPU driver copies
+/// through (256 MB on many cards), which stalls the UI for seconds.
+pub struct PageImage {
+    size: (u32, u32),
+    tiles: Vec<Tile>,
+}
+
+struct Tile {
+    /// `[x, y, width, height]` in page pixels.
+    rect: [u32; 4],
+    pixels: Pixels,
+}
+
+impl PageImage {
+    pub fn size(&self) -> (u32, u32) {
+        self.size
+    }
+
+    /// Each tile with its `[x, y, width, height]` in points on a page drawn at `page`.
+    pub fn place(&self, page: (f32, f32)) -> impl Iterator<Item = ([f32; 4], &Pixels)> {
+        let (sx, sy) = (page.0 / self.size.0 as f32, page.1 / self.size.1 as f32);
+        self.tiles.iter().map(move |tile| {
+            let [x, y, w, h] = tile.rect.map(|v| v as f32);
+            ([x * sx, y * sy, w * sx, h * sy], &tile.pixels)
+        })
+    }
+}
+
 pub const INITIAL_RENDER_PAGES: usize = 4;
 pub const PAGE_CHUNK_SIZE: usize = 4;
 #[cfg(target_os = "android")]
@@ -107,6 +190,20 @@ fn bounded_raster_width(target: f32, aspect: f32) -> f32 {
         .min((max_pixels / aspect).sqrt())
         .floor()
         .max(1.0)
+}
+
+/// The widest any page is rasterized, however far the reader zooms in. Past it a new
+/// raster would be identical.
+pub fn widest_raster(aspects: impl Iterator<Item = f32>) -> f32 {
+    let widest_page = aspects.fold(f32::INFINITY, f32::min);
+    bounded_raster_width(
+        f32::MAX,
+        if widest_page.is_finite() {
+            widest_page
+        } else {
+            1.414
+        },
+    )
 }
 
 /// Computes the 0-based active page index for the floating page indicator.
@@ -461,7 +558,7 @@ impl PageDocument {
         indices: &[usize],
         width: f32,
         active: impl Fn() -> bool,
-        mut on_page: impl FnMut(usize, Pixels, f32) -> bool,
+        mut on_page: impl FnMut(usize, Raster, f32) -> bool,
     ) -> Result<()> {
         match self {
             Self::Pdf(path) => stream_pdf_page_indices(path, indices, width, active, on_page),
@@ -762,14 +859,14 @@ fn inspect_pdf_layouts(
     })
 }
 
-/// Renders a single PDF page directly in-memory via MuPDF into a Rune `Pixels` buffer
+/// Renders a single PDF page directly in-memory via MuPDF
 /// at physical pixel width `target_width_px`, bounded by the page allocation budget.
 #[cfg(not(target_os = "android"))]
-pub fn render_page_to_gpu_image(
+pub fn render_pdf_page(
     doc: &MuDocument,
     page_ix: usize,
     target_width_px: f32,
-) -> Result<(Pixels, f32)> {
+) -> Result<(Raster, f32)> {
     let page = doc
         .load_page(page_ix as i32)
         .map_err(|e| anyhow::anyhow!("MuPDF load_page({page_ix}) failed: {e}"))?;
@@ -791,14 +888,13 @@ pub fn render_page_to_gpu_image(
         .map_err(|e| anyhow::anyhow!("MuPDF to_pixmap failed: {e}"))?;
     let width = pixmap.width().max(1);
     let height = pixmap.height().max(1);
-    let rgba = pixmap.samples();
     Ok((
-        pdf_pixels(width, height, rgba),
+        Raster::new(width, height, pixmap.samples().to_vec()),
         (height as f32 / width as f32).clamp(0.35, 2.5),
     ))
 }
 
-/// Opens a PDF with MuPDF and streams rendered GPU `Pixels` for the requested page indices.
+/// Opens a PDF with MuPDF and streams rasters for the requested page indices.
 /// Checks `should_continue()` BEFORE rendering each page so cancelled batches do zero wasted work.
 #[cfg(not(target_os = "android"))]
 pub fn stream_pdf_page_indices(
@@ -806,7 +902,7 @@ pub fn stream_pdf_page_indices(
     page_indices: &[usize],
     target_width_px: f32,
     should_continue: impl Fn() -> bool,
-    mut on_page: impl FnMut(usize, Pixels, f32) -> bool,
+    mut on_page: impl FnMut(usize, Raster, f32) -> bool,
 ) -> Result<()> {
     if page_indices.is_empty() || !should_continue() {
         return Ok(());
@@ -823,7 +919,7 @@ pub fn stream_pdf_page_indices(
             if ix >= total {
                 continue;
             }
-            if let Ok((img, aspect)) = render_page_to_gpu_image(doc, ix, target_width_px)
+            if let Ok((img, aspect)) = render_pdf_page(doc, ix, target_width_px)
                 && !on_page(ix, img, aspect)
             {
                 break;
@@ -869,7 +965,7 @@ pub fn stream_pdf_page_indices(
     page_indices: &[usize],
     target_width_px: f32,
     should_continue: impl Fn() -> bool,
-    mut on_page: impl FnMut(usize, Pixels, f32) -> bool,
+    mut on_page: impl FnMut(usize, Raster, f32) -> bool,
 ) -> Result<()> {
     if page_indices.is_empty() || !should_continue() {
         return Ok(());
@@ -890,7 +986,7 @@ pub fn stream_pdf_page_indices(
             });
         if let Ok((w, h, rgba)) = rendered {
             let aspect = (h.max(1) as f32 / w.max(1) as f32).clamp(0.35, 2.5);
-            let img = pdf_pixels(w, h, rgba);
+            let img = Raster::new(w, h, rgba);
             if !on_page(ix, img, aspect) {
                 break;
             }
@@ -924,6 +1020,30 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         assert_eq!(pixels.size(), (256, 256));
+    }
+
+    #[test]
+    fn page_tiles_are_small_and_rebuild_the_page_exactly() {
+        let (w, h) = (1300u32, 700u32);
+        let rgba: Vec<u8> = (0..w * h).flat_map(|i| i.to_le_bytes()).collect();
+        let page = Raster::new(w, h, rgba.clone()).tiles();
+        assert_eq!(page.size(), (w, h));
+        let mut covered = 0;
+        for tile in &page.tiles {
+            let [x, y, tw, th] = tile.rect;
+            assert!(tw <= TILE_SIDE && th <= TILE_SIDE);
+            covered += tw * th;
+            // The raw bytes are replaced by mipmaps in the background.
+            tile.pixels.with_rgba(|_, _, bytes| {
+                let at = ((y * w + x) * 4) as usize;
+                assert_eq!(bytes[..4], rgba[at..at + 4]);
+                let last = (((y + th - 1) * w + x + tw - 1) * 4) as usize;
+                assert_eq!(bytes[bytes.len() - 4..], rgba[last..last + 4]);
+            });
+        }
+        assert_eq!(covered, w * h);
+        let right = page.place((650.0, 350.0)).map(|([x, _, w, _], _)| x + w);
+        assert!((right.fold(0.0, f32::max) - 650.0).abs() < 0.01);
     }
 
     #[test]
@@ -972,9 +1092,9 @@ mod tests {
         fs::write(&path, pdf).unwrap();
         init_pdf_worker().unwrap();
         let doc = open_pdf(path.as_path()).unwrap();
-        let (small, _) = render_page_to_gpu_image(&doc, 0, 638.0).unwrap();
-        let (normal, _) = render_page_to_gpu_image(&doc, 0, 1200.0).unwrap();
-        let (hidpi, _) = render_page_to_gpu_image(&doc, 0, 3600.0).unwrap();
+        let (small, _) = render_pdf_page(&doc, 0, 638.0).unwrap();
+        let (normal, _) = render_pdf_page(&doc, 0, 1200.0).unwrap();
+        let (hidpi, _) = render_pdf_page(&doc, 0, 3600.0).unwrap();
         drop(doc);
         fs::remove_file(path).unwrap();
         assert_eq!(small.size().0, 638);

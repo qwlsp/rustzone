@@ -1,11 +1,10 @@
-use super::{PdfLink, PdfPageLayout, PdfWord, bounded_raster_width, pdf_pixels};
+use super::{PdfLink, PdfPageLayout, PdfWord, Raster, bounded_raster_width};
 use anyhow::{Result, ensure};
 use deckcraft_model::{
     Presentation,
     text::{Action, safe_url},
 };
 use deckcraft_render::{RenderOpts, place_slide, render_slide};
-use rune::Pixels;
 
 pub struct Slides {
     deck: Presentation,
@@ -40,7 +39,7 @@ impl Slides {
         self.visible.len()
     }
 
-    pub(super) fn render(&self, page: usize, target: f32) -> Result<Pixels> {
+    pub(super) fn render(&self, page: usize, target: f32) -> Result<Raster> {
         let width = bounded_raster_width(target, self.aspect);
         let height = (width * self.aspect).round().max(1.0);
         let opts = RenderOpts {
@@ -55,7 +54,7 @@ impl Slides {
             image.height,
             super::straight_rgba(image.pixels),
         );
-        Ok(pdf_pixels(w, h, rgba))
+        Ok(Raster::new(w, h, rgba))
     }
 
     pub(super) fn layout(&self, page: usize) -> PdfPageLayout {

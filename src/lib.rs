@@ -606,7 +606,7 @@ impl PageRenderWorker {
                             nav,
                             zoom_gen,
                             page_ix: ix,
-                            pixels: px,
+                            image: px.tiles(),
                             aspect,
                         });
                         true
@@ -658,7 +658,7 @@ pub struct DocPreview {
     pub office: Option<office::NativeOfficeDoc>,
     pub active_sheet: usize,
     pub text_mode: bool,
-    pub page_images: HashMap<usize, Pixels>,
+    pub page_images: HashMap<usize, preview::PageImage>,
     pub fresh_pages: HashSet<usize>,
     pub in_flight_pages: HashSet<usize>,
     pub failed_attempts: HashMap<usize, u8>,
@@ -708,7 +708,7 @@ pub struct DocPreview {
 
 impl DocPreview {
     fn trim_pages(&mut self) {
-        let image_bytes = |pixels: &Pixels| {
+        let image_bytes = |pixels: &preview::PageImage| {
             let (w, h) = pixels.size();
             // Include the filtered mip chain (about 1/3 extra).
             w as usize * h as usize * 4 * 4 / 3
@@ -892,7 +892,7 @@ pub enum AppMsg {
         nav: u64,
         zoom_gen: u64,
         page_ix: usize,
-        pixels: Pixels,
+        image: preview::PageImage,
         aspect: f32,
     },
     DocPreviewBatchDone {
@@ -8253,8 +8253,8 @@ fn demo_scene_viewer(s: &mut RustZone, kind: &str) {
                     let rgba = img.to_rgba8();
                     let (w, h) = rgba.dimensions();
                     let aspect = (h as f32) / (w.max(1) as f32);
-                    let pixels = Pixels::from_shared(w, h, Arc::<[u8]>::from(rgba.into_raw()));
-                    prev.page_images.insert(0, pixels);
+                    let image = preview::Raster::new(w, h, rgba.into_raw()).tiles();
+                    prev.page_images.insert(0, image);
                     prev.page_layouts = (0..prev.total_pages)
                         .map(|_| preview::PdfPageLayout {
                             aspect,

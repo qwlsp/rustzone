@@ -698,12 +698,7 @@ mod tests {
             prev.total_pages = 3;
             prev.page_layouts = (0..3).map(|n| page(&words(n))).collect();
             prev.page_images = (0..3)
-                .map(|n| {
-                    (
-                        n,
-                        rune::Pixels::from_shared(1, 1, Arc::<[u8]>::from([255u8; 4])),
-                    )
-                })
+                .map(|n| (n, crate::preview::Raster::new(1, 1, vec![255; 4]).tiles()))
                 .collect();
             tx.instant();
         });
