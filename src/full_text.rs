@@ -1,13 +1,19 @@
 //! Local cross-document full-text search index over cached course files and study notes.
 use crate::cache;
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicUsize, Ordering},
+};
 use std::{
     collections::HashMap,
     fs,
     path::{Path, PathBuf},
     time::UNIX_EPOCH,
 };
+
+/// Course, topic, title, kind and path of a file to index.
+pub type IndexFile = (u64, u64, String, String, PathBuf);
 
 const MAX_TEXT_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_PAGE_CHARS: usize = 32_000;
@@ -187,6 +193,44 @@ impl FullTextIndex {
             byte_len,
             pages,
         })
+    }
+
+    /// Reads the files that are new or changed since `existing`, several at a time, in the
+    /// order given.
+    pub fn extract_file_docs(
+        files: &[IndexFile],
+        existing: &HashMap<(u64, u64), (u64, u64, String)>,
+    ) -> Vec<IndexedDoc> {
+        // Half the cores at most, as this runs behind whatever the app is showing.
+        let threads = if cfg!(target_os = "android") {
+            1
+        } else {
+            std::thread::available_parallelism().map_or(1, |n| (n.get() / 2).clamp(1, 4))
+        };
+        let next = AtomicUsize::new(0);
+        let docs = Mutex::new(Vec::new());
+        std::thread::scope(|scope| {
+            for _ in 0..threads.min(files.len()) {
+                scope.spawn(|| {
+                    while let Some((ix, (cid, tid, title, kind, path))) = {
+                        let ix = next.fetch_add(1, Ordering::Relaxed);
+                        files.get(ix).map(|file| (ix, file))
+                    } {
+                        let old = existing.get(&(*cid, *tid));
+                        if let Some(doc) =
+                            Self::extract_file_doc(*cid, *tid, title, kind, path, old)
+                        {
+                            docs.lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .push((ix, doc));
+                        }
+                    }
+                });
+            }
+        });
+        let mut docs = docs.into_inner().unwrap_or_else(|e| e.into_inner());
+        docs.sort_unstable_by_key(|(ix, _)| *ix);
+        docs.into_iter().map(|(_, doc)| doc).collect()
     }
 
     pub fn upsert_doc(&mut self, doc: IndexedDoc) {
@@ -634,6 +678,46 @@ mod tests {
         assert!(edited.upsert_note(4, 5, "Topic", ""));
         assert!(!edited.upsert_note(4, 5, "Topic", ""));
     }
+    #[test]
+    fn files_are_read_in_order_and_unchanged_ones_skipped() {
+        let dir = std::env::temp_dir().join(format!("rustzone-index-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let files: Vec<IndexFile> = (0..40)
+            .map(|n| {
+                let (path, kind) = if n % 4 == 0 {
+                    let path = dir.join(format!("{n}.pdf"));
+                    let pdf = crate::preview::listing::plain_text_to_pdf(&format!("word{n}"));
+                    fs::write(&path, pdf).unwrap();
+                    (path, "PDF")
+                } else {
+                    let path = dir.join(format!("{n}.txt"));
+                    fs::write(&path, format!("word{n}")).unwrap();
+                    (path, "TXT")
+                };
+                (1, n, format!("File {n}"), kind.to_owned(), path)
+            })
+            .collect();
+        let docs = FullTextIndex::extract_file_docs(&files, &HashMap::new());
+        #[cfg(not(target_os = "android"))]
+        assert_eq!(docs.len(), 40);
+        for (n, doc) in docs.iter().enumerate() {
+            assert_eq!(doc.topic_id, n as u64);
+            assert!(
+                doc.pages[0].contains(&format!("word{n}")),
+                "{:?}",
+                doc.pages
+            );
+        }
+        let mut index = FullTextIndex::default();
+        for doc in docs {
+            index.upsert_doc(doc);
+        }
+        fs::write(&files[5].4, "changed text").unwrap();
+        let again = FullTextIndex::extract_file_docs(&files, &index.existing_file_meta());
+        assert_eq!(again.iter().map(|d| d.topic_id).collect::<Vec<_>>(), [5]);
+        fs::remove_dir_all(dir).ok();
+    }
+
     #[test]
     fn full_text_search_indexes_notes_and_text_files_with_snippets() {
         let mut idx = FullTextIndex::default();

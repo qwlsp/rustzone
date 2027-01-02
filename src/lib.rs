@@ -541,19 +541,101 @@ struct PageRenderJob {
     active_gen: Arc<AtomicU64>,
 }
 
+/// A batch of pages, drawn by whichever workers are free.
+struct PageRenderBatch {
+    job: PageRenderJob,
+    /// Pages no worker has finished yet. Whoever finishes the last one reports the batch done.
+    unfinished: std::sync::atomic::AtomicUsize,
+}
+
+impl PageRenderBatch {
+    fn current(&self) -> bool {
+        self.job.active_gen.load(Ordering::Relaxed) == self.job.render_gen
+    }
+
+    /// Draws one page, and returns whether that was the last of the batch.
+    fn draw(&self, page: usize, send: &impl Fn(AppMsg)) -> bool {
+        if self.current() {
+            let drawn = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = self.job.document.stream(
+                    &[page],
+                    self.job.target_w,
+                    || self.current(),
+                    |ix, px, aspect| {
+                        // Cutting up a large page takes a while, so skip it if it's now stale.
+                        if !self.current() {
+                            return false;
+                        }
+                        send(AppMsg::DocPreviewPage {
+                            nav: self.job.nav,
+                            zoom_gen: self.job.zoom_gen,
+                            page_ix: ix,
+                            image: px.tiles(),
+                            aspect,
+                        });
+                        true
+                    },
+                );
+            }));
+            if drawn.is_err() {
+                eprintln!("Could not draw page {}", page + 1);
+            }
+        }
+        self.unfinished.fetch_sub(1, Ordering::AcqRel) == 1
+    }
+}
+
 #[derive(Default)]
 struct RenderSlot {
-    job: Option<PageRenderJob>,
+    batch: Option<Arc<PageRenderBatch>>,
+    /// How many of the batch's pages have been handed out.
+    taken: usize,
     closed: bool,
 }
+
+impl RenderSlot {
+    fn next(&mut self) -> Option<(Arc<PageRenderBatch>, usize)> {
+        let batch = self.batch.as_ref()?;
+        let Some(&page) = batch.job.pages.get(self.taken) else {
+            self.batch = None;
+            return None;
+        };
+        self.taken += 1;
+        Some((Arc::clone(batch), page))
+    }
+}
+
+/// Draws the reader's pages on a few threads, started as batches need them.
 struct PageRenderWorker {
     slot: Arc<(Mutex<RenderSlot>, std::sync::Condvar)>,
+    tx: async_channel::Sender<AppMsg>,
+    waker: Option<Waker>,
+    threads: usize,
 }
 
 impl PageRenderWorker {
     fn new(tx: async_channel::Sender<AppMsg>, waker: Option<Waker>) -> Self {
-        let slot: Arc<(Mutex<RenderSlot>, std::sync::Condvar)> = Default::default();
-        let worker_slot = Arc::clone(&slot);
+        Self {
+            slot: Default::default(),
+            tx,
+            waker,
+            threads: 0,
+        }
+    }
+
+    /// Each thread keeps its own open copy of a PDF, with up to 32 MiB of cached fonts and
+    /// images. Android draws one page at a time whatever the thread count.
+    fn max_threads() -> usize {
+        if cfg!(target_os = "android") {
+            1
+        } else {
+            std::thread::available_parallelism().map_or(1, |n| (n.get() / 2).clamp(1, 3))
+        }
+    }
+
+    fn start_thread(&self) {
+        let slot = Arc::clone(&self.slot);
+        let (tx, waker) = (self.tx.clone(), self.waker.clone());
         std::thread::spawn(move || {
             let send = |m: AppMsg| {
                 let _ = tx.send_blocking(m);
@@ -561,13 +643,19 @@ impl PageRenderWorker {
                     w();
                 }
             };
-            let mut idle: Option<preview::PageDocument> = None;
+            let mut idle: Option<Arc<PageRenderBatch>> = None;
             loop {
-                let job = {
-                    let (lock, cvar) = &*worker_slot;
+                let (batch, page) = {
+                    let (lock, cvar) = &*slot;
                     let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-                    while guard.job.is_none() && !guard.closed {
-                        let Some(document) = &idle else {
+                    loop {
+                        if guard.closed {
+                            return;
+                        }
+                        if let Some(next) = guard.next() {
+                            break next;
+                        }
+                        let Some(last) = &idle else {
                             guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
                             continue;
                         };
@@ -577,66 +665,46 @@ impl PageRenderWorker {
                         guard = next;
                         // Someone reading one page doesn't need the parsed file and its
                         // cached fonts and images. Opening it again is quick.
-                        if waited.timed_out() && guard.job.is_none() {
-                            preview::release_thread_pdf(document);
+                        if waited.timed_out() && guard.batch.is_none() {
+                            preview::release_thread_pdf(&last.job.document);
                             idle = None;
                         }
                     }
-                    if guard.closed {
-                        return;
-                    }
-                    guard.job.take().unwrap()
                 };
-                if job.active_gen.load(Ordering::Relaxed) != job.render_gen {
-                    continue;
-                }
-                let active_gen = Arc::clone(&job.active_gen);
-                let render_gen = job.render_gen;
-                let zoom_gen = job.zoom_gen;
-                let nav = job.nav;
-                let _ = job.document.stream(
-                    &job.pages,
-                    job.target_w,
-                    || active_gen.load(Ordering::Relaxed) == render_gen,
-                    |ix, px, aspect| {
-                        if active_gen.load(Ordering::Relaxed) != render_gen {
-                            return false;
-                        }
-                        send(AppMsg::DocPreviewPage {
-                            nav,
-                            zoom_gen,
-                            page_ix: ix,
-                            image: px.tiles(),
-                            aspect,
-                        });
-                        true
-                    },
-                );
-                idle = Some(job.document);
-                if active_gen.load(Ordering::Relaxed) == render_gen {
+                if batch.draw(page, &send) && batch.current() {
                     send(AppMsg::DocPreviewBatchDone {
-                        nav,
-                        render_gen,
-                        requested_pages: job.pages,
+                        nav: batch.job.nav,
+                        render_gen: batch.job.render_gen,
+                        requested_pages: batch.job.pages.clone(),
                     });
                 }
+                idle = Some(batch);
             }
         });
-        Self { slot }
     }
 
-    fn submit(&self, job: PageRenderJob) {
+    fn submit(&mut self, job: PageRenderJob) {
+        let pages = job.pages.len();
+        while self.threads < pages.min(Self::max_threads()) {
+            self.start_thread();
+            self.threads += 1;
+        }
         let (lock, cvar) = &*self.slot;
         let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        guard.job = Some(job);
-        cvar.notify_one();
+        guard.batch = Some(Arc::new(PageRenderBatch {
+            unfinished: pages.into(),
+            job,
+        }));
+        guard.taken = 0;
+        drop(guard);
+        cvar.notify_all();
     }
 }
 impl Drop for PageRenderWorker {
     fn drop(&mut self) {
         let (lock, wake) = &*self.slot;
         lock.lock().unwrap_or_else(|e| e.into_inner()).closed = true;
-        wake.notify_one();
+        wake.notify_all();
     }
 }
 

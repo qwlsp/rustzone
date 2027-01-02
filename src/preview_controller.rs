@@ -497,7 +497,13 @@ impl RustZone {
                 error: None,
             });
 
-            let initial_end = total_pages.min(preview::INITIAL_RENDER_PAGES);
+            // This thread has the document open, so it draws the first page soonest. The page
+            // workers share the rest once it reports back. Android draws one page at a time.
+            let initial_end = total_pages.min(if cfg!(target_os = "android") {
+                preview::INITIAL_RENDER_PAGES
+            } else {
+                1
+            });
             let initial_pages: Vec<usize> = (0..initial_end).collect();
             let initial_w = initial_raster_width;
             let _ = document.stream(
@@ -1071,6 +1077,56 @@ mod tests {
         });
         let prev = rt.state.doc_preview.as_ref().unwrap();
         assert!(prev.raster_width < 1000.0, "{}", prev.raster_width);
+        std::fs::remove_file(path).ok();
+    }
+
+    #[test]
+    fn page_workers_draw_every_page_then_report_once() {
+        let (rt, path) = open("workers");
+        let (tx, rx) = async_channel::unbounded();
+        let mut worker = PageRenderWorker::new(tx, None);
+        let active_gen = Arc::new(AtomicU64::new(1));
+        let mut submit = |render_gen, pages: Vec<usize>| {
+            active_gen.store(render_gen, Ordering::Relaxed);
+            worker.submit(PageRenderJob {
+                nav: 1,
+                document: preview::PageDocument::Pdf(path.clone()),
+                pages,
+                target_w: 400.0,
+                zoom_gen: render_gen,
+                render_gen,
+                active_gen: Arc::clone(&active_gen),
+            });
+        };
+        // The first batch is replaced straight away, so it must never report.
+        submit(1, (0..30).collect());
+        submit(2, vec![7, 3, 5, 9_999, 1]);
+        let mut drawn = Vec::new();
+        loop {
+            match rx.recv_blocking().unwrap() {
+                AppMsg::DocPreviewPage {
+                    zoom_gen: 2,
+                    page_ix,
+                    ..
+                } => drawn.push(page_ix),
+                AppMsg::DocPreviewBatchDone {
+                    render_gen,
+                    requested_pages,
+                    ..
+                } => {
+                    assert_eq!((render_gen, requested_pages.len()), (2, 5));
+                    break;
+                }
+                _ => {}
+            }
+        }
+        drawn.sort_unstable();
+        assert_eq!(drawn, [1, 3, 5, 7]);
+        drop((worker, rt));
+        // Workers let go of the channel once closed, with nothing more to say.
+        while let Ok(msg) = rx.recv_blocking() {
+            assert!(!matches!(msg, AppMsg::DocPreviewBatchDone { .. }));
+        }
         std::fs::remove_file(path).ok();
     }
 }

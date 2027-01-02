@@ -175,13 +175,13 @@ impl RustZone {
             .collect();
 
         self.spawn_bulk(move |tx, waker| {
-            let mut work: Vec<(u64, u64, String, String, PathBuf)> = Vec::new();
+            let mut work: Vec<full_text::IndexFile> = Vec::new();
             let mut topic_titles: HashMap<(u64, u64), String> = HashMap::new();
             fn collect_files(
                 cid: u64,
                 mods: &[Module],
                 manifest: &cache::DownloadManifest,
-                work: &mut Vec<(u64, u64, String, String, PathBuf)>,
+                work: &mut Vec<full_text::IndexFile>,
                 titles: &mut HashMap<(u64, u64), String>,
             ) {
                 for m in mods {
@@ -198,19 +198,7 @@ impl RustZone {
                 collect_files(*cid, &toc.modules, &manifest, &mut work, &mut topic_titles);
             }
 
-            let mut new_docs = Vec::new();
-            for (cid, tid, title, kind, path) in &work {
-                if let Some(doc) = full_text::FullTextIndex::extract_file_doc(
-                    *cid,
-                    *tid,
-                    title,
-                    kind,
-                    path,
-                    existing_meta.get(&(*cid, *tid)),
-                ) {
-                    new_docs.push(doc);
-                }
-            }
+            let new_docs = full_text::FullTextIndex::extract_file_docs(&work, &existing_meta);
             let notes: Vec<(u64, u64, String, String)> = cache::list_notes()
                 .into_iter()
                 .map(|(cid, tid, body)| {

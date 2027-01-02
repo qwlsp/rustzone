@@ -43,15 +43,15 @@ fn pdf_pixels(width: u32, height: u32, rgba: impl Into<Arc<[u8]>>) -> Pixels {
 pub struct Raster {
     width: u32,
     height: u32,
-    rgba: Vec<u8>,
+    rgba: Arc<[u8]>,
 }
 
 impl Raster {
-    pub(crate) fn new(width: u32, height: u32, rgba: Vec<u8>) -> Self {
+    pub(crate) fn new(width: u32, height: u32, rgba: impl Into<Arc<[u8]>>) -> Self {
         Self {
             width,
             height,
-            rgba,
+            rgba: rgba.into(),
         }
     }
 
@@ -889,7 +889,7 @@ pub fn render_pdf_page(
     let width = pixmap.width().max(1);
     let height = pixmap.height().max(1);
     Ok((
-        Raster::new(width, height, pixmap.samples().to_vec()),
+        Raster::new(width, height, pixmap.samples()),
         (height as f32 / width as f32).clamp(0.35, 2.5),
     ))
 }

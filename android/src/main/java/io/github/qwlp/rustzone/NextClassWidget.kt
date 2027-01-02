@@ -39,6 +39,12 @@ class NextClassWidget : AppWidgetProvider() {
 
             val views = RemoteViews(context.packageName, WidgetData.res(context, "layout", "class_widget"))
             views.setOnClickPendingIntent(android.R.id.background, WidgetData.openPage(context, "calendar"))
+            // The cover has its own rounded corners. A card behind it would show around them.
+            views.setInt(
+                android.R.id.background,
+                "setBackgroundResource",
+                if (item == null) WidgetData.res(context, "drawable", "widget_background") else 0,
+            )
             views.setViewVisibility(view("class_body"), if (item == null) View.GONE else View.VISIBLE)
             views.setViewVisibility(view("class_cover"), if (item == null) View.GONE else View.VISIBLE)
             views.setViewVisibility(view("class_message"), if (item == null) View.VISIBLE else View.GONE)
